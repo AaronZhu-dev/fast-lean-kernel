@@ -84,7 +84,8 @@ fn scan(
                 stack.extend([ExprId(e.a), ExprId(e.b)])
             }
             ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-            ExprTag::Sort | ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr => {}
+            ExprTag::Sort | ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {
+            }
         }
     }
 }

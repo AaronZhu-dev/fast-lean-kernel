@@ -41,6 +41,11 @@ impl ExprId {
 #[repr(transparent)]
 pub struct DeclId(pub u32);
 
+/// Unique local free-variable identifier allocated monotonically by `LocalCtx`.
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Default)]
+#[repr(transparent)]
+pub struct FVarId(pub u32);
+
 /// Worker-local hash-consed NbE Value handle.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Ord, PartialOrd, Debug, Default)]
 #[repr(transparent)]
@@ -89,6 +94,7 @@ pub enum ExprTag {
     LitStr = 8,
     Proj = 9,
     MData = 10,
+    FVar = 11,
 }
 
 /// Bitflags packed into `ExprHot::flags`.
@@ -123,6 +129,7 @@ pub enum BinderInfo {
 /// - `LitStr`:  `a = cold_str_idx`
 /// - `Proj`:    `a = struct_name NameId.0`, `b = field_idx`, `c = struct_expr ExprId.0`
 /// - `MData`:   `a = inner ExprId.0` (transparent to kernel!)
+/// - `FVar`:    `a = FVarId.0` (kernel-internal local free variable, `flags |= HAS_FVAR`)
 #[derive(Copy, Clone, Eq, PartialEq, Debug)]
 #[repr(C)]
 pub struct ExprHot {

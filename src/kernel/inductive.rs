@@ -18,11 +18,14 @@
 //! 6. Recursor type & rule RHS verification uses `expr_strict_alpha_eq` (ZERO proof irrelevance!).
 
 use crate::arena::intern::GlobalArena;
+use crate::kernel::expr_pool::{ExprPool, ExprStore};
 use crate::kernel::quot::name_to_string;
+use crate::kernel::{defeq, infer, whnf, KernelEnv, TcState};
 use crate::types::{
-    ConstructorInfo, ExprId, ExprTag, InductiveInfo, KernelError, LevelId, LevelNode, NameId,
-    RecursorInfo,
+    BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId, ExprTag,
+    FVarId, InductiveInfo, KernelError, LevelId, LevelNode, NameId, RecursorInfo,
 };
+use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::fmt;
 
@@ -138,7 +141,9 @@ pub enum PositivityOutcome {
     /// Nested recursive occurrence inside an external inductive `outer_ind`.
     NestedRecursive {
         outer_ind: NameId,
+        inst_levels: Box<[LevelId]>,
         nested_param_args: Box<[ExprId]>,
+        field_depth: u32,
         reflexive: bool,
     },
 }
@@ -400,6 +405,34 @@ pub trait InductiveOracle {
     fn is_level_leq(&self, arena: &GlobalArena, lhs: LevelId, rhs: LevelId) -> bool {
         level_struct_eq(arena, lhs, rhs) || level_is_zero(arena, lhs)
     }
+
+    fn resolve_expr(&self, arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+        ExprStore::get_expr(arena, id)
+    }
+
+    fn resolve_const_levels<'a>(
+        &'a self,
+        arena: &'a GlobalArena,
+        id: ExprId,
+    ) -> Option<&'a [LevelId]> {
+        ExprStore::get_const_levels(arena, id)
+    }
+
+    fn resolve_level(&self, arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+        ExprStore::get_level(arena, id)
+    }
+
+    fn resolve_bignat<'a>(&'a self, arena: &'a GlobalArena, id: ExprId) -> Option<&'a BigUint> {
+        ExprStore::get_bignat(arena, id)
+    }
+
+    fn resolve_str<'a>(&'a self, arena: &'a GlobalArena, id: ExprId) -> Option<&'a str> {
+        ExprStore::get_str(arena, id)
+    }
+
+    fn resolve_binder(&self, arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+        ExprStore::get_binder(arena, id)
+    }
 }
 
 /// Callback interface needed by `.proj` safety checking (`validate_proj_safety`) from Role 2.
@@ -432,6 +465,300 @@ pub trait ProjOracle {
 
     /// Lowers all loose bvars `> 0` in `body` by 1 (valid only when `!has_loose_bvar(body, 0)`).
     fn lower_bvar0(&mut self, body: ExprId) -> Result<ExprId, KernelError>;
+
+    fn resolve_expr(&self, arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+        ExprStore::get_expr(arena, id)
+    }
+
+    fn resolve_const_levels<'a>(
+        &'a self,
+        arena: &'a GlobalArena,
+        id: ExprId,
+    ) -> Option<&'a [LevelId]> {
+        ExprStore::get_const_levels(arena, id)
+    }
+
+    fn resolve_level(&self, arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+        ExprStore::get_level(arena, id)
+    }
+
+    fn resolve_bignat<'a>(&'a self, arena: &'a GlobalArena, id: ExprId) -> Option<&'a BigUint> {
+        ExprStore::get_bignat(arena, id)
+    }
+
+    fn resolve_str<'a>(&'a self, arena: &'a GlobalArena, id: ExprId) -> Option<&'a str> {
+        ExprStore::get_str(arena, id)
+    }
+
+    fn resolve_binder(&self, arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+        ExprStore::get_binder(arena, id)
+    }
+}
+
+/// Read-only `ExprStore` adapter backed by an `InductiveOracle` (reads both global & scratch nodes).
+pub struct OracleStore<'a, O: ?Sized>(pub &'a GlobalArena, pub &'a O);
+
+impl<'a, O: InductiveOracle + ?Sized> ExprStore for OracleStore<'a, O> {
+    #[inline]
+    fn get_expr(&self, id: ExprId) -> Option<ExprHot> {
+        self.1.resolve_expr(self.0, id)
+    }
+
+    #[inline]
+    fn get_const_levels(&self, id: ExprId) -> Option<&[LevelId]> {
+        self.1.resolve_const_levels(self.0, id)
+    }
+
+    #[inline]
+    fn get_level(&self, id: LevelId) -> Option<LevelNode> {
+        self.1.resolve_level(self.0, id)
+    }
+
+    #[inline]
+    fn get_bignat(&self, id: ExprId) -> Option<&BigUint> {
+        self.1.resolve_bignat(self.0, id)
+    }
+
+    #[inline]
+    fn get_str(&self, id: ExprId) -> Option<&str> {
+        self.1.resolve_str(self.0, id)
+    }
+
+    #[inline]
+    fn get_binder(&self, id: ExprId) -> Option<ColdBinder> {
+        self.1.resolve_binder(self.0, id)
+    }
+}
+
+/// Read-only `ExprStore` adapter backed by a `ProjOracle` (reads both global & scratch nodes).
+pub struct ProjOracleStore<'a, O: ?Sized>(pub &'a GlobalArena, pub &'a O);
+
+impl<'a, O: ProjOracle + ?Sized> ExprStore for ProjOracleStore<'a, O> {
+    #[inline]
+    fn get_expr(&self, id: ExprId) -> Option<ExprHot> {
+        self.1.resolve_expr(self.0, id)
+    }
+
+    #[inline]
+    fn get_const_levels(&self, id: ExprId) -> Option<&[LevelId]> {
+        self.1.resolve_const_levels(self.0, id)
+    }
+
+    #[inline]
+    fn get_level(&self, id: LevelId) -> Option<LevelNode> {
+        self.1.resolve_level(self.0, id)
+    }
+
+    #[inline]
+    fn get_bignat(&self, id: ExprId) -> Option<&BigUint> {
+        self.1.resolve_bignat(self.0, id)
+    }
+
+    #[inline]
+    fn get_str(&self, id: ExprId) -> Option<&str> {
+        self.1.resolve_str(self.0, id)
+    }
+
+    #[inline]
+    fn get_binder(&self, id: ExprId) -> Option<ColdBinder> {
+        self.1.resolve_binder(self.0, id)
+    }
+}
+
+/// Live environment oracle for `check_inductive_block`, delegating to `whnf`, `level`, and `ExprPool`.
+pub struct EnvInductiveOracle<'a, 'b> {
+    pub env: &'b KernelEnv<'a>,
+    pub tc: &'b mut TcState<'a>,
+    pub last_error: Option<KernelError>,
+}
+
+impl<'a, 'b> EnvInductiveOracle<'a, 'b> {
+    pub fn new(env: &'b KernelEnv<'a>, tc: &'b mut TcState<'a>) -> Self {
+        Self {
+            env,
+            tc,
+            last_error: None,
+        }
+    }
+}
+
+impl<'a, 'b> InductiveOracle for EnvInductiveOracle<'a, 'b> {
+    fn whnf(&mut self, expr: ExprId) -> ExprId {
+        match whnf::whnf(self.env, self.tc, expr) {
+            Ok(w) => w,
+            Err(e) => {
+                if self.last_error.is_none() {
+                    self.last_error = Some(e);
+                }
+                expr
+            }
+        }
+    }
+
+    fn lookup_external_inductive(&self, name: NameId) -> Option<ExternalInductiveView> {
+        self.env.external_views.get(&name).cloned()
+    }
+
+    fn is_level_leq(&self, arena: &GlobalArena, lhs: LevelId, rhs: LevelId) -> bool {
+        if (lhs.0 as usize) < arena.levels.len() && (rhs.0 as usize) < arena.levels.len() {
+            crate::kernel::level::is_leq(&arena.levels, lhs, rhs)
+        } else {
+            let len = self.tc.pool.levels.len();
+            let mut nodes = Vec::with_capacity(len);
+            for i in 0..len {
+                nodes.push(self.tc.pool.levels.get(LevelId(i as u32)));
+            }
+            crate::kernel::level::is_leq(&nodes, lhs, rhs)
+        }
+    }
+
+    fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+        self.tc.pool.get_expr(id)
+    }
+
+    fn resolve_const_levels<'r>(
+        &'r self,
+        _arena: &'r GlobalArena,
+        id: ExprId,
+    ) -> Option<&'r [LevelId]> {
+        self.tc.pool.get_const_levels(id)
+    }
+
+    fn resolve_level(&self, _arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+        self.tc.pool.get_level(id)
+    }
+
+    fn resolve_bignat<'r>(
+        &'r self,
+        _arena: &'r GlobalArena,
+        id: ExprId,
+    ) -> Option<&'r BigUint> {
+        self.tc.pool.get_bignat(id)
+    }
+
+    fn resolve_str<'r>(&'r self, _arena: &'r GlobalArena, id: ExprId) -> Option<&'r str> {
+        self.tc.pool.get_str(id)
+    }
+
+    fn resolve_binder(&self, _arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+        self.tc.pool.get_binder(id)
+    }
+}
+
+/// Live environment oracle for `.proj` safety validation (`infer.rs` `ExprTag::Proj`).
+pub struct EnvProjOracle<'a, 'b> {
+    pub env: &'b KernelEnv<'a>,
+    pub tc: &'b mut TcState<'a>,
+    pub last_error: Option<KernelError>,
+}
+
+impl<'a, 'b> EnvProjOracle<'a, 'b> {
+    pub fn new(env: &'b KernelEnv<'a>, tc: &'b mut TcState<'a>) -> Self {
+        Self {
+            env,
+            tc,
+            last_error: None,
+        }
+    }
+}
+
+impl<'a, 'b> ProjOracle for EnvProjOracle<'a, 'b> {
+    fn whnf(&mut self, expr: ExprId) -> ExprId {
+        match whnf::whnf(self.env, self.tc, expr) {
+            Ok(w) => w,
+            Err(e) => {
+                if self.last_error.is_none() {
+                    self.last_error = Some(e);
+                }
+                expr
+            }
+        }
+    }
+
+    fn is_prop_type(&mut self, ty: ExprId) -> Result<bool, KernelError> {
+        if let Some(e) = self.last_error.take() {
+            return Err(e);
+        }
+        infer::is_prop(self.env, self.tc, ty)
+    }
+
+    fn instantiate_ctor_fields(
+        &mut self,
+        ctor_ty: ExprId,
+        level_params: &[NameId],
+        inst_levels: &[LevelId],
+        param_args: &[ExprId],
+    ) -> Result<ExprId, KernelError> {
+        if let Some(e) = self.last_error.take() {
+            return Err(e);
+        }
+        let mut cur = self.tc.pool.subst_levels(ctor_ty, level_params, inst_levels);
+        for &p_arg in param_args {
+            let w = whnf::whnf(self.env, self.tc, cur)?;
+            cur = self.tc.pool.strip_mdata(w);
+            let Some(node) = self.tc.pool.get_expr(cur) else {
+                return Err(KernelError::new(
+                    "PROJ_INVALID",
+                    "ctor telescope out of bounds",
+                ));
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(KernelError::new(
+                    "PROJ_INVALID",
+                    "ctor telescope shorter than num_params",
+                ));
+            }
+            cur = self.tc.pool.instantiate_bvar0(ExprId(node.b), p_arg);
+        }
+        Ok(cur)
+    }
+
+    fn subst_bvar0_with_proj(
+        &mut self,
+        body: ExprId,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Result<ExprId, KernelError> {
+        let proj = self.tc.pool.mk_proj(struct_name, field_idx, struct_expr);
+        Ok(self.tc.pool.instantiate_bvar0(body, proj))
+    }
+
+    fn lower_bvar0(&mut self, body: ExprId) -> Result<ExprId, KernelError> {
+        Ok(self.tc.pool.lower_bvar0(body))
+    }
+
+    fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+        self.tc.pool.get_expr(id)
+    }
+
+    fn resolve_const_levels<'r>(
+        &'r self,
+        _arena: &'r GlobalArena,
+        id: ExprId,
+    ) -> Option<&'r [LevelId]> {
+        self.tc.pool.get_const_levels(id)
+    }
+
+    fn resolve_level(&self, _arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+        self.tc.pool.get_level(id)
+    }
+
+    fn resolve_bignat<'r>(
+        &'r self,
+        _arena: &'r GlobalArena,
+        id: ExprId,
+    ) -> Option<&'r BigUint> {
+        self.tc.pool.get_bignat(id)
+    }
+
+    fn resolve_str<'r>(&'r self, _arena: &'r GlobalArena, id: ExprId) -> Option<&'r str> {
+        self.tc.pool.get_str(id)
+    }
+
+    fn resolve_binder(&self, _arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+        self.tc.pool.get_binder(id)
+    }
 }
 
 /// Pure syntactic oracle (no delta/beta reduction) useful for standalone unit testing.
@@ -454,26 +781,29 @@ impl InductiveOracle for SyntacticOracle {
 // Pure Universe Level Predicates (Explicit-Stack, Zero OS Stack Overflow)
 // ============================================================================
 
-/// Returns `true` iff `l` evaluates to `0` (`Prop`) for **all** universe parameter assignments.
-/// Correctly handles `Zero`, `Max(0, 0)`, and `IMax(a, 0)` (blocking `proj-of-imax-prop`!).
-/// Returns `false` for `Param(u)` (because `u` can be `>= 1`) and `Succ(_)`.
-pub fn level_is_zero(arena: &GlobalArena, root: LevelId) -> bool {
+/// `ExprStore`-generic `level_is_zero`.
+pub fn level_is_zero_in(store: &dyn ExprStore, root: LevelId) -> bool {
     let mut stack = vec![root];
+    let mut visited: Option<FxHashSet<LevelId>> = None;
     let mut steps = 0usize;
-    let max_steps = arena.levels.len().saturating_mul(2).saturating_add(4);
     while let Some(l) = stack.pop() {
         steps += 1;
-        if steps > max_steps {
-            return false;
+        if steps == 32 {
+            visited = Some(FxHashSet::default());
         }
-        match arena.levels.get(l.0 as usize) {
+        if let Some(ref mut vis) = visited {
+            if !vis.insert(l) {
+                continue;
+            }
+        }
+        match store.get_level(l) {
             Some(LevelNode::Zero) => {}
             Some(LevelNode::Max(a, b)) => {
-                stack.push(*a);
-                stack.push(*b);
+                stack.push(a);
+                stack.push(b);
             }
             Some(LevelNode::IMax(_, b)) => {
-                stack.push(*b);
+                stack.push(b);
             }
             Some(LevelNode::Succ(_)) | Some(LevelNode::Param(_)) | None => return false,
         }
@@ -481,28 +811,36 @@ pub fn level_is_zero(arena: &GlobalArena, root: LevelId) -> bool {
     true
 }
 
-/// Returns `true` iff `l` is strictly `> 0` (`Type _`) for **all** universe parameter assignments.
-/// Crucially returns `false` for `Param(u)` (because `u` may be instantiated to `0`!),
-/// blocking `bad/bugs/large-elim-param.ndjson` (`MyBool.{u} : Sort u` with 2 constructors)!
-pub fn level_is_not_zero(arena: &GlobalArena, root: LevelId) -> bool {
+/// Returns `true` iff `l` evaluates to `0` (`Prop`) for **all** universe parameter assignments.
+/// Correctly handles `Zero`, `Max(0, 0)`, and `IMax(a, 0)` (blocking `proj-of-imax-prop`!).
+/// Returns `false` for `Param(u)` (because `u` can be `>= 1`) and `Succ(_)`.
+pub fn level_is_zero(arena: &GlobalArena, root: LevelId) -> bool {
+    level_is_zero_in(arena, root)
+}
+
+/// `ExprStore`-generic `level_is_not_zero`.
+pub fn level_is_not_zero_in(store: &dyn ExprStore, root: LevelId) -> bool {
     let mut stack = vec![root];
+    let mut visited: Option<FxHashSet<LevelId>> = None;
     let mut steps = 0usize;
-    let max_steps = arena.levels.len().saturating_mul(2).saturating_add(4);
     while let Some(l) = stack.pop() {
         steps += 1;
-        if steps > max_steps {
-            return false;
+        if steps == 32 {
+            visited = Some(FxHashSet::default());
         }
-        match arena.levels.get(l.0 as usize) {
+        if let Some(ref mut vis) = visited {
+            if !vis.insert(l) {
+                continue;
+            }
+        }
+        match store.get_level(l) {
             Some(LevelNode::Succ(_)) => return true,
             Some(LevelNode::Max(a, b)) => {
-                // `max a b > 0` iff `a > 0 || b > 0`
-                stack.push(*a);
-                stack.push(*b);
+                stack.push(a);
+                stack.push(b);
             }
             Some(LevelNode::IMax(_, b)) => {
-                // `imax a b > 0` iff `b > 0` (when `b = 0`, `imax a 0 = 0`)
-                stack.push(*b);
+                stack.push(b);
             }
             Some(LevelNode::Zero) | Some(LevelNode::Param(_)) | None => {}
         }
@@ -510,26 +848,38 @@ pub fn level_is_not_zero(arena: &GlobalArena, root: LevelId) -> bool {
     false
 }
 
-/// Exact structural equality of two universe level expressions (explicit stack).
-pub fn level_struct_eq(arena: &GlobalArena, a: LevelId, b: LevelId) -> bool {
+/// Returns `true` iff `l` is strictly `> 0` (`Type _`) for **all** universe parameter assignments.
+/// Crucially returns `false` for `Param(u)` (because `u` may be instantiated to `0`!),
+/// blocking `bad/bugs/large-elim-param.ndjson` (`MyBool.{u} : Sort u` with 2 constructors)!
+pub fn level_is_not_zero(arena: &GlobalArena, root: LevelId) -> bool {
+    level_is_not_zero_in(arena, root)
+}
+
+/// `ExprStore`-generic exact structural equality of two universe level expressions.
+pub fn level_struct_eq_in(store: &dyn ExprStore, a: LevelId, b: LevelId) -> bool {
     let mut stack = vec![(a, b)];
+    let mut visited: Option<FxHashSet<(LevelId, LevelId)>> = None;
     let mut steps = 0usize;
-    let max_steps = arena.levels.len().saturating_mul(4).saturating_add(8);
     while let Some((x, y)) = stack.pop() {
         if x == y {
             continue;
         }
         steps += 1;
-        if steps > max_steps {
-            return false;
+        if steps == 32 {
+            visited = Some(FxHashSet::default());
         }
-        match (arena.levels.get(x.0 as usize), arena.levels.get(y.0 as usize)) {
+        if let Some(ref mut vis) = visited {
+            if !vis.insert((x, y)) {
+                continue;
+            }
+        }
+        match (store.get_level(x), store.get_level(y)) {
             (Some(LevelNode::Zero), Some(LevelNode::Zero)) => {}
-            (Some(LevelNode::Succ(x1)), Some(LevelNode::Succ(y1))) => stack.push((*x1, *y1)),
+            (Some(LevelNode::Succ(x1)), Some(LevelNode::Succ(y1))) => stack.push((x1, y1)),
             (Some(LevelNode::Max(x1, x2)), Some(LevelNode::Max(y1, y2)))
             | (Some(LevelNode::IMax(x1, x2)), Some(LevelNode::IMax(y1, y2))) => {
-                stack.push((*x1, *y1));
-                stack.push((*x2, *y2));
+                stack.push((x1, y1));
+                stack.push((x2, y2));
             }
             (Some(LevelNode::Param(p1)), Some(LevelNode::Param(p2))) if p1 == p2 => {}
             _ => return false,
@@ -538,10 +888,14 @@ pub fn level_struct_eq(arena: &GlobalArena, a: LevelId, b: LevelId) -> bool {
     true
 }
 
-/// Verifies every `LevelNode::Param(p)` reachable in `root` is present in `allowed`.
-/// Blocks `bad/other/inductive-undeclared-universe.ndjson`.
-pub fn check_level_params_closed(
-    arena: &GlobalArena,
+/// Exact structural equality of two universe level expressions (explicit stack).
+pub fn level_struct_eq(arena: &GlobalArena, a: LevelId, b: LevelId) -> bool {
+    level_struct_eq_in(arena, a, b)
+}
+
+/// `ExprStore`-generic `check_level_params_closed`.
+pub fn check_level_params_closed_in(
+    store: &dyn ExprStore,
     root: LevelId,
     allowed: &[NameId],
 ) -> Result<(), NameId> {
@@ -551,16 +905,16 @@ pub fn check_level_params_closed(
         if !visited.insert(l) {
             continue;
         }
-        match arena.levels.get(l.0 as usize) {
+        match store.get_level(l) {
             Some(LevelNode::Zero) | None => {}
-            Some(LevelNode::Succ(inner)) => stack.push(*inner),
+            Some(LevelNode::Succ(inner)) => stack.push(inner),
             Some(LevelNode::Max(a, b)) | Some(LevelNode::IMax(a, b)) => {
-                stack.push(*a);
-                stack.push(*b);
+                stack.push(a);
+                stack.push(b);
             }
             Some(LevelNode::Param(p)) => {
-                if !allowed.contains(p) {
-                    return Err(*p);
+                if !allowed.contains(&p) {
+                    return Err(p);
                 }
             }
         }
@@ -568,10 +922,19 @@ pub fn check_level_params_closed(
     Ok(())
 }
 
-/// Verifies every universe parameter referenced anywhere inside `root` (in `Sort` or `Const`)
-/// is declared in `allowed`. Explicit-stack traversal with DAG memoization.
-pub fn check_expr_level_params_closed(
+/// Verifies every `LevelNode::Param(p)` reachable in `root` is present in `allowed`.
+/// Blocks `bad/other/inductive-undeclared-universe.ndjson`.
+pub fn check_level_params_closed(
     arena: &GlobalArena,
+    root: LevelId,
+    allowed: &[NameId],
+) -> Result<(), NameId> {
+    check_level_params_closed_in(arena, root, allowed)
+}
+
+/// `ExprStore`-generic `check_expr_level_params_closed`.
+pub fn check_expr_level_params_closed_in(
+    store: &dyn ExprStore,
     root: ExprId,
     allowed: &[NameId],
 ) -> Result<(), PositivityError> {
@@ -581,7 +944,7 @@ pub fn check_expr_level_params_closed(
         if !visited.insert(e) {
             continue;
         }
-        let Some(node) = arena.expr_hot.get(e.0 as usize) else {
+        let Some(node) = store.get_expr(e) else {
             return Err(PositivityError::InvalidArenaRef(format!(
                 "ExprId({}) out of bounds",
                 e.0
@@ -589,7 +952,7 @@ pub fn check_expr_level_params_closed(
         };
         match node.tag {
             ExprTag::Sort => {
-                if let Err(p) = check_level_params_closed(arena, LevelId(node.a), allowed) {
+                if let Err(p) = check_level_params_closed_in(store, LevelId(node.a), allowed) {
                     return Err(PositivityError::UndeclaredLevelParam {
                         decl: NameId::ANONYMOUS,
                         param: p,
@@ -597,15 +960,14 @@ pub fn check_expr_level_params_closed(
                 }
             }
             ExprTag::Const => {
-                let start = node.b as usize;
-                let end = start.saturating_add(node.c as usize);
-                let Some(slice) = arena.cold_levels.get(start..end) else {
+                let Some(slice) = store.get_const_levels(e) else {
                     return Err(PositivityError::InvalidArenaRef(format!(
-                        "cold_levels slice {start}..{end} out of bounds"
+                        "cold_levels slice out of bounds for ExprId({})",
+                        e.0
                     )));
                 };
                 for &lvl in slice {
-                    if let Err(p) = check_level_params_closed(arena, lvl, allowed) {
+                    if let Err(p) = check_level_params_closed_in(store, lvl, allowed) {
                         return Err(PositivityError::UndeclaredLevelParam {
                             decl: NameId(node.a),
                             param: p,
@@ -624,21 +986,41 @@ pub fn check_expr_level_params_closed(
             }
             ExprTag::Proj => stack.push(ExprId(node.c)),
             ExprTag::MData => stack.push(ExprId(node.a)),
-            ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr => {}
+            ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     Ok(())
+}
+
+/// Verifies every universe parameter referenced anywhere inside `root` (in `Sort` or `Const`)
+/// is declared in `allowed`. Explicit-stack traversal with DAG memoization.
+pub fn check_expr_level_params_closed(
+    arena: &GlobalArena,
+    root: ExprId,
+    allowed: &[NameId],
+) -> Result<(), PositivityError> {
+    check_expr_level_params_closed_in(arena, root, allowed)
 }
 
 // ============================================================================
 // Syntactic Expression Utilities (Explicit-Stack, Zero OS Stack Overflow)
 // ============================================================================
 
-/// Strips transparent `ExprTag::MData` wrappers (cycle-guarded).
-pub fn strip_mdata(arena: &GlobalArena, mut e: ExprId) -> Result<ExprId, PositivityError> {
-    let limit = arena.expr_hot.len().saturating_add(1);
-    for _ in 0..limit {
-        let Some(node) = arena.expr_hot.get(e.0 as usize) else {
+/// `ExprStore`-generic `strip_mdata`.
+pub fn strip_mdata_in(store: &dyn ExprStore, mut e: ExprId) -> Result<ExprId, PositivityError> {
+    let mut visited: Option<FxHashSet<ExprId>> = None;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps == 32 {
+            visited = Some(FxHashSet::default());
+        }
+        if let Some(ref mut vis) = visited {
+            if !vis.insert(e) {
+                return Err(PositivityError::InvalidArenaRef("cyclic MData chain".into()));
+            }
+        }
+        let Some(node) = store.get_expr(e) else {
             return Err(PositivityError::InvalidArenaRef(format!(
                 "ExprId({}) out of bounds",
                 e.0
@@ -650,7 +1032,46 @@ pub fn strip_mdata(arena: &GlobalArena, mut e: ExprId) -> Result<ExprId, Positiv
             return Ok(e);
         }
     }
-    Err(PositivityError::InvalidArenaRef("cyclic MData chain".into()))
+}
+
+/// Strips transparent `ExprTag::MData` wrappers (cycle-guarded).
+pub fn strip_mdata(arena: &GlobalArena, e: ExprId) -> Result<ExprId, PositivityError> {
+    strip_mdata_in(arena, e)
+}
+
+/// `ExprStore`-generic `unwrap_app_spine`.
+pub fn unwrap_app_spine_in(
+    store: &dyn ExprStore,
+    root: ExprId,
+) -> Result<(ExprId, Vec<ExprId>), PositivityError> {
+    let mut cur = strip_mdata_in(store, root)?;
+    let mut args = Vec::new();
+    let mut visited: Option<FxHashSet<ExprId>> = None;
+    let mut steps = 0usize;
+    loop {
+        steps += 1;
+        if steps == 32 {
+            visited = Some(FxHashSet::default());
+        }
+        if let Some(ref mut vis) = visited {
+            if !vis.insert(cur) {
+                return Err(PositivityError::InvalidArenaRef("cyclic App spine".into()));
+            }
+        }
+        let Some(node) = store.get_expr(cur) else {
+            return Err(PositivityError::InvalidArenaRef(format!(
+                "ExprId({}) out of bounds",
+                cur.0
+            )));
+        };
+        if node.tag == ExprTag::App {
+            args.push(ExprId(node.b));
+            cur = strip_mdata_in(store, ExprId(node.a))?;
+        } else {
+            args.reverse();
+            return Ok((cur, args));
+        }
+    }
 }
 
 /// Unwraps an application spine `(((head a_0) a_1) ... a_{k-1})` (stripping `MData`),
@@ -659,34 +1080,11 @@ pub fn unwrap_app_spine(
     arena: &GlobalArena,
     root: ExprId,
 ) -> Result<(ExprId, Vec<ExprId>), PositivityError> {
-    let mut cur = strip_mdata(arena, root)?;
-    let mut args = Vec::new();
-    let limit = arena.expr_hot.len().saturating_add(1);
-    for _ in 0..limit {
-        let Some(node) = arena.expr_hot.get(cur.0 as usize) else {
-            return Err(PositivityError::InvalidArenaRef(format!(
-                "ExprId({}) out of bounds",
-                cur.0
-            )));
-        };
-        if node.tag == ExprTag::App {
-            args.push(ExprId(node.b));
-            cur = strip_mdata(arena, ExprId(node.a))?;
-        } else {
-            args.reverse();
-            return Ok((cur, args));
-        }
-    }
-    Err(PositivityError::InvalidArenaRef("cyclic App spine".into()))
+    unwrap_app_spine_in(arena, root)
 }
 
-/// Syntactic occurrence check: returns `true` iff any `Const(name, _)` with `name ∈ targets`
-/// occurs anywhere in `root`.
-///
-/// **CRITICAL**: NEVER performs `whnf`! This intentionally matches `lean4/src/kernel/inductive.cpp::has_ind_occ`,
-/// ensuring reducible negative occurrences like `bad/tutorial/057_indNegReducible.ndjson`
-/// (`∀ (_ : constType aType indNegReducible), indNegReducible`) are strictly REJECTED!
-pub fn has_const_occ(arena: &GlobalArena, root: ExprId, targets: &[NameId]) -> bool {
+/// `ExprStore`-generic `has_const_occ`.
+pub fn has_const_occ_in(store: &dyn ExprStore, root: ExprId, targets: &[NameId]) -> bool {
     if targets.is_empty() {
         return false;
     }
@@ -696,7 +1094,7 @@ pub fn has_const_occ(arena: &GlobalArena, root: ExprId, targets: &[NameId]) -> b
         if !visited.insert(e) {
             continue;
         }
-        let Some(node) = arena.expr_hot.get(e.0 as usize) else {
+        let Some(node) = store.get_expr(e) else {
             continue;
         };
         match node.tag {
@@ -721,27 +1119,31 @@ pub fn has_const_occ(arena: &GlobalArena, root: ExprId, targets: &[NameId]) -> b
                 stack.push(ExprId(node.c));
             }
             ExprTag::MData => stack.push(ExprId(node.a)),
-            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr => {}
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     false
 }
 
-/// Returns `true` iff de Bruijn index `target_idx` occurs free in `root` (explicit stack).
-/// Properly increments binder depth under `Lam`, `ForallE`, and `LetE` bodies.
+/// Syntactic occurrence check: returns `true` iff any `Const(name, _)` with `name ∈ targets`
+/// occurs anywhere in `root`.
 ///
-/// Used by `validate_proj_safety` to implement Lean 4's exact dependent-telescope rule:
-/// - Allows `good/tutorial/091_projProp3` (earlier non-Prop field NOT referenced by remaining telescope)
-/// - Rejects `bad/tutorial/093_projProp5` and `bad/tutorial/094_projProp6` (earlier non-Prop field
-///   referenced anywhere in remaining telescope!).
-pub fn has_loose_bvar(arena: &GlobalArena, root: ExprId, target_idx: u32) -> bool {
+/// **CRITICAL**: NEVER performs `whnf`! This intentionally matches `lean4/src/kernel/inductive.cpp::has_ind_occ`,
+/// ensuring reducible negative occurrences like `bad/tutorial/057_indNegReducible.ndjson`
+/// (`∀ (_ : constType aType indNegReducible), indNegReducible`) are strictly REJECTED!
+pub fn has_const_occ(arena: &GlobalArena, root: ExprId, targets: &[NameId]) -> bool {
+    has_const_occ_in(arena, root, targets)
+}
+
+/// `ExprStore`-generic `has_loose_bvar`.
+pub fn has_loose_bvar_in(store: &dyn ExprStore, root: ExprId, target_idx: u32) -> bool {
     let mut stack = vec![(root, 0u32)];
     let mut visited = FxHashSet::default();
     while let Some((e, depth)) = stack.pop() {
         if !visited.insert((e, depth)) {
             continue;
         }
-        let Some(node) = arena.expr_hot.get(e.0 as usize) else {
+        let Some(node) = store.get_expr(e) else {
             continue;
         };
         match node.tag {
@@ -771,16 +1173,27 @@ pub fn has_loose_bvar(arena: &GlobalArena, root: ExprId, target_idx: u32) -> boo
             }
             ExprTag::Proj => stack.push((ExprId(node.c), depth)),
             ExprTag::MData => stack.push((ExprId(node.a), depth)),
-            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr => {}
+            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     false
 }
 
+/// Returns `true` iff de Bruijn index `target_idx` occurs free in `root` (explicit stack).
+/// Properly increments binder depth under `Lam`, `ForallE`, and `LetE` bodies.
+///
+/// Used by `validate_proj_safety` to implement Lean 4's exact dependent-telescope rule:
+/// - Allows `good/tutorial/091_projProp3` (earlier non-Prop field NOT referenced by remaining telescope)
+/// - Rejects `bad/tutorial/093_projProp5` and `bad/tutorial/094_projProp6` (earlier non-Prop field
+///   referenced anywhere in remaining telescope!).
+pub fn has_loose_bvar(arena: &GlobalArena, root: ExprId, target_idx: u32) -> bool {
+    has_loose_bvar_in(arena, root, target_idx)
+}
+
 /// Checks that every loose BVar in `root` falls in `[min_allowed, max_exclusive)` (i.e., only
 /// references the outer inductive's `num_params` parameter binders, never local fields or inner `∀`s).
-fn all_loose_bvars_in_param_range(
-    arena: &GlobalArena,
+fn all_loose_bvars_in_param_range_in(
+    store: &dyn ExprStore,
     root: ExprId,
     min_allowed: u32,
     max_exclusive: u32,
@@ -791,7 +1204,7 @@ fn all_loose_bvars_in_param_range(
         if !visited.insert((e, depth)) {
             continue;
         }
-        let Some(node) = arena.expr_hot.get(e.0 as usize) else {
+        let Some(node) = store.get_expr(e) else {
             return false;
         };
         match node.tag {
@@ -824,32 +1237,21 @@ fn all_loose_bvars_in_param_range(
             }
             ExprTag::Proj => stack.push((ExprId(node.c), depth)),
             ExprTag::MData => stack.push((ExprId(node.a), depth)),
-            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr => {}
+            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     true
 }
 
-/// Strict structural alpha-equivalence comparator (strips `MData`, ignores binder names and
-/// `BinderInfo`, performs **ZERO** beta/zeta/delta/iota/proof-irrelevance reductions!).
-///
-/// **CRITICAL SECURITY ROLE**: Used to compare exported `RecursorInfo.ty` and `RecursorRule.rhs`
-/// against kernel-synthesized recursors, completely defeating proof-irrelevance poisoning attacks:
-/// - `bad/bugs/rec-type-proof-irrel.ndjson`
-/// - `bad/bugs/rec-rule-proof-irrel.ndjson`
-/// - `bad/bugs/rec-rule-proof-irrel-nested.ndjson`
-/// - `bad/bugs/rec-rule-wrong-arg.ndjson`
-/// - `bad/bugs/unit-rec-rule.ndjson`
-/// - `bad/bugs/nat-rec-rules.ndjson`
-/// - `bad/bugs/nested-name-capture.ndjson`
-pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
+/// `ExprStore`-generic strict structural alpha-equivalence comparator.
+pub fn expr_strict_alpha_eq_in(store: &dyn ExprStore, a: ExprId, b: ExprId) -> bool {
     let mut stack = vec![(a, b)];
     let mut visited = FxHashSet::default();
     while let Some((e1, e2)) = stack.pop() {
-        let Ok(e1) = strip_mdata(arena, e1) else {
+        let Ok(e1) = strip_mdata_in(store, e1) else {
             return false;
         };
-        let Ok(e2) = strip_mdata(arena, e2) else {
+        let Ok(e2) = strip_mdata_in(store, e2) else {
             return false;
         };
         if e1 == e2 {
@@ -858,23 +1260,20 @@ pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
         if !visited.insert((e1, e2)) {
             continue;
         }
-        let (Some(n1), Some(n2)) = (
-            arena.expr_hot.get(e1.0 as usize),
-            arena.expr_hot.get(e2.0 as usize),
-        ) else {
+        let (Some(n1), Some(n2)) = (store.get_expr(e1), store.get_expr(e2)) else {
             return false;
         };
         if n1.tag != n2.tag {
             return false;
         }
         match n1.tag {
-            ExprTag::BVar => {
+            ExprTag::BVar | ExprTag::FVar => {
                 if n1.a != n2.a {
                     return false;
                 }
             }
             ExprTag::Sort => {
-                if !level_struct_eq(arena, LevelId(n1.a), LevelId(n2.a)) {
+                if !level_struct_eq_in(store, LevelId(n1.a), LevelId(n2.a)) {
                     return false;
                 }
             }
@@ -882,17 +1281,16 @@ pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
                 if n1.a != n2.a || n1.c != n2.c {
                     return false;
                 }
-                let s1 = n1.b as usize;
-                let s2 = n2.b as usize;
-                let len = n1.c as usize;
-                let (Some(ls1), Some(ls2)) = (
-                    arena.cold_levels.get(s1..s1.saturating_add(len)),
-                    arena.cold_levels.get(s2..s2.saturating_add(len)),
-                ) else {
+                let (Some(ls1), Some(ls2)) =
+                    (store.get_const_levels(e1), store.get_const_levels(e2))
+                else {
                     return false;
                 };
+                if ls1.len() != ls2.len() {
+                    return false;
+                }
                 for (&l1, &l2) in ls1.iter().zip(ls2.iter()) {
-                    if !level_struct_eq(arena, l1, l2) {
+                    if !level_struct_eq_in(store, l1, l2) {
                         return false;
                     }
                 }
@@ -913,10 +1311,7 @@ pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
                         return false;
                     }
                 } else if n1.c > 0 && n2.c > 0 {
-                    let (Some(b1), Some(b2)) = (
-                        arena.cold_bignats.get((n1.c - 1) as usize),
-                        arena.cold_bignats.get((n2.c - 1) as usize),
-                    ) else {
+                    let (Some(b1), Some(b2)) = (store.get_bignat(e1), store.get_bignat(e2)) else {
                         return false;
                     };
                     if b1 != b2 {
@@ -927,10 +1322,236 @@ pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
                 }
             }
             ExprTag::LitStr => {
-                let (Some(s1), Some(s2)) = (
-                    arena.cold_strings.get(n1.a as usize),
-                    arena.cold_strings.get(n2.a as usize),
-                ) else {
+                let (Some(s1), Some(s2)) = (store.get_str(e1), store.get_str(e2)) else {
+                    return false;
+                };
+                if s1 != s2 {
+                    return false;
+                }
+            }
+            ExprTag::Proj => {
+                if n1.a != n2.a || n1.b != n2.b {
+                    return false;
+                }
+                stack.push((ExprId(n1.c), ExprId(n2.c)));
+            }
+            ExprTag::MData => unreachable!("MData already stripped"),
+        }
+    }
+    true
+}
+
+fn describe_expr_head(arena: &GlobalArena, pool: &ExprPool<'_>, e: ExprId) -> String {
+    let e = strip_mdata_in(pool, e).unwrap_or(e);
+    let Some(n) = pool.get_expr(e) else {
+        return format!("OOB({})", e.0);
+    };
+    match n.tag {
+        ExprTag::BVar => format!("BVar(#{})", n.a),
+        ExprTag::FVar => format!("FVar({})", n.a),
+        ExprTag::Sort => format!("Sort({:?})", pool.get_level(LevelId(n.a))),
+        ExprTag::Const => {
+            let ls = pool.get_const_levels(e).unwrap_or(&[]);
+            format!("Const({}, ls={})", name_to_string(arena, NameId(n.a)), ls.len())
+        }
+        ExprTag::App => "App".into(),
+        ExprTag::Lam => "Lam".into(),
+        ExprTag::ForallE => "ForallE".into(),
+        ExprTag::LetE => "LetE".into(),
+        ExprTag::LitNat => "LitNat".into(),
+        ExprTag::LitStr => "LitStr".into(),
+        ExprTag::Proj => format!("Proj({}, #{})", name_to_string(arena, NameId(n.a)), n.b),
+        ExprTag::MData => "MData".into(),
+    }
+}
+
+fn describe_first_diff(
+    arena: &GlobalArena,
+    pool: &mut ExprPool<'_>,
+    a: ExprId,
+    b: ExprId,
+) -> String {
+    let mut stack: Vec<(String, ExprId, ExprId)> = vec![(String::new(), a, b)];
+    let mut visited = FxHashSet::default();
+    while let Some((path, e1, e2)) = stack.pop() {
+        let Ok(e1) = strip_mdata_in(pool, e1) else {
+            return format!("at [{path}]: invalid lhs {}", e1.0);
+        };
+        let Ok(e2) = strip_mdata_in(pool, e2) else {
+            return format!("at [{path}]: invalid rhs {}", e2.0);
+        };
+        if e1 == e2 || !visited.insert((e1, e2)) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (pool.get_expr(e1), pool.get_expr(e2)) else {
+            return format!("at [{path}]: missing node");
+        };
+        if n1.tag != n2.tag {
+            return format!(
+                "at [{path}]: tag {} != {}",
+                describe_expr_head(arena, pool, e1),
+                describe_expr_head(arena, pool, e2)
+            );
+        }
+        match n1.tag {
+            ExprTag::BVar | ExprTag::FVar => {
+                if n1.a != n2.a {
+                    return format!(
+                        "at [{path}]: {} != {}",
+                        describe_expr_head(arena, pool, e1),
+                        describe_expr_head(arena, pool, e2)
+                    );
+                }
+            }
+            ExprTag::Sort => {
+                if !pool.levels.is_equiv(LevelId(n1.a), LevelId(n2.a)) {
+                    return format!(
+                        "at [{path}]: {} != {}",
+                        describe_expr_head(arena, pool, e1),
+                        describe_expr_head(arena, pool, e2)
+                    );
+                }
+            }
+            ExprTag::Const => {
+                let ls1: Vec<LevelId> = pool.get_const_levels(e1).unwrap_or(&[]).to_vec();
+                let ls2: Vec<LevelId> = pool.get_const_levels(e2).unwrap_or(&[]).to_vec();
+                if n1.a != n2.a || ls1.len() != ls2.len() || !pool.levels.is_equiv_slice(&ls1, &ls2) {
+                    return format!(
+                        "at [{path}]: {} != {}",
+                        describe_expr_head(arena, pool, e1),
+                        describe_expr_head(arena, pool, e2)
+                    );
+                }
+            }
+            ExprTag::App => {
+                stack.push((format!("{path}.arg"), ExprId(n1.b), ExprId(n2.b)));
+                stack.push((format!("{path}.fn"), ExprId(n1.a), ExprId(n2.a)));
+            }
+            ExprTag::Lam | ExprTag::ForallE => {
+                stack.push((format!("{path}.body"), ExprId(n1.b), ExprId(n2.b)));
+                stack.push((format!("{path}.dom"), ExprId(n1.a), ExprId(n2.a)));
+            }
+            ExprTag::LetE => {
+                stack.push((format!("{path}.body"), ExprId(n1.c), ExprId(n2.c)));
+                stack.push((format!("{path}.val"), ExprId(n1.b), ExprId(n2.b)));
+                stack.push((format!("{path}.ty"), ExprId(n1.a), ExprId(n2.a)));
+            }
+            ExprTag::Proj => {
+                if n1.a != n2.a || n1.b != n2.b {
+                    return format!(
+                        "at [{path}]: {} != {}",
+                        describe_expr_head(arena, pool, e1),
+                        describe_expr_head(arena, pool, e2)
+                    );
+                }
+                stack.push((format!("{path}.struct"), ExprId(n1.c), ExprId(n2.c)));
+            }
+            ExprTag::LitNat | ExprTag::LitStr | ExprTag::MData => {}
+        }
+    }
+    "unknown diff".into()
+}
+
+/// Strict structural alpha-equivalence comparator (strips `MData`, ignores binder names and
+/// `BinderInfo`, performs **ZERO** beta/zeta/delta/iota/proof-irrelevance reductions!).
+///
+/// **CRITICAL SECURITY ROLE**: Used to compare exported `RecursorInfo.ty` and `RecursorRule.rhs`
+/// against kernel-synthesized recursors, completely defeating proof-irrelevance poisoning attacks:
+/// - `bad/bugs/rec-type-proof-irrel.ndjson`
+/// - `bad/bugs/rec-rule-proof-irrel.ndjson`
+/// - `bad/bugs/rec-rule-proof-irrel-nested.ndjson`
+/// - `bad/bugs/rec-rule-wrong-arg.ndjson`
+/// - `bad/bugs/unit-rec-rule.ndjson`
+/// - `bad/bugs/nat-rec-rules.ndjson`
+/// - `bad/bugs/nested-name-capture.ndjson`
+pub fn expr_strict_alpha_eq(arena: &GlobalArena, a: ExprId, b: ExprId) -> bool {
+    expr_strict_alpha_eq_in(arena, a, b)
+}
+
+/// Strict structural alpha-equivalence comparator using `LevelPool::is_equiv` for
+/// universe levels (strips `MData`, ignores binder names and `BinderInfo`, performs
+/// **ZERO** beta/zeta/delta/iota/proof-irrelevance reductions!).
+pub fn expr_strict_alpha_eq_with_levels(
+    pool: &mut ExprPool<'_>,
+    a: ExprId,
+    b: ExprId,
+) -> bool {
+    let mut stack = vec![(a, b)];
+    let mut visited = FxHashSet::default();
+    while let Some((e1, e2)) = stack.pop() {
+        let Ok(e1) = strip_mdata_in(pool, e1) else {
+            return false;
+        };
+        let Ok(e2) = strip_mdata_in(pool, e2) else {
+            return false;
+        };
+        if e1 == e2 {
+            continue;
+        }
+        if !visited.insert((e1, e2)) {
+            continue;
+        }
+        let (Some(n1), Some(n2)) = (pool.get_expr(e1), pool.get_expr(e2)) else {
+            return false;
+        };
+        if n1.tag != n2.tag {
+            return false;
+        }
+        match n1.tag {
+            ExprTag::BVar | ExprTag::FVar => {
+                if n1.a != n2.a {
+                    return false;
+                }
+            }
+            ExprTag::Sort => {
+                if !pool.levels.is_equiv(LevelId(n1.a), LevelId(n2.a)) {
+                    return false;
+                }
+            }
+            ExprTag::Const => {
+                if n1.a != n2.a || n1.c != n2.c {
+                    return false;
+                }
+                let (Some(ls1), Some(ls2)) = (pool.get_const_levels(e1), pool.get_const_levels(e2))
+                else {
+                    return false;
+                };
+                if ls1.len() != ls2.len() {
+                    return false;
+                }
+                let ls1: Vec<LevelId> = ls1.to_vec();
+                let ls2: Vec<LevelId> = ls2.to_vec();
+                if !pool.levels.is_equiv_slice(&ls1, &ls2) {
+                    return false;
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                stack.push((ExprId(n1.a), ExprId(n2.a)));
+                stack.push((ExprId(n1.b), ExprId(n2.b)));
+            }
+            ExprTag::LetE => {
+                stack.push((ExprId(n1.a), ExprId(n2.a)));
+                stack.push((ExprId(n1.b), ExprId(n2.b)));
+                stack.push((ExprId(n1.c), ExprId(n2.c)));
+            }
+            ExprTag::LitNat => {
+                if n1.c == 0 && n2.c == 0 {
+                    if n1.a != n2.a || n1.b != n2.b {
+                        return false;
+                    }
+                } else if n1.c > 0 && n2.c > 0 {
+                    let (Some(b1), Some(b2)) = (pool.get_bignat(e1), pool.get_bignat(e2)) else {
+                        return false;
+                    };
+                    if b1 != b2 {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+            }
+            ExprTag::LitStr => {
+                let (Some(s1), Some(s2)) = (pool.get_str(e1), pool.get_str(e2)) else {
                     return false;
                 };
                 if s1 != s2 {
@@ -1130,23 +1751,17 @@ fn check_no_dup_level_params(decl: NameId, lps: &[NameId]) -> Result<(), Positiv
 // Strict Positivity Checker (Mutual + Reflexive + Nested) (§3, §4)
 // ============================================================================
 
-/// Checks that `expr` is a valid application `I.{u_0, ...} p_0 ... p_{n-1} idx_0 ... idx_{m-1}`:
-/// - Head is `Const(h, ls)` where `h == expected_head` (if `Some`, for ctor return type!)
-///   or `h ∈ ctx.all_inds` (if `None`, for recursive field).
-/// - `ls` matches `ctx.level_params` in exact order (`LevelNode::Param(u_i)`).
-/// - Total args == `ctx.num_params + num_indices(h)`.
-/// - First `ctx.num_params` args are the exact parameter BVars `#(param_depth - 1 - j)`.
-/// - Remaining index args syntactically contain NO constant from `ctx.all_inds`!
-pub fn check_valid_ind_app(
-    arena: &GlobalArena,
+/// `ExprStore`-generic `check_valid_ind_app`.
+pub fn check_valid_ind_app_in(
+    store: &dyn ExprStore,
     expr: ExprId,
     ctx: &InductiveCheckCtx<'_>,
     ctor_name: NameId,
     expected_head: Option<NameId>,
     param_depth: u32,
 ) -> Result<(NameId, Vec<ExprId>), PositivityError> {
-    let (head, args) = unwrap_app_spine(arena, expr)?;
-    let Some(hnode) = arena.expr_hot.get(head.0 as usize) else {
+    let (head, args) = unwrap_app_spine_in(store, expr)?;
+    let Some(hnode) = store.get_expr(head) else {
         return Err(PositivityError::InvalidArenaRef(format!(
             "ExprId({}) out of bounds",
             head.0
@@ -1185,17 +1800,15 @@ pub fn check_valid_ind_app(
     }
 
     // Check universe arguments match `ctx.level_params` in exact order.
-    let start = hnode.b as usize;
-    let len = hnode.c as usize;
-    let Some(ls) = arena.cold_levels.get(start..start.saturating_add(len)) else {
+    let Some(ls) = store.get_const_levels(head) else {
         return Err(PositivityError::InvalidArenaRef("cold_levels out of bounds".into()));
     };
     if ls.len() != ctx.level_params.len() {
         return Err(PositivityError::CtorResultWrongLevels { ctor: ctor_name });
     }
     for (&lvl, &expected_p) in ls.iter().zip(ctx.level_params.iter()) {
-        match arena.levels.get(lvl.0 as usize) {
-            Some(LevelNode::Param(p)) if *p == expected_p => {}
+        match store.get_level(lvl) {
+            Some(LevelNode::Param(p)) if p == expected_p => {}
             _ => return Err(PositivityError::CtorResultWrongLevels { ctor: ctor_name }),
         }
     }
@@ -1221,8 +1834,8 @@ pub fn check_valid_ind_app(
     }
     for j in 0..ctx.num_params {
         let want_bvar = param_depth - 1 - j;
-        let arg = strip_mdata(arena, args[j as usize])?;
-        let Some(anode) = arena.expr_hot.get(arg.0 as usize) else {
+        let arg = strip_mdata_in(store, args[j as usize])?;
+        let Some(anode) = store.get_expr(arg) else {
             return Err(PositivityError::InvalidArenaRef("arg out of bounds".into()));
         };
         if anode.tag != ExprTag::BVar || anode.a != want_bvar {
@@ -1236,7 +1849,7 @@ pub fn check_valid_ind_app(
     // Check index arguments do NOT syntactically contain any inductive from `ctx.all_inds`.
     let index_args = args[ctx.num_params as usize..].to_vec();
     for &idx_arg in &index_args {
-        if has_const_occ(arena, idx_arg, ctx.all_inds) {
+        if has_const_occ_in(store, idx_arg, ctx.all_inds) {
             return Err(PositivityError::InductiveInIndex {
                 ctor: ctor_name,
                 expr: idx_arg,
@@ -1245,6 +1858,17 @@ pub fn check_valid_ind_app(
     }
 
     Ok((head_name, index_args))
+}
+
+pub fn check_valid_ind_app(
+    arena: &GlobalArena,
+    expr: ExprId,
+    ctx: &InductiveCheckCtx<'_>,
+    ctor_name: NameId,
+    expected_head: Option<NameId>,
+    param_depth: u32,
+) -> Result<(NameId, Vec<ExprId>), PositivityError> {
+    check_valid_ind_app_in(arena, expr, ctx, ctor_name, expected_head, param_depth)
 }
 
 /// Checks strict positivity of a single constructor field type `arg_ty` (explicit loop over `ForallE`).
@@ -1276,14 +1900,21 @@ pub fn check_arg_positivity<O: InductiveOracle>(
     let mut cur = arg_ty;
     let mut depth = initial_param_depth;
     let mut under_forall = false;
-    let limit = arena.expr_hot.len().saturating_add(1);
+    let limit = arena.expr_hot.len().saturating_add(100_000);
 
     for _ in 0..limit {
-        let t = strip_mdata(arena, oracle.whnf(cur))?;
-        if !has_const_occ(arena, t, ctx.all_inds) {
+        let w = oracle.whnf(cur);
+        let (t, node, has_occ) = {
+            let store = OracleStore(arena, oracle);
+            let t = strip_mdata_in(&store, w)?;
+            let has_occ = has_const_occ_in(&store, t, ctx.all_inds);
+            let node = store.get_expr(t);
+            (t, node, has_occ)
+        };
+        if !has_occ {
             return Ok(PositivityOutcome::NonRecursive);
         }
-        let Some(node) = arena.expr_hot.get(t.0 as usize) else {
+        let Some(node) = node else {
             return Err(PositivityError::InvalidArenaRef(format!(
                 "ExprId({}) out of bounds",
                 t.0
@@ -1293,7 +1924,7 @@ pub fn check_arg_positivity<O: InductiveOracle>(
             let dom = ExprId(node.a);
             let body = ExprId(node.b);
             // CRITICAL: Syntactic check on `dom` WITHOUT calling `whnf` (blocks `057_indNegReducible`!).
-            if has_const_occ(arena, dom, ctx.all_inds) {
+            if has_const_occ_in(&OracleStore(arena, oracle), dom, ctx.all_inds) {
                 return Err(PositivityError::NegativeOccurrence {
                     ctor: ctor_name,
                     expr: dom,
@@ -1306,8 +1937,17 @@ pub fn check_arg_positivity<O: InductiveOracle>(
         }
 
         // Not a ForallE and contains an occurrence of `ctx.all_inds`.
-        let (head, args) = unwrap_app_spine(arena, t)?;
-        let Some(hnode) = arena.expr_hot.get(head.0 as usize) else {
+        let (_head, args, hnode, inst_levels) = {
+            let store = OracleStore(arena, oracle);
+            let (head, args) = unwrap_app_spine_in(&store, t)?;
+            let hnode = store.get_expr(head);
+            let inst_levels: Box<[LevelId]> = store
+                .get_const_levels(head)
+                .map(|s| s.to_vec().into_boxed_slice())
+                .unwrap_or_else(|| Box::new([]));
+            (head, args, hnode, inst_levels)
+        };
+        let Some(hnode) = hnode else {
             return Err(PositivityError::InvalidArenaRef("head out of bounds".into()));
         };
         if hnode.tag != ExprTag::Const {
@@ -1320,7 +1960,14 @@ pub fn check_arg_positivity<O: InductiveOracle>(
 
         // Case A: Direct / mutual recursive occurrence (`head_name ∈ ctx.all_inds`).
         if ctx.all_inds.contains(&head_name) {
-            let (target, _) = check_valid_ind_app(arena, t, ctx, ctor_name, None, depth)?;
+            let (target, _) = check_valid_ind_app_in(
+                &OracleStore(arena, oracle),
+                t,
+                ctx,
+                ctor_name,
+                None,
+                depth,
+            )?;
             return Ok(PositivityOutcome::Recursive {
                 target,
                 reflexive: under_forall,
@@ -1341,14 +1988,14 @@ pub fn check_arg_positivity<O: InductiveOracle>(
                 detail: "safe inductive cannot nest inside unsafe inductive".into(),
             });
         }
-        if hnode.c as usize != outer.level_params.len() {
+        if inst_levels.len() != outer.level_params.len() {
             return Err(PositivityError::NestedInductiveInvalid {
                 ctor: ctor_name,
                 outer_ind: head_name,
                 detail: format!(
                     "expected {} universe args, got {}",
                     outer.level_params.len(),
-                    hnode.c
+                    inst_levels.len()
                 ),
             });
         }
@@ -1362,12 +2009,15 @@ pub fn check_arg_positivity<O: InductiveOracle>(
         }
 
         // Indices of the external nested inductive MUST NOT mention `ctx.all_inds`.
-        for &idx_arg in &args[outer.num_params as usize..] {
-            if has_const_occ(arena, idx_arg, ctx.all_inds) {
-                return Err(PositivityError::InductiveInIndex {
-                    ctor: ctor_name,
-                    expr: idx_arg,
-                });
+        {
+            let store = OracleStore(arena, oracle);
+            for &idx_arg in &args[outer.num_params as usize..] {
+                if has_const_occ_in(&store, idx_arg, ctx.all_inds) {
+                    return Err(PositivityError::InductiveInIndex {
+                        ctor: ctor_name,
+                        expr: idx_arg,
+                    });
+                }
             }
         }
 
@@ -1377,14 +2027,21 @@ pub fn check_arg_positivity<O: InductiveOracle>(
         let param_args = &args[..outer.num_params as usize];
         let mut any_rec_param = false;
         for (p_idx, &p_arg) in param_args.iter().enumerate() {
-            if !all_loose_bvars_in_param_range(arena, p_arg, min_param_bvar, depth) {
+            let (in_range, has_rec) = {
+                let store = OracleStore(arena, oracle);
+                (
+                    all_loose_bvars_in_param_range_in(&store, p_arg, min_param_bvar, depth),
+                    has_const_occ_in(&store, p_arg, ctx.all_inds),
+                )
+            };
+            if !in_range {
                 return Err(PositivityError::NestedParamDependsOnLocal {
                     ctor: ctor_name,
                     outer_ind: head_name,
                     param_pos: p_idx,
                 });
             }
-            if has_const_occ(arena, p_arg, ctx.all_inds) {
+            if has_rec {
                 any_rec_param = true;
                 // Check positive-param certificate if provided; conservative reject if negative/unknown.
                 match &outer.positive_params {
@@ -1423,7 +2080,9 @@ pub fn check_arg_positivity<O: InductiveOracle>(
         }
         return Ok(PositivityOutcome::NestedRecursive {
             outer_ind: head_name,
+            inst_levels,
             nested_param_args: param_args.to_vec().into_boxed_slice(),
+            field_depth: depth,
             reflexive: under_forall,
         });
     }
@@ -1444,62 +2103,79 @@ pub fn check_ctor_positivity<O: InductiveOracle>(
     ctor: &ConstructorInfo,
     ctx: &InductiveCheckCtx<'_>,
 ) -> Result<CtorAnalysis, PositivityError> {
-    // 1. Peel `ctx.num_params` syntactic `ForallE` binders for parameters.
-    let mut cur = strip_mdata(arena, ctor.ty)?;
-    for p in 0..ctx.num_params {
-        let Some(node) = arena.expr_hot.get(cur.0 as usize) else {
-            return Err(PositivityError::InvalidArenaRef("ctor param out of bounds".into()));
-        };
-        if node.tag != ExprTag::ForallE {
-            return Err(PositivityError::CtorTooFewParams {
-                ctor: ctor.name,
-                expected: ctx.num_params,
-                actual: p,
-            });
+    let (field_types, index_args, bare_index_bvars) = {
+        let store = OracleStore(arena, oracle);
+        // 1. Peel `ctx.num_params` syntactic `ForallE` binders for parameters.
+        let mut cur = strip_mdata_in(&store, ctor.ty)?;
+        for p in 0..ctx.num_params {
+            let Some(node) = store.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef(
+                    "ctor param out of bounds".into(),
+                ));
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::CtorTooFewParams {
+                    ctor: ctor.name,
+                    expected: ctx.num_params,
+                    actual: p,
+                });
+            }
+            cur = strip_mdata_in(&store, ExprId(node.b))?;
         }
-        cur = strip_mdata(arena, ExprId(node.b))?;
-    }
 
-    // 2. Peel remaining syntactic `ForallE` binders as constructor fields.
-    let mut field_types = Vec::new();
-    let limit = arena.expr_hot.len().saturating_add(1);
-    for _ in 0..limit {
-        let Some(node) = arena.expr_hot.get(cur.0 as usize) else {
-            return Err(PositivityError::InvalidArenaRef("ctor field out of bounds".into()));
-        };
-        if node.tag == ExprTag::ForallE {
-            field_types.push(ExprId(node.a));
-            cur = strip_mdata(arena, ExprId(node.b))?;
-        } else {
-            break;
-        }
-    }
-
-    let true_num_fields = field_types.len() as u32;
-    if true_num_fields != ctor.num_fields {
-        return Err(PositivityError::CtorFieldCountMismatch {
-            ctor: ctor.name,
-            expected: true_num_fields,
-            actual: ctor.num_fields,
-        });
-    }
-
-    // 3. Validate constructor return type syntactically (NO outer `whnf`!).
-    let ret_depth = ctx.num_params.saturating_add(true_num_fields);
-    let (_head, index_args) =
-        check_valid_ind_app(arena, cur, ctx, ctor.name, Some(ctor.indep_ind), ret_depth)?;
-
-    // Record which field BVars (`0 .. true_num_fields`) appear bare as an index argument
-    // (required for exact subsingleton large-elim check: `good/076` vs `good/077`).
-    let mut bare_index_bvars = FxHashSet::default();
-    for &idx_arg in &index_args {
-        let clean = strip_mdata(arena, idx_arg)?;
-        if let Some(anode) = arena.expr_hot.get(clean.0 as usize) {
-            if anode.tag == ExprTag::BVar && anode.a < true_num_fields {
-                bare_index_bvars.insert(anode.a);
+        // 2. Peel remaining syntactic `ForallE` binders as constructor fields.
+        let mut field_types = Vec::new();
+        let limit = arena.expr_hot.len().saturating_add(100_000);
+        for _ in 0..limit {
+            let Some(node) = store.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef(
+                    "ctor field out of bounds".into(),
+                ));
+            };
+            if node.tag == ExprTag::ForallE {
+                field_types.push(ExprId(node.a));
+                cur = strip_mdata_in(&store, ExprId(node.b))?;
+            } else {
+                break;
             }
         }
-    }
+
+        let true_num_fields = field_types.len() as u32;
+        if true_num_fields != ctor.num_fields {
+            return Err(PositivityError::CtorFieldCountMismatch {
+                ctor: ctor.name,
+                expected: true_num_fields,
+                actual: ctor.num_fields,
+            });
+        }
+
+        // 3. Validate constructor return type syntactically (NO outer `whnf`!).
+        let ret_depth = ctx.num_params.saturating_add(true_num_fields);
+        let (_head, index_args) = check_valid_ind_app_in(
+            &store,
+            cur,
+            ctx,
+            ctor.name,
+            Some(ctor.indep_ind),
+            ret_depth,
+        )?;
+
+        // Record which field BVars (`0 .. true_num_fields`) appear bare as an index argument
+        // (required for exact subsingleton large-elim check: `good/076` vs `good/077`).
+        let mut bare_index_bvars = FxHashSet::default();
+        for &idx_arg in &index_args {
+            let clean = strip_mdata_in(&store, idx_arg)?;
+            if let Some(anode) = store.get_expr(clean) {
+                if anode.tag == ExprTag::BVar && anode.a < true_num_fields {
+                    bare_index_bvars.insert(anode.a);
+                }
+            }
+        }
+
+        (field_types, index_args, bare_index_bvars)
+    };
+
+    let true_num_fields = field_types.len() as u32;
 
     // 4. Check strict positivity of every field.
     let mut is_rec = false;
@@ -1553,7 +2229,7 @@ pub fn check_field_universe_constraint<O: InductiveOracle>(
     field_level: LevelId,
     ind_level: LevelId,
 ) -> Result<(), PositivityError> {
-    if level_is_zero(arena, ind_level) {
+    if level_is_zero_in(&OracleStore(arena, oracle), ind_level) {
         return Ok(());
     }
     if oracle.is_level_leq(arena, field_level, ind_level) {
@@ -1571,6 +2247,30 @@ pub fn check_field_universe_constraint<O: InductiveOracle>(
 // ============================================================================
 // Large Elimination (`can_elim_to_type`), `is_k`, and `StructureEtaInfo` (§5, §6, §7.3)
 // ============================================================================
+
+/// `ExprStore`-generic `can_elim_to_type`.
+pub fn can_elim_to_type_in(
+    store: &dyn ExprStore,
+    ind_level: LevelId,
+    num_types_in_block: usize,
+    num_nested: u32,
+    ctors_field_info: &[CtorElimSummary],
+) -> bool {
+    if level_is_not_zero_in(store, ind_level) {
+        return true;
+    }
+    if num_types_in_block != 1 || num_nested > 0 {
+        return false;
+    }
+    match ctors_field_info {
+        [] => true,
+        [single_ctor] => single_ctor
+            .fields
+            .iter()
+            .all(|f| f.is_prop || f.appears_directly_as_index),
+        _ => false,
+    }
+}
 
 /// Determines whether an inductive type is permitted to eliminate into an arbitrary universe
 /// `Sort u_elim` (`!elim_only_at_universe_zero`), matching `lean4/src/kernel/inductive.cpp`.
@@ -1591,20 +2291,28 @@ pub fn can_elim_to_type(
     num_nested: u32,
     ctors_field_info: &[CtorElimSummary],
 ) -> bool {
-    if level_is_not_zero(arena, ind_level) {
-        return true;
-    }
-    if num_types_in_block != 1 || num_nested > 0 {
-        return false;
-    }
-    match ctors_field_info {
-        [] => true,
-        [single_ctor] => single_ctor
-            .fields
-            .iter()
-            .all(|f| f.is_prop || f.appears_directly_as_index),
-        _ => false,
-    }
+    can_elim_to_type_in(
+        arena,
+        ind_level,
+        num_types_in_block,
+        num_nested,
+        ctors_field_info,
+    )
+}
+
+/// `ExprStore`-generic `compute_is_k`.
+pub fn compute_is_k_in(
+    store: &dyn ExprStore,
+    ind_level: LevelId,
+    num_types_in_block: usize,
+    num_nested: u32,
+    ctor_num_fields: &[u32],
+) -> bool {
+    level_is_zero_in(store, ind_level)
+        && num_types_in_block == 1
+        && num_nested == 0
+        && ctor_num_fields.len() == 1
+        && ctor_num_fields[0] == 0
 }
 
 /// Determines whether K-like reduction (`RecursorInfo.k == true`) is sound for an inductive type,
@@ -1623,16 +2331,18 @@ pub fn compute_is_k(
     num_nested: u32,
     ctor_num_fields: &[u32],
 ) -> bool {
-    level_is_zero(arena, ind_level)
-        && num_types_in_block == 1
-        && num_nested == 0
-        && ctor_num_fields.len() == 1
-        && ctor_num_fields[0] == 0
+    compute_is_k_in(
+        arena,
+        ind_level,
+        num_types_in_block,
+        num_nested,
+        ctor_num_fields,
+    )
 }
 
-/// Computes `StructureEtaInfo` for Role 2 (`defeq.rs`).
-pub fn compute_structure_eta_info(
-    arena: &GlobalArena,
+/// `ExprStore`-generic `compute_structure_eta_info`.
+pub fn compute_structure_eta_info_in(
+    store: &dyn ExprStore,
     ind: &InductiveInfo,
     ctor_num_fields: Option<u32>,
     result_level: LevelId,
@@ -1644,7 +2354,7 @@ pub fn compute_structure_eta_info(
         && ind.ctors.len() == 1
         && ind.num_indices == 0
         && !computed_is_rec
-        && !level_is_zero(arena, result_level);
+        && !level_is_zero_in(store, result_level);
     let num_fields = ctor_num_fields.unwrap_or(0);
     StructureEtaInfo {
         eligible,
@@ -1659,11 +2369,29 @@ pub fn compute_structure_eta_info(
     }
 }
 
-/// Constructs a verified `InductiveMetadata` and validates that exported `InductiveInfo` flags
-/// (`is_rec`, `is_reflexive`, `num_nested`, `num_indices`) match kernel-computed truth.
-#[allow(clippy::too_many_arguments)]
-pub fn build_and_verify_inductive_metadata(
+/// Computes `StructureEtaInfo` for Role 2 (`defeq.rs`).
+pub fn compute_structure_eta_info(
     arena: &GlobalArena,
+    ind: &InductiveInfo,
+    ctor_num_fields: Option<u32>,
+    result_level: LevelId,
+    computed_is_rec: bool,
+    computed_num_nested: u32,
+) -> StructureEtaInfo {
+    compute_structure_eta_info_in(
+        arena,
+        ind,
+        ctor_num_fields,
+        result_level,
+        computed_is_rec,
+        computed_num_nested,
+    )
+}
+
+/// `ExprStore`-generic `build_and_verify_inductive_metadata`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_and_verify_inductive_metadata_in(
+    store: &dyn ExprStore,
     ind: &InductiveInfo,
     result_level: LevelId,
     computed_num_indices: u32,
@@ -1707,16 +2435,28 @@ pub fn build_and_verify_inductive_metadata(
     }
 
     let num_types = ind.all.len();
-    let is_prop = level_is_zero(arena, result_level);
-    let large_elim = can_elim_to_type(arena, result_level, num_types, computed_num_nested, ctors_elim);
-    let is_k = compute_is_k(arena, result_level, num_types, computed_num_nested, ctor_num_fields);
+    let is_prop = level_is_zero_in(store, result_level);
+    let large_elim = can_elim_to_type_in(
+        store,
+        result_level,
+        num_types,
+        computed_num_nested,
+        ctors_elim,
+    );
+    let is_k = compute_is_k_in(
+        store,
+        result_level,
+        num_types,
+        computed_num_nested,
+        ctor_num_fields,
+    );
     let single_nf = if ctor_num_fields.len() == 1 {
         Some(ctor_num_fields[0])
     } else {
         None
     };
-    let structure_eta = compute_structure_eta_info(
-        arena,
+    let structure_eta = compute_structure_eta_info_in(
+        store,
         ind,
         single_nf,
         result_level,
@@ -1741,6 +2481,33 @@ pub fn build_and_verify_inductive_metadata(
         is_unsafe: ind.is_unsafe,
         structure_eta,
     })
+}
+
+/// Constructs a verified `InductiveMetadata` and validates that exported `InductiveInfo` flags
+/// (`is_rec`, `is_reflexive`, `num_nested`, `num_indices`) match kernel-computed truth.
+#[allow(clippy::too_many_arguments)]
+pub fn build_and_verify_inductive_metadata(
+    arena: &GlobalArena,
+    ind: &InductiveInfo,
+    result_level: LevelId,
+    computed_num_indices: u32,
+    computed_num_nested: u32,
+    computed_is_rec: bool,
+    computed_is_reflexive: bool,
+    ctors_elim: &[CtorElimSummary],
+    ctor_num_fields: &[u32],
+) -> Result<InductiveMetadata, PositivityError> {
+    build_and_verify_inductive_metadata_in(
+        arena,
+        ind,
+        result_level,
+        computed_num_indices,
+        computed_num_nested,
+        computed_is_rec,
+        computed_is_reflexive,
+        ctors_elim,
+        ctor_num_fields,
+    )
 }
 
 // ============================================================================
@@ -1947,9 +2714,15 @@ pub fn validate_proj_safety<O: ProjOracle>(
 
     // 3. Reduce `struct_expr_ty` via `whnf` and verify head == `struct_name` with exact params.
     let whnf_struct_ty = oracle.whnf(struct_expr_ty);
-    let (head, param_args) =
-        unwrap_app_spine(arena, whnf_struct_ty).map_err(|e| ProjError::OracleError(e.to_string()))?;
-    let Some(hnode) = arena.expr_hot.get(head.0 as usize) else {
+    let (_head, param_args, hnode, inst_levels) = {
+        let store = ProjOracleStore(arena, oracle);
+        let (head, param_args) = unwrap_app_spine_in(&store, whnf_struct_ty)
+            .map_err(|e| ProjError::OracleError(e.to_string()))?;
+        let hnode = store.get_expr(head);
+        let inst_levels: Option<Vec<LevelId>> = store.get_const_levels(head).map(|s| s.to_vec());
+        (head, param_args, hnode, inst_levels)
+    };
+    let Some(hnode) = hnode else {
         return Err(ProjError::OracleError("struct type head out of bounds".into()));
     };
     if hnode.tag != ExprTag::Const || NameId(hnode.a) != struct_name {
@@ -1963,9 +2736,7 @@ pub fn validate_proj_safety<O: ProjOracle>(
             actual_head,
         });
     }
-    let start = hnode.b as usize;
-    let len = hnode.c as usize;
-    let Some(inst_levels) = arena.cold_levels.get(start..start.saturating_add(len)) else {
+    let Some(inst_levels) = inst_levels else {
         return Err(ProjError::OracleError("cold_levels slice out of bounds".into()));
     };
     if inst_levels.len() != ind_meta.level_params.len() {
@@ -1992,14 +2763,19 @@ pub fn validate_proj_safety<O: ProjOracle>(
 
     // 5. Instantiate constructor telescope with `inst_levels` and `param_args`, then walk `0..=field_idx`.
     let mut cur = oracle
-        .instantiate_ctor_fields(ctor.ty, &ind_meta.level_params, inst_levels, &param_args)
+        .instantiate_ctor_fields(ctor.ty, &ind_meta.level_params, &inst_levels, &param_args)
         .map_err(|e| ProjError::OracleError(e.to_string()))?;
 
     let mut dependent_prior_fields = Vec::new();
     for i in 0..field_idx {
-        cur = strip_mdata(arena, oracle.whnf(cur))
-            .map_err(|e| ProjError::OracleError(e.to_string()))?;
-        let Some(node) = arena.expr_hot.get(cur.0 as usize) else {
+        let w = oracle.whnf(cur);
+        let node = {
+            let store = ProjOracleStore(arena, oracle);
+            let c_clean = strip_mdata_in(&store, w)
+                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            store.get_expr(c_clean)
+        };
+        let Some(node) = node else {
             return Err(ProjError::OracleError("ctor field telescope out of bounds".into()));
         };
         if node.tag != ExprTag::ForallE {
@@ -2012,7 +2788,7 @@ pub fn validate_proj_safety<O: ProjOracle>(
         let dom = ExprId(node.a);
         let body = ExprId(node.b);
 
-        if has_loose_bvar(arena, body, 0) {
+        if has_loose_bvar_in(&ProjOracleStore(arena, oracle), body, 0) {
             if is_prop_struct {
                 let dom_is_prop = oracle
                     .is_prop_type(dom)
@@ -2037,9 +2813,16 @@ pub fn validate_proj_safety<O: ProjOracle>(
     }
 
     // Target field `field_idx`.
-    cur = strip_mdata(arena, oracle.whnf(cur))
-        .map_err(|e| ProjError::OracleError(e.to_string()))?;
-    let Some(node) = arena.expr_hot.get(cur.0 as usize) else {
+    let w = oracle.whnf(cur);
+    let (c_clean, node) = {
+        let store = ProjOracleStore(arena, oracle);
+        let c_clean = strip_mdata_in(&store, w)
+            .map_err(|e| ProjError::OracleError(e.to_string()))?;
+        let node = store.get_expr(c_clean);
+        (c_clean, node)
+    };
+    let _ = c_clean;
+    let Some(node) = node else {
         return Err(ProjError::OracleError("target field out of bounds".into()));
     };
     if node.tag != ExprTag::ForallE {
@@ -2073,13 +2856,2605 @@ pub fn validate_proj_safety<O: ProjOracle>(
 }
 
 // ============================================================================
+// Full 6-Stage Inductive Block Closure & Recursor Synthesis (§1..§8)
+// ============================================================================
+
+const AUX_IND_NAME_BIT: u32 = 0x8000_0000;
+const AUX_CTOR_NAME_BIT: u32 = 0xC000_0000;
+
+/// Verified summary produced by `check_inductive_block` for registration in `KernelEnv`.
+#[derive(Clone, Debug)]
+pub struct InductiveBlockSummary {
+    pub ind_metas: Vec<InductiveMetadata>,
+    pub external_views: Vec<ExternalInductiveView>,
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct VerifiedTypeAnnotations {
+    out_param: Option<NameId>,
+    semi_out_param: Option<NameId>,
+    opt_param: Option<NameId>,
+    auto_param: Option<NameId>,
+}
+
+impl VerifiedTypeAnnotations {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.out_param.is_none()
+            && self.semi_out_param.is_none()
+            && self.opt_param.is_none()
+            && self.auto_param.is_none()
+    }
+
+    fn compute<'a>(env: &KernelEnv<'a>, tc: &mut TcState<'a>) -> Self {
+        let check = |tc: &mut TcState<'a>, path: &[&str], extra_args: usize| -> Option<NameId> {
+            let name = env.arena.lookup_name_path(path)?;
+            if verify_identity_annotation(env, tc, name, extra_args) {
+                Some(name)
+            } else {
+                None
+            }
+        };
+        Self {
+            out_param: check(tc, &["outParam"], 0),
+            semi_out_param: check(tc, &["semiOutParam"], 0),
+            opt_param: check(tc, &["optParam"], 1),
+            auto_param: check(tc, &["autoParam"], 1),
+        }
+    }
+}
+
+/// Verifies that `name` is registered in `env` as a safe definition whose type is
+/// `∀ (α : Sort u) [(_ : d_ty)], Sort u` (`level_params.len() == 1`) and whose value
+/// is definitionally equal to `fun (α : Sort u) [(_ : d_ty)] => α`.
+fn verify_identity_annotation<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    name: NameId,
+    extra_args: usize,
+) -> bool {
+    let Some(&decl_id) = env.registered.get(&name) else {
+        return false;
+    };
+    let Decl::Definition {
+        level_params,
+        ty,
+        val,
+        safety: DefinitionSafety::Safe,
+        ..
+    } = &env.arena.decls[decl_id.0 as usize]
+    else {
+        return false;
+    };
+    if level_params.len() != 1 {
+        return false;
+    }
+    let u = level_params[0];
+
+    tc.reset_for_decl(env, level_params);
+    let base_mark = tc.local_ctx.len();
+
+    let ok = (|| -> Option<bool> {
+        let u_lvl = tc.pool.levels.mk_param(u);
+        let sort_u = tc.pool.mk_sort(u_lvl);
+
+        let ty_w = whnf::whnf(env, tc, *ty).ok()?;
+        let ty_s = tc.pool.strip_mdata(ty_w);
+        let node0 = tc.pool.get_expr(ty_s)?;
+        if node0.tag != ExprTag::ForallE {
+            return Some(false);
+        }
+        let dom0 = ExprId(node0.a);
+        let body0 = ExprId(node0.b);
+        if !defeq::is_def_eq(env, tc, dom0, sort_u).ok()? {
+            return Some(false);
+        }
+
+        let fv0 = tc.local_ctx.push_local(sort_u, BinderInfo::Default);
+        let fv0_e = tc.pool.mk_fvar(fv0);
+        let body0_inst = tc.pool.instantiate_bvar0(body0, fv0_e);
+
+        let expected_val = if extra_args == 0 {
+            if !defeq::is_def_eq(env, tc, body0_inst, sort_u).ok()? {
+                return Some(false);
+            }
+            tc.local_ctx.pop_to(base_mark);
+            let b0 = tc.pool.mk_bvar(0);
+            tc.pool
+                .mk_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default)
+        } else if extra_args == 1 {
+            let b0_w = whnf::whnf(env, tc, body0_inst).ok()?;
+            let b0_s = tc.pool.strip_mdata(b0_w);
+            let node1 = tc.pool.get_expr(b0_s)?;
+            if node1.tag != ExprTag::ForallE {
+                return Some(false);
+            }
+            let dom1_fvar = ExprId(node1.a);
+            let body1 = ExprId(node1.b);
+            let fv1 = tc.local_ctx.push_local(dom1_fvar, BinderInfo::Default);
+            let fv1_e = tc.pool.mk_fvar(fv1);
+            let body1_inst = tc.pool.instantiate_bvar0(body1, fv1_e);
+            if !defeq::is_def_eq(env, tc, body1_inst, sort_u).ok()? {
+                return Some(false);
+            }
+            tc.local_ctx.pop_to(base_mark);
+            let dom1_bvar = abstract_fvars(&mut tc.pool, dom1_fvar, &[fv0]);
+            let b1 = tc.pool.mk_bvar(1);
+            let inner = tc
+                .pool
+                .mk_lam(NameId::ANONYMOUS, dom1_bvar, b1, BinderInfo::Default);
+            tc.pool
+                .mk_lam(NameId::ANONYMOUS, sort_u, inner, BinderInfo::Default)
+        } else {
+            return Some(false);
+        };
+
+        Some(defeq::is_def_eq(env, tc, *val, expected_val).ok()?)
+    })()
+    .unwrap_or(false);
+
+    tc.local_ctx.pop_to(base_mark);
+    ok
+}
+
+/// Strips Lean 4's 4 verified transparent identity annotations (`outParam`, `semiOutParam`,
+/// `optParam`, `autoParam`) ONLY at the top level of a binder's domain (stripping transparent
+/// `MData` wrappers and preserving any trailing arguments, without descending into `App` args,
+/// `ForallE`, or `Lam`). Never strips an annotation unless `VerifiedTypeAnnotations` proved it
+/// to be a sound `Sort u -> ... -> Sort u` identity in `env`.
+fn strip_type_annotations(
+    anns: &VerifiedTypeAnnotations,
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+) -> ExprId {
+    if anns.is_empty() {
+        return expr;
+    }
+
+    let mut cur = expr;
+    for _ in 0..64 {
+        let stripped = pool.strip_mdata(cur);
+        let Some(hot) = pool.get_expr(stripped) else {
+            break;
+        };
+        if hot.tag != ExprTag::App {
+            break;
+        }
+        let Ok((head, args)) = unwrap_app_spine_in(pool, stripped) else {
+            break;
+        };
+        let Some(hnode) = pool.get_expr(head) else {
+            break;
+        };
+        if hnode.tag != ExprTag::Const {
+            break;
+        }
+        if pool.get_const_levels(head).map(|s| s.len()) != Some(1) {
+            break;
+        }
+        let hname = NameId(hnode.a);
+        let drop_n = if (Some(hname) == anns.out_param || Some(hname) == anns.semi_out_param)
+            && !args.is_empty()
+        {
+            1usize
+        } else if (Some(hname) == anns.opt_param || Some(hname) == anns.auto_param)
+            && args.len() >= 2
+        {
+            2usize
+        } else {
+            break;
+        };
+        let mut next = args[0];
+        for &ra in &args[drop_n..] {
+            next = pool.mk_app(next, ra);
+        }
+        cur = next;
+    }
+    cur
+}
+
+/// Abstract a slice of `FVarId`s `[fv_0, ..., fv_{k-1}]` into `BVar(depth + k - 1 - idx)`
+/// in one iterative, DAG-memoized pass (`fv_0` becomes outermost `BVar(k-1)`).
+fn abstract_fvars(pool: &mut ExprPool<'_>, expr: ExprId, fvs: &[FVarId]) -> ExprId {
+    if fvs.is_empty() {
+        return expr;
+    }
+    let Some(root_hot) = pool.get_expr(expr) else {
+        return expr;
+    };
+    if (root_hot.flags & crate::types::expr_flags::HAS_FVAR) == 0
+        && root_hot.loose_bvar_range == 0
+    {
+        return expr;
+    }
+
+    enum AbsTask {
+        Enter(ExprId, u32),
+        Finish { orig: ExprId, depth: u32, hot: ExprHot },
+    }
+
+    let n_fvs = fvs.len() as u32;
+    let mut fv_index: FxHashMap<FVarId, u32> = FxHashMap::default();
+    for (idx, &fv) in fvs.iter().enumerate() {
+        fv_index.insert(fv, idx as u32);
+    }
+
+    let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
+    let mut stack = vec![AbsTask::Enter(expr, 0)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            AbsTask::Enter(id, depth) => {
+                if memo.contains_key(&(id, depth)) {
+                    continue;
+                }
+                let Some(hot) = pool.get_expr(id) else {
+                    memo.insert((id, depth), id);
+                    continue;
+                };
+                let no_fvar = (hot.flags & crate::types::expr_flags::HAS_FVAR) == 0;
+                let no_shift_bvar =
+                    hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth;
+                if no_fvar && no_shift_bvar {
+                    memo.insert((id, depth), id);
+                    continue;
+                }
+                match hot.tag {
+                    ExprTag::FVar => {
+                        let res = if let Some(&idx) = fv_index.get(&FVarId(hot.a)) {
+                            pool.mk_bvar(depth + (n_fvs - 1 - idx))
+                        } else {
+                            id
+                        };
+                        memo.insert((id, depth), res);
+                    }
+                    ExprTag::BVar => {
+                        let res = if hot.a >= depth {
+                            pool.mk_bvar(hot.a + n_fvs)
+                        } else {
+                            id
+                        };
+                        memo.insert((id, depth), res);
+                    }
+                    ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr => {
+                        memo.insert((id, depth), id);
+                    }
+                    ExprTag::App => {
+                        stack.push(AbsTask::Finish {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        if !memo.contains_key(&(c1, depth)) {
+                            stack.push(AbsTask::Enter(c1, depth));
+                        }
+                        if c0 != c1 && !memo.contains_key(&(c0, depth)) {
+                            stack.push(AbsTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push(AbsTask::Finish {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        let nd = depth + 1;
+                        if !memo.contains_key(&(c1, nd)) {
+                            stack.push(AbsTask::Enter(c1, nd));
+                        }
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(AbsTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::LetE => {
+                        stack.push(AbsTask::Finish {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        let c2 = ExprId(hot.c);
+                        let nd = depth + 1;
+                        if !memo.contains_key(&(c2, nd)) {
+                            stack.push(AbsTask::Enter(c2, nd));
+                        }
+                        if !memo.contains_key(&(c1, depth)) {
+                            stack.push(AbsTask::Enter(c1, depth));
+                        }
+                        if c0 != c1 && !memo.contains_key(&(c0, depth)) {
+                            stack.push(AbsTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::Proj => {
+                        stack.push(AbsTask::Finish {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.c);
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(AbsTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::MData => {
+                        stack.push(AbsTask::Finish {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(AbsTask::Enter(c0, depth));
+                        }
+                    }
+                }
+            }
+            AbsTask::Finish { orig, depth, hot } => {
+                let res = match hot.tag {
+                    ExprTag::App => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            pool.mk_app(c0, c1)
+                        }
+                    }
+                    ExprTag::Lam => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_lam(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::ForallE => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_forall(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::LetE => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth)];
+                        let c2 = memo[&(ExprId(hot.c), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b && c2.0 == hot.c {
+                            orig
+                        } else {
+                            let non_dep =
+                                (hot.flags & crate::types::expr_flags::NON_DEP_LET) != 0;
+                            pool.mk_let(NameId::ANONYMOUS, c0, c1, c2, non_dep)
+                        }
+                    }
+                    ExprTag::Proj => {
+                        let c0 = memo[&(ExprId(hot.c), depth)];
+                        if c0.0 == hot.c {
+                            orig
+                        } else {
+                            pool.mk_proj(NameId(hot.a), hot.b, c0)
+                        }
+                    }
+                    ExprTag::MData => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        if c0.0 == hot.a {
+                            orig
+                        } else {
+                            pool.mk_mdata(c0)
+                        }
+                    }
+                    _ => orig,
+                };
+                memo.insert((orig, depth), res);
+            }
+        }
+    }
+
+    memo[&(expr, 0)]
+}
+
+#[derive(Clone, Debug)]
+struct NestedEntry {
+    aux_ind_name: NameId,
+    outer_ind: NameId,
+    inst_levels: Box<[LevelId]>,
+    shifted_params: Box<[ExprId]>,
+    orig_ctor_names: Box<[NameId]>,
+    aux_ctor_names: Box<[NameId]>,
+    num_indices: u32,
+    index_domains_bvar: Vec<ExprId>,
+    aux_ctors: Vec<ConstructorInfo>,
+    aux_ctor_analyses: Vec<CtorAnalysis>,
+}
+
+#[derive(Clone, Debug)]
+struct ExtIndTarget {
+    name: NameId,
+    num_indices: u32,
+    index_domains_bvar: Vec<ExprId>,
+    ctor_range_start: usize,
+    ctor_range_len: usize,
+}
+
+#[derive(Clone, Debug)]
+struct ExtCtorRecord {
+    ctor_info: ConstructorInfo,
+    analysis: CtorAnalysis,
+    owner_ext_idx: usize,
+    /// For each field `0..num_fields`, `Some(target_ext_idx)` if recursive/nested, else `None`.
+    field_rec_targets: Vec<Option<usize>>,
+}
+
+/// Replaces occurrences of `outer_ind.{inst_levels} shifted_params` at depth `N + d`
+/// with `aux_ind_name.{block_level_exprs} p_0..p_{N-1}` inside `expr` (at initial depth `0` above `N`).
+#[allow(clippy::too_many_arguments)]
+fn replace_nested_app_in_expr(
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+    outer_ind: NameId,
+    outer_num_params: u32,
+    inst_levels: &[LevelId],
+    shifted_params: &[ExprId],
+    aux_ind_name: NameId,
+    block_level_exprs: &[LevelId],
+    block_num_params: u32,
+) -> ExprId {
+    enum RepTask {
+        Enter(ExprId, u32),
+        FinishMatched {
+            orig: ExprId,
+            depth: u32,
+            trailing_args: Vec<ExprId>,
+        },
+        FinishNode {
+            orig: ExprId,
+            depth: u32,
+            hot: ExprHot,
+        },
+    }
+
+    let m = outer_num_params as usize;
+    let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
+    let mut stack = vec![RepTask::Enter(expr, 0)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            RepTask::Enter(id, depth) => {
+                if memo.contains_key(&(id, depth)) {
+                    continue;
+                }
+                let Some(hot) = pool.get_expr(id) else {
+                    memo.insert((id, depth), id);
+                    continue;
+                };
+                if matches!(hot.tag, ExprTag::App | ExprTag::Const | ExprTag::MData) {
+                    if let Ok((head, args)) = unwrap_app_spine_in(pool, id) {
+                        if let Some(hnode) = pool.get_expr(head) {
+                            if hnode.tag == ExprTag::Const
+                                && NameId(hnode.a) == outer_ind
+                                && args.len() >= m
+                            {
+                                let ls_copy = pool.get_const_levels(head).map(|ls| ls.to_vec());
+                                let ls_match = ls_copy
+                                    .as_deref()
+                                    .map(|ls| pool.levels.is_equiv_slice(ls, inst_levels))
+                                    .unwrap_or(false);
+                                if ls_match {
+                                    let mut params_match = true;
+                                    for a in 0..m {
+                                        let exp_q = pool.shift_bvars(
+                                            shifted_params[a],
+                                            depth as i32,
+                                            0,
+                                        );
+                                        if !expr_strict_alpha_eq_in(pool, args[a], exp_q) {
+                                            params_match = false;
+                                            break;
+                                        }
+                                    }
+                                    if params_match {
+                                        let trailing = args[m..].to_vec();
+                                        stack.push(RepTask::FinishMatched {
+                                            orig: id,
+                                            depth,
+                                            trailing_args: trailing.clone(),
+                                        });
+                                        for &ta in &trailing {
+                                            if !memo.contains_key(&(ta, depth)) {
+                                                stack.push(RepTask::Enter(ta, depth));
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match hot.tag {
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {
+                        memo.insert((id, depth), id);
+                    }
+                    ExprTag::App => {
+                        stack.push(RepTask::FinishNode {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        if !memo.contains_key(&(c1, depth)) {
+                            stack.push(RepTask::Enter(c1, depth));
+                        }
+                        if c0 != c1 && !memo.contains_key(&(c0, depth)) {
+                            stack.push(RepTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push(RepTask::FinishNode {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        if !memo.contains_key(&(c1, depth + 1)) {
+                            stack.push(RepTask::Enter(c1, depth + 1));
+                        }
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(RepTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::LetE => {
+                        stack.push(RepTask::FinishNode {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        let c2 = ExprId(hot.c);
+                        if !memo.contains_key(&(c2, depth + 1)) {
+                            stack.push(RepTask::Enter(c2, depth + 1));
+                        }
+                        if !memo.contains_key(&(c1, depth)) {
+                            stack.push(RepTask::Enter(c1, depth));
+                        }
+                        if c0 != c1 && !memo.contains_key(&(c0, depth)) {
+                            stack.push(RepTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::Proj => {
+                        stack.push(RepTask::FinishNode {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.c);
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(RepTask::Enter(c0, depth));
+                        }
+                    }
+                    ExprTag::MData => {
+                        stack.push(RepTask::FinishNode {
+                            orig: id,
+                            depth,
+                            hot,
+                        });
+                        let c0 = ExprId(hot.a);
+                        if !memo.contains_key(&(c0, depth)) {
+                            stack.push(RepTask::Enter(c0, depth));
+                        }
+                    }
+                }
+            }
+            RepTask::FinishMatched {
+                orig,
+                depth,
+                trailing_args,
+            } => {
+                let mut res = pool.mk_const(aux_ind_name, block_level_exprs);
+                for p in 0..block_num_params {
+                    let pv = pool.mk_bvar(block_num_params + depth - 1 - p);
+                    res = pool.mk_app(res, pv);
+                }
+                for ta in trailing_args {
+                    let rta = memo[&(ta, depth)];
+                    res = pool.mk_app(res, rta);
+                }
+                memo.insert((orig, depth), res);
+            }
+            RepTask::FinishNode { orig, depth, hot } => {
+                let res = match hot.tag {
+                    ExprTag::App => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            pool.mk_app(c0, c1)
+                        }
+                    }
+                    ExprTag::Lam => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_lam(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::ForallE => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_forall(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::LetE => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        let c1 = memo[&(ExprId(hot.b), depth)];
+                        let c2 = memo[&(ExprId(hot.c), depth + 1)];
+                        if c0.0 == hot.a && c1.0 == hot.b && c2.0 == hot.c {
+                            orig
+                        } else {
+                            let non_dep =
+                                (hot.flags & crate::types::expr_flags::NON_DEP_LET) != 0;
+                            pool.mk_let(NameId::ANONYMOUS, c0, c1, c2, non_dep)
+                        }
+                    }
+                    ExprTag::Proj => {
+                        let c0 = memo[&(ExprId(hot.c), depth)];
+                        if c0.0 == hot.c {
+                            orig
+                        } else {
+                            pool.mk_proj(NameId(hot.a), hot.b, c0)
+                        }
+                    }
+                    ExprTag::MData => {
+                        let c0 = memo[&(ExprId(hot.a), depth)];
+                        if c0.0 == hot.a {
+                            orig
+                        } else {
+                            pool.mk_mdata(c0)
+                        }
+                    }
+                    _ => orig,
+                };
+                memo.insert((orig, depth), res);
+            }
+        }
+    }
+
+    memo[&(expr, 0)]
+}
+
+/// Restores internal `_aux_nested_k` and `_aux_nested_k.ctor_j` names back to
+/// `J_k.{ls} q_0..q_{m-1}` and `J_k.ctor_j.{ls} q_0..q_{m-1}` without name capture.
+/// Pre-restores `nested_entries[k].shifted_params` in discovery order so transitive
+/// `_aux_nested_*` references inside `shifted_params` are cleanly eliminated.
+fn restore_nested_rec(
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+    nested_entries: &[NestedEntry],
+    block_num_params: u32,
+) -> ExprId {
+    if nested_entries.is_empty() {
+        return expr;
+    }
+
+    let mut restored_entries: Vec<NestedEntry> = Vec::with_capacity(nested_entries.len());
+    for entry in nested_entries {
+        let mut cloned = entry.clone();
+        if !restored_entries.is_empty() {
+            let new_params: Vec<ExprId> = entry
+                .shifted_params
+                .iter()
+                .map(|&q| {
+                    restore_nested_rec_with_entries(pool, q, &restored_entries, block_num_params)
+                })
+                .collect();
+            cloned.shifted_params = new_params.into_boxed_slice();
+        }
+        restored_entries.push(cloned);
+    }
+
+    restore_nested_rec_with_entries(pool, expr, &restored_entries, block_num_params)
+}
+
+fn restore_nested_rec_with_entries(
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+    nested_entries: &[NestedEntry],
+    block_num_params: u32,
+) -> ExprId {
+    if nested_entries.is_empty() {
+        return expr;
+    }
+
+    let mut aux_ind_map: FxHashMap<NameId, usize> = FxHashMap::default();
+    let mut aux_ctor_map: FxHashMap<NameId, (usize, usize)> = FxHashMap::default();
+    for (k, entry) in nested_entries.iter().enumerate() {
+        aux_ind_map.insert(entry.aux_ind_name, k);
+        for (j, &cn) in entry.aux_ctor_names.iter().enumerate() {
+            aux_ctor_map.insert(cn, (k, j));
+        }
+    }
+
+    enum RestoreTask {
+        Enter(ExprId),
+        FinishAux {
+            orig: ExprId,
+            aux_idx: usize,
+            ctor_idx: Option<usize>,
+            args: Vec<ExprId>,
+        },
+        FinishNode {
+            orig: ExprId,
+            hot: ExprHot,
+        },
+    }
+
+    let n = block_num_params as usize;
+    let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
+    let mut stack = vec![RestoreTask::Enter(expr)];
+
+    while let Some(task) = stack.pop() {
+        match task {
+            RestoreTask::Enter(id) => {
+                if memo.contains_key(&id) {
+                    continue;
+                }
+                let Some(hot) = pool.get_expr(id) else {
+                    memo.insert(id, id);
+                    continue;
+                };
+
+                if matches!(hot.tag, ExprTag::App | ExprTag::Const | ExprTag::MData) {
+                    if let Ok((head, args)) = unwrap_app_spine_in(pool, id) {
+                        if let Some(hnode) = pool.get_expr(head) {
+                            if hnode.tag == ExprTag::Const && args.len() >= n {
+                                let hname = NameId(hnode.a);
+                                let found = aux_ind_map
+                                    .get(&hname)
+                                    .map(|&k| (k, None))
+                                    .or_else(|| {
+                                        aux_ctor_map.get(&hname).map(|&(k, j)| (k, Some(j)))
+                                    });
+                                if let Some((aux_idx, ctor_idx)) = found {
+                                    stack.push(RestoreTask::FinishAux {
+                                        orig: id,
+                                        aux_idx,
+                                        ctor_idx,
+                                        args: args.clone(),
+                                    });
+                                    for &a in &args {
+                                        if !memo.contains_key(&a) {
+                                            stack.push(RestoreTask::Enter(a));
+                                        }
+                                    }
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+
+                match hot.tag {
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Const
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {
+                        memo.insert(id, id);
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push(RestoreTask::FinishNode { orig: id, hot });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        if !memo.contains_key(&c1) {
+                            stack.push(RestoreTask::Enter(c1));
+                        }
+                        if c0 != c1 && !memo.contains_key(&c0) {
+                            stack.push(RestoreTask::Enter(c0));
+                        }
+                    }
+                    ExprTag::LetE => {
+                        stack.push(RestoreTask::FinishNode { orig: id, hot });
+                        let c0 = ExprId(hot.a);
+                        let c1 = ExprId(hot.b);
+                        let c2 = ExprId(hot.c);
+                        if !memo.contains_key(&c2) {
+                            stack.push(RestoreTask::Enter(c2));
+                        }
+                        if !memo.contains_key(&c1) {
+                            stack.push(RestoreTask::Enter(c1));
+                        }
+                        if c0 != c1 && !memo.contains_key(&c0) {
+                            stack.push(RestoreTask::Enter(c0));
+                        }
+                    }
+                    ExprTag::Proj => {
+                        stack.push(RestoreTask::FinishNode { orig: id, hot });
+                        let c0 = ExprId(hot.c);
+                        if !memo.contains_key(&c0) {
+                            stack.push(RestoreTask::Enter(c0));
+                        }
+                    }
+                    ExprTag::MData => {
+                        stack.push(RestoreTask::FinishNode { orig: id, hot });
+                        let c0 = ExprId(hot.a);
+                        if !memo.contains_key(&c0) {
+                            stack.push(RestoreTask::Enter(c0));
+                        }
+                    }
+                }
+            }
+            RestoreTask::FinishAux {
+                orig,
+                aux_idx,
+                ctor_idx,
+                args,
+            } => {
+                let entry = &nested_entries[aux_idx];
+                let real_name = match ctor_idx {
+                    None => entry.outer_ind,
+                    Some(j) => entry.orig_ctor_names[j],
+                };
+                let rev_params: Vec<ExprId> = args[..n].iter().rev().map(|a| memo[a]).collect();
+                let mut res = pool.mk_const(real_name, &entry.inst_levels);
+                for &q in &entry.shifted_params {
+                    let inst_q = pool.instantiate_bvars(q, &rev_params);
+                    res = pool.mk_app(res, inst_q);
+                }
+                for &ta in &args[n..] {
+                    res = pool.mk_app(res, memo[&ta]);
+                }
+                memo.insert(orig, res);
+            }
+            RestoreTask::FinishNode { orig, hot } => {
+                let res = match hot.tag {
+                    ExprTag::App => {
+                        let c0 = memo[&ExprId(hot.a)];
+                        let c1 = memo[&ExprId(hot.b)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            pool.mk_app(c0, c1)
+                        }
+                    }
+                    ExprTag::Lam => {
+                        let c0 = memo[&ExprId(hot.a)];
+                        let c1 = memo[&ExprId(hot.b)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_lam(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::ForallE => {
+                        let c0 = memo[&ExprId(hot.a)];
+                        let c1 = memo[&ExprId(hot.b)];
+                        if c0.0 == hot.a && c1.0 == hot.b {
+                            orig
+                        } else {
+                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
+                                name: NameId::ANONYMOUS,
+                                info: BinderInfo::Default,
+                            });
+                            pool.mk_forall(cb.name, c0, c1, cb.info)
+                        }
+                    }
+                    ExprTag::LetE => {
+                        let c0 = memo[&ExprId(hot.a)];
+                        let c1 = memo[&ExprId(hot.b)];
+                        let c2 = memo[&ExprId(hot.c)];
+                        if c0.0 == hot.a && c1.0 == hot.b && c2.0 == hot.c {
+                            orig
+                        } else {
+                            let non_dep =
+                                (hot.flags & crate::types::expr_flags::NON_DEP_LET) != 0;
+                            pool.mk_let(NameId::ANONYMOUS, c0, c1, c2, non_dep)
+                        }
+                    }
+                    ExprTag::Proj => {
+                        let c0 = memo[&ExprId(hot.c)];
+                        if c0.0 == hot.c {
+                            orig
+                        } else {
+                            pool.mk_proj(NameId(hot.a), hot.b, c0)
+                        }
+                    }
+                    ExprTag::MData => {
+                        let c0 = memo[&ExprId(hot.a)];
+                        if c0.0 == hot.a {
+                            orig
+                        } else {
+                            pool.mk_mdata(c0)
+                        }
+                    }
+                    _ => orig,
+                };
+                memo.insert(orig, res);
+            }
+        }
+    }
+
+    memo[&expr]
+}
+
+/// Shift an expression from constructor field depth (`num_params + field_idx + inner_t`)
+/// to minor/rule depth where:
+/// - `0 .. inner_t` stay unshifted,
+/// - `inner_t .. inner_t + field_idx` (earlier fields) shift by `field_shift`,
+/// - `>= inner_t + field_idx` (outer params) shift by `param_shift + field_shift`.
+#[inline]
+fn shift_from_ctor_field(
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+    field_idx: u32,
+    param_shift: u32,
+    field_shift: u32,
+    inner_t: u32,
+) -> ExprId {
+    let e1 = pool.shift_bvars(expr, param_shift as i32, field_idx + inner_t);
+    pool.shift_bvars(e1, field_shift as i32, inner_t)
+}
+
+/// Peel `ForallE` binders via `whnf` from a recursive field type `fty` to extract
+/// `(ih_binder_domains, rec_index_args)` for recursor IH & rule RHS synthesis.
+fn extract_recursive_field_ih_info<O: InductiveOracle>(
+    arena: &GlobalArena,
+    oracle: &mut O,
+    fty: ExprId,
+    target_num_indices: u32,
+) -> Result<(Vec<ExprId>, Vec<ExprId>), PositivityError> {
+    let mut cur = fty;
+    let mut ih_domains = Vec::new();
+    let limit = arena.expr_hot.len().saturating_add(100_000);
+    for _ in 0..limit {
+        let w = oracle.whnf(cur);
+        let (clean, node) = {
+            let store = OracleStore(arena, oracle);
+            let clean = strip_mdata_in(&store, w)?;
+            let node = store.get_expr(clean);
+            (clean, node)
+        };
+        let Some(node) = node else {
+            return Err(PositivityError::InvalidArenaRef(
+                "IH extraction expr out of bounds".into(),
+            ));
+        };
+        if node.tag == ExprTag::ForallE {
+            ih_domains.push(ExprId(node.a));
+            cur = ExprId(node.b);
+        } else {
+            let (_, args) = unwrap_app_spine_in(&OracleStore(arena, oracle), clean)?;
+            let split = args.len().saturating_sub(target_num_indices as usize);
+            let rec_indices = args[split..].to_vec();
+            return Ok((ih_domains, rec_indices));
+        }
+    }
+    Err(PositivityError::InvalidArenaRef(
+        "exceeded traversal bound extracting recursive field IH".into(),
+    ))
+}
+
+/// Check if parameter `p_idx` (`0 <= p_idx < num_params`) is strictly positive across all constructors
+/// of `ext_ctors` (used to populate `ExternalInductiveView.positive_params`).
+fn compute_positive_params_for_block<O: InductiveOracle>(
+    arena: &GlobalArena,
+    oracle: &mut O,
+    num_params: u32,
+    ext_ind_names: &[NameId],
+    ext_ctors: &[ExtCtorRecord],
+) -> Result<Box<[bool]>, PositivityError> {
+    let mut result = vec![true; num_params as usize];
+    for p_idx in 0..num_params {
+        let mut is_pos = true;
+        'ctor_loop: for rec in ext_ctors {
+            let ret_depth = num_params.saturating_add(rec.analysis.num_fields);
+            let p_bvar_at_ret = ret_depth - 1 - p_idx;
+            {
+                let store = OracleStore(arena, oracle);
+                for &idx_arg in &rec.analysis.index_args {
+                    if has_loose_bvar_in(&store, idx_arg, p_bvar_at_ret) {
+                        is_pos = false;
+                        break 'ctor_loop;
+                    }
+                }
+            }
+            for (f_idx, f) in rec.analysis.fields.iter().enumerate() {
+                let field_depth = num_params.saturating_add(f_idx as u32);
+                let ok = is_param_pos_in_field(
+                    arena,
+                    oracle,
+                    f.field_ty,
+                    p_idx,
+                    field_depth,
+                    num_params,
+                    ext_ind_names,
+                )?;
+                if !ok {
+                    is_pos = false;
+                    break 'ctor_loop;
+                }
+            }
+        }
+        result[p_idx as usize] = is_pos;
+    }
+    Ok(result.into_boxed_slice())
+}
+
+fn is_param_pos_in_field<O: InductiveOracle>(
+    arena: &GlobalArena,
+    oracle: &mut O,
+    field_ty: ExprId,
+    p_idx: u32,
+    field_depth: u32,
+    block_num_params: u32,
+    ext_ind_names: &[NameId],
+) -> Result<bool, PositivityError> {
+    let mut work = vec![(field_ty, 0u32)];
+    let mut steps = 0usize;
+    let limit = arena.expr_hot.len().saturating_add(100_000);
+
+    while let Some((mut cur, mut inner_d)) = work.pop() {
+        loop {
+            steps += 1;
+            if steps > limit {
+                return Ok(false);
+            }
+            let w = oracle.whnf(cur);
+            let p_bvar = field_depth + inner_d - 1 - p_idx;
+            let (t, has_p, node) = {
+                let store = OracleStore(arena, oracle);
+                let t = strip_mdata_in(&store, w)?;
+                let has_p = has_loose_bvar_in(&store, t, p_bvar);
+                let node = store.get_expr(t);
+                (t, has_p, node)
+            };
+            if !has_p {
+                break;
+            }
+            let Some(node) = node else {
+                return Ok(false);
+            };
+            if node.tag == ExprTag::ForallE {
+                let dom = ExprId(node.a);
+                let body = ExprId(node.b);
+                if has_loose_bvar_in(&OracleStore(arena, oracle), dom, p_bvar) {
+                    return Ok(false);
+                }
+                cur = body;
+                inner_d = inner_d.saturating_add(1);
+                continue;
+            }
+            let (head, args, hnode) = {
+                let store = OracleStore(arena, oracle);
+                let (head, args) = unwrap_app_spine_in(&store, t)?;
+                let hnode = store.get_expr(head);
+                (head, args, hnode)
+            };
+            let _ = head;
+            let Some(hnode) = hnode else {
+                return Ok(false);
+            };
+            if hnode.tag == ExprTag::BVar && hnode.a == p_bvar {
+                if args.is_empty() {
+                    break;
+                } else {
+                    return Ok(false);
+                }
+            }
+            if hnode.tag != ExprTag::Const {
+                return Ok(false);
+            }
+            let hname = NameId(hnode.a);
+            if ext_ind_names.contains(&hname) {
+                let store = OracleStore(arena, oracle);
+                if args.len() < block_num_params as usize {
+                    return Ok(false);
+                }
+                for &idx_arg in &args[block_num_params as usize..] {
+                    if has_loose_bvar_in(&store, idx_arg, p_bvar) {
+                        return Ok(false);
+                    }
+                }
+                for &p_arg in &args[..block_num_params as usize] {
+                    if has_loose_bvar_in(&store, p_arg, p_bvar) {
+                        let clean = strip_mdata_in(&store, p_arg)?;
+                        match store.get_expr(clean) {
+                            Some(an) if an.tag == ExprTag::BVar => {}
+                            _ => return Ok(false),
+                        }
+                    }
+                }
+                break;
+            }
+            let Some(ext) = oracle.lookup_external_inductive(hname) else {
+                return Ok(false);
+            };
+            if args.len() < ext.num_params as usize {
+                return Ok(false);
+            }
+            {
+                let store = OracleStore(arena, oracle);
+                for &idx_arg in &args[ext.num_params as usize..] {
+                    if has_loose_bvar_in(&store, idx_arg, p_bvar) {
+                        return Ok(false);
+                    }
+                }
+            }
+            let Some(flags) = ext.positive_params else {
+                return Ok(false);
+            };
+            for (j, &p_arg) in args[..ext.num_params as usize].iter().enumerate() {
+                if has_loose_bvar_in(&OracleStore(arena, oracle), p_arg, p_bvar) {
+                    if !flags.get(j).copied().unwrap_or(false) {
+                        return Ok(false);
+                    }
+                    work.push((p_arg, inner_d));
+                }
+            }
+            break;
+        }
+    }
+
+    Ok(true)
+}
+
+/// Extract `(param_domains, motive_types, minor_types)` from a synthesized recursor type `rec_ty`
+/// (which has exact telescope `params(N) -> motives(M) -> minors(K) -> ...`) for `rule.rhs` synthesis.
+fn extract_rec_binder_domains(
+    pool: &ExprPool<'_>,
+    mut rec_ty: ExprId,
+    n_params: usize,
+    n_motives: usize,
+    n_minors: usize,
+) -> Result<(Vec<ExprId>, Vec<ExprId>, Vec<ExprId>), PositivityError> {
+    let mut params = Vec::with_capacity(n_params);
+    let mut motives = Vec::with_capacity(n_motives);
+    let mut minors = Vec::with_capacity(n_minors);
+
+    for _ in 0..n_params {
+        rec_ty = pool.strip_mdata(rec_ty);
+        let Some(node) = pool.get_expr(rec_ty) else {
+            return Err(PositivityError::InvalidArenaRef("rec param out of bounds".into()));
+        };
+        if node.tag != ExprTag::ForallE {
+            return Err(PositivityError::InvalidArenaRef("rec param not ForallE".into()));
+        }
+        params.push(ExprId(node.a));
+        rec_ty = ExprId(node.b);
+    }
+    for _ in 0..n_motives {
+        rec_ty = pool.strip_mdata(rec_ty);
+        let Some(node) = pool.get_expr(rec_ty) else {
+            return Err(PositivityError::InvalidArenaRef("rec motive out of bounds".into()));
+        };
+        if node.tag != ExprTag::ForallE {
+            return Err(PositivityError::InvalidArenaRef("rec motive not ForallE".into()));
+        }
+        motives.push(ExprId(node.a));
+        rec_ty = ExprId(node.b);
+    }
+    for _ in 0..n_minors {
+        rec_ty = pool.strip_mdata(rec_ty);
+        let Some(node) = pool.get_expr(rec_ty) else {
+            return Err(PositivityError::InvalidArenaRef("rec minor out of bounds".into()));
+        };
+        if node.tag != ExprTag::ForallE {
+            return Err(PositivityError::InvalidArenaRef("rec minor not ForallE".into()));
+        }
+        minors.push(ExprId(node.a));
+        rec_ty = ExprId(node.b);
+    }
+
+    Ok((params, motives, minors))
+}
+
+/// Full 6-stage verification of an atomic `InductiveBlockRef`:
+/// 1. `validate_inductive_block_structure` + `loose_bvar_range == 0`
+/// 2. `check_inductive_types` (peel params + indices via `whnf`, mutual `is_def_eq`, `Sort` result, `is_equiv`)
+/// 3. Register `block.types` in `env.temp_inds`; typecheck raw `ctor.ty` BEFORE nested expansion,
+///    verify param domains `is_def_eq`, `check_ctor_positivity`, `field_universe_constraint`
+/// 4. `elim_nested_inductive` (worklist expansion of nested & transitive nested inductives into `I_ext`)
+/// 5. `build_and_verify_inductive_metadata_in` + `positive_params` + `env.persist_level`
+/// 6. Synthesize recursors on `I_ext`, `restore_nested_rec`, match `block.recs` by name,
+///    `validate_recursor_metadata`, and `expr_strict_alpha_eq_in` (ZERO proof irrelevance!)
+pub fn check_inductive_block<'a>(
+    env: &mut KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    block: &InductiveBlockRef<'_>,
+) -> Result<InductiveBlockSummary, KernelError> {
+    let arena = env.arena;
+
+    // Stage 1: Structural & Namespace Validation + closedness (`loose_bvar_range == 0`).
+    validate_inductive_block_structure(arena, block, |n| env.registered.contains_key(&n))?;
+    let check_closed = |e: ExprId, decl: NameId| -> Result<(), KernelError> {
+        let Some(hot) = arena.expr_hot.get(e.0 as usize) else {
+            return Err(KernelError::new(
+                "IND_INVALID",
+                format!("ExprId({}) out of bounds in {}", e.0, name_to_string(arena, decl)),
+            ));
+        };
+        if hot.loose_bvar_range != 0 {
+            return Err(KernelError::new(
+                "LOOSE_BVAR",
+                format!(
+                    "declaration {} contains loose BVar (range={})",
+                    name_to_string(arena, decl),
+                    hot.loose_bvar_range
+                ),
+            ));
+        }
+        Ok(())
+    };
+    for ind in block.types {
+        check_closed(ind.ty, ind.name)?;
+    }
+    for ctor in block.ctors {
+        check_closed(ctor.ty, ctor.name)?;
+    }
+    for rec in block.recs {
+        check_closed(rec.ty, rec.name)?;
+        for rule in &rec.rules {
+            check_closed(rule.rhs, rec.name)?;
+        }
+    }
+
+    let block_lps = &block.types[0].level_params;
+    let num_params = block.types[0].num_params;
+    let block_is_unsafe = block.types.iter().any(|t| t.is_unsafe);
+
+    // Verify any present `outParam`/`semiOutParam`/`optParam`/`autoParam` in `env` are genuine
+    // identity definitions before allowing annotation stripping in recursor synthesis.
+    let verified_anns = VerifiedTypeAnnotations::compute(env, tc);
+
+    // Reset per-declaration workspace with block's level params.
+    tc.reset_for_decl(env, block_lps);
+    let base_ctx_mark = tc.local_ctx.len();
+
+    // Stage 2: `check_inductive_types`
+    let mut param_fvars: Vec<FVarId> = Vec::with_capacity(num_params as usize);
+    let mut param_domains_fvar: Vec<ExprId> = Vec::with_capacity(num_params as usize);
+    let mut param_domains_bvar: Vec<ExprId> = Vec::with_capacity(num_params as usize);
+    let mut ind_index_domains_bvar: Vec<Vec<ExprId>> = Vec::with_capacity(block.types.len());
+    let mut result_level_0 = LevelId::ZERO;
+
+    for (ind_idx, ind) in block.types.iter().enumerate() {
+        let ind_ty_sort = infer::infer_type(env, tc, ind.ty)?;
+        let _ = infer::ensure_sort(env, tc, ind_ty_sort)?;
+
+        let mut cur = ind.ty;
+        for p in 0..num_params {
+            let w = whnf::whnf(env, tc, cur)?;
+            cur = tc.pool.strip_mdata(w);
+            let Some(node) = tc.pool.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef("ind param out of bounds".into()).into());
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::ParamCountMismatch {
+                    decl: ind.name,
+                    expected: num_params,
+                    actual: p,
+                }
+                .into());
+            }
+            let dom = ExprId(node.a);
+            let body = ExprId(node.b);
+            let info = tc
+                .pool
+                .get_binder(cur)
+                .map(|cb| cb.info)
+                .unwrap_or(BinderInfo::Default);
+            if ind_idx == 0 {
+                let dom_bvar = abstract_fvars(&mut tc.pool, dom, &param_fvars);
+                let dom_bvar = strip_type_annotations(&verified_anns, &mut tc.pool, dom_bvar);
+                let fv = tc.local_ctx.push_local(dom, info);
+                param_fvars.push(fv);
+                param_domains_fvar.push(dom);
+                param_domains_bvar.push(dom_bvar);
+                let fv_e = tc.pool.mk_fvar(fv);
+                cur = tc.pool.instantiate_bvar0(body, fv_e);
+            } else {
+                if !defeq::is_def_eq(env, tc, dom, param_domains_fvar[p as usize])? {
+                    return Err(KernelError::new(
+                        "IND_MUTUAL_PARAM_MISMATCH",
+                        format!(
+                            "mutual inductive {} parameter #{p} does not match {}",
+                            name_to_string(arena, ind.name),
+                            name_to_string(arena, block.types[0].name)
+                        ),
+                    ));
+                }
+                let fv = param_fvars[p as usize];
+                let fv_e = tc.pool.mk_fvar(fv);
+                cur = tc.pool.instantiate_bvar0(body, fv_e);
+            }
+        }
+
+        let after_params_mark = tc.local_ctx.len();
+        let mut idx_fvars: Vec<FVarId> = Vec::new();
+        let mut idx_domains_bvar: Vec<ExprId> = Vec::new();
+        let mut computed_indices: u32 = 0;
+
+        loop {
+            let w = whnf::whnf(env, tc, cur)?;
+            cur = tc.pool.strip_mdata(w);
+            let Some(node) = tc.pool.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef("ind index out of bounds".into()).into());
+            };
+            if node.tag == ExprTag::ForallE {
+                let dom = ExprId(node.a);
+                let body = ExprId(node.b);
+                let info = tc
+                    .pool
+                    .get_binder(cur)
+                    .map(|cb| cb.info)
+                    .unwrap_or(BinderInfo::Default);
+                let mut fvs_in_scope = param_fvars.clone();
+                fvs_in_scope.extend_from_slice(&idx_fvars);
+                let dom_bvar = abstract_fvars(&mut tc.pool, dom, &fvs_in_scope);
+                let dom_bvar = strip_type_annotations(&verified_anns, &mut tc.pool, dom_bvar);
+                let fv = tc.local_ctx.push_local(dom, info);
+                idx_fvars.push(fv);
+                idx_domains_bvar.push(dom_bvar);
+                computed_indices += 1;
+                let fv_e = tc.pool.mk_fvar(fv);
+                cur = tc.pool.instantiate_bvar0(body, fv_e);
+            } else {
+                break;
+            }
+        }
+
+        if computed_indices != ind.num_indices {
+            tc.local_ctx.pop_to(base_ctx_mark);
+            return Err(PositivityError::MetadataMismatch {
+                decl: ind.name,
+                field: "num_indices",
+                expected: computed_indices.to_string(),
+                actual: ind.num_indices.to_string(),
+            }
+            .into());
+        }
+
+        let Some(final_node) = tc.pool.get_expr(cur) else {
+            tc.local_ctx.pop_to(base_ctx_mark);
+            return Err(PositivityError::NonSortResult {
+                ind: ind.name,
+                expr: cur,
+            }
+            .into());
+        };
+        if final_node.tag != ExprTag::Sort {
+            tc.local_ctx.pop_to(base_ctx_mark);
+            return Err(PositivityError::NonSortResult {
+                ind: ind.name,
+                expr: cur,
+            }
+            .into());
+        }
+        let res_lvl = LevelId(final_node.a);
+        if ind_idx == 0 {
+            result_level_0 = res_lvl;
+        } else if !tc.pool.levels.is_equiv(res_lvl, result_level_0) {
+            tc.local_ctx.pop_to(base_ctx_mark);
+            return Err(KernelError::new(
+                "IND_MUTUAL_LEVEL_MISMATCH",
+                format!(
+                    "mutual inductive {} result level does not match {}",
+                    name_to_string(arena, ind.name),
+                    name_to_string(arena, block.types[0].name)
+                ),
+            ));
+        }
+
+        ind_index_domains_bvar.push(idx_domains_bvar);
+        tc.local_ctx.pop_to(after_params_mark);
+    }
+
+    // Stage 3: Register `block.types` in `env.temp_inds`, typecheck raw `ctor.ty` BEFORE nested expansion.
+    env.temp_inds.clear();
+    for ind in block.types {
+        env.temp_inds.insert(ind.name, ind.clone());
+    }
+
+    let res = check_inductive_block_stages_3_to_6(
+        env,
+        tc,
+        block,
+        &param_fvars,
+        &param_domains_fvar,
+        &param_domains_bvar,
+        &ind_index_domains_bvar,
+        result_level_0,
+        block_is_unsafe,
+        &verified_anns,
+    );
+
+    // Always clear `env.temp_inds` and `tc.local_ctx` even on failure!
+    env.temp_inds.clear();
+    tc.local_ctx.pop_to(base_ctx_mark);
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_or_push_nested<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    nested_entries: &mut Vec<NestedEntry>,
+    aux_ctor_seq: &mut u32,
+    param_fvars: &[FVarId],
+    num_params: u32,
+    block_is_unsafe: bool,
+    outer_ind: NameId,
+    inst_levels: &[LevelId],
+    raw_param_args: &[ExprId],
+    field_depth: u32,
+    ctor_name: NameId,
+) -> Result<usize, KernelError> {
+    let arena = env.arena;
+    let shift_delta = -((field_depth - num_params) as i32);
+    let shifted_params: Box<[ExprId]> = raw_param_args
+        .iter()
+        .map(|&q| tc.pool.shift_bvars(q, shift_delta, 0))
+        .collect();
+
+    // Deduplicate in discovery order
+    for (k, existing) in nested_entries.iter().enumerate() {
+        if existing.outer_ind == outer_ind
+            && tc.pool.levels.is_equiv_slice(&existing.inst_levels, inst_levels)
+            && existing.shifted_params.len() == shifted_params.len()
+        {
+            let mut all_eq = true;
+            for (&a, &b) in existing.shifted_params.iter().zip(shifted_params.iter()) {
+                if !expr_strict_alpha_eq_in(&tc.pool, a, b) {
+                    let param_fvars_expr: Vec<ExprId> = param_fvars
+                        .iter()
+                        .rev()
+                        .map(|&fv| tc.pool.mk_fvar(fv))
+                        .collect();
+                    let a_inst = tc.pool.instantiate_bvars(a, &param_fvars_expr);
+                    let b_inst = tc.pool.instantiate_bvars(b, &param_fvars_expr);
+                    if !defeq::is_def_eq(env, tc, a_inst, b_inst)? {
+                        all_eq = false;
+                        break;
+                    }
+                }
+            }
+            if all_eq {
+                return Ok(k);
+            }
+        }
+    }
+
+    let Some(&j_decl_id) = env.registered.get(&outer_ind) else {
+        return Err(PositivityError::NestedInductiveInvalid {
+            ctor: ctor_name,
+            outer_ind,
+            detail: "external inductive not declared".into(),
+        }
+        .into());
+    };
+    let Decl::Inductive(j_info) = &arena.decls[j_decl_id.0 as usize] else {
+        return Err(PositivityError::NestedInductiveInvalid {
+            ctor: ctor_name,
+            outer_ind,
+            detail: "target is not an inductive type".into(),
+        }
+        .into());
+    };
+    if j_info.is_unsafe && !block_is_unsafe {
+        return Err(PositivityError::NestedInductiveInvalid {
+            ctor: ctor_name,
+            outer_ind,
+            detail: "safe inductive cannot nest inside unsafe inductive".into(),
+        }
+        .into());
+    }
+
+    let k = nested_entries.len();
+    let aux_ind_name = NameId(AUX_IND_NAME_BIT | (k as u32));
+    let orig_ctor_names = j_info.ctors.clone();
+    let mut aux_ctor_names = Vec::with_capacity(orig_ctor_names.len());
+    for _ in &orig_ctor_names {
+        aux_ctor_names.push(NameId(AUX_CTOR_NAME_BIT | *aux_ctor_seq));
+        *aux_ctor_seq += 1;
+    }
+
+    nested_entries.push(NestedEntry {
+        aux_ind_name,
+        outer_ind,
+        inst_levels: inst_levels.to_vec().into_boxed_slice(),
+        shifted_params,
+        orig_ctor_names,
+        aux_ctor_names: aux_ctor_names.into_boxed_slice(),
+        num_indices: j_info.num_indices,
+        index_domains_bvar: Vec::new(),
+        aux_ctors: Vec::new(),
+        aux_ctor_analyses: Vec::new(),
+    });
+    Ok(k)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_rec_target<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    nested_entries: &[NestedEntry],
+    ind_idx_by_name: &FxHashMap<NameId, usize>,
+    num_block_types: usize,
+    param_fvars: &[FVarId],
+    num_params: u32,
+    outcome: &PositivityOutcome,
+) -> Result<Option<usize>, KernelError> {
+    match outcome {
+        PositivityOutcome::NonRecursive => Ok(None),
+        PositivityOutcome::Recursive { target, .. } => {
+            if let Some(&idx) = ind_idx_by_name.get(target) {
+                Ok(Some(idx))
+            } else {
+                let aux_pos = nested_entries
+                    .iter()
+                    .position(|e| e.aux_ind_name == *target)
+                    .ok_or_else(|| {
+                        KernelError::new("IND_INTERNAL", "unknown recursive target in I_ext")
+                    })?;
+                Ok(Some(num_block_types + aux_pos))
+            }
+        }
+        PositivityOutcome::NestedRecursive {
+            outer_ind,
+            inst_levels,
+            nested_param_args,
+            field_depth,
+            ..
+        } => {
+            let shift_delta = -((*field_depth - num_params) as i32);
+            let shifted_params: Vec<ExprId> = nested_param_args
+                .iter()
+                .map(|&q| tc.pool.shift_bvars(q, shift_delta, 0))
+                .collect();
+            for (k, existing) in nested_entries.iter().enumerate() {
+                if existing.outer_ind == *outer_ind
+                    && tc.pool.levels.is_equiv_slice(&existing.inst_levels, inst_levels)
+                    && existing.shifted_params.len() == shifted_params.len()
+                {
+                    let mut all_eq = true;
+                    for (&a, &b) in existing.shifted_params.iter().zip(shifted_params.iter()) {
+                        if !expr_strict_alpha_eq_in(&tc.pool, a, b) {
+                            let param_fvars_expr: Vec<ExprId> = param_fvars
+                                .iter()
+                                .rev()
+                                .map(|&fv| tc.pool.mk_fvar(fv))
+                                .collect();
+                            let a_inst = tc.pool.instantiate_bvars(a, &param_fvars_expr);
+                            let b_inst = tc.pool.instantiate_bvars(b, &param_fvars_expr);
+                            if !defeq::is_def_eq(env, tc, a_inst, b_inst)? {
+                                all_eq = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_eq {
+                        return Ok(Some(num_block_types + k));
+                    }
+                }
+            }
+            Err(KernelError::new(
+                "IND_INTERNAL",
+                "missing nested entry during recursor synthesis",
+            ))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_inductive_block_stages_3_to_6<'a>(
+    env: &mut KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    block: &InductiveBlockRef<'_>,
+    param_fvars: &[FVarId],
+    param_domains_fvar: &[ExprId],
+    param_domains_bvar: &[ExprId],
+    ind_index_domains_bvar: &[Vec<ExprId>],
+    result_level_0: LevelId,
+    block_is_unsafe: bool,
+    verified_anns: &VerifiedTypeAnnotations,
+) -> Result<InductiveBlockSummary, KernelError> {
+    let arena = env.arena;
+    let block_lps = &block.types[0].level_params;
+    let num_params = block.types[0].num_params;
+
+    let block_names: Vec<NameId> = block.types.iter().map(|t| t.name).collect();
+    let mut num_indices_by_ind: FxHashMap<NameId, u32> = FxHashMap::default();
+    let mut ind_idx_by_name: FxHashMap<NameId, usize> = FxHashMap::default();
+    for (i, ind) in block.types.iter().enumerate() {
+        num_indices_by_ind.insert(ind.name, ind.num_indices);
+        ind_idx_by_name.insert(ind.name, i);
+    }
+
+    let base_ctx = InductiveCheckCtx {
+        all_inds: &block_names,
+        num_indices_by_ind: &num_indices_by_ind,
+        level_params: block_lps,
+        num_params,
+        is_unsafe: block_is_unsafe,
+    };
+
+    let after_params_mark = tc.local_ctx.len();
+    let mut ctor_analyses: Vec<CtorAnalysis> = Vec::with_capacity(block.ctors.len());
+    let mut ctor_whnf_fields: Vec<Vec<ExprId>> = Vec::with_capacity(block.ctors.len());
+    let mut ctor_elim_by_ind: Vec<Vec<CtorElimSummary>> = vec![Vec::new(); block.types.len()];
+    let mut ctor_nfields_by_ind: Vec<Vec<u32>> = vec![Vec::new(); block.types.len()];
+
+    for ctor in block.ctors {
+        // CRITICAL: Typecheck raw `ctor.ty` BEFORE any nested expansion (`nested-unused-param`!).
+        // Check in empty local_ctx (`tc.local_ctx` temporarily popped? `infer_type` on closed `ctor.ty`
+        // ignores `local_ctx` because `ctor.ty` has no `FVar`s, only closed `BVar`s).
+        let ctor_ty_sort = infer::infer_type(env, tc, ctor.ty)?;
+        let _ = infer::ensure_sort(env, tc, ctor_ty_sort)?;
+
+        // Verify parameter domains match `ind_0` via `is_def_eq`, and build FVar-instantiated field telescope.
+        let mut cur = tc.pool.strip_mdata(ctor.ty);
+        for p in 0..num_params {
+            let Some(node) = tc.pool.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef("ctor param out of bounds".into()).into());
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::CtorTooFewParams {
+                    ctor: ctor.name,
+                    expected: num_params,
+                    actual: p,
+                }
+                .into());
+            }
+            let dom = ExprId(node.a);
+            let body = ExprId(node.b);
+            if !defeq::is_def_eq(env, tc, dom, param_domains_fvar[p as usize])? {
+                return Err(KernelError::new(
+                    "CTOR_PARAM_MISMATCH",
+                    format!(
+                        "constructor {} parameter #{p} type mismatch",
+                        name_to_string(arena, ctor.name)
+                    ),
+                ));
+            }
+            let fv_e = tc.pool.mk_fvar(param_fvars[p as usize]);
+            let next_cur = tc.pool.instantiate_bvar0(body, fv_e);
+            cur = tc.pool.strip_mdata(next_cur);
+        }
+
+        // Strict positivity check on syntactic constructor shape.
+        let analysis = {
+            let mut oracle = EnvInductiveOracle::new(env, tc);
+            let res = check_ctor_positivity(arena, &mut oracle, ctor, &base_ctx);
+            if let Some(err) = oracle.last_error.take() {
+                return Err(err);
+            }
+            res?
+        };
+
+        // Field universe constraints + FieldElimInfo + stripped field domains for recursor synthesis (`optParam`!).
+        let mut field_elims = Vec::with_capacity(analysis.num_fields as usize);
+        let mut whnf_fields = Vec::with_capacity(analysis.num_fields as usize);
+        let result_is_zero = tc.pool.levels.is_zero(result_level_0);
+        for j in 0..analysis.num_fields {
+            let Some(node) = tc.pool.get_expr(cur) else {
+                return Err(PositivityError::InvalidArenaRef("ctor field out of bounds".into()).into());
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::CtorFieldCountMismatch {
+                    ctor: ctor.name,
+                    expected: j,
+                    actual: analysis.num_fields,
+                }
+                .into());
+            }
+            let fdom = ExprId(node.a);
+            let fbody = ExprId(node.b);
+            let info = tc
+                .pool
+                .get_binder(cur)
+                .map(|cb| cb.info)
+                .unwrap_or(BinderInfo::Default);
+
+            let f_sort_ty = infer::infer_type(env, tc, fdom)?;
+            let f_sort = infer::ensure_sort(env, tc, f_sort_ty)?;
+            if !result_is_zero && !tc.pool.levels.is_leq(f_sort, result_level_0) {
+                return Err(PositivityError::UniverseConstraintViolation {
+                    ctor: ctor.name,
+                    field_idx: j,
+                    field_level: f_sort,
+                    ind_level: result_level_0,
+                }
+                .into());
+            }
+
+            let fdom_stripped = strip_type_annotations(
+                verified_anns,
+                &mut tc.pool,
+                analysis.fields[j as usize].field_ty,
+            );
+            whnf_fields.push(fdom_stripped);
+
+            field_elims.push(FieldElimInfo {
+                is_prop: tc.pool.levels.is_zero(f_sort),
+                appears_directly_as_index: analysis.fields[j as usize].appears_directly_as_index,
+            });
+
+            let fv = tc.local_ctx.push_local(fdom, info);
+            let fv_e = tc.pool.mk_fvar(fv);
+            let next_cur = tc.pool.instantiate_bvar0(fbody, fv_e);
+            cur = tc.pool.strip_mdata(next_cur);
+        }
+        tc.local_ctx.pop_to(after_params_mark);
+
+        let owner_idx = ind_idx_by_name[&ctor.indep_ind];
+        ctor_elim_by_ind[owner_idx].push(CtorElimSummary {
+            fields: field_elims.into_boxed_slice(),
+        });
+        ctor_nfields_by_ind[owner_idx].push(analysis.num_fields);
+        ctor_analyses.push(analysis);
+        ctor_whnf_fields.push(whnf_fields);
+    }
+
+    // Stage 4: Nested Inductive Expansion (`elim_nested_inductive`)
+    let block_level_exprs: Vec<LevelId> = block_lps
+        .iter()
+        .map(|&lp| tc.pool.levels.mk_param(lp))
+        .collect();
+
+    let mut nested_entries: Vec<NestedEntry> = Vec::new();
+    let mut aux_ctor_seq: u32 = 0;
+
+    // Seed initial nested entries from block.ctors
+    for (c_i, analysis) in ctor_analyses.iter().enumerate() {
+        for f in &analysis.fields {
+            if let PositivityOutcome::NestedRecursive {
+                outer_ind,
+                inst_levels,
+                nested_param_args,
+                field_depth,
+                ..
+            } = &f.outcome
+            {
+                find_or_push_nested(
+                    env,
+                    tc,
+                    &mut nested_entries,
+                    &mut aux_ctor_seq,
+                    param_fvars,
+                    num_params,
+                    block_is_unsafe,
+                    *outer_ind,
+                    inst_levels,
+                    nested_param_args,
+                    *field_depth,
+                    block.ctors[c_i].name,
+                )?;
+            }
+        }
+    }
+
+    // Worklist loop expanding nested inductives (handles transitive nested inductives like `Array -> List`)
+    let mut next_expand = 0usize;
+    let mut ext_ind_names: Vec<NameId> = block_names.clone();
+    let mut ext_num_indices_by_ind = num_indices_by_ind.clone();
+    let mut computed_is_rec = ctor_analyses.iter().any(|a| a.is_rec);
+    let mut computed_is_reflexive = ctor_analyses.iter().any(|a| a.is_reflexive);
+
+    // Pre-compute primary block `can_elim_to_type` check wrt `num_nested` (if `nested_entries` is non-empty,
+    // `num_nested > 0`, so `can_elim_to_type` is `level_is_not_zero_in(&tc.pool, result_level_0)`).
+    let block_can_elim_if_nested = level_is_not_zero_in(&tc.pool, result_level_0);
+
+    while next_expand < nested_entries.len() {
+        let entry_idx = next_expand;
+        next_expand += 1;
+
+        let (aux_ind_name, outer_ind, inst_levels, shifted_params, aux_ctor_names) = {
+            let e = &nested_entries[entry_idx];
+            (
+                e.aux_ind_name,
+                e.outer_ind,
+                e.inst_levels.clone(),
+                e.shifted_params.clone(),
+                e.aux_ctor_names.clone(),
+            )
+        };
+
+        let Decl::Inductive(j_info) = &arena.decls[env.registered[&outer_ind].0 as usize] else {
+            unreachable!("validated in find_or_push_nested");
+        };
+        let j_meta = &env.ind_metas[&outer_ind];
+        let aux_result_level = tc.pool.levels.instantiate_level_params(
+            j_meta.result_level,
+            &j_info.level_params,
+            &inst_levels,
+        );
+        let diag_ctor = block.ctors.first().map_or(NameId::ANONYMOUS, |c| c.name);
+        if block_can_elim_if_nested
+            && !(j_meta.can_elim_to_type || level_is_not_zero_in(&tc.pool, aux_result_level))
+        {
+            return Err(PositivityError::NestedInductiveInvalid {
+                ctor: diag_ctor,
+                outer_ind,
+                detail: "nested inductive does not support large elimination".into(),
+            }
+            .into());
+        }
+
+        // Instantiate `j_info.ty` with `inst_levels` and `shifted_params`, peel `num_indices` domains
+        let mut j_ty_cur = tc
+            .pool
+            .subst_levels(j_info.ty, &j_info.level_params, &inst_levels);
+        for &q in shifted_params.iter() {
+            let w = whnf::whnf(env, tc, j_ty_cur)?;
+            j_ty_cur = tc.pool.strip_mdata(w);
+            let Some(node) = tc.pool.get_expr(j_ty_cur) else {
+                return Err(PositivityError::InvalidArenaRef("nested ind ty out of bounds".into()).into());
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: diag_ctor,
+                    outer_ind,
+                    detail: "nested inductive type shorter than num_params".into(),
+                }
+                .into());
+            }
+            j_ty_cur = tc.pool.instantiate_bvar0(ExprId(node.b), q);
+        }
+        let mut aux_index_domains_bvar = Vec::with_capacity(j_info.num_indices as usize);
+        for _ in 0..j_info.num_indices {
+            let w = whnf::whnf(env, tc, j_ty_cur)?;
+            j_ty_cur = tc.pool.strip_mdata(w);
+            let Some(node) = tc.pool.get_expr(j_ty_cur) else {
+                return Err(PositivityError::InvalidArenaRef("nested ind idx out of bounds".into()).into());
+            };
+            if node.tag != ExprTag::ForallE {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: diag_ctor,
+                    outer_ind,
+                    detail: "nested inductive type shorter than num_indices".into(),
+                }
+                .into());
+            }
+            let idx_dom_stripped =
+                strip_type_annotations(verified_anns, &mut tc.pool, ExprId(node.a));
+            aux_index_domains_bvar.push(idx_dom_stripped);
+            // Keep BVar telescope as-is by advancing into `node.b` directly (BVars in `node.b` already
+            // reference `0..j` for earlier indices and `j..j+N` for outer params!).
+            j_ty_cur = ExprId(node.b);
+        }
+
+        ext_ind_names.push(aux_ind_name);
+        ext_num_indices_by_ind.insert(aux_ind_name, j_info.num_indices);
+
+        // Instantiate all constructors of `J`
+        let mut aux_ctors = Vec::with_capacity(j_info.ctors.len());
+        let mut aux_analyses = Vec::with_capacity(j_info.ctors.len());
+        let ext_ctx = InductiveCheckCtx {
+            all_inds: &ext_ind_names,
+            num_indices_by_ind: &ext_num_indices_by_ind,
+            level_params: block_lps,
+            num_params,
+            is_unsafe: block_is_unsafe,
+        };
+
+        for (c_j_idx, &orig_ctor_name) in j_info.ctors.iter().enumerate() {
+            let orig_ctor = &env.ctors[&orig_ctor_name];
+            let mut c_cur =
+                tc.pool
+                    .subst_levels(orig_ctor.ty, &orig_ctor.level_params, &inst_levels);
+            for &q in shifted_params.iter() {
+                c_cur = tc.pool.strip_mdata(c_cur);
+                let Some(node) = tc.pool.get_expr(c_cur) else {
+                    return Err(PositivityError::InvalidArenaRef("nested ctor param out of bounds".into()).into());
+                };
+                if node.tag != ExprTag::ForallE {
+                    return Err(PositivityError::NestedInductiveInvalid {
+                        ctor: orig_ctor_name,
+                        outer_ind,
+                        detail: "nested ctor shorter than num_params".into(),
+                    }
+                    .into());
+                }
+                c_cur = tc.pool.instantiate_bvar0(ExprId(node.b), q);
+            }
+
+            // Replace `J.{ls} shifted_params` with `aux_ind_name.{block_lps} p_0..p_{N-1}`
+            let mut replaced_body = replace_nested_app_in_expr(
+                &mut tc.pool,
+                c_cur,
+                outer_ind,
+                j_info.num_params,
+                &inst_levels,
+                &shifted_params,
+                aux_ind_name,
+                &block_level_exprs,
+                num_params,
+            );
+
+            // Wrap outer `num_params` binders around `replaced_body`
+            for a in (0..num_params as usize).rev() {
+                replaced_body = tc.pool.mk_forall(
+                    NameId::ANONYMOUS,
+                    param_domains_bvar[a],
+                    replaced_body,
+                    BinderInfo::Default,
+                );
+            }
+
+            let aux_ctor_info = ConstructorInfo {
+                name: aux_ctor_names[c_j_idx],
+                level_params: block_lps.clone(),
+                ty: replaced_body,
+                indep_ind: aux_ind_name,
+                cidx: c_j_idx as u32,
+                num_params,
+                num_fields: orig_ctor.num_fields,
+                is_unsafe: block_is_unsafe,
+            };
+
+            let mut analysis = {
+                let mut oracle = EnvInductiveOracle::new(env, tc);
+                let res = check_ctor_positivity(arena, &mut oracle, &aux_ctor_info, &ext_ctx);
+                if let Some(err) = oracle.last_error.take() {
+                    return Err(err);
+                }
+                res?
+            };
+
+            if analysis.is_rec {
+                computed_is_rec = true;
+            }
+            if analysis.is_reflexive {
+                computed_is_reflexive = true;
+            }
+
+            // Discover any transitive nested occurrences (e.g., `Array Syntax -> List Syntax`)
+            for f in &analysis.fields {
+                if let PositivityOutcome::NestedRecursive {
+                    outer_ind: next_outer,
+                    inst_levels: next_lvls,
+                    nested_param_args: next_params,
+                    field_depth,
+                    ..
+                } = &f.outcome
+                {
+                    find_or_push_nested(
+                        env,
+                        tc,
+                        &mut nested_entries,
+                        &mut aux_ctor_seq,
+                        param_fvars,
+                        num_params,
+                        block_is_unsafe,
+                        *next_outer,
+                        next_lvls,
+                        next_params,
+                        *field_depth,
+                        orig_ctor_name,
+                    )?;
+                }
+            }
+
+            // Strip verified transparent identity annotations (`outParam`/`semiOutParam`/`optParam`/`autoParam`)
+            // on `aux_ctor_info` field domains for recursor synthesis.
+            for f in &mut analysis.fields {
+                f.field_ty = strip_type_annotations(verified_anns, &mut tc.pool, f.field_ty);
+            }
+
+            aux_ctors.push(aux_ctor_info);
+            aux_analyses.push(analysis);
+        }
+
+        nested_entries[entry_idx].index_domains_bvar = aux_index_domains_bvar;
+        nested_entries[entry_idx].aux_ctors = aux_ctors;
+        nested_entries[entry_idx].aux_ctor_analyses = aux_analyses;
+    }
+
+    let computed_num_nested = nested_entries.len() as u32;
+
+    // Stage 5: Metadata verification + `positive_params` computation + level persistence
+    let persisted_result_level = env.persist_level(&tc.pool.levels, result_level_0);
+    let mut ind_metas = Vec::with_capacity(block.types.len());
+    for (idx, ind) in block.types.iter().enumerate() {
+        let mut meta = build_and_verify_inductive_metadata_in(
+            &tc.pool,
+            ind,
+            result_level_0,
+            ind.num_indices,
+            computed_num_nested,
+            computed_is_rec,
+            computed_is_reflexive,
+            &ctor_elim_by_ind[idx],
+            &ctor_nfields_by_ind[idx],
+        )?;
+        meta.result_level = persisted_result_level;
+        ind_metas.push(meta);
+    }
+
+    // Build flattened `I_ext` target list and `I_ext` constructor list for Stage 5 (`positive_params`) & Stage 6.
+    let mut all_ext: Vec<ExtIndTarget> = Vec::with_capacity(block.types.len() + nested_entries.len());
+    let mut ext_ctors: Vec<ExtCtorRecord> = Vec::new();
+
+    for (idx, ind) in block.types.iter().enumerate() {
+        let start = ext_ctors.len();
+        for &c_name in &ind.ctors {
+            let c_pos = block
+                .ctors
+                .iter()
+                .position(|c| c.name == c_name)
+                .ok_or_else(|| KernelError::new("IND_INTERNAL", "missing ctor in block"))?;
+            let mut analysis = ctor_analyses[c_pos].clone();
+            for (fi, &wf) in ctor_whnf_fields[c_pos].iter().enumerate() {
+                analysis.fields[fi].field_ty = wf;
+            }
+            let mut field_rec_targets = Vec::with_capacity(analysis.fields.len());
+            for f in &analysis.fields {
+                field_rec_targets.push(resolve_rec_target(
+                    env,
+                    tc,
+                    &nested_entries,
+                    &ind_idx_by_name,
+                    block.types.len(),
+                    param_fvars,
+                    num_params,
+                    &f.outcome,
+                )?);
+            }
+            ext_ctors.push(ExtCtorRecord {
+                ctor_info: block.ctors[c_pos].clone(),
+                analysis,
+                owner_ext_idx: idx,
+                field_rec_targets,
+            });
+        }
+        let len = ext_ctors.len() - start;
+        all_ext.push(ExtIndTarget {
+            name: ind.name,
+            num_indices: ind.num_indices,
+            index_domains_bvar: ind_index_domains_bvar[idx].clone(),
+            ctor_range_start: start,
+            ctor_range_len: len,
+        });
+    }
+
+    for (k, entry) in nested_entries.iter().enumerate() {
+        let owner_idx = block.types.len() + k;
+        let start = ext_ctors.len();
+        for (c_info, analysis) in entry.aux_ctors.iter().zip(entry.aux_ctor_analyses.iter()) {
+            let mut field_rec_targets = Vec::with_capacity(analysis.fields.len());
+            for f in &analysis.fields {
+                field_rec_targets.push(resolve_rec_target(
+                    env,
+                    tc,
+                    &nested_entries,
+                    &ind_idx_by_name,
+                    block.types.len(),
+                    param_fvars,
+                    num_params,
+                    &f.outcome,
+                )?);
+            }
+            ext_ctors.push(ExtCtorRecord {
+                ctor_info: c_info.clone(),
+                analysis: analysis.clone(),
+                owner_ext_idx: owner_idx,
+                field_rec_targets,
+            });
+        }
+        let len = ext_ctors.len() - start;
+        all_ext.push(ExtIndTarget {
+            name: entry.aux_ind_name,
+            num_indices: entry.num_indices,
+            index_domains_bvar: entry.index_domains_bvar.clone(),
+            ctor_range_start: start,
+            ctor_range_len: len,
+        });
+    }
+
+    let pos_params = {
+        let mut oracle = EnvInductiveOracle::new(env, tc);
+        let res = compute_positive_params_for_block(
+            arena,
+            &mut oracle,
+            num_params,
+            &ext_ind_names,
+            &ext_ctors,
+        );
+        if let Some(err) = oracle.last_error.take() {
+            return Err(err);
+        }
+        res?
+    };
+
+    let external_views: Vec<ExternalInductiveView> = block
+        .types
+        .iter()
+        .map(|ind| ExternalInductiveView {
+            name: ind.name,
+            level_params: ind.level_params.clone(),
+            num_params: ind.num_params,
+            num_indices: ind.num_indices,
+            is_unsafe: ind.is_unsafe,
+            positive_params: Some(pos_params.clone()),
+        })
+        .collect();
+
+    // Stage 6: Recursor Synthesis, Nested Restoration & Strict Alpha-Equivalence Check
+    let expected_rec_count = all_ext.len();
+    if block.recs.len() != expected_rec_count {
+        return Err(PositivityError::RecursorCountMismatch {
+            expected: expected_rec_count,
+            actual: block.recs.len(),
+        }
+        .into());
+    }
+
+    let mut rec_names_by_ext: Vec<NameId> = Vec::with_capacity(expected_rec_count);
+    for (target_idx, _) in all_ext.iter().enumerate() {
+        let expected_name = if target_idx < block.types.len() {
+            arena.lookup_name_str(block.types[target_idx].name, "rec")
+        } else {
+            let k = target_idx - block.types.len() + 1;
+            arena.lookup_name_str(block.types[0].name, &format!("rec_{k}"))
+        };
+        let Some(rec_name) = expected_name else {
+            return Err(PositivityError::RecursorCountMismatch {
+                expected: expected_rec_count,
+                actual: block.recs.len(),
+            }
+            .into());
+        };
+        rec_names_by_ext.push(rec_name);
+    }
+
+    let total_motives = all_ext.len() as u32;
+    let total_minors = ext_ctors.len() as u32;
+
+    let mut ih_info_map: FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)> =
+        FxHashMap::default();
+    {
+        let mut oracle = EnvInductiveOracle::new(env, tc);
+        for (ci, crec) in ext_ctors.iter().enumerate() {
+            for (fi, opt_t) in crec.field_rec_targets.iter().enumerate() {
+                if let Some(target_ext_idx) = opt_t {
+                    let target_num_indices = all_ext[*target_ext_idx].num_indices;
+                    let info = extract_recursive_field_ih_info(
+                        arena,
+                        &mut oracle,
+                        crec.analysis.fields[fi].field_ty,
+                        target_num_indices,
+                    )?;
+                    ih_info_map.insert((ci, fi), info);
+                }
+            }
+        }
+        if let Some(err) = oracle.last_error.take() {
+            return Err(err);
+        }
+    }
+    for (_, (ih_doms, _)) in ih_info_map.iter_mut() {
+        for dom in ih_doms.iter_mut() {
+            *dom = strip_type_annotations(verified_anns, &mut tc.pool, *dom);
+        }
+    }
+
+    for (target_idx, target) in all_ext.iter().enumerate() {
+        let expected_name = rec_names_by_ext[target_idx];
+        let Some(rec) = block.recs.iter().find(|r| r.name == expected_name) else {
+            return Err(PositivityError::RecursorUnexpectedOrMissing {
+                name: expected_name,
+            }
+            .into());
+        };
+
+        let is_primary = target_idx == 0;
+        let expected_ctors_nfields: Vec<(NameId, u32)> = if target_idx < block.types.len() {
+            (target.ctor_range_start..target.ctor_range_start + target.ctor_range_len)
+                .map(|ci| {
+                    (
+                        ext_ctors[ci].ctor_info.name,
+                        ext_ctors[ci].analysis.num_fields,
+                    )
+                })
+                .collect()
+        } else {
+            let entry = &nested_entries[target_idx - block.types.len()];
+            (target.ctor_range_start..target.ctor_range_start + target.ctor_range_len)
+                .enumerate()
+                .map(|(j, ci)| (entry.orig_ctor_names[j], ext_ctors[ci].analysis.num_fields))
+                .collect()
+        };
+
+        validate_recursor_metadata(
+            &ind_metas[0],
+            rec,
+            expected_name,
+            is_primary,
+            target.num_indices,
+            total_motives,
+            total_minors,
+            &expected_ctors_nfields,
+        )?;
+
+        let u_elim_lvl = if ind_metas[0].can_elim_to_type {
+            tc.pool.levels.mk_param(rec.level_params[0])
+        } else {
+            LevelId::ZERO
+        };
+        let rec_lvl_args: Vec<LevelId> = rec
+            .level_params
+            .iter()
+            .map(|&lp| tc.pool.levels.mk_param(lp))
+            .collect();
+
+        let synth_rec_ty = synthesize_expected_rec_ty_with_ih(
+            &mut tc.pool,
+            param_domains_bvar,
+            &block_level_exprs,
+            u_elim_lvl,
+            &all_ext,
+            &ext_ctors,
+            &ih_info_map,
+            target_idx,
+        );
+        let restored_rec_ty =
+            restore_nested_rec(&mut tc.pool, synth_rec_ty, &nested_entries, num_params);
+        if !expr_strict_alpha_eq_with_levels(&mut tc.pool, rec.ty, restored_rec_ty) {
+            let diff = describe_first_diff(arena, &mut tc.pool, rec.ty, restored_rec_ty);
+            return Err(PositivityError::RecursorRuleMismatch {
+                rec: rec.name,
+                ctor: expected_name,
+                detail: format!(
+                    "recursor {} type does not strictly alpha-match synthesized type ({diff})",
+                    name_to_string(arena, rec.name)
+                ),
+            }
+            .into());
+        }
+
+        let (rec_params, rec_motives, rec_minors) = extract_rec_binder_domains(
+            &tc.pool,
+            synth_rec_ty,
+            num_params as usize,
+            total_motives as usize,
+            total_minors as usize,
+        )?;
+
+        for (rule_idx, rule) in rec.rules.iter().enumerate() {
+            let ext_c_idx = target.ctor_range_start + rule_idx;
+            let synth_rhs = synthesize_expected_rule_rhs_with_ih(
+                &mut tc.pool,
+                &rec_params,
+                &rec_motives,
+                &rec_minors,
+                &rec_names_by_ext,
+                &rec_lvl_args,
+                &ext_ctors,
+                &ih_info_map,
+                ext_c_idx,
+            );
+            let restored_rhs =
+                restore_nested_rec(&mut tc.pool, synth_rhs, &nested_entries, num_params);
+            if !expr_strict_alpha_eq_with_levels(&mut tc.pool, rule.rhs, restored_rhs) {
+                let diff = describe_first_diff(arena, &mut tc.pool, rule.rhs, restored_rhs);
+                return Err(PositivityError::RecursorRuleMismatch {
+                    rec: rec.name,
+                    ctor: rule.ctor,
+                    detail: format!(
+                        "recursor {} rule {} RHS does not strictly alpha-match synthesized RHS ({diff})",
+                        name_to_string(arena, rec.name),
+                        name_to_string(arena, rule.ctor)
+                    ),
+                }
+                .into());
+            }
+        }
+    }
+
+    Ok(InductiveBlockSummary {
+        ind_metas,
+        external_views,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_expected_rec_ty_with_ih(
+    pool: &mut ExprPool<'_>,
+    param_domains_bvar: &[ExprId],
+    block_ind_lvl_args: &[LevelId],
+    u_elim_lvl: LevelId,
+    all_ext: &[ExtIndTarget],
+    ext_ctors: &[ExtCtorRecord],
+    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    target_ext_idx: usize,
+) -> ExprId {
+    let n = param_domains_bvar.len() as u32;
+    let m = all_ext.len() as u32;
+    let k_total = ext_ctors.len() as u32;
+    let target = &all_ext[target_ext_idx];
+    let s_target = target.num_indices;
+
+    // 1. Final body: `motive_{target} i_0..i_{s-1} major`
+    let mut body = pool.mk_bvar(m - 1 - (target_ext_idx as u32) + k_total + s_target + 1);
+    for j in 0..s_target {
+        let iv = pool.mk_bvar(s_target - 1 - j + 1);
+        body = pool.mk_app(body, iv);
+    }
+    let major_var = pool.mk_bvar(0);
+    body = pool.mk_app(body, major_var);
+
+    // 2. Major binder
+    let mut major_ty = pool.mk_const(target.name, block_ind_lvl_args);
+    for a in 0..n {
+        let pv = pool.mk_bvar(n - 1 - a + m + k_total + s_target);
+        major_ty = pool.mk_app(major_ty, pv);
+    }
+    for j in 0..s_target {
+        let iv = pool.mk_bvar(s_target - 1 - j);
+        major_ty = pool.mk_app(major_ty, iv);
+    }
+    body = pool.mk_forall(NameId::ANONYMOUS, major_ty, body, BinderInfo::Default);
+
+    // 3. Target index binders
+    for j in (0..s_target).rev() {
+        let idx_dom = pool.shift_bvars(target.index_domains_bvar[j as usize], (m + k_total) as i32, j);
+        body = pool.mk_forall(NameId::ANONYMOUS, idx_dom, body, BinderInfo::Default);
+    }
+
+    // 4. Minor binders
+    for (c_idx, ctor_rec) in ext_ctors.iter().enumerate().rev() {
+        let c_idx_u32 = c_idx as u32;
+        let owner_idx = ctor_rec.owner_ext_idx;
+        let f_count = ctor_rec.analysis.num_fields;
+
+        let mut rec_field_ihs: Vec<(u32, usize, &Vec<ExprId>, &Vec<ExprId>)> = Vec::new();
+        for (f_idx, opt_target) in ctor_rec.field_rec_targets.iter().enumerate() {
+            if let Some(rec_target_idx) = opt_target {
+                let (ih_doms, rec_indices) = &ih_info_map[&(c_idx, f_idx)];
+                rec_field_ihs.push((f_idx as u32, *rec_target_idx, ih_doms, rec_indices));
+            }
+        }
+        let total_ihs = rec_field_ihs.len() as u32;
+
+        let mut minor_ty = pool.mk_bvar(m - 1 - (owner_idx as u32) + c_idx_u32 + f_count + total_ihs);
+        for &idx_arg in &ctor_rec.analysis.index_args {
+            let shifted_idx =
+                shift_from_ctor_field(pool, idx_arg, f_count, m + c_idx_u32, total_ihs, 0);
+            minor_ty = pool.mk_app(minor_ty, shifted_idx);
+        }
+        let mut ctor_app = pool.mk_const(ctor_rec.ctor_info.name, block_ind_lvl_args);
+        for a in 0..n {
+            let pv = pool.mk_bvar(n - 1 - a + m + c_idx_u32 + f_count + total_ihs);
+            ctor_app = pool.mk_app(ctor_app, pv);
+        }
+        for j in 0..f_count {
+            let fv = pool.mk_bvar(f_count - 1 - j + total_ihs);
+            ctor_app = pool.mk_app(ctor_app, fv);
+        }
+        minor_ty = pool.mk_app(minor_ty, ctor_app);
+
+        for (ih_pos, (f_idx, rec_target_idx, ih_doms, rec_indices)) in
+            rec_field_ihs.iter().enumerate().rev()
+        {
+            let ih_pos_u32 = ih_pos as u32;
+            let r = ih_doms.len() as u32;
+            let field_shift = (f_count - *f_idx) + ih_pos_u32;
+            let param_shift = m + c_idx_u32;
+
+            let mut ih_ty = pool.mk_bvar(
+                m - 1 - (*rec_target_idx as u32) + c_idx_u32 + f_count + ih_pos_u32 + r,
+            );
+            for &ridx in *rec_indices {
+                let s_ridx = shift_from_ctor_field(pool, ridx, *f_idx, param_shift, field_shift, r);
+                ih_ty = pool.mk_app(ih_ty, s_ridx);
+            }
+            let mut f_app = pool.mk_bvar(f_count - 1 - *f_idx + ih_pos_u32 + r);
+            for t in 0..r {
+                let av = pool.mk_bvar(r - 1 - t);
+                f_app = pool.mk_app(f_app, av);
+            }
+            ih_ty = pool.mk_app(ih_ty, f_app);
+
+            for (t, &dom_t) in ih_doms.iter().enumerate().rev() {
+                let s_dom =
+                    shift_from_ctor_field(pool, dom_t, *f_idx, param_shift, field_shift, t as u32);
+                ih_ty = pool.mk_forall(NameId::ANONYMOUS, s_dom, ih_ty, BinderInfo::Default);
+            }
+            minor_ty = pool.mk_forall(NameId::ANONYMOUS, ih_ty, minor_ty, BinderInfo::Default);
+        }
+
+        for j in (0..f_count).rev() {
+            let f_dom = pool.shift_bvars(
+                ctor_rec.analysis.fields[j as usize].field_ty,
+                (m + c_idx_u32) as i32,
+                j,
+            );
+            minor_ty = pool.mk_forall(NameId::ANONYMOUS, f_dom, minor_ty, BinderInfo::Default);
+        }
+
+        body = pool.mk_forall(NameId::ANONYMOUS, minor_ty, body, BinderInfo::Default);
+    }
+
+    // 5. Motive binders
+    let sort_elim = pool.mk_sort(u_elim_lvl);
+    for (m_idx, ext_ind) in all_ext.iter().enumerate().rev() {
+        let m_idx_u32 = m_idx as u32;
+        let s_m = ext_ind.num_indices;
+        let mut major_m_ty = pool.mk_const(ext_ind.name, block_ind_lvl_args);
+        for a in 0..n {
+            let pv = pool.mk_bvar(n - 1 - a + m_idx_u32 + s_m);
+            major_m_ty = pool.mk_app(major_m_ty, pv);
+        }
+        for j in 0..s_m {
+            let iv = pool.mk_bvar(s_m - 1 - j);
+            major_m_ty = pool.mk_app(major_m_ty, iv);
+        }
+        let mut motive_ty =
+            pool.mk_forall(NameId::ANONYMOUS, major_m_ty, sort_elim, BinderInfo::Default);
+        for j in (0..s_m).rev() {
+            let idx_dom =
+                pool.shift_bvars(ext_ind.index_domains_bvar[j as usize], m_idx_u32 as i32, j);
+            motive_ty =
+                pool.mk_forall(NameId::ANONYMOUS, idx_dom, motive_ty, BinderInfo::Default);
+        }
+        body = pool.mk_forall(NameId::ANONYMOUS, motive_ty, body, BinderInfo::Default);
+    }
+
+    // 6. Param binders
+    for a in (0..n).rev() {
+        body = pool.mk_forall(
+            NameId::ANONYMOUS,
+            param_domains_bvar[a as usize],
+            body,
+            BinderInfo::Default,
+        );
+    }
+
+    body
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_expected_rule_rhs_with_ih(
+    pool: &mut ExprPool<'_>,
+    param_domains_bvar: &[ExprId],
+    motive_types: &[ExprId],
+    minor_types: &[ExprId],
+    rec_names_by_ext: &[NameId],
+    rec_lvl_args: &[LevelId],
+    ext_ctors: &[ExtCtorRecord],
+    ih_info_map: &FxHashMap<(usize, usize), (Vec<ExprId>, Vec<ExprId>)>,
+    c_idx: usize,
+) -> ExprId {
+    let n = param_domains_bvar.len() as u32;
+    let m = motive_types.len() as u32;
+    let k_total = minor_types.len() as u32;
+    let c_idx_u32 = c_idx as u32;
+    let ctor_rec = &ext_ctors[c_idx];
+    let f_count = ctor_rec.analysis.num_fields;
+
+    let mut rhs_body = pool.mk_bvar(k_total - 1 - c_idx_u32 + f_count);
+    for j in 0..f_count {
+        let fv = pool.mk_bvar(f_count - 1 - j);
+        rhs_body = pool.mk_app(rhs_body, fv);
+    }
+
+    for (f_idx, opt_target) in ctor_rec.field_rec_targets.iter().enumerate() {
+        let Some(rec_target_idx) = opt_target else {
+            continue;
+        };
+        let f_idx_u32 = f_idx as u32;
+        let (ih_doms, rec_indices) = &ih_info_map[&(c_idx, f_idx)];
+        let r = ih_doms.len() as u32;
+        let field_shift = f_count - f_idx_u32;
+        let param_shift = m + k_total;
+
+        let mut ih_term = pool.mk_const(rec_names_by_ext[*rec_target_idx], rec_lvl_args);
+        for a in 0..n {
+            let pv = pool.mk_bvar(n - 1 - a + m + k_total + f_count + r);
+            ih_term = pool.mk_app(ih_term, pv);
+        }
+        for m_i in 0..m {
+            let mv = pool.mk_bvar(m - 1 - m_i + k_total + f_count + r);
+            ih_term = pool.mk_app(ih_term, mv);
+        }
+        for k_i in 0..k_total {
+            let kv = pool.mk_bvar(k_total - 1 - k_i + f_count + r);
+            ih_term = pool.mk_app(ih_term, kv);
+        }
+        for &ridx in rec_indices {
+            let s_ridx = shift_from_ctor_field(pool, ridx, f_idx_u32, param_shift, field_shift, r);
+            ih_term = pool.mk_app(ih_term, s_ridx);
+        }
+        let mut f_app = pool.mk_bvar(f_count - 1 - f_idx_u32 + r);
+        for t in 0..r {
+            let av = pool.mk_bvar(r - 1 - t);
+            f_app = pool.mk_app(f_app, av);
+        }
+        ih_term = pool.mk_app(ih_term, f_app);
+
+        for (t, &dom_t) in ih_doms.iter().enumerate().rev() {
+            let s_dom =
+                shift_from_ctor_field(pool, dom_t, f_idx_u32, param_shift, field_shift, t as u32);
+            ih_term = pool.mk_lam(NameId::ANONYMOUS, s_dom, ih_term, BinderInfo::Default);
+        }
+        rhs_body = pool.mk_app(rhs_body, ih_term);
+    }
+
+    for j in (0..f_count).rev() {
+        let f_dom = pool.shift_bvars(
+            ctor_rec.analysis.fields[j as usize].field_ty,
+            (m + k_total) as i32,
+            j,
+        );
+        rhs_body = pool.mk_lam(NameId::ANONYMOUS, f_dom, rhs_body, BinderInfo::Default);
+    }
+
+    for &minor_ty in minor_types.iter().rev() {
+        rhs_body = pool.mk_lam(NameId::ANONYMOUS, minor_ty, rhs_body, BinderInfo::Default);
+    }
+
+    for &motive_ty in motive_types.iter().rev() {
+        rhs_body = pool.mk_lam(NameId::ANONYMOUS, motive_ty, rhs_body, BinderInfo::Default);
+    }
+
+    for &p_dom in param_domains_bvar.iter().rev() {
+        rhs_body = pool.mk_lam(NameId::ANONYMOUS, p_dom, rhs_body, BinderInfo::Default);
+    }
+
+    rhs_body
+}
+
+// ============================================================================
 // Unit Tests (Directly Mirroring Real `/root/fast-lean-kernel-assets/bad/` & `good/` Cases)
 // ============================================================================
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{BinderInfo, ColdBinder, ExprHot, NameNode, RecursorRule};
+    use crate::types::{BinderInfo, ColdBinder, ExprHot, RecursorRule};
 
     struct ArenaBuilder {
         arena: GlobalArena,
@@ -2093,12 +5468,7 @@ mod tests {
         fn name(&mut self, path: &[&str]) -> NameId {
             let mut cur = NameId::ANONYMOUS;
             for &seg in path {
-                let id = NameId(self.arena.names.len() as u32);
-                self.arena.names.push(NameNode::Str {
-                    parent: cur,
-                    s: seg.into(),
-                });
-                cur = id;
+                cur = self.arena.intern_name_str(cur, seg);
             }
             cur
         }
@@ -2127,12 +5497,19 @@ mod tests {
             id
         }
 
-        fn push_expr(&mut self, tag: ExprTag, a: u32, b: u32, c: u32) -> ExprId {
+        fn push_expr_with_range(
+            &mut self,
+            tag: ExprTag,
+            a: u32,
+            b: u32,
+            c: u32,
+            loose_bvar_range: u16,
+        ) -> ExprId {
             let id = ExprId(self.arena.expr_hot.len() as u32);
             self.arena.expr_hot.push(ExprHot {
                 tag,
                 flags: 0,
-                loose_bvar_range: 0,
+                loose_bvar_range,
                 a,
                 b,
                 c,
@@ -2140,22 +5517,32 @@ mod tests {
             id
         }
 
+        fn loose_range(&self, id: ExprId) -> u16 {
+            self.arena
+                .expr_hot
+                .get(id.0 as usize)
+                .map(|e| e.loose_bvar_range)
+                .unwrap_or(0)
+        }
+
         fn bvar(&mut self, idx: u32) -> ExprId {
-            self.push_expr(ExprTag::BVar, idx, 0, 0)
+            let r = idx.saturating_add(1).min(u16::MAX as u32) as u16;
+            self.push_expr_with_range(ExprTag::BVar, idx, 0, 0, r)
         }
 
         fn sort(&mut self, l: LevelId) -> ExprId {
-            self.push_expr(ExprTag::Sort, l.0, 0, 0)
+            self.push_expr_with_range(ExprTag::Sort, l.0, 0, 0, 0)
         }
 
         fn cnst(&mut self, n: NameId, ls: &[LevelId]) -> ExprId {
             let start = self.arena.cold_levels.len() as u32;
             self.arena.cold_levels.extend_from_slice(ls);
-            self.push_expr(ExprTag::Const, n.0, start, ls.len() as u32)
+            self.push_expr_with_range(ExprTag::Const, n.0, start, ls.len() as u32, 0)
         }
 
         fn app(&mut self, f: ExprId, a: ExprId) -> ExprId {
-            self.push_expr(ExprTag::App, f.0, a.0, 0)
+            let r = self.loose_range(f).max(self.loose_range(a));
+            self.push_expr_with_range(ExprTag::App, f.0, a.0, 0, r)
         }
 
         fn forall(&mut self, dom: ExprId, body: ExprId) -> ExprId {
@@ -2164,7 +5551,14 @@ mod tests {
                 name: NameId::ANONYMOUS,
                 info: BinderInfo::Default,
             });
-            self.push_expr(ExprTag::ForallE, dom.0, body.0, cidx)
+            let rb = self.loose_range(body);
+            let dec_rb = if rb == u16::MAX {
+                u16::MAX
+            } else {
+                rb.saturating_sub(1)
+            };
+            let r = self.loose_range(dom).max(dec_rb);
+            self.push_expr_with_range(ExprTag::ForallE, dom.0, body.0, cidx, r)
         }
 
         fn lam(&mut self, dom: ExprId, body: ExprId) -> ExprId {
@@ -2173,11 +5567,19 @@ mod tests {
                 name: NameId::ANONYMOUS,
                 info: BinderInfo::Default,
             });
-            self.push_expr(ExprTag::Lam, dom.0, body.0, cidx)
+            let rb = self.loose_range(body);
+            let dec_rb = if rb == u16::MAX {
+                u16::MAX
+            } else {
+                rb.saturating_sub(1)
+            };
+            let r = self.loose_range(dom).max(dec_rb);
+            self.push_expr_with_range(ExprTag::Lam, dom.0, body.0, cidx, r)
         }
 
         fn mdata(&mut self, inner: ExprId) -> ExprId {
-            self.push_expr(ExprTag::MData, inner.0, 0, 0)
+            let r = self.loose_range(inner);
+            self.push_expr_with_range(ExprTag::MData, inner.0, 0, 0, r)
         }
     }
 
@@ -3420,5 +6822,659 @@ mod tests {
 
         // `Prop` structure (`result_level = 0`): NOT eligible!
         assert!(!compute_structure_eta_info(&ab.arena, &base_ind, Some(1), l0, false, 0).eligible);
+    }
+
+    // ------------------------------------------------------------------------
+    // 8. Milestone B: OracleStore, Nested Expansion & Recursor Synthesis
+    // ------------------------------------------------------------------------
+
+    struct PoolOracle<'a, 'b> {
+        pool: &'b ExprPool<'a>,
+        externals: FxHashMap<NameId, ExternalInductiveView>,
+    }
+
+    impl<'a, 'b> InductiveOracle for PoolOracle<'a, 'b> {
+        fn whnf(&mut self, expr: ExprId) -> ExprId {
+            expr
+        }
+
+        fn lookup_external_inductive(&self, name: NameId) -> Option<ExternalInductiveView> {
+            self.externals.get(&name).cloned()
+        }
+
+        fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+            self.pool.get_expr(id)
+        }
+
+        fn resolve_const_levels<'r>(
+            &'r self,
+            _arena: &'r GlobalArena,
+            id: ExprId,
+        ) -> Option<&'r [LevelId]> {
+            self.pool.get_const_levels(id)
+        }
+
+        fn resolve_level(&self, _arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+            self.pool.get_level(id)
+        }
+
+        fn resolve_bignat<'r>(
+            &'r self,
+            _arena: &'r GlobalArena,
+            id: ExprId,
+        ) -> Option<&'r BigUint> {
+            self.pool.get_bignat(id)
+        }
+
+        fn resolve_str<'r>(&'r self, _arena: &'r GlobalArena, id: ExprId) -> Option<&'r str> {
+            self.pool.get_str(id)
+        }
+
+        fn resolve_binder(&self, _arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+            self.pool.get_binder(id)
+        }
+    }
+
+    #[test]
+    fn oracle_store_resolves_scratch_exprs_and_levels() {
+        let mut ab = ArenaBuilder::new();
+        let nat_n = ab.name(&["Nat"]);
+        let nat_global = ab.cnst(nat_n, &[]);
+        let u_n = ab.name(&["u"]);
+
+        let mut pool = ExprPool::new(&ab.arena);
+        let lu_scratch = pool.levels.mk_param(u_n);
+        let l1_scratch = pool.levels.mk_succ(LevelId::ZERO);
+        let imax_scratch = pool.levels.mk_imax_raw(l1_scratch, LevelId::ZERO);
+        let nat_scratch = pool.mk_const(nat_n, &[]);
+
+        assert!(level_is_zero_in(&pool, imax_scratch));
+        assert!(!level_is_zero_in(&pool, lu_scratch));
+        assert!(level_is_not_zero_in(&pool, l1_scratch));
+        assert!(!level_is_not_zero_in(&pool, lu_scratch));
+        assert!(expr_strict_alpha_eq_in(&pool, nat_global, nat_scratch));
+
+        let oracle = PoolOracle {
+            pool: &pool,
+            externals: FxHashMap::default(),
+        };
+        let store = OracleStore(&ab.arena, &oracle);
+        assert!(expr_strict_alpha_eq_in(&store, nat_global, nat_scratch));
+        assert!(level_is_zero_in(&store, imax_scratch));
+    }
+
+    #[test]
+    fn recursor_synthesis_nat_matches_exact_and_rejects_poisoned() {
+        let mut ab = ArenaBuilder::new();
+        let nat_n = ab.name(&["Nat"]);
+        let zero_n = ab.name(&["Nat", "zero"]);
+        let succ_n = ab.name(&["Nat", "succ"]);
+        let rec_n = ab.name(&["Nat", "rec"]);
+        let u_n = ab.name(&["u"]);
+        let lu = ab.lparam(u_n);
+        let l1 = ab.succ(LevelId::ZERO);
+        let sort1 = ab.sort(l1);
+        let sort_u = ab.sort(lu);
+
+        let nat_c = ab.cnst(nat_n, &[]);
+        let zero_c = ab.cnst(zero_n, &[]);
+        let succ_c = ab.cnst(succ_n, &[]);
+        let rec_c = ab.cnst(rec_n, &[lu]);
+        let b0 = ab.bvar(0);
+        let b1 = ab.bvar(1);
+        let b2 = ab.bvar(2);
+        let b3 = ab.bvar(3);
+
+        // Build expected `Nat.rec.{u}` type:
+        // ∀ (motive : Nat → Sort u), motive Nat.zero → (∀ (n : Nat), motive n → motive (Nat.succ n)) → ∀ (t : Nat), motive t
+        let motive_dom = ab.forall(nat_c, sort_u);
+        // zero minor (under motive): `#0 Nat.zero`
+        let zero_minor = ab.app(b0, zero_c);
+        // succ minor (under motive, zero_minor): `∀ (n : Nat), #2 #0 → #3 (Nat.succ #1)`
+        let succ_n_app = ab.app(succ_c, b1);
+        let m_succ_n = ab.app(b3, succ_n_app);
+        let m_n = ab.app(b2, b0);
+        let ih_pi = ab.forall(m_n, m_succ_n);
+        let succ_minor = ab.forall(nat_c, ih_pi);
+        // target `(t : Nat) → #3 t`
+        let ret = ab.app(b3, b0);
+        let t_pi = ab.forall(nat_c, ret);
+        let s_pi = ab.forall(succ_minor, t_pi);
+        let z_pi = ab.forall(zero_minor, s_pi);
+        let expected_nat_rec_ty = ab.forall(motive_dom, z_pi);
+
+        // Build expected `Nat.succ` rule RHS:
+        // `fun (motive : ...) (z : ...) (s : ...) (n : Nat) => s n (Nat.rec.{u} motive z s n)`
+        let r_m = ab.app(rec_c, b3);
+        let r_mz = ab.app(r_m, b2);
+        let r_mzs = ab.app(r_mz, b1);
+        let r_mzsn = ab.app(r_mzs, b0);
+        let s_n = ab.app(b1, b0);
+        let rhs_body = ab.app(s_n, r_mzsn);
+        let rhs_n = ab.lam(nat_c, rhs_body);
+        let rhs_s = ab.lam(succ_minor, rhs_n);
+        let rhs_z = ab.lam(zero_minor, rhs_s);
+        let expected_succ_rhs = ab.lam(motive_dom, rhs_z);
+
+        // Synthesize via `synthesize_expected_rec_ty_with_ih` + `synthesize_expected_rule_rhs_with_ih`
+        let succ_ty = ab.forall(nat_c, nat_c);
+        let zero_ctor = ConstructorInfo {
+            name: zero_n,
+            level_params: Box::new([]),
+            ty: nat_c,
+            indep_ind: nat_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        };
+        let succ_ctor = ConstructorInfo {
+            name: succ_n,
+            level_params: Box::new([]),
+            ty: succ_ty,
+            indep_ind: nat_n,
+            cidx: 1,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+
+        let mut num_idx = FxHashMap::default();
+        num_idx.insert(nat_n, 0);
+        let ctx = InductiveCheckCtx {
+            all_inds: &[nat_n],
+            num_indices_by_ind: &num_idx,
+            level_params: &[],
+            num_params: 0,
+            is_unsafe: false,
+        };
+        let mut s_oracle = SyntacticOracle::default();
+        let a_zero = check_ctor_positivity(&ab.arena, &mut s_oracle, &zero_ctor, &ctx).unwrap();
+        let a_succ = check_ctor_positivity(&ab.arena, &mut s_oracle, &succ_ctor, &ctx).unwrap();
+
+        let ext_targets = [ExtIndTarget {
+            name: nat_n,
+            num_indices: 0,
+            index_domains_bvar: vec![],
+            ctor_range_start: 0,
+            ctor_range_len: 2,
+        }];
+        let ext_ctors = [
+            ExtCtorRecord {
+                ctor_info: zero_ctor,
+                analysis: a_zero,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![],
+            },
+            ExtCtorRecord {
+                ctor_info: succ_ctor,
+                analysis: a_succ,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![Some(0)],
+            },
+        ];
+        let mut ih_map = FxHashMap::default();
+        ih_map.insert((1usize, 0usize), (vec![], vec![]));
+
+        // `bad/bugs/nat-rec-rules.ndjson`: dropping IH (returning `z`, i.e., `#2`) must fail!
+        let bad_rhs_body = ab.bvar(2);
+        let bad_rhs_n = ab.lam(nat_c, bad_rhs_body);
+        let bad_rhs_s = ab.lam(succ_minor, bad_rhs_n);
+        let bad_rhs_z = ab.lam(zero_minor, bad_rhs_s);
+        let bad_succ_rhs = ab.lam(motive_dom, bad_rhs_z);
+
+        let mut pool = ExprPool::new(&ab.arena);
+        let u_lvl = pool.levels.mk_param(u_n);
+        let synth_ty = synthesize_expected_rec_ty_with_ih(
+            &mut pool,
+            &[],
+            &[],
+            u_lvl,
+            &ext_targets,
+            &ext_ctors,
+            &ih_map,
+            0,
+        );
+        assert!(
+            expr_strict_alpha_eq_in(&pool, expected_nat_rec_ty, synth_ty),
+            "synthesized Nat.rec type must strictly alpha-match"
+        );
+
+        let (_, rec_motives, rec_minors) =
+            extract_rec_binder_domains(&pool, synth_ty, 0, 1, 2).unwrap();
+        let synth_succ_rhs = synthesize_expected_rule_rhs_with_ih(
+            &mut pool,
+            &[],
+            &rec_motives,
+            &rec_minors,
+            &[rec_n],
+            &[u_lvl],
+            &ext_ctors,
+            &ih_map,
+            1,
+        );
+        assert!(
+            expr_strict_alpha_eq_in(&pool, expected_succ_rhs, synth_succ_rhs),
+            "synthesized Nat.succ rule RHS must strictly alpha-match"
+        );
+
+        assert!(!expr_strict_alpha_eq_in(&pool, bad_succ_rhs, synth_succ_rhs));
+        let _ = sort1;
+    }
+
+    #[test]
+    fn nested_expansion_and_restore_nested_rec_reflexive_shadow_and_name_capture() {
+        // Mirrors `bad/bugs/nested-name-capture.ndjson`:
+        // `Cov (α : Type) : Type | mk : (Nat → α) → Cov α`
+        // `Shadow : Type | mk : Cov Shadow → Shadow`
+        let mut ab = ArenaBuilder::new();
+        let nat_n = ab.name(&["Nat"]);
+        let cov_n = ab.name(&["Cov"]);
+        let cov_mk = ab.name(&["Cov", "mk"]);
+        let shadow_n = ab.name(&["Shadow"]);
+        let shadow_mk = ab.name(&["Shadow", "mk"]);
+        let shadow_rec = ab.name(&["Shadow", "rec"]);
+        let shadow_rec_1 = ab.name(&["Shadow", "rec_1"]);
+        let rogue_aux_rec = ab.name(&["_nested", "Cov_1", "rec"]);
+        let u_n = ab.name(&["u"]);
+        let lu = ab.lparam(u_n);
+        let l1 = ab.succ(LevelId::ZERO);
+        let sort1 = ab.sort(l1);
+
+        let nat_c = ab.cnst(nat_n, &[]);
+        let cov_c = ab.cnst(cov_n, &[]);
+        let shadow_c = ab.cnst(shadow_n, &[]);
+        let cov_shadow = ab.app(cov_c, shadow_c);
+        let b0 = ab.bvar(0);
+        let b1 = ab.bvar(1);
+        let b2 = ab.bvar(2);
+        let b3 = ab.bvar(3);
+
+        // `Cov.mk : ∀ (α : Type) (f : Nat → α), Cov α`
+        let f_ty = ab.forall(nat_c, b1);
+        let cov_res = ab.app(cov_c, b1);
+        let cov_mk_inner = ab.forall(f_ty, cov_res);
+        let cov_mk_ty = ab.forall(sort1, cov_mk_inner);
+        // `Shadow.mk : Cov Shadow -> Shadow`
+        let shadow_mk_ty = ab.forall(cov_shadow, shadow_c);
+
+        let aux_ind_n = NameId(AUX_IND_NAME_BIT | 0);
+        let aux_ctor_n = NameId(AUX_CTOR_NAME_BIT | 0);
+
+        let mut pool = ExprPool::new(&ab.arena);
+        // Instantiate `Cov.mk` at `α = Shadow` and replace `Cov Shadow` -> `aux_ind_n`
+        let c_body = match pool.get_expr(cov_mk_ty).unwrap() {
+            ExprHot { b, .. } => pool.instantiate_bvar0(ExprId(b), shadow_c),
+        };
+        let replaced = replace_nested_app_in_expr(
+            &mut pool,
+            c_body,
+            cov_n,
+            1,
+            &[],
+            &[shadow_c],
+            aux_ind_n,
+            &[],
+            0,
+        );
+        let aux_ctor = ConstructorInfo {
+            name: aux_ctor_n,
+            level_params: Box::new([]),
+            ty: replaced,
+            indep_ind: aux_ind_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let mut ext_num_idx = FxHashMap::default();
+        ext_num_idx.insert(shadow_n, 0);
+        ext_num_idx.insert(aux_ind_n, 0);
+        let ext_ctx = InductiveCheckCtx {
+            all_inds: &[shadow_n, aux_ind_n],
+            num_indices_by_ind: &ext_num_idx,
+            level_params: &[],
+            num_params: 0,
+            is_unsafe: false,
+        };
+        let aux_analysis = {
+            let mut oracle = PoolOracle {
+                pool: &pool,
+                externals: FxHashMap::default(),
+            };
+            check_ctor_positivity(&ab.arena, &mut oracle, &aux_ctor, &ext_ctx).unwrap()
+        };
+        // Propagated reflexivity: `Cov.mk` field `(Nat -> Shadow)` is reflexive!
+        assert!(aux_analysis.is_rec && aux_analysis.is_reflexive);
+
+        let shadow_ctor = ConstructorInfo {
+            name: shadow_mk,
+            level_params: Box::new([]),
+            ty: shadow_mk_ty,
+            indep_ind: shadow_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let mut base_num_idx = FxHashMap::default();
+        base_num_idx.insert(shadow_n, 0);
+        let base_ctx = InductiveCheckCtx {
+            all_inds: &[shadow_n],
+            num_indices_by_ind: &base_num_idx,
+            level_params: &[],
+            num_params: 0,
+            is_unsafe: false,
+        };
+        let shadow_analysis = {
+            let mut exts = FxHashMap::default();
+            exts.insert(
+                cov_n,
+                ExternalInductiveView {
+                    name: cov_n,
+                    level_params: Box::new([]),
+                    num_params: 1,
+                    num_indices: 0,
+                    is_unsafe: false,
+                    positive_params: Some(Box::new([true])),
+                },
+            );
+            let mut oracle = PoolOracle {
+                pool: &pool,
+                externals: exts,
+            };
+            check_ctor_positivity(&ab.arena, &mut oracle, &shadow_ctor, &base_ctx).unwrap()
+        };
+        assert!(matches!(
+            shadow_analysis.fields[0].outcome,
+            PositivityOutcome::NestedRecursive { outer_ind, .. } if outer_ind == cov_n
+        ));
+
+        let nested_entries = vec![NestedEntry {
+            aux_ind_name: aux_ind_n,
+            outer_ind: cov_n,
+            inst_levels: Box::new([]),
+            shifted_params: Box::new([shadow_c]),
+            orig_ctor_names: Box::new([cov_mk]),
+            aux_ctor_names: Box::new([aux_ctor_n]),
+            num_indices: 0,
+            index_domains_bvar: vec![],
+            aux_ctors: vec![aux_ctor.clone()],
+            aux_ctor_analyses: vec![aux_analysis.clone()],
+        }];
+        let all_ext = [
+            ExtIndTarget {
+                name: shadow_n,
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                ctor_range_start: 0,
+                ctor_range_len: 1,
+            },
+            ExtIndTarget {
+                name: aux_ind_n,
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                ctor_range_start: 1,
+                ctor_range_len: 1,
+            },
+        ];
+        let ext_ctors = [
+            ExtCtorRecord {
+                ctor_info: shadow_ctor,
+                analysis: shadow_analysis,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![Some(1)],
+            },
+            ExtCtorRecord {
+                ctor_info: aux_ctor,
+                analysis: aux_analysis,
+                owner_ext_idx: 1,
+                field_rec_targets: vec![Some(0)],
+            },
+        ];
+        let mut ih_map = FxHashMap::default();
+        ih_map.insert((0usize, 0usize), (vec![], vec![]));
+        ih_map.insert((1usize, 0usize), (vec![nat_c], vec![]));
+
+        let u_lvl = pool.levels.mk_param(u_n);
+        let synth_rec_ty = synthesize_expected_rec_ty_with_ih(
+            &mut pool,
+            &[],
+            &[],
+            u_lvl,
+            &all_ext,
+            &ext_ctors,
+            &ih_map,
+            0,
+        );
+        let restored_ty = restore_nested_rec(&mut pool, synth_rec_ty, &nested_entries, 0);
+        // Verify restored type has NO internal aux names (only `cov_n`, `cov_mk`, `shadow_n`, `shadow_mk`)!
+        assert!(!has_const_occ_in(&pool, restored_ty, &[aux_ind_n, aux_ctor_n]));
+        assert!(has_const_occ_in(&pool, restored_ty, &[cov_n, cov_mk]));
+
+        let (_, rec_motives, rec_minors) =
+            extract_rec_binder_domains(&pool, synth_rec_ty, 0, 2, 2).unwrap();
+        let synth_shadow_rhs = synthesize_expected_rule_rhs_with_ih(
+            &mut pool,
+            &[],
+            &rec_motives,
+            &rec_minors,
+            &[shadow_rec, shadow_rec_1],
+            &[u_lvl],
+            &ext_ctors,
+            &ih_map,
+            0,
+        );
+        let restored_rhs = restore_nested_rec(&mut pool, synth_shadow_rhs, &nested_entries, 0);
+
+        // Expected restored RHS for `Shadow.mk`:
+        // `fun m1 m2 min_s min_c x => min_s x (Shadow.rec_1.{u} m1 m2 min_s min_c x)`
+        let pu_lvl = pool.levels.mk_param(u_n);
+        let rec1_c = pool.mk_const(shadow_rec_1, &[pu_lvl]);
+        let pb0 = pool.mk_bvar(0);
+        let pb1 = pool.mk_bvar(1);
+        let pb2 = pool.mk_bvar(2);
+        let pb3 = pool.mk_bvar(3);
+        let pb4 = pool.mk_bvar(4);
+        let valid_call = {
+            let t = pool.mk_app(rec1_c, pb4);
+            let t = pool.mk_app(t, pb3);
+            let t = pool.mk_app(t, pb2);
+            let t = pool.mk_app(t, pb1);
+            pool.mk_app(t, pb0)
+        };
+        let valid_body = {
+            let t = pool.mk_app(pb2, pb0);
+            pool.mk_app(t, valid_call)
+        };
+        let rm0 = pool.strip_mdata(rec_motives[0]);
+        let rm1 = restore_nested_rec(&mut pool, rec_motives[1], &nested_entries, 0);
+        let rmin0 = restore_nested_rec(&mut pool, rec_minors[0], &nested_entries, 0);
+        let rmin1 = restore_nested_rec(&mut pool, rec_minors[1], &nested_entries, 0);
+        let valid_rhs = {
+            let t = pool.mk_lam(NameId::ANONYMOUS, cov_shadow, valid_body, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rmin1, t, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rmin0, t, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rm1, t, BinderInfo::Default);
+            pool.mk_lam(NameId::ANONYMOUS, rm0, t, BinderInfo::Default)
+        };
+        assert!(expr_strict_alpha_eq_in(&pool, valid_rhs, restored_rhs));
+
+        // Poisoned `nested-name-capture`: replacing `Shadow.rec_1` with `_nested.Cov_1.rec` MUST fail!
+        let rogue_c = pool.mk_const(rogue_aux_rec, &[pu_lvl]);
+        let rogue_call = {
+            let t = pool.mk_app(rogue_c, pb4);
+            let t = pool.mk_app(t, pb3);
+            let t = pool.mk_app(t, pb2);
+            let t = pool.mk_app(t, pb1);
+            pool.mk_app(t, pb0)
+        };
+        let rogue_body = {
+            let t = pool.mk_app(pb2, pb0);
+            pool.mk_app(t, rogue_call)
+        };
+        let rogue_rhs = {
+            let t = pool.mk_lam(NameId::ANONYMOUS, cov_shadow, rogue_body, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rmin1, t, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rmin0, t, BinderInfo::Default);
+            let t = pool.mk_lam(NameId::ANONYMOUS, rm1, t, BinderInfo::Default);
+            pool.mk_lam(NameId::ANONYMOUS, rm0, t, BinderInfo::Default)
+        };
+        assert!(!expr_strict_alpha_eq_in(&pool, rogue_rhs, restored_rhs));
+        let _ = (lu, b0, b1, b2, b3);
+    }
+
+    #[test]
+    fn nested_ih_extraction_uses_target_num_indices_and_level_equiv() {
+        let mut ab = ArenaBuilder::new();
+        let list_n = ab.name(&["List"]);
+        let tree_n = ab.name(&["Tree"]);
+        let u_n = ab.name(&["u"]);
+        let lu = ab.lparam(u_n);
+        let lmax = ab.max(LevelId::ZERO, lu);
+        let sort_u = ab.sort(lu);
+        let sort_max = ab.sort(lmax);
+
+        let list_c = ab.cnst(list_n, &[LevelId::ZERO]);
+        let tree_c = ab.cnst(tree_n, &[]);
+        let list_tree = ab.app(list_c, tree_c);
+
+        let mut pool = ExprPool::new(&ab.arena);
+        let mut oracle = PoolOracle {
+            pool: &pool,
+            externals: FxHashMap::default(),
+        };
+        // `List` has `num_params = 1`, `num_indices = 0`, while `Tree` has `num_params = 0`.
+        // `extract_recursive_field_ih_info` with `target_num_indices = 0` must NOT treat `Tree`
+        // as an index argument of `List`!
+        let (ih_doms, rec_indices) =
+            extract_recursive_field_ih_info(&ab.arena, &mut oracle, list_tree, 0).unwrap();
+        assert!(ih_doms.is_empty());
+        assert!(rec_indices.is_empty());
+
+        assert!(expr_strict_alpha_eq_with_levels(&mut pool, sort_u, sort_max));
+    }
+
+    #[test]
+    fn strip_type_annotations_strips_out_semi_opt_auto_param_only() {
+        let mut ab = ArenaBuilder::new();
+        let out_n = ab.name(&["outParam"]);
+        let semi_n = ab.name(&["semiOutParam"]);
+        let opt_n = ab.name(&["optParam"]);
+        let auto_n = ab.name(&["autoParam"]);
+        let lt_n = ab.name(&["LT", "lt"]);
+        let bool_n = ab.name(&["Bool"]);
+        let bool_false = ab.name(&["Bool", "false"]);
+        let tac_n = ab.name(&["tac"]);
+        let u_n = ab.name(&["u"]);
+        let lu = ab.lparam(u_n);
+        let l1 = ab.succ(LevelId::ZERO);
+        let sort1 = ab.sort(l1);
+
+        let out_c = ab.cnst(out_n, &[lu]);
+        let semi_c = ab.cnst(semi_n, &[lu]);
+        let opt_c = ab.cnst(opt_n, &[l1]);
+        let auto_c = ab.cnst(auto_n, &[l1]);
+        let lt_c = ab.cnst(lt_n, &[]);
+        let bool_c = ab.cnst(bool_n, &[]);
+        let false_c = ab.cnst(bool_false, &[]);
+        let tac_c = ab.cnst(tac_n, &[]);
+        let b0 = ab.bvar(0);
+
+        let out_type = ab.app(out_c, sort1);
+        let semi_type = ab.app(semi_c, sort1);
+        let opt_c_bool = ab.app(opt_c, bool_c);
+        let opt_bool = ab.app(opt_c_bool, false_c);
+        let auto_c_bool = ab.app(auto_c, bool_c);
+        let auto_bool = ab.app(auto_c_bool, tac_c);
+        let lt_b0 = ab.app(lt_c, b0);
+        let lt_app = ab.app(lt_b0, b0);
+        let chained = ab.app(out_c, opt_bool);
+        let forall_expr = ab.forall(out_type, opt_bool);
+        let out_c_bad_lvls = ab.cnst(out_n, &[]);
+        let out_bad_lvls_app = ab.app(out_c_bad_lvls, sort1);
+
+        let anns = VerifiedTypeAnnotations {
+            out_param: Some(out_n),
+            semi_out_param: Some(semi_n),
+            opt_param: Some(opt_n),
+            auto_param: Some(auto_n),
+        };
+        let mut pool = ExprPool::new(&ab.arena);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, out_type), sort1);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, semi_type), sort1);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, opt_bool), bool_c);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, auto_bool), bool_c);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, lt_app), lt_app);
+        assert_eq!(strip_type_annotations(&anns, &mut pool, chained), bool_c);
+        // Must NOT strip when `outParam` has wrong universe arity (`0 != 1`) or unverified `anns`!
+        assert_eq!(
+            strip_type_annotations(&anns, &mut pool, out_bad_lvls_app),
+            out_bad_lvls_app
+        );
+        assert_eq!(
+            strip_type_annotations(&VerifiedTypeAnnotations::default(), &mut pool, out_type),
+            out_type
+        );
+        // Must NOT descend inside `ForallE` or `App` args!
+        assert_eq!(
+            strip_type_annotations(&anns, &mut pool, forall_expr),
+            forall_expr
+        );
+    }
+
+    #[test]
+    fn restore_nested_rec_transitively_restores_shifted_params() {
+        let mut ab = ArenaBuilder::new();
+        let foo_n = ab.name(&["Foo"]);
+        let list_n = ab.name(&["List"]);
+        let box_n = ab.name(&["Box"]);
+        let list_nil = ab.name(&["List", "nil"]);
+        let box_mk = ab.name(&["Box", "mk"]);
+
+        let foo_c = ab.cnst(foo_n, &[]);
+        let aux_0 = NameId(AUX_IND_NAME_BIT | 0);
+        let aux_0_ctor = NameId(AUX_CTOR_NAME_BIT | 0);
+        let aux_1 = NameId(AUX_IND_NAME_BIT | 1);
+        let aux_1_ctor = NameId(AUX_CTOR_NAME_BIT | 1);
+
+        let mut pool = ExprPool::new(&ab.arena);
+        let aux_0_c = pool.mk_const(aux_0, &[]);
+        let aux_1_c = pool.mk_const(aux_1, &[]);
+        // `nested_entries[0]` = `List Foo`; `nested_entries[1]` = `Box aux_0` (transitive!)
+        let nested_entries = vec![
+            NestedEntry {
+                aux_ind_name: aux_0,
+                outer_ind: list_n,
+                inst_levels: Box::new([]),
+                shifted_params: Box::new([foo_c]),
+                orig_ctor_names: Box::new([list_nil]),
+                aux_ctor_names: Box::new([aux_0_ctor]),
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                aux_ctors: vec![],
+                aux_ctor_analyses: vec![],
+            },
+            NestedEntry {
+                aux_ind_name: aux_1,
+                outer_ind: box_n,
+                inst_levels: Box::new([]),
+                shifted_params: Box::new([aux_0_c]),
+                orig_ctor_names: Box::new([box_mk]),
+                aux_ctor_names: Box::new([aux_1_ctor]),
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                aux_ctors: vec![],
+                aux_ctor_analyses: vec![],
+            },
+        ];
+
+        let restored = restore_nested_rec(&mut pool, aux_1_c, &nested_entries, 0);
+        let list_c = pool.mk_const(list_n, &[]);
+        let list_foo = pool.mk_app(list_c, foo_c);
+        let box_c = pool.mk_const(box_n, &[]);
+        let expected = pool.mk_app(box_c, list_foo);
+        assert!(expr_strict_alpha_eq_in(&pool, restored, expected));
+        assert!(!has_const_occ_in(&pool, restored, &[aux_0, aux_1]));
     }
 }

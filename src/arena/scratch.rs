@@ -20,28 +20,47 @@ fn hash_key<K: Hash>(key: &K) -> usize {
     x as usize
 }
 
-/// O(1)-clearable fixed-capacity power-of-2 open-addressing hash map using `u32` generation counters.
+/// O(1)-clearable power-of-2 open-addressing hash map using `u32` generation counters.
 ///
 /// Clearing increments `gen` in O(1) without touching `slots` (except on `u32` wraparound once
-/// every ~4 billion clears).
+/// every ~4 billion clears). Supports both fixed-capacity (`with_capacity_pow2`) and bounded
+/// growable (`with_growable_pow2`) modes.
 #[derive(Clone, Debug)]
 pub struct GenMap<K, V> {
     gen: u32,
     len: usize,
     mask: usize,
+    max_cap: usize,
     slots: Vec<Option<(u32, K, V)>>,
 }
 
 impl<K: Eq, V> GenMap<K, V> {
     /// Allocate a fixed-capacity map whose slot count `cap` is a power of two (`cap >= 1`).
     pub fn with_capacity_pow2(cap: usize) -> Self {
-        assert!(cap.is_power_of_two(), "GenMap capacity must be a power of two");
-        let mut slots = Vec::with_capacity(cap);
-        slots.resize_with(cap, || None);
+        Self::with_growable_pow2(cap, cap)
+    }
+
+    /// Allocate a growable map starting at `init_cap` slots and doubling up to `max_cap` slots.
+    pub fn with_growable_pow2(init_cap: usize, max_cap: usize) -> Self {
+        assert!(
+            init_cap.is_power_of_two(),
+            "GenMap initial capacity must be a power of two"
+        );
+        assert!(
+            max_cap.is_power_of_two(),
+            "GenMap max capacity must be a power of two"
+        );
+        assert!(
+            init_cap <= max_cap,
+            "GenMap initial capacity ({init_cap}) must be <= max capacity ({max_cap})"
+        );
+        let mut slots = Vec::with_capacity(init_cap);
+        slots.resize_with(init_cap, || None);
         Self {
             gen: 1,
             len: 0,
-            mask: cap - 1,
+            mask: init_cap - 1,
+            max_cap,
             slots,
         }
     }
@@ -135,13 +154,50 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         self.get(key).is_some()
     }
 
+    #[cold]
+    fn grow(&mut self) {
+        let old_cap = self.slots.len();
+        let new_cap = (old_cap * 2).min(self.max_cap);
+        if new_cap <= old_cap {
+            return;
+        }
+        let new_mask = new_cap - 1;
+        let mut new_slots = Vec::with_capacity(new_cap);
+        new_slots.resize_with(new_cap, || None);
+        let cur_gen = self.gen;
+        for entry in self.slots.drain(..) {
+            if let Some((g, k, v)) = entry {
+                if g == cur_gen {
+                    let mut idx = hash_key(&k) & new_mask;
+                    while new_slots[idx].is_some() {
+                        idx = (idx + 1) & new_mask;
+                    }
+                    new_slots[idx] = Some((1, k, v));
+                }
+            }
+        }
+        self.slots = new_slots;
+        self.mask = new_mask;
+        self.gen = 1;
+    }
+
     /// Insert `(key, val)` into the current generation, returning the previous value if `key`
     /// already existed in this generation.
     ///
-    /// If the fixed-capacity table is completely full (`len == capacity`), evicts the home slot
-    /// for `key` so cache insertions never panic or loop forever and existing probe chains stay intact.
+    /// Growable tables (`capacity < max_cap`) double in size when load reaches 50%. Once at
+    /// `max_cap` (with `capacity > 64`), reaching 75% load triggers an O(1) generation clear
+    /// before probing so cache lookups never degrade to full-table scans; smaller fixed-capacity
+    /// tables evict the home slot for `key` when 100% full.
     #[inline]
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        if self.slots.len() < self.max_cap && self.len * 2 >= self.slots.len() {
+            self.grow();
+        } else if self.slots.len() >= self.max_cap
+            && self.slots.len() > 64
+            && self.len * 4 >= self.slots.len() * 3
+        {
+            self.clear_o1();
+        }
         let cap = self.slots.len();
         let start = hash_key(&key) & self.mask;
         let mut idx = start;
@@ -410,11 +466,16 @@ impl ScratchArena {
     pub const DEFAULT_INFER_CAP: usize = 1 << 13; // 8192 slots
 
     pub fn new() -> Self {
-        Self::with_cache_capacities(
-            Self::DEFAULT_DEFEQ_CAP,
-            Self::DEFAULT_WHNF_CAP,
-            Self::DEFAULT_INFER_CAP,
-        )
+        Self {
+            expr_buf: Vec::with_capacity(256),
+            level_buf: Vec::with_capacity(64),
+            val_buf: Vec::with_capacity(256),
+            bytes: Vec::with_capacity(4096),
+            defeq_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
+            whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
+            infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
+            reset_count: 0,
+        }
     }
 
     pub fn with_cache_capacities(defeq_cap: usize, whnf_cap: usize, infer_cap: usize) -> Self {
@@ -605,5 +666,39 @@ mod tests {
         bump.rollback(mark);
         assert_eq!(bump.vals.len(), 1);
         assert_eq!(*bump.get_val(v0), 100);
+    }
+
+    #[test]
+    fn gen_map_growable_preserves_entries_and_caps_load() {
+        let mut map: GenMap<u32, u32> = GenMap::with_growable_pow2(4, 64);
+        assert_eq!(map.capacity(), 4);
+
+        for k in 0..40 {
+            assert_eq!(map.insert(k, k * 7), None);
+        }
+        assert_eq!(map.capacity(), 64);
+        assert_eq!(map.len(), 40);
+        for k in 0..40 {
+            assert_eq!(map.get(&k), Some(&(k * 7)));
+        }
+
+        map.clear_o1();
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), 64);
+        assert_eq!(map.get(&0), None);
+        assert_eq!(map.insert(123, 456), None);
+        assert_eq!(map.get(&123), Some(&456));
+
+        // At max_cap > 64, reaching 75% load triggers O(1) clear before probing.
+        let mut capped: GenMap<u32, u32> = GenMap::with_growable_pow2(64, 128);
+        for k in 0..96 {
+            assert_eq!(capped.insert(k, k), None);
+        }
+        assert_eq!(capped.capacity(), 128);
+        assert_eq!(capped.len(), 96);
+        assert_eq!(capped.insert(96, 96), None);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped.get(&96), Some(&96));
+        assert_eq!(capped.get(&0), None);
     }
 }

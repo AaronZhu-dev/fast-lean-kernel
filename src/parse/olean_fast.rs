@@ -237,6 +237,7 @@ impl Remap {
                 ExprTag::LitStr => dst.intern_str(src.get_lit_str(id)),
                 ExprTag::MData => dst.intern_mdata(expr(e.a)),
                 ExprTag::Proj => dst.intern_proj(m.name(NameId(e.a)), e.b, expr(e.c)),
+                ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
             };
             m.exprs.push(out)
         }

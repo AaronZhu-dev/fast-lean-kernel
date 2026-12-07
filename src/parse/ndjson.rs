@@ -63,21 +63,31 @@ impl IdMap {
         ))
     }
 
+    #[cold]
+    fn duplicate_err(&self, ext: u64, line_no: usize) -> KernelError {
+        KernelError::new(
+            "PARSE_ERROR",
+            format!("line {line_no}: duplicate {} id {ext}", self.kind),
+        )
+    }
+
     #[inline]
     fn set(&mut self, ext: u64, internal: u32, line_no: usize) -> Result<(), KernelError> {
         if ext < DENSE_ID_LIMIT as u64 {
             let idx = ext as usize;
             if idx == self.dense.len() {
+                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
+                    return Err(self.duplicate_err(ext, line_no));
+                }
                 self.dense.push(internal);
                 self.count += 1;
                 return Ok(());
             }
             if idx < self.dense.len() {
-                if self.dense[idx] != UNSET_ID {
-                    return Err(KernelError::new(
-                        "PARSE_ERROR",
-                        format!("line {line_no}: duplicate {} id {ext}", self.kind),
-                    ));
+                if self.dense[idx] != UNSET_ID
+                    || (!self.sparse.is_empty() && self.sparse.contains_key(&ext))
+                {
+                    return Err(self.duplicate_err(ext, line_no));
                 }
                 self.dense[idx] = internal;
                 self.count += 1;
@@ -85,17 +95,19 @@ impl IdMap {
             }
             let max_dense_idx = (self.count + 4096).saturating_mul(8);
             if idx - self.dense.len() <= MAX_DENSE_GAP && idx < max_dense_idx {
+                if !self.sparse.is_empty() && self.sparse.contains_key(&ext) {
+                    return Err(self.duplicate_err(ext, line_no));
+                }
                 self.dense.resize(idx + 1, UNSET_ID);
                 self.dense[idx] = internal;
                 self.count += 1;
                 return Ok(());
             }
         }
-        if self.sparse.insert(ext, internal).is_some() {
-            return Err(KernelError::new(
-                "PARSE_ERROR",
-                format!("line {line_no}: duplicate {} id {ext}", self.kind),
-            ));
+        if (ext < self.dense.len() as u64 && self.dense[ext as usize] != UNSET_ID)
+            || self.sparse.insert(ext, internal).is_some()
+        {
+            return Err(self.duplicate_err(ext, line_no));
         }
         self.count += 1;
         Ok(())
@@ -1906,6 +1918,63 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err.code, "UNSUPPORTED_FORMAT");
+    }
+
+    #[test]
+    fn rejects_duplicate_ids_across_sparse_dense_boundary() {
+        // Minimal repro: ie:32768 starts in sparse (max_dense_idx == 32768),
+        // then count becomes 1 so max_dense_idx == 32776 and the second ie:32768
+        // takes the dense branch.
+        let minimal = concat!(
+            "{\"il\":1,\"succ\":0}\n",
+            "{\"ie\":32768,\"sort\":0}\n",
+            "{\"ie\":32768,\"sort\":1}\n",
+        );
+        let err = parse_ndjson(minimal.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR");
+        assert!(
+            err.detail.contains("duplicate expr id 32768"),
+            "unexpected error: {}",
+            err.detail
+        );
+
+        // Larger repro: ie:50000 goes into sparse, then ie:0..2160 grow count so
+        // 50000 falls under max_dense_idx (50056) and within MAX_DENSE_GAP, then
+        // ie:50000 is inserted again into dense.
+        let mut sparse_to_dense = String::from("{\"ie\":50000,\"bvar\":0}\n");
+        for i in 0..2160u64 {
+            use std::fmt::Write;
+            let _ = writeln!(sparse_to_dense, "{{\"ie\":{i},\"bvar\":0}}");
+        }
+        sparse_to_dense.push_str("{\"ie\":50000,\"bvar\":1}\n");
+        let err = parse_ndjson(sparse_to_dense.as_bytes()).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR");
+        assert!(
+            err.detail.contains("duplicate expr id 50000"),
+            "unexpected error: {}",
+            err.detail
+        );
+
+        // Also cover the idx == dense.len() and idx < dense.len() (UNSET_ID hole)
+        // dense branches colliding with an earlier sparse insert.
+        let mut map_eq = IdMap::new("expr", 0, None);
+        map_eq.set(32768, 10, 1).unwrap();
+        for i in 0..32768u64 {
+            map_eq.set(i, i as u32, (i + 2) as usize).unwrap();
+        }
+        let err = map_eq.set(32768, 11, 32770).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR");
+        assert_eq!(map_eq.get(32768, 32771).unwrap(), 10);
+
+        let mut map_hole = IdMap::new("expr", 0, None);
+        map_hole.set(32768, 10, 1).unwrap();
+        for i in 0..32768u64 {
+            map_hole.set(i, i as u32, (i + 2) as usize).unwrap();
+        }
+        map_hole.set(32769, 99, 32770).unwrap();
+        let err = map_hole.set(32768, 11, 32771).unwrap_err();
+        assert_eq!(err.code, "PARSE_ERROR");
+        assert_eq!(map_hole.get(32768, 32772).unwrap(), 10);
     }
 
     #[test]

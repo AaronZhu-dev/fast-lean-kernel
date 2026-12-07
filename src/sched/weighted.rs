@@ -45,7 +45,8 @@ pub fn compute_node_weights(arena: &GlobalArena, dag: &DeclDag) -> Vec<u64> {
                     | ExprTag::Sort
                     | ExprTag::BVar
                     | ExprTag::LitNat
-                    | ExprTag::LitStr => {}
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {}
                 }
             }
             (seen.len() as u64).max(1)

@@ -282,6 +282,167 @@ pub enum ExprInput<'a> {
     MData {
         inner: ExprId,
     },
+    FVar(FVarId),
+}
+
+/// Exact Lean 4 kernel native binary `Nat` reduction operations (14 ops; strictly excludes `Nat.log2`/`Nat.pred`).
+#[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
+pub enum NativeNatBinOp {
+    Add,
+    Sub,
+    Mul,
+    Pow,
+    Gcd,
+    Mod,
+    Div,
+    Beq,
+    Ble,
+    Land,
+    Lor,
+    Xor,
+    ShiftLeft,
+    ShiftRight,
+}
+
+/// Pre-resolved `NameId` table for Lean 4 kernel well-known constants (O(1) lookup, zero arena mutation).
+#[derive(Copy, Clone, Debug, Default)]
+pub struct WellKnownNames {
+    pub nat: Option<NameId>,
+    pub nat_zero: Option<NameId>,
+    pub nat_succ: Option<NameId>,
+    pub nat_add: Option<NameId>,
+    pub nat_sub: Option<NameId>,
+    pub nat_mul: Option<NameId>,
+    pub nat_pow: Option<NameId>,
+    pub nat_gcd: Option<NameId>,
+    pub nat_mod: Option<NameId>,
+    pub nat_div: Option<NameId>,
+    pub nat_beq: Option<NameId>,
+    pub nat_ble: Option<NameId>,
+    pub nat_land: Option<NameId>,
+    pub nat_lor: Option<NameId>,
+    pub nat_xor: Option<NameId>,
+    pub nat_shift_left: Option<NameId>,
+    pub nat_shift_right: Option<NameId>,
+
+    pub bool_: Option<NameId>,
+    pub bool_true: Option<NameId>,
+    pub bool_false: Option<NameId>,
+
+    pub string: Option<NameId>,
+    pub string_of_list: Option<NameId>,
+    pub string_mk: Option<NameId>,
+    pub list: Option<NameId>,
+    pub list_nil: Option<NameId>,
+    pub list_cons: Option<NameId>,
+    pub char_: Option<NameId>,
+    pub char_of_nat: Option<NameId>,
+    pub uint32: Option<NameId>,
+
+    pub quot: Option<NameId>,
+    pub quot_mk: Option<NameId>,
+    pub quot_lift: Option<NameId>,
+    pub quot_ind: Option<NameId>,
+    pub eq: Option<NameId>,
+    pub eq_refl: Option<NameId>,
+
+    pub lean_of_reduce_bool: Option<NameId>,
+    pub lean_of_reduce_nat: Option<NameId>,
+    pub lean_trust_compiler: Option<NameId>,
+}
+
+impl WellKnownNames {
+    /// Resolve all well-known names against `arena` using read-only O(1) hash lookups.
+    pub fn from_arena(arena: &GlobalArena) -> Self {
+        Self {
+            nat: arena.lookup_name_path(&["Nat"]),
+            nat_zero: arena.lookup_name_path(&["Nat", "zero"]),
+            nat_succ: arena.lookup_name_path(&["Nat", "succ"]),
+            nat_add: arena.lookup_name_path(&["Nat", "add"]),
+            nat_sub: arena.lookup_name_path(&["Nat", "sub"]),
+            nat_mul: arena.lookup_name_path(&["Nat", "mul"]),
+            nat_pow: arena.lookup_name_path(&["Nat", "pow"]),
+            nat_gcd: arena.lookup_name_path(&["Nat", "gcd"]),
+            nat_mod: arena.lookup_name_path(&["Nat", "mod"]),
+            nat_div: arena.lookup_name_path(&["Nat", "div"]),
+            nat_beq: arena.lookup_name_path(&["Nat", "beq"]),
+            nat_ble: arena.lookup_name_path(&["Nat", "ble"]),
+            nat_land: arena.lookup_name_path(&["Nat", "land"]),
+            nat_lor: arena.lookup_name_path(&["Nat", "lor"]),
+            nat_xor: arena.lookup_name_path(&["Nat", "xor"]),
+            nat_shift_left: arena.lookup_name_path(&["Nat", "shiftLeft"]),
+            nat_shift_right: arena.lookup_name_path(&["Nat", "shiftRight"]),
+
+            bool_: arena.lookup_name_path(&["Bool"]),
+            bool_true: arena.lookup_name_path(&["Bool", "true"]),
+            bool_false: arena.lookup_name_path(&["Bool", "false"]),
+
+            string: arena.lookup_name_path(&["String"]),
+            string_of_list: arena.lookup_name_path(&["String", "ofList"]),
+            string_mk: arena.lookup_name_path(&["String", "mk"]),
+            list: arena.lookup_name_path(&["List"]),
+            list_nil: arena.lookup_name_path(&["List", "nil"]),
+            list_cons: arena.lookup_name_path(&["List", "cons"]),
+            char_: arena.lookup_name_path(&["Char"]),
+            char_of_nat: arena.lookup_name_path(&["Char", "ofNat"]),
+            uint32: arena.lookup_name_path(&["UInt32"]),
+
+            quot: arena.lookup_name_path(&["Quot"]),
+            quot_mk: arena.lookup_name_path(&["Quot", "mk"]),
+            quot_lift: arena.lookup_name_path(&["Quot", "lift"]),
+            quot_ind: arena.lookup_name_path(&["Quot", "ind"]),
+            eq: arena.lookup_name_path(&["Eq"]),
+            eq_refl: arena.lookup_name_path(&["Eq", "refl"]),
+
+            lean_of_reduce_bool: arena.lookup_name_path(&["Lean", "ofReduceBool"]),
+            lean_of_reduce_nat: arena.lookup_name_path(&["Lean", "ofReduceNat"]),
+            lean_trust_compiler: arena.lookup_name_path(&["Lean", "trustCompiler"]),
+        }
+    }
+
+    #[inline]
+    pub fn nat_bin_op(&self, name: NameId) -> Option<NativeNatBinOp> {
+        let n = Some(name);
+        if n == self.nat_add {
+            Some(NativeNatBinOp::Add)
+        } else if n == self.nat_sub {
+            Some(NativeNatBinOp::Sub)
+        } else if n == self.nat_mul {
+            Some(NativeNatBinOp::Mul)
+        } else if n == self.nat_pow {
+            Some(NativeNatBinOp::Pow)
+        } else if n == self.nat_gcd {
+            Some(NativeNatBinOp::Gcd)
+        } else if n == self.nat_mod {
+            Some(NativeNatBinOp::Mod)
+        } else if n == self.nat_div {
+            Some(NativeNatBinOp::Div)
+        } else if n == self.nat_beq {
+            Some(NativeNatBinOp::Beq)
+        } else if n == self.nat_ble {
+            Some(NativeNatBinOp::Ble)
+        } else if n == self.nat_land {
+            Some(NativeNatBinOp::Land)
+        } else if n == self.nat_lor {
+            Some(NativeNatBinOp::Lor)
+        } else if n == self.nat_xor {
+            Some(NativeNatBinOp::Xor)
+        } else if n == self.nat_shift_left {
+            Some(NativeNatBinOp::ShiftLeft)
+        } else if n == self.nat_shift_right {
+            Some(NativeNatBinOp::ShiftRight)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn is_decline_axiom(&self, name: NameId) -> bool {
+        let n = Some(name);
+        n == self.lean_of_reduce_bool
+            || n == self.lean_of_reduce_nat
+            || n == self.lean_trust_compiler
+    }
 }
 
 /// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
@@ -440,6 +601,30 @@ impl GlobalArena {
         &self.names[id.0 as usize]
     }
 
+    /// Read-only O(1) lookup for a hierarchical `NameNode::Str` without mutating the arena.
+    #[inline]
+    pub fn lookup_name_str(&self, parent: NameId, s: &str) -> Option<NameId> {
+        let h = hash_name_str(parent, s);
+        let names = &self.names;
+        self.name_table
+            .find(h, |slot| {
+                matches!(
+                    &names[slot as usize],
+                    NameNode::Str { parent: p, s: existing } if *p == parent && existing.as_ref() == s
+                )
+            })
+            .map(NameId)
+    }
+
+    /// Read-only hierarchical path lookup (e.g. `&["Nat", "add"]`).
+    pub fn lookup_name_path(&self, path: &[&str]) -> Option<NameId> {
+        let mut cur = NameId::ANONYMOUS;
+        for &seg in path {
+            cur = self.lookup_name_str(cur, seg)?;
+        }
+        Some(cur)
+    }
+
     /// Format a hierarchical `NameId` as a dot-separated string (for diagnostics).
     pub fn format_name(&self, id: NameId) -> String {
         if id == NameId::ANONYMOUS {
@@ -553,6 +738,7 @@ impl GlobalArena {
             ExprTag::LitStr => hash_expr_str(&cold_strings[hot.a as usize]),
             ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
             ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
+            ExprTag::FVar => hash_expr_u32_1(ExprTag::FVar, hot.a),
         }
     }
 
@@ -609,6 +795,7 @@ impl GlobalArena {
                 struct_expr,
             } => self.intern_proj(struct_name, field_idx, struct_expr),
             ExprInput::MData { inner } => self.intern_mdata(inner),
+            ExprInput::FVar(fvar) => self.intern_fvar(fvar),
         }
     }
 
@@ -976,6 +1163,29 @@ impl GlobalArena {
         )
     }
 
+    /// Intern a kernel-internal local free variable (`FVarId`).
+    pub fn intern_fvar(&mut self, fvar: FVarId) -> ExprId {
+        let h = hash_expr_u32_1(ExprTag::FVar, fvar.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::FVar && e.a == fvar.0
+        }) {
+            return ExprId(id);
+        }
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::FVar,
+                flags: expr_flags::HAS_FVAR,
+                loose_bvar_range: 0,
+                a: fvar.0,
+                b: 0,
+                c: 0,
+            },
+        )
+    }
+
     // -------------------------------------------------------------------------
     // Fast Hot/Cold Expression Query Methods
     // -------------------------------------------------------------------------
@@ -1218,7 +1428,11 @@ impl GlobalArena {
                 ExprTag::MData => {
                     stack.push((ExprId(hot.a), depth));
                 }
-                ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr => {}
+                ExprTag::Sort
+                | ExprTag::Const
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::FVar => {}
             }
         }
 
