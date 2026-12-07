@@ -225,6 +225,9 @@ pub struct DeclMeta {
     /// free in the inner body after peeling `lam_arity.min(64)` leading `Lam`s.
     /// A `0` bit guarantees the argument is dead when applied to `>= lam_arity.min(64)` args.
     pub used_args: u64,
+    /// Head constant name of the declaration's body after peeling all leading `Lam`/`MData`
+    /// and stripping `MData`/`App` spines, or `NameId::ANONYMOUS` if the head is not `Const`.
+    pub body_head: NameId,
 }
 
 /// Exact slice bounds in `GlobalArena::decls` corresponding to one atomic NDJSON `inductive` block.
@@ -1187,6 +1190,224 @@ impl GlobalArena {
     }
 
     // -------------------------------------------------------------------------
+    // Read-Only Global Expression Lookup Methods (Zero Mutation)
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn lookup_bvar(&self, idx: u32) -> Option<ExprId> {
+        let h = hash_expr_u32_1(ExprTag::BVar, idx);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::BVar && e.a == idx
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_sort(&self, level: LevelId) -> Option<ExprId> {
+        if (level.0 as usize) >= self.levels.len() {
+            return None;
+        }
+        let h = hash_expr_u32_1(ExprTag::Sort, level.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::Sort && e.a == level.0
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_const(&self, name: NameId, levels: &[LevelId]) -> Option<ExprId> {
+        if (name.0 as usize) >= self.names.len()
+            || levels.iter().any(|l| (l.0 as usize) >= self.levels.len())
+        {
+            return None;
+        }
+        let h = hash_expr_const(name, levels);
+        let expr_hot = &self.expr_hot;
+        let cold_levels = &self.cold_levels;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
+                    return false;
+                }
+                let start = e.b as usize;
+                &cold_levels[start..start + levels.len()] == levels
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_app(&self, fn_id: ExprId, arg_id: ExprId) -> Option<ExprId> {
+        if (fn_id.0 as usize) >= self.expr_hot.len()
+            || (arg_id.0 as usize) >= self.expr_hot.len()
+        {
+            return None;
+        }
+        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
+            })
+            .map(ExprId)
+    }
+
+    /// Read-only structural alpha-equivalence lookup for `Lam` (strictly ignores `binder_name` and `binder_info`).
+    #[inline]
+    pub fn lookup_lam(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
+        if (domain_ty.0 as usize) >= self.expr_hot.len()
+            || (body.0 as usize) >= self.expr_hot.len()
+        {
+            return None;
+        }
+        let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
+            })
+            .map(ExprId)
+    }
+
+    /// Read-only structural alpha-equivalence lookup for `ForallE` (strictly ignores `binder_name` and `binder_info`).
+    #[inline]
+    pub fn lookup_forall(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
+        if (domain_ty.0 as usize) >= self.expr_hot.len()
+            || (body.0 as usize) >= self.expr_hot.len()
+        {
+            return None;
+        }
+        let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
+            })
+            .map(ExprId)
+    }
+
+    /// Read-only lookup for `LetE` (ignores `binder_name`; preserves `non_dep`).
+    #[inline]
+    pub fn lookup_let(
+        &self,
+        ty: ExprId,
+        value: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    ) -> Option<ExprId> {
+        if (ty.0 as usize) >= self.expr_hot.len()
+            || (value.0 as usize) >= self.expr_hot.len()
+            || (body.0 as usize) >= self.expr_hot.len()
+        {
+            return None;
+        }
+        let h = hash_expr_let(ty, value, body, non_dep);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::LetE
+                    && e.a == ty.0
+                    && e.b == value.0
+                    && e.c == body.0
+                    && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_proj(
+        &self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Option<ExprId> {
+        if (struct_name.0 as usize) >= self.names.len()
+            || (struct_expr.0 as usize) >= self.expr_hot.len()
+        {
+            return None;
+        }
+        let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::Proj
+                    && e.a == struct_name.0
+                    && e.b == field_idx
+                    && e.c == struct_expr.0
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_mdata(&self, inner: ExprId) -> Option<ExprId> {
+        if (inner.0 as usize) >= self.expr_hot.len() {
+            return None;
+        }
+        let h = hash_expr_u32_1(ExprTag::MData, inner.0);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::MData && e.a == inner.0
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_nat_u64(&self, v: u64) -> Option<ExprId> {
+        let lo = v as u32;
+        let hi = (v >> 32) as u32;
+        let h = hash_expr_nat_u64(v);
+        let expr_hot = &self.expr_hot;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_nat_big(&self, v: &BigUint) -> Option<ExprId> {
+        if let Some(small) = v.to_u64() {
+            return self.lookup_nat_u64(small);
+        }
+        let h = hash_expr_nat_big(v);
+        let expr_hot = &self.expr_hot;
+        let cold_bignats = &self.cold_bignats;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
+            })
+            .map(ExprId)
+    }
+
+    #[inline]
+    pub fn lookup_str(&self, s: &str) -> Option<ExprId> {
+        let h = hash_expr_str(s);
+        let expr_hot = &self.expr_hot;
+        let cold_strings = &self.cold_strings;
+        self.expr_table
+            .find(h, |slot| {
+                let e = expr_hot[slot as usize];
+                e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
+            })
+            .map(ExprId)
+    }
+
+    // -------------------------------------------------------------------------
     // Fast Hot/Cold Expression Query Methods
     // -------------------------------------------------------------------------
 
@@ -1326,12 +1547,20 @@ impl GlobalArena {
         span
     }
 
-    /// Compute leading lambda arity and conservative `used_args` bitmask (iterative, DAG-safe).
+    /// Compute leading lambda arity, `body_head`, and conservative `used_args` bitmask (iterative, DAG-safe).
     fn compute_decl_meta(&self, mut expr: ExprId) -> DeclMeta {
         let mut arity: u16 = 0;
         let mut body_after_64 = expr;
+        let mut peel_steps: usize = 0;
+        let max_peel_steps = self.expr_hot.len().saturating_add(1);
         loop {
-            let hot = self.expr_hot[expr.0 as usize];
+            if peel_steps >= max_peel_steps {
+                break;
+            }
+            let Some(&hot) = self.expr_hot.get(expr.0 as usize) else {
+                break;
+            };
+            peel_steps += 1;
             match hot.tag {
                 ExprTag::Lam => {
                     if arity == u16::MAX {
@@ -1352,11 +1581,34 @@ impl GlobalArena {
                 _ => break,
             }
         }
+
+        // After peeling all leading Lam / MData nodes, strip MData and follow App.a to the head.
+        let mut head_expr = expr;
+        let mut body_head = NameId::ANONYMOUS;
+        let mut head_steps: usize = 0;
+        while head_steps < max_peel_steps {
+            let Some(&hot) = self.expr_hot.get(head_expr.0 as usize) else {
+                break;
+            };
+            head_steps += 1;
+            match hot.tag {
+                ExprTag::MData | ExprTag::App => {
+                    head_expr = ExprId(hot.a);
+                }
+                ExprTag::Const => {
+                    body_head = NameId(hot.a);
+                    break;
+                }
+                _ => break,
+            }
+        }
+
         let tracked = (arity as u32).min(64);
         if tracked == 0 {
             return DeclMeta {
                 lam_arity: 0,
                 used_args: 0,
+                body_head,
             };
         }
         let full_mask: u64 = if tracked == 64 {
@@ -1387,6 +1639,7 @@ impl GlobalArena {
                 return DeclMeta {
                     lam_arity: arity,
                     used_args: full_mask,
+                    body_head,
                 };
             }
             if steps > VISIT_SET_THRESHOLD {
@@ -1439,6 +1692,7 @@ impl GlobalArena {
         DeclMeta {
             lam_arity: arity,
             used_args: used,
+            body_head,
         }
     }
 
@@ -1671,5 +1925,150 @@ mod tests {
         for i in 0..500u32 {
             assert_eq!(arena.intern_bvar(i), ids[i as usize]);
         }
+    }
+
+    #[test]
+    fn lookup_methods_match_all_interned_kinds_and_miss_cleanly() {
+        let mut arena = GlobalArena::new();
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let ns = arena.intern_name_str(NameId::ANONYMOUS, "S");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+
+        assert_eq!(arena.lookup_bvar(0), None);
+        let b0 = arena.intern_bvar(0);
+        assert_eq!(arena.lookup_bvar(0), Some(b0));
+        assert_eq!(arena.lookup_bvar(1), None);
+
+        assert_eq!(arena.lookup_sort(LevelId::ZERO), None);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        assert_eq!(arena.lookup_sort(LevelId::ZERO), Some(prop));
+        assert_eq!(arena.lookup_sort(l1), None);
+        assert_eq!(arena.lookup_sort(LevelId(999)), None);
+
+        let c_f = arena.intern_const(nf, &[LevelId::ZERO, lu]);
+        assert_eq!(arena.lookup_const(nf, &[LevelId::ZERO, lu]), Some(c_f));
+        assert_eq!(arena.lookup_const(nf, &[lu]), None);
+        assert_eq!(arena.lookup_const(ns, &[LevelId::ZERO, lu]), None);
+        assert_eq!(arena.lookup_const(NameId(999), &[]), None);
+
+        let app = arena.intern_app(c_f, prop);
+        assert_eq!(arena.lookup_app(c_f, prop), Some(app));
+        assert_eq!(arena.lookup_app(prop, c_f), None);
+
+        let lam = arena.intern_lam(nu, prop, b0, BinderInfo::Implicit);
+        assert_eq!(arena.lookup_lam(prop, b0), Some(lam));
+        assert_eq!(arena.lookup_lam(b0, prop), None);
+
+        let pi = arena.intern_forall(nu, prop, b0, BinderInfo::StrictImplicit);
+        assert_eq!(arena.lookup_forall(prop, b0), Some(pi));
+        assert_eq!(arena.lookup_forall(b0, prop), None);
+
+        let let_dep = arena.intern_let(nu, prop, prop, b0, false);
+        assert_eq!(arena.lookup_let(prop, prop, b0, false), Some(let_dep));
+        assert_eq!(arena.lookup_let(prop, prop, b0, true), None);
+
+        let proj = arena.intern_proj(ns, 2, c_f);
+        assert_eq!(arena.lookup_proj(ns, 2, c_f), Some(proj));
+        assert_eq!(arena.lookup_proj(ns, 1, c_f), None);
+
+        let md = arena.intern_mdata(app);
+        assert_eq!(arena.lookup_mdata(app), Some(md));
+        assert_eq!(arena.lookup_mdata(c_f), None);
+
+        let n42 = arena.intern_nat_u64(42);
+        assert_eq!(arena.lookup_nat_u64(42), Some(n42));
+        assert_eq!(arena.lookup_nat_u64(43), None);
+        assert_eq!(arena.lookup_nat_big(&BigUint::from(42u64)), Some(n42));
+        assert_eq!(arena.lookup_nat_big(&BigUint::from(43u64)), None);
+
+        let huge = BigUint::parse_bytes(b"1844674407370955161600", 10).unwrap();
+        let huge_other = BigUint::parse_bytes(b"1844674407370955161601", 10).unwrap();
+        let n_huge = arena.intern_nat_big(&huge);
+        assert_eq!(arena.lookup_nat_big(&huge), Some(n_huge));
+        assert_eq!(arena.lookup_nat_big(&huge_other), None);
+
+        let s = arena.intern_str("abc");
+        assert_eq!(arena.lookup_str("abc"), Some(s));
+        assert_eq!(arena.lookup_str("def"), None);
+    }
+
+    #[test]
+    fn decl_meta_body_head_handles_lams_mdata_apps_and_non_const_heads() {
+        let mut arena = GlobalArena::new();
+        let n_rec = arena.intern_name_str(NameId::ANONYMOUS, "Bool.rec");
+        let n_d1 = arena.intern_name_str(NameId::ANONYMOUS, "d1");
+        let n_d2 = arena.intern_name_str(NameId::ANONYMOUS, "d2");
+        let n_d3 = arena.intern_name_str(NameId::ANONYMOUS, "d3");
+        let n_d4 = arena.intern_name_str(NameId::ANONYMOUS, "d4");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let c_rec = arena.intern_const(n_rec, &[]);
+
+        // Case 1: 0 leading lambdas, MData + App spine -> Const head
+        let md_rec = arena.intern_mdata(c_rec);
+        let app1 = arena.intern_app(md_rec, prop);
+        let app2 = arena.intern_app(app1, prop);
+        let md_app2 = arena.intern_mdata(app2);
+        let d1 = arena.push_decl(Decl::Definition {
+            name: n_d1,
+            level_params: Box::new([]),
+            ty: prop,
+            val: md_app2,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_d1]),
+        });
+        let m1 = arena.get_decl_meta(d1);
+        assert_eq!(m1.lam_arity, 0);
+        assert_eq!(m1.body_head, n_rec);
+
+        // Case 2: leading MData + Lam + MData + Lam + App(MData(Const), #0) -> Const head
+        let app_b0 = arena.intern_app(md_rec, b0);
+        let inner_md = arena.intern_mdata(app_b0);
+        let lam_inner = arena.intern_lam(NameId::ANONYMOUS, prop, inner_md, BinderInfo::Default);
+        let mid_md = arena.intern_mdata(lam_inner);
+        let lam_outer = arena.intern_lam(NameId::ANONYMOUS, prop, mid_md, BinderInfo::Default);
+        let outer_md = arena.intern_mdata(lam_outer);
+        let d2 = arena.push_decl(Decl::Definition {
+            name: n_d2,
+            level_params: Box::new([]),
+            ty: prop,
+            val: outer_md,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_d2]),
+        });
+        let m2 = arena.get_decl_meta(d2);
+        assert_eq!(m2.lam_arity, 2);
+        assert_eq!(m2.used_args, 0b10);
+        assert_eq!(m2.body_head, n_rec);
+
+        // Case 3: non-Const head (`fun x => x prop`) -> NameId::ANONYMOUS
+        let bvar_app = arena.intern_app(b0, prop);
+        let lam_bvar = arena.intern_lam(NameId::ANONYMOUS, prop, bvar_app, BinderInfo::Default);
+        let d3 = arena.push_decl(Decl::Definition {
+            name: n_d3,
+            level_params: Box::new([]),
+            ty: prop,
+            val: lam_bvar,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_d3]),
+        });
+        let m3 = arena.get_decl_meta(d3);
+        assert_eq!(m3.lam_arity, 1);
+        assert_eq!(m3.body_head, NameId::ANONYMOUS);
+
+        // Case 4: Non-Definition decl gets DeclMeta::default() with body_head == ANONYMOUS
+        let d4 = arena.push_decl(Decl::Axiom {
+            name: n_d4,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        assert_eq!(arena.get_decl_meta(d4), DeclMeta::default());
+        assert_eq!(DeclMeta::default().body_head, NameId::ANONYMOUS);
     }
 }

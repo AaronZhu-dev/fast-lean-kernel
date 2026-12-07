@@ -5,7 +5,6 @@
 
 use rustc_hash::FxHashMap;
 
-use crate::arena::intern::NativeNatBinOp;
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::{infer, whnf, ExprStore, KernelEnv, TcState};
 use crate::sched::ClosedExprId;
@@ -58,6 +57,14 @@ enum DefEqFrame {
         idx: usize,
     },
     DefShortcutArgs {
+        cur1: ExprId,
+        cur2: ExprId,
+        h1: ExprId,
+        h2: ExprId,
+        pairs: Vec<(ExprId, ExprId)>,
+        idx: usize,
+    },
+    ProjShortcutArgs {
         cur1: ExprId,
         cur2: ExprId,
         h1: ExprId,
@@ -305,6 +312,61 @@ fn is_def_eq_iter<'a>(
                 let (h2, args2) = whnf::unwrap_app_spine(&tc.pool, cur2)?;
 
                 if let (Some(hot1), Some(hot2)) = (tc.pool.get_expr(h1), tc.pool.get_expr(h2)) {
+                    if hot1.tag == ExprTag::Proj
+                        && hot2.tag == ExprTag::Proj
+                        && hot1.a == hot2.a
+                        && hot1.b == hot2.b
+                        && args1.len() == args2.len()
+                    {
+                        let struct_name = NameId(hot1.a);
+                        let se1 = tc.pool.strip_mdata(ExprId(hot1.c));
+                        let se2 = tc.pool.strip_mdata(ExprId(hot2.c));
+                        let skip_shortcut = se1 != se2
+                            && (proj_struct_may_reduce_to_multi_field_ctor(
+                                env,
+                                &tc.pool,
+                                tc.decl_cutoff,
+                                struct_name,
+                                se1,
+                            ) || proj_struct_may_reduce_to_multi_field_ctor(
+                                env,
+                                &tc.pool,
+                                tc.decl_cutoff,
+                                struct_name,
+                                se2,
+                            ));
+                        if !skip_shortcut {
+                            let mut pairs = build_pairs_cheap_first(
+                                &tc.pool,
+                                env,
+                                tc.decl_cutoff,
+                                &args1,
+                                &args2,
+                            );
+                            if se1 != se2 {
+                                pairs.push((ExprId(hot1.c), ExprId(hot2.c)));
+                            }
+                            if pairs.is_empty() {
+                                state = DefEqState::Return(true);
+                                continue;
+                            }
+                            let first = pairs[0];
+                            stack.push(DefEqFrame::ProjShortcutArgs {
+                                cur1,
+                                cur2,
+                                h1,
+                                h2,
+                                pairs,
+                                idx: 1,
+                            });
+                            state = DefEqState::CheckPair {
+                                t1: first.0,
+                                t2: first.1,
+                            };
+                            continue;
+                        }
+                    }
+
                     if hot1.tag == ExprTag::Const
                         && hot2.tag == ExprTag::Const
                         && NameId(hot1.a) == NameId(hot2.a)
@@ -393,10 +455,7 @@ fn is_def_eq_iter<'a>(
                                 }
                                 let allow_shortcut = all_truly_cheap
                                     || should_try_args_before_unfold(env, tc.decl_cutoff, cname)
-                                    || matches!(
-                                        env.well_known.nat_bin_op(cname),
-                                        Some(NativeNatBinOp::Pow | NativeNatBinOp::Mul)
-                                    )
+                                    || env.well_known.nat_bin_op(cname).is_some()
                                     || (is_abbrev_def(env, tc.decl_cutoff, cname)
                                         && diff_a1.iter().zip(diff_a2.iter()).any(|(&a1, &a2)| {
                                             is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, a1)
@@ -439,11 +498,75 @@ fn is_def_eq_iter<'a>(
             }
 
             DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 } => {
-                let p1 = delta_priority(env, &tc.pool, tc.decl_cutoff, h1);
-                let p2 = delta_priority(env, &tc.pool, tc.decl_cutoff, h2);
+                let p1 = delta_priority(env, &tc.pool, tc.decl_cutoff, cur1);
+                let p2 = delta_priority(env, &tc.pool, tc.decl_cutoff, cur2);
                 match (p1, p2) {
                     (None, None) => {
-                        state = DefEqState::PostDelta { cur1, cur2 };
+                        let mut next_cur1 = cur1;
+                        let mut next_cur2 = cur2;
+                        let mut changed = false;
+
+                        if tc.pool.get_expr(h1).is_some_and(|h| h.tag == ExprTag::Proj) {
+                            let (head1, args1) = whnf::unwrap_app_spine(&tc.pool, cur1)?;
+                            let orig_head1 = tc.pool.strip_mdata(head1);
+                            let w1_raw = whnf::whnf_proj_one_step(env, tc, head1)?;
+                            let reduced_head1 = tc.pool.strip_mdata(w1_raw);
+                            if reduced_head1 != orig_head1 {
+                                let rebuilt1 = if args1.is_empty() {
+                                    reduced_head1
+                                } else {
+                                    let mut acc = reduced_head1;
+                                    for arg in args1 {
+                                        acc = tc.pool.mk_app(acc, arg);
+                                    }
+                                    acc
+                                };
+                                let n1_w = whnf::whnf_core_cached(
+                                    env,
+                                    tc,
+                                    rebuilt1,
+                                    &mut whnf_core_cache,
+                                )?;
+                                next_cur1 = tc.pool.strip_mdata(n1_w);
+                                changed = true;
+                            }
+                        }
+
+                        if tc.pool.get_expr(h2).is_some_and(|h| h.tag == ExprTag::Proj) {
+                            let (head2, args2) = whnf::unwrap_app_spine(&tc.pool, cur2)?;
+                            let orig_head2 = tc.pool.strip_mdata(head2);
+                            let w2_raw = whnf::whnf_proj_one_step(env, tc, head2)?;
+                            let reduced_head2 = tc.pool.strip_mdata(w2_raw);
+                            if reduced_head2 != orig_head2 {
+                                let rebuilt2 = if args2.is_empty() {
+                                    reduced_head2
+                                } else {
+                                    let mut acc = reduced_head2;
+                                    for arg in args2 {
+                                        acc = tc.pool.mk_app(acc, arg);
+                                    }
+                                    acc
+                                };
+                                let n2_w = whnf::whnf_core_cached(
+                                    env,
+                                    tc,
+                                    rebuilt2,
+                                    &mut whnf_core_cache,
+                                )?;
+                                next_cur2 = tc.pool.strip_mdata(n2_w);
+                                changed = true;
+                            }
+                        }
+
+                        if changed {
+                            state = DefEqState::Step6Loop {
+                                cur1: next_cur1,
+                                cur2: next_cur2,
+                                first_iter: false,
+                            };
+                        } else {
+                            state = DefEqState::PostDelta { cur1, cur2 };
+                        }
                     }
                     (Some(_), None) => {
                         if is_ground_value(env, &tc.pool, tc.decl_cutoff, cur2) {
@@ -458,12 +581,58 @@ fn is_def_eq_iter<'a>(
                                     first_iter: false,
                                 };
                             }
+                        } else if proj_head_should_reduce_before_delta(
+                            env,
+                            &tc.pool,
+                            tc.decl_cutoff,
+                            h2,
+                            cur1,
+                        ) {
+                            let (head2, args2) = whnf::unwrap_app_spine(&tc.pool, cur2)?;
+                            let orig_head2 = tc.pool.strip_mdata(head2);
+                            let w2_raw = whnf::whnf_proj_one_step(env, tc, head2)?;
+                            let reduced_head2 = tc.pool.strip_mdata(w2_raw);
+                            if reduced_head2 != orig_head2 {
+                                let rebuilt2 = if args2.is_empty() {
+                                    reduced_head2
+                                } else {
+                                    let mut acc = reduced_head2;
+                                    for arg in args2 {
+                                        acc = tc.pool.mk_app(acc, arg);
+                                    }
+                                    acc
+                                };
+                                let n2_w = whnf::whnf_core_cached(
+                                    env,
+                                    tc,
+                                    rebuilt2,
+                                    &mut whnf_core_cache,
+                                )?;
+                                state = DefEqState::Step6Loop {
+                                    cur1,
+                                    cur2: tc.pool.strip_mdata(n2_w),
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
+                            let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
+                                state = DefEqState::PostDelta { cur1, cur2 };
+                                continue;
+                            };
+                            let n1_w =
+                                whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
+                            state = DefEqState::Step6Loop {
+                                cur1: tc.pool.strip_mdata(n1_w),
+                                cur2,
+                                first_iter: false,
+                            };
                         } else {
                             let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n1_w = whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
+                            let n1_w =
+                                whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
                                 cur1: tc.pool.strip_mdata(n1_w),
                                 cur2,
@@ -484,12 +653,58 @@ fn is_def_eq_iter<'a>(
                                     first_iter: false,
                                 };
                             }
+                        } else if proj_head_should_reduce_before_delta(
+                            env,
+                            &tc.pool,
+                            tc.decl_cutoff,
+                            h1,
+                            cur2,
+                        ) {
+                            let (head1, args1) = whnf::unwrap_app_spine(&tc.pool, cur1)?;
+                            let orig_head1 = tc.pool.strip_mdata(head1);
+                            let w1_raw = whnf::whnf_proj_one_step(env, tc, head1)?;
+                            let reduced_head1 = tc.pool.strip_mdata(w1_raw);
+                            if reduced_head1 != orig_head1 {
+                                let rebuilt1 = if args1.is_empty() {
+                                    reduced_head1
+                                } else {
+                                    let mut acc = reduced_head1;
+                                    for arg in args1 {
+                                        acc = tc.pool.mk_app(acc, arg);
+                                    }
+                                    acc
+                                };
+                                let n1_w = whnf::whnf_core_cached(
+                                    env,
+                                    tc,
+                                    rebuilt1,
+                                    &mut whnf_core_cache,
+                                )?;
+                                state = DefEqState::Step6Loop {
+                                    cur1: tc.pool.strip_mdata(n1_w),
+                                    cur2,
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
+                            let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? else {
+                                state = DefEqState::PostDelta { cur1, cur2 };
+                                continue;
+                            };
+                            let n2_w =
+                                whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
+                            state = DefEqState::Step6Loop {
+                                cur1,
+                                cur2: tc.pool.strip_mdata(n2_w),
+                                first_iter: false,
+                            };
                         } else {
                             let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n2_w = whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
+                            let n2_w =
+                                whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
                                 cur1,
                                 cur2: tc.pool.strip_mdata(n2_w),
@@ -859,6 +1074,35 @@ fn is_def_eq_iter<'a>(
                         } else {
                             let next = pairs[idx];
                             stack.push(DefEqFrame::DefShortcutArgs {
+                                cur1,
+                                cur2,
+                                h1,
+                                h2,
+                                pairs,
+                                idx: idx + 1,
+                            });
+                            state = DefEqState::CheckPair {
+                                t1: next.0,
+                                t2: next.1,
+                            };
+                        }
+                    }
+                    DefEqFrame::ProjShortcutArgs {
+                        cur1,
+                        cur2,
+                        h1,
+                        h2,
+                        pairs,
+                        idx,
+                    } => {
+                        if !res {
+                            // Positive-only shortcut missed: fall through to Lazy Delta / lazy Proj reduction!
+                            state = DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 };
+                        } else if idx >= pairs.len() {
+                            state = DefEqState::Return(true);
+                        } else {
+                            let next = pairs[idx];
+                            stack.push(DefEqFrame::ProjShortcutArgs {
                                 cur1,
                                 cur2,
                                 h1,
@@ -1253,6 +1497,128 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
 }
 
 #[inline]
+fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
+    let mut cur = pool.strip_mdata(e);
+    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    for _ in 0..max_steps {
+        let hot = pool.get_expr(cur)?;
+        match hot.tag {
+            ExprTag::App => cur = pool.strip_mdata(ExprId(hot.a)),
+            ExprTag::Const => return Some(NameId(hot.a)),
+            _ => return None,
+        }
+    }
+    None
+}
+
+#[inline]
+fn proj_se_may_reduce_to_struct_ctor(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    struct_name: NameId,
+    se: ExprId,
+) -> bool {
+    let Some(cname) = unwrap_spine_head_const(pool, se) else {
+        return false;
+    };
+    if env.has_ctor(cutoff, cname) {
+        return true;
+    }
+    let Some(did) = env.get_registered(cutoff, cname) else {
+        return false;
+    };
+    if !matches!(
+        env.arena.get_decl(did),
+        Decl::Definition {
+            safety: DefinitionSafety::Safe,
+            ..
+        }
+    ) {
+        return false;
+    }
+
+    let mut target = env.arena.get_decl_meta(did).body_head;
+    for hop in 0..=4 {
+        if target == NameId::ANONYMOUS {
+            break;
+        }
+        if env
+            .get_ctor(cutoff, target)
+            .is_some_and(|c| c.indep_ind == struct_name)
+        {
+            return true;
+        }
+        if hop == 4 {
+            break;
+        }
+        let Some(hop_did) = env.get_registered(cutoff, target) else {
+            break;
+        };
+        if let Decl::Definition {
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            ..
+        } = env.arena.get_decl(hop_did)
+        {
+            target = env.arena.get_decl_meta(hop_did).body_head;
+        } else {
+            break;
+        }
+    }
+    false
+}
+
+#[inline]
+fn proj_struct_may_reduce_to_multi_field_ctor(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    struct_name: NameId,
+    se: ExprId,
+) -> bool {
+    let Some(ind_meta) = env.get_ind_meta(cutoff, struct_name) else {
+        return false;
+    };
+    if ind_meta.ctors.len() != 1 {
+        return false;
+    }
+    let Some(ctor_info) = env.get_ctor(cutoff, ind_meta.ctors[0]) else {
+        return false;
+    };
+    if ctor_info.num_fields <= 1 {
+        return false;
+    }
+    proj_se_may_reduce_to_struct_ctor(env, pool, cutoff, struct_name, se)
+}
+
+#[inline]
+fn proj_head_should_reduce_before_delta(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    head: ExprId,
+    other_term: ExprId,
+) -> bool {
+    let Some(hot) = pool.get_expr(head) else {
+        return false;
+    };
+    if hot.tag != ExprTag::Proj {
+        return false;
+    }
+    if let Some(other_head) = unwrap_spine_head_const(pool, other_term) {
+        if Some(other_head) == env.well_known.nat_succ
+            || env.well_known.nat_bin_op(other_head).is_some()
+        {
+            return true;
+        }
+    }
+    let struct_name = NameId(hot.a);
+    let se = ExprId(hot.c);
+    proj_se_may_reduce_to_struct_ctor(env, pool, cutoff, struct_name, se)
+}
+
+#[inline]
 fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, e: ExprId) -> bool {
     let clean = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(clean) else {
@@ -1261,6 +1627,28 @@ fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, e: Exp
     match hot.tag {
         ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr => true,
         ExprTag::Const => env.has_ctor(cutoff, NameId(hot.a)),
+        ExprTag::App => {
+            let mut cur = pool.strip_mdata(ExprId(hot.a));
+            let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+            for _ in 0..max_steps {
+                let Some(h) = pool.get_expr(cur) else {
+                    return false;
+                };
+                match h.tag {
+                    ExprTag::App => cur = pool.strip_mdata(ExprId(h.a)),
+                    ExprTag::Const => {
+                        let Some(ctor) = env.get_ctor(cutoff, NameId(h.a)) else {
+                            return false;
+                        };
+                        return env
+                            .get_ind_meta(cutoff, ctor.indep_ind)
+                            .is_some_and(|m| !m.structure_eta.eligible);
+                    }
+                    _ => return false,
+                }
+            }
+            false
+        }
         _ => false,
     }
 }
@@ -1307,16 +1695,34 @@ fn is_truly_cheap_expr(
 }
 
 /// Reducibility priority for Lazy Delta:
-/// `Abbrev` > `Regular(h)` descending `h` > `Definition(Opaque)` > `Theorem`.
+/// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
+/// > `Definition(Opaque)` > `Theorem`.
 /// Returns `None` for `Decl::Opaque`, `Decl::Axiom`, `Inductive`, `Constructor`, `Recursor`, `Quot`, non-`Const`.
 #[inline]
 fn delta_priority(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
     cutoff: u32,
-    head: ExprId,
+    term: ExprId,
 ) -> Option<(u8, u32)> {
-    let hot = pool.get_expr(head)?;
+    let mut cur = pool.strip_mdata(term);
+    let mut spine_len = 0usize;
+    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let mut head_hot = None;
+    for _ in 0..max_steps {
+        let hot = pool.get_expr(cur)?;
+        match hot.tag {
+            ExprTag::App => {
+                spine_len += 1;
+                cur = pool.strip_mdata(ExprId(hot.a));
+            }
+            _ => {
+                head_hot = Some(hot);
+                break;
+            }
+        }
+    }
+    let hot = head_hot?;
     if hot.tag != ExprTag::Const {
         return None;
     }
@@ -1329,7 +1735,43 @@ fn delta_priority(
             ..
         } => match hints {
             ReducibilityHints::Abbrev => Some((3, u32::MAX)),
-            ReducibilityHints::Regular(h) => Some((2, *h)),
+            ReducibilityHints::Regular(h) => {
+                let meta = env.arena.get_decl_meta(did);
+                if spine_len >= meta.lam_arity as usize {
+                    let mut target = meta.body_head;
+                    for hop in 0..=4 {
+                        if target == NameId::ANONYMOUS {
+                            break;
+                        }
+                        if let Some(rec) = env.get_rec(cutoff, target) {
+                            if rec.all.iter().all(|&ind| {
+                                env.get_ind_meta(cutoff, ind)
+                                    .is_some_and(|m| !m.is_rec)
+                            }) {
+                                return Some((3, u32::MAX - 1));
+                            }
+                            break;
+                        }
+                        if hop == 4 {
+                            break;
+                        }
+                        let Some(hop_did) = env.get_registered(cutoff, target) else {
+                            break;
+                        };
+                        if let Decl::Definition {
+                            hints: ReducibilityHints::Abbrev,
+                            safety: DefinitionSafety::Safe,
+                            ..
+                        } = env.arena.get_decl(hop_did)
+                        {
+                            target = env.arena.get_decl_meta(hop_did).body_head;
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                Some((2, *h))
+            }
             ReducibilityHints::Opaque => Some((1, 0)),
         },
         Decl::Theorem { .. } => Some((0, 0)),
@@ -2595,5 +3037,1147 @@ mod tests {
         assert!(is_def_eq(&env, &mut tc, unit_mk, x).unwrap());
         assert!(is_def_eq(&env, &mut tc, x, y).unwrap());
         assert!(is_def_eq(&env, &mut tc, y, x).unwrap());
+    }
+
+    #[test]
+    fn defeq_p4b_proj_shortcut_positive_and_fallback_to_reduction() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "Pair");
+        let n_pair_mk = arena.intern_name_str(n_pair, "mk");
+        let n_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "PairFn");
+        let n_pair_fn_mk = arena.intern_name_str(n_pair_fn, "mk");
+        let n_id_nat = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+        let n_id_pair = arena.intern_name_str(NameId::ANONYMOUS, "idPair");
+        let n_id_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "idPairFn");
+        let n_pair_a = arena.intern_name_str(NameId::ANONYMOUS, "pairA");
+        let n_pair_b = arena.intern_name_str(NameId::ANONYMOUS, "pairB");
+        let n_pair_fn_a = arena.intern_name_str(NameId::ANONYMOUS, "pairFnA");
+        let n_pair_fn_b = arena.intern_name_str(NameId::ANONYMOUS, "pairFnB");
+        let n_ax_pair = arena.intern_name_str(NameId::ANONYMOUS, "axPair");
+        let n_ax_pair_fn = arena.intern_name_str(NameId::ANONYMOUS, "axPairFn");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let pair_c = arena.intern_const(n_pair, &[]);
+        let pair_mk_c = arena.intern_const(n_pair_mk, &[]);
+        let pair_fn_c = arena.intern_const(n_pair_fn, &[]);
+        let pair_fn_mk_c = arena.intern_const(n_pair_fn_mk, &[]);
+        let b0 = arena.intern_bvar(0);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let pair_mk_inner = arena.intern_forall(nx, nat_c, pair_c, BinderInfo::Default);
+        let pair_mk_ty = arena.intern_forall(nx, nat_c, pair_mk_inner, BinderInfo::Default);
+        let pair_fn_mk_inner = arena.intern_forall(nx, nat_c, pair_fn_c, BinderInfo::Default);
+        let pair_fn_mk_ty =
+            arena.intern_forall(nx, nat_to_nat, pair_fn_mk_inner, BinderInfo::Default);
+
+        let pair_to_pair = arena.intern_forall(nx, pair_c, pair_c, BinderInfo::Default);
+        let pair_fn_to_pair_fn =
+            arena.intern_forall(nx, pair_fn_c, pair_fn_c, BinderInfo::Default);
+        let id_nat_val = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+        let id_pair_val = arena.intern_lam(nx, pair_c, b0, BinderInfo::Default);
+        let id_pair_fn_val = arena.intern_lam(nx, pair_fn_c, b0, BinderInfo::Default);
+
+        let lit7 = arena.intern_nat_u64(7);
+        let lit1 = arena.intern_nat_u64(1);
+        let lit2 = arena.intern_nat_u64(2);
+        let id_nat_c_arena = arena.intern_const(n_id_nat, &[]);
+        let id_nat_1 = arena.intern_app(id_nat_c_arena, lit1);
+        let id_nat_2 = arena.intern_app(id_nat_c_arena, lit2);
+
+        let pair_7 = arena.intern_app(pair_mk_c, lit7);
+        let pair_7_1 = arena.intern_app(pair_7, id_nat_1);
+        let pair_7_2 = arena.intern_app(pair_7, id_nat_2);
+        let nat_id_lam = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+        let pair_fn_lam = arena.intern_app(pair_fn_mk_c, nat_id_lam);
+        let pair_fn_1 = arena.intern_app(pair_fn_lam, lit1);
+        let pair_fn_2 = arena.intern_app(pair_fn_lam, lit2);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Inductive(InductiveInfo {
+                name: n_pair,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_pair]),
+                ctors: Box::new([n_pair_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_pair_mk,
+                level_params: Box::new([]),
+                ty: pair_mk_ty,
+                indep_ind: n_pair,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+            Decl::Inductive(InductiveInfo {
+                name: n_pair_fn,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_pair_fn]),
+                ctors: Box::new([n_pair_fn_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_pair_fn_mk,
+                level_params: Box::new([]),
+                ty: pair_fn_mk_ty,
+                indep_ind: n_pair_fn,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_id_nat,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                val: id_nat_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id_nat]),
+            },
+            Decl::Definition {
+                name: n_id_pair,
+                level_params: Box::new([]),
+                ty: pair_to_pair,
+                val: id_pair_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id_pair]),
+            },
+            Decl::Definition {
+                name: n_id_pair_fn,
+                level_params: Box::new([]),
+                ty: pair_fn_to_pair_fn,
+                val: id_pair_fn_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id_pair_fn]),
+            },
+            Decl::Definition {
+                name: n_pair_a,
+                level_params: Box::new([]),
+                ty: pair_c,
+                val: pair_7_1,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_pair_a]),
+            },
+            Decl::Definition {
+                name: n_pair_b,
+                level_params: Box::new([]),
+                ty: pair_c,
+                val: pair_7_2,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_pair_b]),
+            },
+            Decl::Definition {
+                name: n_pair_fn_a,
+                level_params: Box::new([]),
+                ty: pair_fn_c,
+                val: pair_fn_1,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_pair_fn_a]),
+            },
+            Decl::Definition {
+                name: n_pair_fn_b,
+                level_params: Box::new([]),
+                ty: pair_fn_c,
+                val: pair_fn_2,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_pair_fn_b]),
+            },
+            Decl::Axiom { name: n_ax_pair, level_params: Box::new([]), ty: pair_c, is_unsafe: false },
+            Decl::Axiom { name: n_ax_pair_fn, level_params: Box::new([]), ty: pair_fn_c, is_unsafe: false },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (mut env, mut tc) = setup_env(&arena);
+
+        env.ind_metas.insert(
+            n_pair,
+            InductiveMetadata {
+                name: n_pair,
+                level_params: Box::new([]),
+                all: Box::new([n_pair]),
+                ctors: Box::new([n_pair_mk]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_pair_mk),
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_pair_fn,
+            InductiveMetadata {
+                name: n_pair_fn,
+                level_params: Box::new([]),
+                all: Box::new([n_pair_fn]),
+                ctors: Box::new([n_pair_fn_mk]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_pair_fn_mk),
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+
+        let id_nat_c = tc.pool.mk_const(n_id_nat, &[]);
+        let id_pair_c = tc.pool.mk_const(n_id_pair, &[]);
+        let id_pair_fn_c = tc.pool.mk_const(n_id_pair_fn, &[]);
+        let pair_a_c = tc.pool.mk_const(n_pair_a, &[]);
+        let pair_b_c = tc.pool.mk_const(n_pair_b, &[]);
+        let pair_fn_a_c = tc.pool.mk_const(n_pair_fn_a, &[]);
+        let pair_fn_b_c = tc.pool.mk_const(n_pair_fn_b, &[]);
+        let ax_pair_c = tc.pool.mk_const(n_ax_pair, &[]);
+        let ax_pair_fn_c = tc.pool.mk_const(n_ax_pair_fn, &[]);
+
+        // 1. Positive `ProjShortcutArgs` on `(idPair axPair).0 =?= axPair.0`:
+        //    proves equality without calling `whnf` on either `Proj`.
+        let s1 = tc.pool.mk_app(id_pair_c, ax_pair_c);
+        let p1 = tc.pool.mk_proj(n_pair, 0, s1);
+        let p2 = tc.pool.mk_proj(n_pair, 0, ax_pair_c);
+        assert!(is_def_eq(&env, &mut tc, p1, p2).unwrap());
+        let s_key = if s1.0 <= ax_pair_c.0 {
+            (s1.0, ax_pair_c.0)
+        } else {
+            (ax_pair_c.0, s1.0)
+        };
+        assert_eq!(tc.scratch.defeq_cache.get(&s_key), Some(&true));
+        assert!(tc.scratch.whnf_cache.get(&p1.0).is_none());
+        assert!(tc.scratch.whnf_cache.get(&p2.0).is_none());
+
+        // 2. Positive `ProjShortcutArgs` with outer `args`:
+        //    `((idPairFn axPairFn).0 (idNat 42)) =?= (axPairFn.0 42)`.
+        let lit42 = tc.pool.mk_nat_u64(42);
+        let id_42 = tc.pool.mk_app(id_nat_c, lit42);
+        let id_pair_fn_a = tc.pool.mk_app(id_pair_fn_c, ax_pair_fn_c);
+        let pf_head1 = tc.pool.mk_proj(n_pair_fn, 0, id_pair_fn_a);
+        let pf_head2 = tc.pool.mk_proj(n_pair_fn, 0, ax_pair_fn_c);
+        let pf_app1 = tc.pool.mk_app(pf_head1, id_42);
+        let pf_app2 = tc.pool.mk_app(pf_head2, lit42);
+        assert!(is_def_eq(&env, &mut tc, pf_app1, pf_app2).unwrap());
+        assert!(tc.scratch.whnf_cache.get(&pf_head1.0).is_none());
+        assert!(tc.scratch.whnf_cache.get(&pf_head2.0).is_none());
+
+        // 3. Multi-field ctor-head skip (`proj-lazy-struct`): `pairA.0 =?= pairB.0` where
+        //    `pairA = Pair.mk 7 (idNat 1)` and `pairB = Pair.mk 7 (idNat 2)` skips `ProjShortcutArgs`,
+        //    reduces both `Proj`s to `7` (`true`), and NEVER compares `(idNat 1, idNat 2)`.
+        let fb1 = tc.pool.mk_proj(n_pair, 0, pair_a_c);
+        let fb2 = tc.pool.mk_proj(n_pair, 0, pair_b_c);
+        assert!(is_def_eq(&env, &mut tc, fb1, fb2).unwrap());
+        let discarded_key = if id_nat_1.0 <= id_nat_2.0 {
+            (id_nat_1.0, id_nat_2.0)
+        } else {
+            (id_nat_2.0, id_nat_1.0)
+        };
+        assert!(tc.scratch.defeq_cache.get(&discarded_key).is_none());
+
+        // 4. Multi-field ctor-head skip with outer `args`: `(pairFnA.0 42) =?= (pairFnB.0 42)`.
+        let fa1_proj = tc.pool.mk_proj(n_pair_fn, 0, pair_fn_a_c);
+        let fa2_proj = tc.pool.mk_proj(n_pair_fn, 0, pair_fn_b_c);
+        let fa1 = tc.pool.mk_app(fa1_proj, lit42);
+        let fa2 = tc.pool.mk_app(fa2_proj, lit42);
+        assert!(is_def_eq(&env, &mut tc, fa1, fa2).unwrap());
+
+        // 5. True `ProjShortcutArgs` false-fallback-to-reduction:
+        //    `(idPair pairA).0 =?= (idPair pairB).0`: neither head reduces directly to `Pair.mk`,
+        //    so `ProjShortcutArgs` runs, gets `false` on `idPair pairA =?= idPair pairB`,
+        //    falls back to `ContinueLazyDelta`, reduces both `Proj`s to `7`, and returns `true`.
+        let w1 = tc.pool.mk_app(id_pair_c, pair_a_c);
+        let w2 = tc.pool.mk_app(id_pair_c, pair_b_c);
+        let wb1 = tc.pool.mk_proj(n_pair, 0, w1);
+        let wb2 = tc.pool.mk_proj(n_pair, 0, w2);
+        assert!(is_def_eq(&env, &mut tc, wb1, wb2).unwrap());
+
+        // 6. Truly unequal projection fields: `pairA.1 =?= pairB.1` (`1 ≢ 2`) returns `false`.
+        let neq1 = tc.pool.mk_proj(n_pair, 1, pair_a_c);
+        let neq2 = tc.pool.mk_proj(n_pair, 1, pair_b_c);
+        assert!(!is_def_eq(&env, &mut tc, neq1, neq2).unwrap());
+    }
+
+    #[test]
+    fn defeq_p3b_is_ground_value_non_eta_ctor_app_and_nat_shortcut() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_add_impl = arena.intern_name_str(NameId::ANONYMOUS, "addImpl");
+        let n_id_nat = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "MyPair");
+        let n_pair_mk = arena.intern_name_str(n_pair, "mk");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "a");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let add_impl_c = arena.intern_const(n_add_impl, &[]);
+        let pair_c = arena.intern_const(n_pair, &[]);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat2_to_nat = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let pair_mk_inner = arena.intern_forall(nx, nat_c, pair_c, BinderInfo::Default);
+        let pair_mk_ty = arena.intern_forall(nx, nat_c, pair_mk_inner, BinderInfo::Default);
+        let add_body_0 = arena.intern_app(add_impl_c, b1);
+        let add_body = arena.intern_app(add_body_0, b0);
+        let add_val_inner = arena.intern_lam(nx, nat_c, add_body, BinderInfo::Default);
+        let add_val = arena.intern_lam(nx, nat_c, add_val_inner, BinderInfo::Default);
+        let id_val = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+
+        let decls = vec![
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_add_impl, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Definition {
+                name: n_add,
+                level_params: Box::new([]),
+                ty: nat2_to_nat,
+                val: add_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_add]),
+            },
+            Decl::Definition {
+                name: n_id_nat,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                val: id_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id_nat]),
+            },
+            Decl::Axiom { name: n_x, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+            Decl::Inductive(InductiveInfo {
+                name: n_pair,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_pair]),
+                ctors: Box::new([n_pair_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_pair_mk,
+                level_params: Box::new([]),
+                ty: pair_mk_ty,
+                indep_ind: n_pair,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (mut env, mut tc) = setup_env(&arena);
+
+        env.ind_metas.insert(
+            n_nat,
+            InductiveMetadata {
+                name: n_nat,
+                level_params: Box::new([]),
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: true,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: None,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_pair,
+            InductiveMetadata {
+                name: n_pair,
+                level_params: Box::new([]),
+                all: Box::new([n_pair]),
+                ctors: Box::new([n_pair_mk]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_pair_mk),
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+
+        let succ_c = tc.pool.mk_const(n_succ, &[]);
+        let zero_c = tc.pool.mk_const(n_zero, &[]);
+        let x_c = tc.pool.mk_const(n_x, &[]);
+        let succ_x = tc.pool.mk_app(succ_c, x_c);
+        assert!(is_ground_value(&env, &tc.pool, tc.decl_cutoff, zero_c));
+        assert!(is_ground_value(&env, &tc.pool, tc.decl_cutoff, succ_x));
+
+        // Structure-eta constructor application (`eligible == true`) is NOT a ground value.
+        let pair_mk_c = tc.pool.mk_const(n_pair_mk, &[]);
+        let pair_app_0 = tc.pool.mk_app(pair_mk_c, zero_c);
+        let pair_app = tc.pool.mk_app(pair_app_0, x_c);
+        assert!(!is_ground_value(&env, &tc.pool, tc.decl_cutoff, pair_app));
+
+        // `allow_shortcut` covers all 14 `nat_bin_op`s (e.g. `Nat.add` with non-cheap `idNat 1`).
+        let add_c = tc.pool.mk_const(n_add, &[]);
+        let id_nat_c = tc.pool.mk_const(n_id_nat, &[]);
+        let lit1 = tc.pool.mk_nat_u64(1);
+        let id_1 = tc.pool.mk_app(id_nat_c, lit1);
+        let lhs_0 = tc.pool.mk_app(add_c, id_1);
+        let lhs = tc.pool.mk_app(lhs_0, x_c);
+        let rhs_0 = tc.pool.mk_app(add_c, lit1);
+        let rhs = tc.pool.mk_app(rhs_0, x_c);
+        assert!(is_def_eq(&env, &mut tc, lhs, rhs).unwrap());
+    }
+
+    #[test]
+    fn defeq_p5b_delta_priority_non_rec_elim_wrapper() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let sort_u = arena.intern_sort(lu);
+
+        let n_bool = arena.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let n_true = arena.intern_name_str(n_bool, "true");
+        let n_false = arena.intern_name_str(n_bool, "false");
+        let n_brec = arena.intern_name_str(n_bool, "rec");
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_nrec = arena.intern_name_str(n_nat, "rec");
+        let n_bool_cases_abbrev = arena.intern_name_str(NameId::ANONYMOUS, "boolCasesAbbrev");
+        let n_ite_direct = arena.intern_name_str(NameId::ANONYMOUS, "myIteDirect");
+        let n_ite_hop = arena.intern_name_str(NameId::ANONYMOUS, "myIteHop");
+        let n_nat_wrap = arena.intern_name_str(NameId::ANONYMOUS, "myNatWrap");
+        let n_plain_reg = arena.intern_name_str(NameId::ANONYMOUS, "plainReg");
+        let n_plain_abbrev = arena.intern_name_str(NameId::ANONYMOUS, "plainAbbrev");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let bool_c = arena.intern_const(n_bool, &[]);
+        let true_c = arena.intern_const(n_true, &[]);
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let brec_1 = arena.intern_const(n_brec, &[l1]);
+        let nrec_1 = arena.intern_const(n_nrec, &[l1]);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+        let b3 = arena.intern_bvar(3);
+
+        let bool_motive_ty = arena.intern_forall(nx, bool_c, sort1, BinderInfo::Default);
+        let nat_motive_ty = arena.intern_forall(nx, nat_c, sort1, BinderInfo::Default);
+
+        let mk_4lam = |arena: &mut GlobalArena, motive_ty: ExprId, scrut_ty: ExprId, head: ExprId| {
+            let a1 = arena.intern_app(head, b3);
+            let a2 = arena.intern_app(a1, b2);
+            let a3 = arena.intern_app(a2, b1);
+            let app = arena.intern_app(a3, b0);
+            let l4 = arena.intern_lam(nx, scrut_ty, app, BinderInfo::Default);
+            let l3 = arena.intern_lam(nx, nat_c, l4, BinderInfo::Default);
+            let l2 = arena.intern_lam(nx, nat_c, l3, BinderInfo::Default);
+            arena.intern_lam(nx, motive_ty, l2, BinderInfo::Default)
+        };
+
+        let wrap_t3 = arena.intern_forall(nx, bool_c, nat_c, BinderInfo::Default);
+        let wrap_t2 = arena.intern_forall(nx, nat_c, wrap_t3, BinderInfo::Default);
+        let wrap_t1 = arena.intern_forall(nx, nat_c, wrap_t2, BinderInfo::Default);
+        let wrap_ty = arena.intern_forall(nx, bool_motive_ty, wrap_t1, BinderInfo::Default);
+
+        let nat_wrap_t3 = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_wrap_t2 = arena.intern_forall(nx, nat_c, nat_wrap_t3, BinderInfo::Default);
+        let nat_wrap_t1 = arena.intern_forall(nx, nat_c, nat_wrap_t2, BinderInfo::Default);
+        let nat_wrap_ty = arena.intern_forall(nx, nat_motive_ty, nat_wrap_t1, BinderInfo::Default);
+
+        let abbrev_cases_val = mk_4lam(&mut arena, bool_motive_ty, bool_c, brec_1);
+        let abbrev_cases_c = arena.intern_const(n_bool_cases_abbrev, &[]);
+        let ite_direct_val = mk_4lam(&mut arena, bool_motive_ty, bool_c, brec_1);
+        let ite_hop_val = mk_4lam(&mut arena, bool_motive_ty, bool_c, abbrev_cases_c);
+        let nat_wrap_val = mk_4lam(&mut arena, nat_motive_ty, nat_c, nrec_1);
+
+        let decls = vec![
+            Decl::Inductive(InductiveInfo {
+                name: n_bool,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_bool]),
+                ctors: Box::new([n_true, n_false]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_true,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: n_bool,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_false,
+                level_params: Box::new([]),
+                ty: bool_c,
+                indep_ind: n_bool,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_brec,
+                level_params: Box::new([nu]),
+                ty: sort_u,
+                all: Box::new([n_bool]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_nrec,
+                level_params: Box::new([nu]),
+                ty: sort_u,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_bool_cases_abbrev,
+                level_params: Box::new([]),
+                ty: wrap_ty,
+                val: abbrev_cases_val,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_bool_cases_abbrev]),
+            },
+            Decl::Definition {
+                name: n_ite_direct,
+                level_params: Box::new([]),
+                ty: wrap_ty,
+                val: ite_direct_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_ite_direct]),
+            },
+            Decl::Definition {
+                name: n_ite_hop,
+                level_params: Box::new([]),
+                ty: wrap_ty,
+                val: ite_hop_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_ite_hop]),
+            },
+            Decl::Definition {
+                name: n_nat_wrap,
+                level_params: Box::new([]),
+                ty: nat_wrap_ty,
+                val: nat_wrap_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_nat_wrap]),
+            },
+            Decl::Definition {
+                name: n_plain_reg,
+                level_params: Box::new([]),
+                ty: bool_c,
+                val: true_c,
+                hints: ReducibilityHints::Regular(100),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_plain_reg]),
+            },
+            Decl::Definition {
+                name: n_plain_abbrev,
+                level_params: Box::new([]),
+                ty: bool_c,
+                val: true_c,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_plain_abbrev]),
+            },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (mut env, mut tc) = setup_env(&arena);
+
+        env.ind_metas.insert(
+            n_bool,
+            InductiveMetadata {
+                name: n_bool,
+                level_params: Box::new([]),
+                all: Box::new([n_bool]),
+                ctors: Box::new([n_true, n_false]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: None,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_nat,
+            InductiveMetadata {
+                name: n_nat,
+                level_params: Box::new([]),
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: true,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: None,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: false,
+                },
+            },
+        );
+
+        let arg = tc.pool.mk_nat_u64(0);
+        let mk_4app = |pool: &mut ExprPool<'_>, name: NameId| {
+            let c = pool.mk_const(name, &[]);
+            let a1 = pool.mk_app(c, arg);
+            let a2 = pool.mk_app(a1, arg);
+            let a3 = pool.mk_app(a2, arg);
+            pool.mk_app(a3, arg)
+        };
+
+        let sat_direct = mk_4app(&mut tc.pool, n_ite_direct);
+        let sat_hop = mk_4app(&mut tc.pool, n_ite_hop);
+        let ite_direct_c = tc.pool.mk_const(n_ite_direct, &[]);
+        let unsat_1 = tc.pool.mk_app(ite_direct_c, arg);
+        let unsat_direct = tc.pool.mk_app(unsat_1, arg);
+        let sat_nat = mk_4app(&mut tc.pool, n_nat_wrap);
+        let plain_reg = tc.pool.mk_const(n_plain_reg, &[]);
+        let plain_abbrev = tc.pool.mk_const(n_plain_abbrev, &[]);
+
+        let p_abbrev = delta_priority(&env, &tc.pool, tc.decl_cutoff, plain_abbrev);
+        let p_direct = delta_priority(&env, &tc.pool, tc.decl_cutoff, sat_direct);
+        let p_hop = delta_priority(&env, &tc.pool, tc.decl_cutoff, sat_hop);
+        let p_unsat = delta_priority(&env, &tc.pool, tc.decl_cutoff, unsat_direct);
+        let p_nat = delta_priority(&env, &tc.pool, tc.decl_cutoff, sat_nat);
+        let p_reg = delta_priority(&env, &tc.pool, tc.decl_cutoff, plain_reg);
+
+        assert_eq!(p_abbrev, Some((3, u32::MAX)));
+        assert_eq!(p_direct, Some((3, u32::MAX - 1)));
+        assert_eq!(p_hop, Some((3, u32::MAX - 1)));
+        assert_eq!(p_unsat, Some((2, 0)));
+        assert_eq!(p_nat, Some((2, 0)));
+        assert_eq!(p_reg, Some((2, 100)));
+        assert!(p_abbrev > p_direct);
+        assert!(p_direct > p_reg);
+        assert!(p_hop > p_reg);
+    }
+
+    #[test]
+    fn defeq_proj_hadd_reduces_before_nat_add_delta() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let l2 = arena.intern_level(LevelNode::Succ(l1));
+        let sort2 = arena.intern_sort(l2);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_add_trap = arena.intern_name_str(NameId::ANONYMOUS, "addTrap");
+        let n_add_impl = arena.intern_name_str(NameId::ANONYMOUS, "addImpl");
+        let n_id_nat = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_cls_add = arena.intern_name_str(NameId::ANONYMOUS, "Add");
+        let n_cls_add_mk = arena.intern_name_str(n_cls_add, "mk");
+        let n_hadd = arena.intern_name_str(NameId::ANONYMOUS, "HAdd");
+        let n_hadd_mk = arena.intern_name_str(n_hadd, "mk");
+        let n_inst_add_nat = arena.intern_name_str(NameId::ANONYMOUS, "instAddNat");
+        let n_inst_hadd = arena.intern_name_str(NameId::ANONYMOUS, "instHAdd");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "a");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let zero_c = arena.intern_const(n_zero, &[]);
+        let succ_c = arena.intern_const(n_succ, &[]);
+        let add_c = arena.intern_const(n_add, &[]);
+        let add_trap_c = arena.intern_const(n_add_trap, &[]);
+        let add_impl_c = arena.intern_const(n_add_impl, &[]);
+        let cls_add_c = arena.intern_const(n_cls_add, &[]);
+        let cls_add_mk_c = arena.intern_const(n_cls_add_mk, &[]);
+        let hadd_c = arena.intern_const(n_hadd, &[]);
+        let hadd_mk_c = arena.intern_const(n_hadd_mk, &[]);
+        let inst_add_nat_c = arena.intern_const(n_inst_add_nat, &[]);
+
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+        let b3 = arena.intern_bvar(3);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat2_to_nat = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+
+        // `addImpl : Nat -> Nat -> Nat` (Axiom), `addTrap := fun a b => addImpl a b`,
+        // `Nat.add := fun a b => addTrap a b` (`Regular(1)`).
+        let impl_app0 = arena.intern_app(add_impl_c, b1);
+        let impl_app = arena.intern_app(impl_app0, b0);
+        let trap_val0 = arena.intern_lam(nx, nat_c, impl_app, BinderInfo::Default);
+        let trap_val = arena.intern_lam(nx, nat_c, trap_val0, BinderInfo::Default);
+
+        let trap_app0 = arena.intern_app(add_trap_c, b1);
+        let trap_app = arena.intern_app(trap_app0, b0);
+        let add_val0 = arena.intern_lam(nx, nat_c, trap_app, BinderInfo::Default);
+        let add_val = arena.intern_lam(nx, nat_c, add_val0, BinderInfo::Default);
+
+        let id_val = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+        let x_val = arena.intern_app(succ_c, zero_c);
+
+        // `Add : Type -> Type`, `Add.mk : (α : Type) -> (α -> α -> α) -> Add α`
+        let add_cls_ty = arena.intern_forall(nx, sort1, sort1, BinderInfo::Default);
+        let b0_to_b0 = arena.intern_forall(nx, b1, b2, BinderInfo::Default);
+        let b0_2_to_b0 = arena.intern_forall(nx, b0, b0_to_b0, BinderInfo::Default);
+        let add_b1 = arena.intern_app(cls_add_c, b1);
+        let cls_add_mk_inner = arena.intern_forall(nx, b0_2_to_b0, add_b1, BinderInfo::Default);
+        let cls_add_mk_ty = arena.intern_forall(nx, sort1, cls_add_mk_inner, BinderInfo::Default);
+
+        // `HAdd : Type -> Type -> Type -> Type`
+        let hadd_t2 = arena.intern_forall(nx, sort1, sort1, BinderInfo::Default);
+        let hadd_t1 = arena.intern_forall(nx, sort1, hadd_t2, BinderInfo::Default);
+        let hadd_ty = arena.intern_forall(nx, sort1, hadd_t1, BinderInfo::Default);
+
+        // `HAdd.mk : (α β γ : Type) -> (α -> β -> γ) -> HAdd α β γ`
+        let b3_b2_b1 = arena.intern_forall(nx, b2, b2, BinderInfo::Default);
+        let hfn_ty = arena.intern_forall(nx, b2, b3_b2_b1, BinderInfo::Default);
+        let hadd_a0 = arena.intern_app(hadd_c, b3);
+        let hadd_a1 = arena.intern_app(hadd_a0, b2);
+        let hadd_a2 = arena.intern_app(hadd_a1, b1);
+        let hadd_mk_t3 = arena.intern_forall(nx, hfn_ty, hadd_a2, BinderInfo::Default);
+        let hadd_mk_t2 = arena.intern_forall(nx, sort1, hadd_mk_t3, BinderInfo::Default);
+        let hadd_mk_t1 = arena.intern_forall(nx, sort1, hadd_mk_t2, BinderInfo::Default);
+        let hadd_mk_ty = arena.intern_forall(nx, sort1, hadd_mk_t1, BinderInfo::Default);
+
+        // `instAddNat : Add Nat := Add.mk Nat Nat.add`
+        let add_nat_ty = arena.intern_app(cls_add_c, nat_c);
+        let inst_add_nat_0 = arena.intern_app(cls_add_mk_c, nat_c);
+        let inst_add_nat_val = arena.intern_app(inst_add_nat_0, add_c);
+
+        // `instHAdd : (α : Type) -> Add α -> HAdd α α α := fun α inst => HAdd.mk α α α (Proj(Add, 0, inst))`
+        let add_b0 = arena.intern_app(cls_add_c, b0);
+        let hadd_b1_0 = arena.intern_app(hadd_c, b1);
+        let hadd_b1_1 = arena.intern_app(hadd_b1_0, b1);
+        let hadd_b1_2 = arena.intern_app(hadd_b1_1, b1);
+        let inst_hadd_inner = arena.intern_forall(nx, add_b0, hadd_b1_2, BinderInfo::Default);
+        let inst_hadd_ty = arena.intern_forall(nx, sort1, inst_hadd_inner, BinderInfo::Default);
+
+        let proj_inst = arena.intern_proj(n_cls_add, 0, b0);
+        let hm0 = arena.intern_app(hadd_mk_c, b1);
+        let hm1 = arena.intern_app(hm0, b1);
+        let hm2 = arena.intern_app(hm1, b1);
+        let hm3 = arena.intern_app(hm2, proj_inst);
+        let inst_hadd_lam0 = arena.intern_lam(nx, add_b0, hm3, BinderInfo::Default);
+        let inst_hadd_val = arena.intern_lam(nx, sort1, inst_hadd_lam0, BinderInfo::Default);
+
+        let decls = vec![
+            Decl::Inductive(InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_add_impl, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Definition {
+                name: n_add_trap,
+                level_params: Box::new([]),
+                ty: nat2_to_nat,
+                val: trap_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_add_trap]),
+            },
+            Decl::Definition {
+                name: n_add,
+                level_params: Box::new([]),
+                ty: nat2_to_nat,
+                val: add_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_add]),
+            },
+            Decl::Definition {
+                name: n_id_nat,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                val: id_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_id_nat]),
+            },
+            Decl::Definition {
+                name: n_x,
+                level_params: Box::new([]),
+                ty: nat_c,
+                val: x_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_x]),
+            },
+            Decl::Inductive(InductiveInfo {
+                name: n_cls_add,
+                level_params: Box::new([]),
+                ty: add_cls_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([n_cls_add]),
+                ctors: Box::new([n_cls_add_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_cls_add_mk,
+                level_params: Box::new([]),
+                ty: cls_add_mk_ty,
+                indep_ind: n_cls_add,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Inductive(InductiveInfo {
+                name: n_hadd,
+                level_params: Box::new([]),
+                ty: hadd_ty,
+                num_params: 3,
+                num_indices: 0,
+                all: Box::new([n_hadd]),
+                ctors: Box::new([n_hadd_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_hadd_mk,
+                level_params: Box::new([]),
+                ty: hadd_mk_ty,
+                indep_ind: n_hadd,
+                cidx: 0,
+                num_params: 3,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_inst_add_nat,
+                level_params: Box::new([]),
+                ty: add_nat_ty,
+                val: inst_add_nat_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_inst_add_nat]),
+            },
+            Decl::Definition {
+                name: n_inst_hadd,
+                level_params: Box::new([]),
+                ty: inst_hadd_ty,
+                val: inst_hadd_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_inst_hadd]),
+            },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (mut env, mut tc) = setup_env(&arena);
+
+        env.ind_metas.insert(
+            n_cls_add,
+            InductiveMetadata {
+                name: n_cls_add,
+                level_params: Box::new([]),
+                all: Box::new([n_cls_add]),
+                ctors: Box::new([n_cls_add_mk]),
+                num_params: 1,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_cls_add_mk),
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_hadd,
+            InductiveMetadata {
+                name: n_hadd,
+                level_params: Box::new([]),
+                all: Box::new([n_hadd]),
+                ctors: Box::new([n_hadd_mk]),
+                num_params: 3,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_hadd_mk),
+                    num_params: 3,
+                    num_fields: 1,
+                    is_unit_like: false,
+                },
+            },
+        );
+        let _ = sort2;
+
+        let inst_hadd_c = tc.pool.mk_const(n_inst_hadd, &[]);
+        let inst_hadd_nat_0 = tc.pool.mk_app(inst_hadd_c, nat_c);
+        let inst_hadd_nat = tc.pool.mk_app(inst_hadd_nat_0, inst_add_nat_c);
+        let proj_hadd = tc.pool.mk_proj(n_hadd, 0, inst_hadd_nat);
+        let x_c = tc.pool.mk_const(n_x, &[]);
+        let lit0 = tc.pool.mk_nat_u64(0);
+        let id_nat_c = tc.pool.mk_const(n_id_nat, &[]);
+        let id_x = tc.pool.mk_app(id_nat_c, x_c);
+
+        // 1. `Proj(HAdd, 0, instHAdd Nat instAddNat) x 0 =?= Nat.add x 0`
+        //    reduces `Proj` first -> `Nat.add x 0 == Nat.add x 0` without unfolding `x` or `Nat.add`.
+        let lhs0 = tc.pool.mk_app(proj_hadd, x_c);
+        let lhs = tc.pool.mk_app(lhs0, lit0);
+        let rhs0 = tc.pool.mk_app(add_c, x_c);
+        let rhs = tc.pool.mk_app(rhs0, lit0);
+        assert!(is_def_eq(&env, &mut tc, lhs, rhs).unwrap());
+        assert!(is_def_eq(&env, &mut tc, rhs, lhs).unwrap());
+        assert!(tc.scratch.whnf_cache.get(&x_c.0).is_none());
+
+        // 2. With `(idNat x)` on the `Nat.add` side: `Proj` reduces first to `Nat.add`, then
+        //    `Nat.add`'s `DefShortcutArgs` proves `x =?= idNat x` WITHOUT unfolding `Nat.add` to `addTrap`/`addImpl`!
+        let rhs_id0 = tc.pool.mk_app(add_c, id_x);
+        let rhs_id = tc.pool.mk_app(rhs_id0, lit0);
+        assert!(is_def_eq(&env, &mut tc, lhs, rhs_id).unwrap());
+        assert!(is_def_eq(&env, &mut tc, rhs_id, lhs).unwrap());
+
+        // 3. `Proj(Add, 0, instAddNat) x 0 =?= Nat.add (idNat x) 0` (direct `Regular` field `Nat.add`
+        //    extracted via `whnf_proj_one_step` without unfolding `Nat.add` into `addTrap`/`addImpl`).
+        let proj_add = tc.pool.mk_proj(n_cls_add, 0, inst_add_nat_c);
+        let add_lhs0 = tc.pool.mk_app(proj_add, x_c);
+        let add_lhs = tc.pool.mk_app(add_lhs0, lit0);
+        assert!(is_def_eq(&env, &mut tc, add_lhs, rhs_id).unwrap());
+        assert!(is_def_eq(&env, &mut tc, rhs_id, add_lhs).unwrap());
+
+        let impl_l0 = tc.pool.mk_app(add_impl_c, x_c);
+        let impl_l = tc.pool.mk_app(impl_l0, lit0);
+        let impl_r0 = tc.pool.mk_app(add_impl_c, id_x);
+        let impl_r = tc.pool.mk_app(impl_r0, lit0);
+        let impl_key = if impl_l.0 <= impl_r.0 {
+            (impl_l.0, impl_r.0)
+        } else {
+            (impl_r.0, impl_l.0)
+        };
+        assert!(tc.scratch.defeq_cache.get(&impl_key).is_none());
     }
 }

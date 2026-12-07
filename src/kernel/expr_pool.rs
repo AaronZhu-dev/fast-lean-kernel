@@ -539,6 +539,9 @@ impl<'a> ExprPool<'a> {
     // -------------------------------------------------------------------------
 
     pub fn mk_bvar(&mut self, idx: u32) -> ExprId {
+        if let Some(id) = self.arena.lookup_bvar(idx) {
+            return id;
+        }
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -562,6 +565,11 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_sort(&mut self, level: LevelId) -> ExprId {
+        if (level.0 as usize) < self.arena.levels.len() {
+            if let Some(id) = self.arena.lookup_sort(level) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -589,6 +597,13 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
+        if (name.0 as usize) < self.arena.names.len()
+            && levels.iter().all(|l| (l.0 as usize) < self.arena.levels.len())
+        {
+            if let Some(id) = self.arena.lookup_const(name, levels) {
+                return id;
+            }
+        }
         let h = hash_expr_const(name, levels);
         let exprs = &self.scratch_exprs;
         let cold_levels = &self.scratch_cold_levels;
@@ -627,6 +642,11 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        if ((fn_id.0 | arg_id.0) & SCRATCH_EXPR_BIT) == 0 {
+            if let Some(id) = self.arena.lookup_app(fn_id, arg_id) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -660,6 +680,11 @@ impl<'a> ExprPool<'a> {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
+        if ((domain_ty.0 | body.0) & SCRATCH_EXPR_BIT) == 0 {
+            if let Some(id) = self.arena.lookup_lam(domain_ty, body) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -698,6 +723,11 @@ impl<'a> ExprPool<'a> {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
+        if ((domain_ty.0 | body.0) & SCRATCH_EXPR_BIT) == 0 {
+            if let Some(id) = self.arena.lookup_forall(domain_ty, body) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -736,6 +766,11 @@ impl<'a> ExprPool<'a> {
         body: ExprId,
         non_dep: bool,
     ) -> ExprId {
+        if ((ty.0 | value.0 | body.0) & SCRATCH_EXPR_BIT) == 0 {
+            if let Some(id) = self.arena.lookup_let(ty, value, body, non_dep) {
+                return id;
+            }
+        }
         let h = hash_expr_let(ty, value, body, non_dep);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -780,6 +815,9 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_nat_u64(&mut self, v: u64) -> ExprId {
+        if let Some(id) = self.arena.lookup_nat_u64(v) {
+            return id;
+        }
         let lo = v as u32;
         let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
@@ -807,6 +845,9 @@ impl<'a> ExprPool<'a> {
         if let Some(small) = v.to_u64() {
             return self.mk_nat_u64(small);
         }
+        if let Some(id) = self.arena.lookup_nat_big(v) {
+            return id;
+        }
         let h = hash_expr_nat_big(v);
         let exprs = &self.scratch_exprs;
         let bignats = &self.scratch_cold_bignats;
@@ -832,6 +873,9 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_str(&mut self, s: &str) -> ExprId {
+        if let Some(id) = self.arena.lookup_str(s) {
+            return id;
+        }
         let h = hash_expr_str(s);
         let exprs = &self.scratch_exprs;
         let strings = &self.scratch_cold_strings;
@@ -857,6 +901,13 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+        if (struct_name.0 as usize) < self.arena.names.len()
+            && (struct_expr.0 & SCRATCH_EXPR_BIT) == 0
+        {
+            if let Some(id) = self.arena.lookup_proj(struct_name, field_idx, struct_expr) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -905,6 +956,11 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_mdata(&mut self, inner: ExprId) -> ExprId {
+        if (inner.0 & SCRATCH_EXPR_BIT) == 0 {
+            if let Some(id) = self.arena.lookup_mdata(inner) {
+                return id;
+            }
+        }
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
@@ -1656,7 +1712,10 @@ mod tests {
         assert_eq!(pool.get_str(s_str), Some("scratch_s"));
         assert_eq!(pool.get_str(g_str), Some("global_s"));
 
-        let s_lam = pool.mk_lam(nv, prop, b0, BinderInfo::StrictImplicit);
+        assert_eq!(pool.mk_lam(nv, prop, b0, BinderInfo::StrictImplicit), g_lam);
+
+        let b1 = pool.mk_bvar(1);
+        let s_lam = pool.mk_lam(nv, prop, b1, BinderInfo::StrictImplicit);
         assert_eq!(
             pool.get_binder(s_lam),
             Some(ColdBinder {
@@ -1665,7 +1724,7 @@ mod tests {
             })
         );
         // Hash-consing in scratch ignores binder name & info.
-        let s_lam2 = pool.mk_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
+        let s_lam2 = pool.mk_lam(NameId::ANONYMOUS, prop, b1, BinderInfo::Default);
         assert_eq!(s_lam, s_lam2);
     }
 
@@ -1851,5 +1910,70 @@ mod tests {
             expected = pool.mk_app(expected, expected);
         }
         assert_eq!(dag_inst, expected);
+    }
+
+    #[test]
+    fn mk_preserves_global_expr_ids_when_all_children_global() {
+        let mut arena = GlobalArena::new();
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let ns = arena.intern_name_str(NameId::ANONYMOUS, "S");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+
+        let g_b0 = arena.intern_bvar(0);
+        let g_sort0 = arena.intern_sort(LevelId::ZERO);
+        let g_const = arena.intern_const(nf, &[lu]);
+        let g_app = arena.intern_app(g_const, g_sort0);
+        let g_lam = arena.intern_lam(nx, g_sort0, g_b0, BinderInfo::Implicit);
+        let g_pi = arena.intern_forall(nx, g_sort0, g_b0, BinderInfo::Default);
+        let g_let_dep = arena.intern_let(nx, g_sort0, g_sort0, g_b0, false);
+        let g_let_nondep = arena.intern_let(nx, g_sort0, g_sort0, g_b0, true);
+        let g_proj = arena.intern_proj(ns, 1, g_const);
+        let g_mdata = arena.intern_mdata(g_app);
+        let g_nat_u64 = arena.intern_nat_u64(77);
+        let huge = BigUint::parse_bytes(b"99999999999999999999999999999", 10).unwrap();
+        let g_nat_big = arena.intern_nat_big(&huge);
+        let g_str = arena.intern_str("global_lit");
+
+        let mut pool = ExprPool::new(&arena);
+        assert_eq!(pool.mk_bvar(0), g_b0);
+        assert_eq!(pool.mk_sort(LevelId::ZERO), g_sort0);
+        assert_eq!(pool.mk_const(nf, &[lu]), g_const);
+        assert_eq!(pool.mk_app(g_const, g_sort0), g_app);
+        // Alpha-eq preserves global id even with different binder name/info
+        assert_eq!(
+            pool.mk_lam(NameId::ANONYMOUS, g_sort0, g_b0, BinderInfo::Default),
+            g_lam
+        );
+        assert_eq!(
+            pool.mk_forall(NameId::ANONYMOUS, g_sort0, g_b0, BinderInfo::Implicit),
+            g_pi
+        );
+        assert_eq!(
+            pool.mk_let(NameId::ANONYMOUS, g_sort0, g_sort0, g_b0, false),
+            g_let_dep
+        );
+        assert_eq!(
+            pool.mk_let(NameId::ANONYMOUS, g_sort0, g_sort0, g_b0, true),
+            g_let_nondep
+        );
+        assert_eq!(pool.mk_proj(ns, 1, g_const), g_proj);
+        assert_eq!(pool.mk_mdata(g_app), g_mdata);
+        assert_eq!(pool.mk_nat_u64(77), g_nat_u64);
+        assert_eq!(pool.mk_nat_big(&BigUint::from(77u64)), g_nat_u64);
+        assert_eq!(pool.mk_nat_big(&huge), g_nat_big);
+        assert_eq!(pool.mk_str("global_lit"), g_str);
+        // Zero scratch nodes should have been allocated!
+        assert_eq!(pool.scratch_len(), 0);
+
+        // Scratch level or scratch child must NOT hit global and allocates in scratch.
+        let l_scratch = pool.levels.mk_succ(lu);
+        let s_sort = pool.mk_sort(l_scratch);
+        assert_ne!(s_sort.0 & SCRATCH_EXPR_BIT, 0);
+        let s_const = pool.mk_const(nf, &[l_scratch]);
+        assert_ne!(s_const.0 & SCRATCH_EXPR_BIT, 0);
+        let s_app = pool.mk_app(g_const, s_sort);
+        assert_ne!(s_app.0 & SCRATCH_EXPR_BIT, 0);
     }
 }

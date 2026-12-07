@@ -133,6 +133,20 @@ impl<'a, 'b, 'c> ProjOracle for EnvProjOracle<'a, 'b, 'c> {
         Ok(self.tc.pool.lower_bvar0(body))
     }
 
+    fn lower_bvars(
+        &mut self,
+        expr: ExprId,
+        amount: u32,
+        cutoff: u32,
+    ) -> Result<ExprId, KernelError> {
+        if amount == 0 {
+            return Ok(expr);
+        }
+        let delta = -i32::try_from(amount)
+            .map_err(|_| KernelError::new("PROJ_INVALID", "bvar shift overflow"))?;
+        Ok(self.tc.pool.shift_bvars(expr, delta, cutoff))
+    }
+
     fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
         self.tc.pool.get_expr(id)
     }

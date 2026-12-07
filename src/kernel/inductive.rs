@@ -466,6 +466,21 @@ pub trait ProjOracle {
     /// Lowers all loose bvars `> 0` in `body` by 1 (valid only when `!has_loose_bvar(body, 0)`).
     fn lower_bvar0(&mut self, body: ExprId) -> Result<ExprId, KernelError>;
 
+    /// Lowers all loose bvars `>= cutoff` in `expr` by `amount`.
+    fn lower_bvars(
+        &mut self,
+        expr: ExprId,
+        amount: u32,
+        cutoff: u32,
+    ) -> Result<ExprId, KernelError> {
+        let _ = cutoff;
+        let mut cur = expr;
+        for _ in 0..amount {
+            cur = self.lower_bvar0(cur)?;
+        }
+        Ok(cur)
+    }
+
     fn resolve_expr(&self, arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
         ExprStore::get_expr(arena, id)
     }
@@ -728,6 +743,20 @@ impl<'a, 'b> ProjOracle for EnvProjOracle<'a, 'b> {
 
     fn lower_bvar0(&mut self, body: ExprId) -> Result<ExprId, KernelError> {
         Ok(self.tc.pool.lower_bvar0(body))
+    }
+
+    fn lower_bvars(
+        &mut self,
+        expr: ExprId,
+        amount: u32,
+        cutoff: u32,
+    ) -> Result<ExprId, KernelError> {
+        if amount == 0 {
+            return Ok(expr);
+        }
+        let delta = -i32::try_from(amount)
+            .map_err(|_| KernelError::new("PROJ_INVALID", "bvar shift overflow"))?;
+        Ok(self.tc.pool.shift_bvars(expr, delta, cutoff))
     }
 
     fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
@@ -2714,15 +2743,43 @@ pub fn validate_proj_safety<O: ProjOracle>(
         });
     }
 
-    // 3. Reduce `struct_expr_ty` via `whnf` and verify head == `struct_name` with exact params.
-    let whnf_struct_ty = oracle.whnf(struct_expr_ty);
-    let (_head, param_args, hnode, inst_levels) = {
+    // 3. Fast-path `struct_expr_ty` when head is already `Const(struct_name, _)`; otherwise reduce via `whnf`.
+    let fast_match = {
         let store = ProjOracleStore(arena, oracle);
-        let (head, param_args) = unwrap_app_spine_in(&store, whnf_struct_ty)
+        let clean_ty = strip_mdata_in(&store, struct_expr_ty)
+            .map_err(|e| ProjError::OracleError(e.to_string()))?;
+        let (head, param_args) = unwrap_app_spine_in(&store, clean_ty)
             .map_err(|e| ProjError::OracleError(e.to_string()))?;
         let hnode = store.get_expr(head);
-        let inst_levels: Option<Vec<LevelId>> = store.get_const_levels(head).map(|s| s.to_vec());
-        (head, param_args, hnode, inst_levels)
+        match hnode {
+            Some(h) if h.tag == ExprTag::Const && NameId(h.a) == struct_name => {
+                let inst_levels: Option<Vec<LevelId>> =
+                    store.get_const_levels(head).map(|s| s.to_vec());
+                Some((clean_ty, param_args, h, inst_levels))
+            }
+            Some(_) => None,
+            None => {
+                return Err(ProjError::OracleError("struct type head out of bounds".into()));
+            }
+        }
+    };
+    let (whnf_struct_ty, param_args, hnode, inst_levels) = match fast_match {
+        Some((clean_ty, param_args, hnode, inst_levels)) => {
+            (clean_ty, param_args, Some(hnode), inst_levels)
+        }
+        None => {
+            let whnf_struct_ty = oracle.whnf(struct_expr_ty);
+            let (param_args, hnode, inst_levels) = {
+                let store = ProjOracleStore(arena, oracle);
+                let (head, param_args) = unwrap_app_spine_in(&store, whnf_struct_ty)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                let hnode = store.get_expr(head);
+                let inst_levels: Option<Vec<LevelId>> =
+                    store.get_const_levels(head).map(|s| s.to_vec());
+                (param_args, hnode, inst_levels)
+            };
+            (whnf_struct_ty, param_args, hnode, inst_levels)
+        }
     };
     let Some(hnode) = hnode else {
         return Err(ProjError::OracleError("struct type head out of bounds".into()));
@@ -2769,28 +2826,63 @@ pub fn validate_proj_safety<O: ProjOracle>(
         .map_err(|e| ProjError::OracleError(e.to_string()))?;
 
     let mut dependent_prior_fields = Vec::new();
+    let mut pending_lowers: u32 = 0;
     for i in 0..field_idx {
-        let w = oracle.whnf(cur);
-        let node = {
+        let (mut dom, mut body) = {
             let store = ProjOracleStore(arena, oracle);
-            let c_clean = strip_mdata_in(&store, w)
+            let c_clean = strip_mdata_in(&store, cur)
                 .map_err(|e| ProjError::OracleError(e.to_string()))?;
-            store.get_expr(c_clean)
+            match store.get_expr(c_clean) {
+                Some(node) if node.tag == ExprTag::ForallE => (ExprId(node.a), ExprId(node.b)),
+                _ => {
+                    drop(store);
+                    if pending_lowers > 0 {
+                        cur = oracle
+                            .lower_bvars(cur, pending_lowers, pending_lowers)
+                            .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                        pending_lowers = 0;
+                    }
+                    let w = oracle.whnf(cur);
+                    let store = ProjOracleStore(arena, oracle);
+                    let w_clean = strip_mdata_in(&store, w)
+                        .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                    let node = store.get_expr(w_clean).ok_or_else(|| {
+                        ProjError::OracleError("ctor field telescope out of bounds".into())
+                    })?;
+                    if node.tag != ExprTag::ForallE {
+                        return Err(ProjError::CtorTelescopeTooShort {
+                            ind: struct_name,
+                            ctor: ctor.name,
+                            required: field_idx + 1,
+                        });
+                    }
+                    (ExprId(node.a), ExprId(node.b))
+                }
+            }
         };
-        let Some(node) = node else {
-            return Err(ProjError::OracleError("ctor field telescope out of bounds".into()));
-        };
-        if node.tag != ExprTag::ForallE {
-            return Err(ProjError::CtorTelescopeTooShort {
-                ind: struct_name,
-                ctor: ctor.name,
-                required: field_idx + 1,
-            });
-        }
-        let dom = ExprId(node.a);
-        let body = ExprId(node.b);
 
         if has_loose_bvar_in(&ProjOracleStore(arena, oracle), body, 0) {
+            if pending_lowers > 0 {
+                cur = oracle
+                    .lower_bvars(cur, pending_lowers, pending_lowers)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                pending_lowers = 0;
+                let store = ProjOracleStore(arena, oracle);
+                cur = strip_mdata_in(&store, cur)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                let node = store.get_expr(cur).ok_or_else(|| {
+                    ProjError::OracleError("ctor field telescope out of bounds".into())
+                })?;
+                if node.tag != ExprTag::ForallE {
+                    return Err(ProjError::CtorTelescopeTooShort {
+                        ind: struct_name,
+                        ctor: ctor.name,
+                        required: field_idx + 1,
+                    });
+                }
+                dom = ExprId(node.a);
+                body = ExprId(node.b);
+            }
             if is_prop_struct {
                 let dom_is_prop = oracle
                     .is_prop_type(dom)
@@ -2808,33 +2900,45 @@ pub fn validate_proj_safety<O: ProjOracle>(
                 .subst_bvar0_with_proj(body, struct_name, i, struct_expr)
                 .map_err(|e| ProjError::OracleError(e.to_string()))?;
         } else {
-            cur = oracle
-                .lower_bvar0(body)
-                .map_err(|e| ProjError::OracleError(e.to_string()))?;
+            pending_lowers = pending_lowers
+                .checked_add(1)
+                .ok_or_else(|| ProjError::OracleError("pending_lowers overflow".into()))?;
+            cur = body;
         }
     }
 
     // Target field `field_idx`.
-    let w = oracle.whnf(cur);
-    let (c_clean, node) = {
-        let store = ProjOracleStore(arena, oracle);
-        let c_clean = strip_mdata_in(&store, w)
+    if pending_lowers > 0 {
+        cur = oracle
+            .lower_bvars(cur, pending_lowers, pending_lowers)
             .map_err(|e| ProjError::OracleError(e.to_string()))?;
-        let node = store.get_expr(c_clean);
-        (c_clean, node)
-    };
-    let _ = c_clean;
-    let Some(node) = node else {
-        return Err(ProjError::OracleError("target field out of bounds".into()));
-    };
-    if node.tag != ExprTag::ForallE {
-        return Err(ProjError::CtorTelescopeTooShort {
-            ind: struct_name,
-            ctor: ctor.name,
-            required: field_idx + 1,
-        });
     }
-    let target_dom = ExprId(node.a);
+    let target_dom = {
+        let store = ProjOracleStore(arena, oracle);
+        let c_clean = strip_mdata_in(&store, cur)
+            .map_err(|e| ProjError::OracleError(e.to_string()))?;
+        match store.get_expr(c_clean) {
+            Some(node) if node.tag == ExprTag::ForallE => ExprId(node.a),
+            _ => {
+                drop(store);
+                let w = oracle.whnf(cur);
+                let store = ProjOracleStore(arena, oracle);
+                let w_clean = strip_mdata_in(&store, w)
+                    .map_err(|e| ProjError::OracleError(e.to_string()))?;
+                let node = store.get_expr(w_clean).ok_or_else(|| {
+                    ProjError::OracleError("target field out of bounds".into())
+                })?;
+                if node.tag != ExprTag::ForallE {
+                    return Err(ProjError::CtorTelescopeTooShort {
+                        ind: struct_name,
+                        ctor: ctor.name,
+                        required: field_idx + 1,
+                    });
+                }
+                ExprId(node.a)
+            }
+        }
+    };
     if is_prop_struct {
         let target_is_prop = oracle
             .is_prop_type(target_dom)
@@ -6384,6 +6488,369 @@ mod tests {
         let err = validate_proj_safety(&ab.arena, &mut oracle, e_n, 0, x_expr, e_c, &poly_meta, &ctor)
             .expect_err("proj of non-Prop field from runtime Prop instantiation must be rejected");
         assert_eq!(err, ProjError::PropProjNonPropField { ind: e_n, field_idx: 0 });
+    }
+
+    struct CountingPoolProjOracle<'a, 'p> {
+        pool: &'p mut ExprPool<'a>,
+        prop_types: FxHashSet<ExprId>,
+        whnf_map: FxHashMap<ExprId, ExprId>,
+        whnf_calls: usize,
+        lower_bvar0_calls: usize,
+        lower_bvars_calls: Vec<(u32, u32)>,
+        is_prop_calls: Vec<ExprId>,
+    }
+
+    impl<'a, 'p> ProjOracle for CountingPoolProjOracle<'a, 'p> {
+        fn whnf(&mut self, expr: ExprId) -> ExprId {
+            self.whnf_calls += 1;
+            self.whnf_map.get(&expr).copied().unwrap_or(expr)
+        }
+
+        fn is_prop_type(&mut self, ty: ExprId) -> Result<bool, KernelError> {
+            self.is_prop_calls.push(ty);
+            let w = self.whnf_map.get(&ty).copied().unwrap_or(ty);
+            Ok(self.prop_types.contains(&w))
+        }
+
+        fn instantiate_ctor_fields(
+            &mut self,
+            ctor_ty: ExprId,
+            _level_params: &[NameId],
+            _inst_levels: &[LevelId],
+            param_args: &[ExprId],
+        ) -> Result<ExprId, KernelError> {
+            let mut cur = self.pool.strip_mdata(ctor_ty);
+            for _ in 0..param_args.len() {
+                let hot = self.pool.get_expr(cur).expect("param forall");
+                assert_eq!(hot.tag, ExprTag::ForallE);
+                cur = self.pool.strip_mdata(ExprId(hot.b));
+            }
+            if param_args.is_empty() {
+                Ok(cur)
+            } else {
+                let rev: Vec<ExprId> = param_args.iter().copied().rev().collect();
+                Ok(self.pool.instantiate_bvars(cur, &rev))
+            }
+        }
+
+        fn subst_bvar0_with_proj(
+            &mut self,
+            body: ExprId,
+            struct_name: NameId,
+            field_idx: u32,
+            struct_expr: ExprId,
+        ) -> Result<ExprId, KernelError> {
+            let proj = self.pool.mk_proj(struct_name, field_idx, struct_expr);
+            Ok(self.pool.instantiate_bvar0(body, proj))
+        }
+
+        fn lower_bvar0(&mut self, body: ExprId) -> Result<ExprId, KernelError> {
+            self.lower_bvar0_calls += 1;
+            Ok(self.pool.lower_bvar0(body))
+        }
+
+        fn lower_bvars(
+            &mut self,
+            expr: ExprId,
+            amount: u32,
+            cutoff: u32,
+        ) -> Result<ExprId, KernelError> {
+            self.lower_bvars_calls.push((amount, cutoff));
+            if amount == 0 {
+                return Ok(expr);
+            }
+            let delta = -i32::try_from(amount)
+                .map_err(|_| KernelError::new("PROJ_INVALID", "bvar shift overflow"))?;
+            Ok(self.pool.shift_bvars(expr, delta, cutoff))
+        }
+
+        fn resolve_expr(&self, _arena: &GlobalArena, id: ExprId) -> Option<ExprHot> {
+            self.pool.get_expr(id)
+        }
+
+        fn resolve_const_levels<'s>(
+            &'s self,
+            _arena: &'s GlobalArena,
+            id: ExprId,
+        ) -> Option<&'s [LevelId]> {
+            self.pool.get_const_levels(id)
+        }
+
+        fn resolve_level(&self, _arena: &GlobalArena, id: LevelId) -> Option<LevelNode> {
+            self.pool.get_level(id)
+        }
+
+        fn resolve_bignat<'s>(
+            &'s self,
+            _arena: &'s GlobalArena,
+            id: ExprId,
+        ) -> Option<&'s BigUint> {
+            self.pool.get_bignat(id)
+        }
+
+        fn resolve_str<'s>(&'s self, _arena: &'s GlobalArena, id: ExprId) -> Option<&'s str> {
+            self.pool.get_str(id)
+        }
+
+        fn resolve_binder(&self, _arena: &GlobalArena, id: ExprId) -> Option<ColdBinder> {
+            self.pool.get_binder(id)
+        }
+    }
+
+    #[test]
+    fn proj_safety_fast_paths_and_batched_non_dep_mdata_telescope() {
+        let mut ab = ArenaBuilder::new();
+        let s_n = ab.name(&["MultiStruct"]);
+        let s_mk = ab.name(&["MultiStruct", "mk"]);
+        let prop_ty_n = ab.name(&["PropTy"]);
+        let data_ty_n = ab.name(&["DataTy"]);
+        let pred_n = ab.name(&["Pred"]);
+        let eq_n = ab.name(&["Eq"]);
+        let alias_n = ab.name(&["Alias"]);
+        let x_n = ab.name(&["x"]);
+
+        let s_c = ab.cnst(s_n, &[]);
+        let prop_ty = ab.cnst(prop_ty_n, &[]);
+        let data_ty = ab.cnst(data_ty_n, &[]);
+        let pred_c = ab.cnst(pred_n, &[]);
+        let eq_c = ab.cnst(eq_n, &[]);
+        let alias_c = ab.cnst(alias_n, &[]);
+        let x_expr = ab.cnst(x_n, &[]);
+        let sort0 = ab.sort(LevelId::ZERO);
+
+        // Parameterized constructor with 1 param `p` (`#0` in param position):
+        // f0 : PropTy (non-dep)
+        // f1 : DataTy (non-dep)
+        // f2 : PropTy (non-dep)
+        // f3 : Pred p (depended on by f4! `p` is `#3` after f0, f1, f2)
+        // f4 : Eq #0 #0 (depends on f3 via `#0`, non-dep for f5)
+        // f5 : Pred p (target field, `p` is `#5` in ctor telescope)
+        // Wrap nodes in MData to verify strip_mdata fast paths + pending_lowers flush normalization.
+        let mut pool = ExprPool::new(&ab.arena);
+        let b0 = pool.mk_bvar(0);
+        let b3 = pool.mk_bvar(3);
+        let b5 = pool.mk_bvar(5);
+        let pred_p_at_3 = pool.mk_app(pred_c, b3);
+        let pred_p_at_5 = pool.mk_app(pred_c, b5);
+        let pred_p_at_0 = pool.mk_app(pred_c, b0);
+        let eq_0 = pool.mk_app(eq_c, b0);
+        let eq_0_0 = pool.mk_app(eq_0, b0);
+
+        let f5 = pool.mk_forall(NameId::ANONYMOUS, pred_p_at_5, s_c, BinderInfo::Default);
+        let f5_m = pool.mk_mdata(f5);
+        let f4 = pool.mk_forall(NameId::ANONYMOUS, eq_0_0, f5_m, BinderInfo::Default);
+        let f4_m = pool.mk_mdata(f4);
+        let f3 = pool.mk_forall(NameId::ANONYMOUS, pred_p_at_3, f4_m, BinderInfo::Default);
+        let f3_m = pool.mk_mdata(f3);
+        let f2 = pool.mk_forall(NameId::ANONYMOUS, prop_ty, f3_m, BinderInfo::Default);
+        let f2_m = pool.mk_mdata(f2);
+        let f1 = pool.mk_forall(NameId::ANONYMOUS, data_ty, f2_m, BinderInfo::Default);
+        let f1_m = pool.mk_mdata(f1);
+        let f0 = pool.mk_forall(NameId::ANONYMOUS, prop_ty, f1_m, BinderInfo::Default);
+        let f0_m = pool.mk_mdata(f0);
+        let ctor_ty = pool.mk_forall(NameId::ANONYMOUS, sort0, f0_m, BinderInfo::Default);
+
+        // Param arg is `BVar(0)` (simulating open outer binder) so batched `lower_bvars` shifts `#3 -> #0`.
+        let s_app_b0 = pool.mk_app(s_c, b0);
+        let s_app_b0_m = pool.mk_mdata(s_app_b0);
+        let proj_f3 = pool.mk_proj(s_n, 3, x_expr);
+        let eq_proj = pool.mk_app(eq_c, proj_f3);
+        let eq_proj_proj = pool.mk_app(eq_proj, proj_f3);
+
+        let ind_meta = InductiveMetadata {
+            name: s_n,
+            level_params: Box::new([]),
+            all: Box::new([s_n]),
+            ctors: Box::new([s_mk]),
+            num_params: 1,
+            num_indices: 0,
+            num_nested: 0,
+            result_level: LevelId::ZERO,
+            is_rec: false,
+            is_reflexive: false,
+            is_prop: true,
+            can_elim_to_type: false,
+            is_k: false,
+            is_unsafe: false,
+            structure_eta: StructureEtaInfo {
+                eligible: false,
+                ctor_name: Some(s_mk),
+                num_params: 1,
+                num_fields: 6,
+                is_unit_like: false,
+            },
+        };
+        let ctor = ConstructorInfo {
+            name: s_mk,
+            level_params: Box::new([]),
+            ty: ctor_ty,
+            indep_ind: s_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 6,
+            is_unsafe: false,
+        };
+
+        // Case 1: `Pred #0` is Prop => projecting field 5 skips whnf completely, batches f0..f2 into
+        // `lower_bvars(_, 3, 3)`, verifies `Pred #0` in `is_prop_type`, and batches trailing f4.
+        let mut prop_types = FxHashSet::default();
+        prop_types.insert(s_app_b0);
+        prop_types.insert(pred_p_at_0);
+        prop_types.insert(eq_proj_proj);
+
+        let mut oracle = CountingPoolProjOracle {
+            pool: &mut pool,
+            prop_types: prop_types.clone(),
+            whnf_map: FxHashMap::default(),
+            whnf_calls: 0,
+            lower_bvar0_calls: 0,
+            lower_bvars_calls: Vec::new(),
+            is_prop_calls: Vec::new(),
+        };
+        let res = validate_proj_safety(
+            &ab.arena,
+            &mut oracle,
+            s_n,
+            5,
+            x_expr,
+            s_app_b0_m,
+            &ind_meta,
+            &ctor,
+        )
+        .expect("projection of Prop field 5 with MData wrappers and non-dep DataTy f1 must succeed");
+        assert_eq!(oracle.whnf_calls, 0, "redundant whnf calls must be skipped");
+        assert_eq!(oracle.lower_bvar0_calls, 0, "must batch via lower_bvars, not lower_bvar0");
+        assert_eq!(oracle.lower_bvars_calls, vec![(3, 3), (1, 1)]);
+        assert_eq!(oracle.is_prop_calls, vec![s_app_b0, pred_p_at_0, pred_p_at_0]);
+        assert_eq!(res.field_type, pred_p_at_0);
+        assert_eq!(res.dependent_prior_fields, vec![3]);
+
+        // Case 2: `Pred #0` is NOT Prop => f3 is lowered to `Pred #0` before `is_prop_type` and rejected!
+        let mut non_prop_types = FxHashSet::default();
+        non_prop_types.insert(s_app_b0);
+        let mut oracle_bad = CountingPoolProjOracle {
+            pool: &mut pool,
+            prop_types: non_prop_types,
+            whnf_map: FxHashMap::default(),
+            whnf_calls: 0,
+            lower_bvar0_calls: 0,
+            lower_bvars_calls: Vec::new(),
+            is_prop_calls: Vec::new(),
+        };
+        let err = validate_proj_safety(
+            &ab.arena,
+            &mut oracle_bad,
+            s_n,
+            5,
+            x_expr,
+            s_app_b0_m,
+            &ind_meta,
+            &ctor,
+        )
+        .expect_err("dependent non-Prop field 3 must still be rejected after batched lower_bvars");
+        assert_eq!(
+            err,
+            ProjError::PropProjDependsOnNonPropField {
+                ind: s_n,
+                target_field: 5,
+                dep_field: 3,
+            }
+        );
+        assert_eq!(oracle_bad.whnf_calls, 0);
+        assert_eq!(oracle_bad.lower_bvars_calls, vec![(3, 3)]);
+        assert_eq!(oracle_bad.is_prop_calls, vec![s_app_b0, pred_p_at_0]);
+
+        // Case 3: Non-ForallE node reached after pending_lowers > 0 flushes `lower_bvars` BEFORE `whnf`.
+        let b2 = pool.mk_bvar(2);
+        let alias_b2 = pool.mk_app(alias_c, b2);
+        let alias_b0 = pool.mk_app(alias_c, b0);
+        let pred_p_at_0_for_alias = pool.mk_forall(
+            NameId::ANONYMOUS,
+            pred_p_at_0,
+            s_c,
+            BinderInfo::Default,
+        );
+        let alias_f1 = pool.mk_forall(NameId::ANONYMOUS, data_ty, alias_b2, BinderInfo::Default);
+        let alias_f0 = pool.mk_forall(NameId::ANONYMOUS, prop_ty, alias_f1, BinderInfo::Default);
+        let alias_ctor_ty =
+            pool.mk_forall(NameId::ANONYMOUS, sort0, alias_f0, BinderInfo::Default);
+        let alias_ctor = ConstructorInfo {
+            num_fields: 3,
+            ty: alias_ctor_ty,
+            ..ctor.clone()
+        };
+        let mut whnf_map = FxHashMap::default();
+        whnf_map.insert(alias_b0, pred_p_at_0_for_alias);
+        let mut oracle_alias = CountingPoolProjOracle {
+            pool: &mut pool,
+            prop_types: prop_types.clone(),
+            whnf_map,
+            whnf_calls: 0,
+            lower_bvar0_calls: 0,
+            lower_bvars_calls: Vec::new(),
+            is_prop_calls: Vec::new(),
+        };
+        let res_alias = validate_proj_safety(
+            &ab.arena,
+            &mut oracle_alias,
+            s_n,
+            2,
+            x_expr,
+            s_app_b0,
+            &ind_meta,
+            &alias_ctor,
+        )
+        .expect("pending_lowers must flush before whnf on non-ForallE telescope node");
+        assert_eq!(oracle_alias.whnf_calls, 1);
+        assert_eq!(oracle_alias.lower_bvars_calls, vec![(2, 2)]);
+        assert_eq!(res_alias.field_type, pred_p_at_0);
+
+        // Case 4: Non-ForallE node reached inside `0..field_idx` loop when `pending_lowers > 0`
+        // flushes `lower_bvars` BEFORE calling `whnf` on the intermediate field.
+        let b1 = pool.mk_bvar(1);
+        let pred_p_at_1 = pool.mk_app(pred_c, b1);
+        let pred_p_at_1_for_alias = pool.mk_forall(
+            NameId::ANONYMOUS,
+            pred_p_at_1,
+            s_c,
+            BinderInfo::Default,
+        );
+        let mut whnf_map_loop = FxHashMap::default();
+        let pred_then_target = pool.mk_forall(
+            NameId::ANONYMOUS,
+            prop_ty,
+            pred_p_at_1_for_alias,
+            BinderInfo::Default,
+        );
+        whnf_map_loop.insert(alias_b0, pred_then_target);
+        let alias_ctor_loop = ConstructorInfo {
+            num_fields: 4,
+            ty: alias_ctor_ty,
+            ..ctor
+        };
+        let mut oracle_alias_loop = CountingPoolProjOracle {
+            pool: &mut pool,
+            prop_types,
+            whnf_map: whnf_map_loop,
+            whnf_calls: 0,
+            lower_bvar0_calls: 0,
+            lower_bvars_calls: Vec::new(),
+            is_prop_calls: Vec::new(),
+        };
+        let res_alias_loop = validate_proj_safety(
+            &ab.arena,
+            &mut oracle_alias_loop,
+            s_n,
+            3,
+            x_expr,
+            s_app_b0,
+            &ind_meta,
+            &alias_ctor_loop,
+        )
+        .expect("pending_lowers must flush before whnf inside 0..field_idx loop");
+        assert_eq!(oracle_alias_loop.whnf_calls, 1);
+        assert_eq!(oracle_alias_loop.lower_bvars_calls, vec![(2, 2), (1, 1)]);
+        assert_eq!(res_alias_loop.field_type, pred_p_at_0);
     }
 
     // ------------------------------------------------------------------------

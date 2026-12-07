@@ -96,15 +96,124 @@ fn eval_and_readback_with_rollback<'a>(
     mode: DeltaMode,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
+    eval_and_readback_with_rollback_impl(env, tc, mode, e, false)
+}
+
+#[inline]
+fn eval_and_readback_with_rollback_impl<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    mode: DeltaMode,
+    e: ExprId,
+    force_root_proj: bool,
+) -> Result<ExprId, KernelError> {
     let nbe_mark = tc.nbe.mark();
     let level_mark = tc.scratch.level_buf.len();
-    let res = match eval_to_val(env, tc, mode, e) {
+    let res = match eval_to_val(env, tc, mode, e, force_root_proj) {
         Ok(val_id) => readback_val(env, tc, val_id),
         Err(err) => Err(err),
     };
     tc.nbe.rollback(nbe_mark);
     tc.scratch.level_buf.truncate(level_mark);
     res
+}
+
+/// Zero-allocation fast-path check: returns `Some(strip_mdata(e))` ONLY when `e` is
+/// guaranteed to be returned unchanged by `eval_to_val` + `readback_val` under `mode`.
+#[inline]
+fn is_already_whnf_fast<'a>(
+    env: &KernelEnv<'a>,
+    tc: &TcState<'a>,
+    mode: DeltaMode,
+    e: ExprId,
+) -> Option<ExprId> {
+    let clean = tc.pool.strip_mdata(e);
+    let mut cur = clean;
+    let mut spine_len: u32 = 0;
+    let max_steps = tc.pool.arena.expr_hot.len() + tc.pool.scratch_len() + 4;
+    for _ in 0..max_steps {
+        let hot = tc.pool.get_expr(cur)?;
+        match hot.tag {
+            ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LitStr => {
+                return if spine_len == 0 { Some(clean) } else { None };
+            }
+            ExprTag::LitNat => {
+                if spine_len == 0 && (hot.c == 0 || tc.pool.get_bignat(cur).is_some()) {
+                    return Some(clean);
+                }
+                return None;
+            }
+            ExprTag::BVar => return Some(clean),
+            ExprTag::FVar => {
+                return if tc
+                    .local_ctx
+                    .get(FVarId(hot.a))
+                    .is_none_or(|d| d.val.is_none())
+                {
+                    Some(clean)
+                } else {
+                    None
+                };
+            }
+            ExprTag::App => {
+                cur = ExprId(hot.a);
+                spine_len += 1;
+            }
+            ExprTag::Const => {
+                tc.pool.get_const_levels(cur)?;
+                let name = NameId(hot.a);
+                if Some(name) == env.well_known.nat_succ
+                    && spine_len >= 1
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return None;
+                }
+                if env.well_known.nat_bin_op(name).is_some()
+                    && spine_len >= 2
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return None;
+                }
+                if env.quot_ctor(tc.decl_cutoff).is_some()
+                    && ((env.quot_lift(tc.decl_cutoff) == Some(name) && spine_len >= 6)
+                        || (env.quot_ind(tc.decl_cutoff) == Some(name) && spine_len >= 5))
+                {
+                    return None;
+                }
+                if let Some(rec) = env.get_rec(tc.decl_cutoff, name) {
+                    let major_idx = (rec.num_params as usize)
+                        + (rec.num_motives as usize)
+                        + (rec.num_minors as usize)
+                        + (rec.num_indices as usize);
+                    if (spine_len as usize) > major_idx {
+                        return None;
+                    }
+                }
+                if mode != DeltaMode::Off {
+                    if let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) {
+                        match env.arena.get_decl(decl_id) {
+                            Decl::Definition {
+                                hints,
+                                safety: DefinitionSafety::Safe,
+                                ..
+                            } if mode == DeltaMode::Full
+                                || matches!(hints, ReducibilityHints::Abbrev) =>
+                            {
+                                return None;
+                            }
+                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
+                                return None;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return Some(clean);
+            }
+            ExprTag::LetE | ExprTag::Proj | ExprTag::MData => return None,
+        }
+    }
+    None
 }
 
 /// Full Weak Head Normal Form reduction:
@@ -117,6 +226,9 @@ pub fn whnf<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
+    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Full, e) {
+        return Ok(fast);
+    }
     if let Some(&cached) = tc.scratch.whnf_cache.get(&e.0) {
         return Ok(ExprId(cached));
     }
@@ -158,6 +270,9 @@ pub fn whnf_core<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
+    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
+        return Ok(fast);
+    }
     eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)
 }
 
@@ -171,6 +286,9 @@ pub fn whnf_abbrev<'a>(
     tc: &mut TcState<'a>,
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
+    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::AbbrevStrict, e) {
+        return Ok(fast);
+    }
     eval_and_readback_with_rollback(env, tc, DeltaMode::AbbrevStrict, e)
 }
 
@@ -181,12 +299,29 @@ pub(crate) fn whnf_core_cached<'a>(
     e: ExprId,
     core_cache: &mut FxHashMap<ExprId, ExprId>,
 ) -> Result<ExprId, KernelError> {
+    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
+        return Ok(fast);
+    }
     if let Some(&cached) = core_cache.get(&e) {
         return Ok(cached);
     }
     let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)?;
     core_cache.insert(e, res);
     Ok(res)
+}
+
+/// Reduce a root `Proj` head one projection step: evaluates the projected struct
+/// expression under `DeltaMode::Full` so `Proj` extracts its field, then resumes
+/// in `DeltaMode::Off` so the extracted field (e.g. `Nat.add`) is NOT unfolded.
+pub(crate) fn whnf_proj_one_step<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    e: ExprId,
+) -> Result<ExprId, KernelError> {
+    if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
+        return Ok(fast);
+    }
+    eval_and_readback_with_rollback_impl(env, tc, DeltaMode::Off, e, true)
 }
 
 /// Single delta-unfolding step for `Decl::Definition` or `Decl::Theorem` heads.
@@ -401,7 +536,8 @@ enum WhnfFrame {
         op: NativeNatBinOp,
         name: NameId,
         const_ls: LevelSliceRef,
-        arg1: ValId,
+        other_arg: ValId,
+        arg1_first: bool,
         trailing: Vec<ValId>,
         prev_delta: DeltaMode,
     },
@@ -409,8 +545,9 @@ enum WhnfFrame {
         op: NativeNatBinOp,
         name: NameId,
         const_ls: LevelSliceRef,
-        n0: NatVal,
-        v0: ValId,
+        first_n: NatVal,
+        first_val: ValId,
+        arg1_first: bool,
         trailing: Vec<ValId>,
         prev_delta: DeltaMode,
     },
@@ -536,13 +673,43 @@ fn val_as_nat(tc: &TcState<'_>, env: &KernelEnv<'_>, val: ValId) -> Option<NatVa
     }
 }
 
+#[inline]
+fn is_manifestly_stuck_fvar(tc: &TcState<'_>, val: ValId) -> bool {
+    match tc.nbe.get_val(val) {
+        NbeVal::NeutralFVar { .. } => true,
+        NbeVal::Thunk { expr, .. } => {
+            let clean = tc.pool.strip_mdata(*expr);
+            matches!(
+                tc.pool.get_expr(clean),
+                Some(h) if h.tag == ExprTag::FVar
+                    && tc.local_ctx.get(FVarId(h.a)).is_none_or(|d| d.val.is_none())
+            )
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_already_lit_nat(tc: &TcState<'_>, val: ValId) -> bool {
+    match tc.nbe.get_val(val) {
+        NbeVal::LitNat(_) => true,
+        NbeVal::Thunk { expr, .. } => {
+            let clean = tc.pool.strip_mdata(*expr);
+            matches!(tc.pool.get_expr(clean), Some(h) if h.tag == ExprTag::LitNat)
+        }
+        _ => false,
+    }
+}
+
 fn eval_to_val<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     initial_delta: DeltaMode,
     root_expr: ExprId,
+    force_root_proj: bool,
 ) -> Result<ValId, KernelError> {
     let mut delta = initial_delta;
+    let mut allow_root_proj = force_root_proj;
     let mut stack: Vec<WhnfFrame> = Vec::new();
     let mut fvar_memo: FxHashMap<(FVarId, DeltaMode), ValId> = FxHashMap::default();
     let mut closed_memo: FxHashMap<(ExprId, DeltaMode), ValId> = FxHashMap::default();
@@ -568,9 +735,27 @@ fn eval_to_val<'a>(
                 mut spine_len,
             } => {
                 expr = tc.pool.strip_mdata(expr);
-                let hot = tc.pool.get_expr(expr).ok_or_else(|| {
+                let mut hot = tc.pool.get_expr(expr).ok_or_else(|| {
                     KernelError::new("INVALID_EXPR", format!("ExprId({}) out of bounds", expr.0))
                 })?;
+
+                if delta == DeltaMode::Full
+                    && spine_len == 0
+                    && hot.loose_bvar_range == 0
+                    && (hot.flags & (expr_flags::HAS_LEVEL_PARAM | expr_flags::HAS_FVAR)) == 0
+                {
+                    if let Some(&w) = tc.scratch.whnf_cache.get(&expr.0) {
+                        if w != expr.0 {
+                            expr = tc.pool.strip_mdata(ExprId(w));
+                            hot = tc.pool.get_expr(expr).ok_or_else(|| {
+                                KernelError::new(
+                                    "INVALID_EXPR",
+                                    format!("ExprId({}) out of bounds", expr.0),
+                                )
+                            })?;
+                        }
+                    }
+                }
 
                 if hot.loose_bvar_range == 0
                     && (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0
@@ -594,18 +779,7 @@ fn eval_to_val<'a>(
                             spine: EMPTY_SPINE,
                             spine_len: 0,
                         });
-                    } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj)
-                        || (hot.tag == ExprTag::App
-                            && tc
-                                .pool
-                                .get_expr(tc.pool.strip_mdata(ExprId(hot.a)))
-                                .is_some_and(|ah| {
-                                    matches!(
-                                        ah.tag,
-                                        ExprTag::App | ExprTag::LetE | ExprTag::Lam | ExprTag::Proj
-                                    )
-                                }))
-                    {
+                    } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj) {
                         stack.push(WhnfFrame::MemoClosedExpr {
                             expr,
                             delta_used: delta,
@@ -873,11 +1047,16 @@ fn eval_to_val<'a>(
                             spine_len,
                             prev_delta: delta,
                         });
-                        delta = if delta == DeltaMode::AbbrevStrict {
-                            DeltaMode::AbbrevStrict
+                        if delta == DeltaMode::Off && allow_root_proj && spine_len == 0 {
+                            allow_root_proj = false;
+                            delta = DeltaMode::Full;
                         } else {
-                            DeltaMode::Full
-                        };
+                            delta = match delta {
+                                DeltaMode::Off => DeltaMode::Off,
+                                DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
+                                DeltaMode::AbbrevNat | DeltaMode::Full => DeltaMode::Full,
+                            };
+                        }
                         state = EvalState::EvalExpr {
                             expr: struct_expr,
                             env: env_id,
@@ -1098,29 +1277,47 @@ fn eval_to_val<'a>(
 
                 if let Some(op) = env.well_known.nat_bin_op(name) {
                     if spine_len >= 2 && env.is_registered(tc.decl_cutoff, name) {
-                        let args = spine_to_vec(tc, spine, spine_len);
-                        let arg0 = args[0];
-                        let arg1 = args[1];
-                        let trailing = args[2..].to_vec();
-                        stack.push(WhnfFrame::NatBinOp1 {
-                            op,
-                            name,
-                            const_ls,
-                            arg1,
-                            trailing,
-                            prev_delta: delta,
-                        });
-                        delta = match delta {
-                            DeltaMode::Full => DeltaMode::Full,
-                            DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
-                            DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
-                        };
-                        state = EvalState::ApplySpine {
-                            val: arg0,
-                            spine: EMPTY_SPINE,
-                            spine_len: 0,
-                        };
-                        continue;
+                        let sp0 = tc.nbe.get_spine(spine);
+                        let arg0 = sp0.arg;
+                        let arg1 = tc.nbe.get_spine(sp0.prev).arg;
+                        if !is_manifestly_stuck_fvar(tc, arg0)
+                            && !is_manifestly_stuck_fvar(tc, arg1)
+                        {
+                            let args = spine_to_vec(tc, spine, spine_len);
+                            let trailing = args[2..].to_vec();
+                            let arg1_first = matches!(
+                                op,
+                                NativeNatBinOp::Add
+                                    | NativeNatBinOp::Sub
+                                    | NativeNatBinOp::Mul
+                                    | NativeNatBinOp::Pow
+                            ) && !is_already_lit_nat(tc, arg0);
+                            let (first_arg, other_arg) = if arg1_first {
+                                (arg1, arg0)
+                            } else {
+                                (arg0, arg1)
+                            };
+                            stack.push(WhnfFrame::NatBinOp1 {
+                                op,
+                                name,
+                                const_ls,
+                                other_arg,
+                                arg1_first,
+                                trailing,
+                                prev_delta: delta,
+                            });
+                            delta = match delta {
+                                DeltaMode::Full => DeltaMode::Full,
+                                DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
+                                DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
+                            };
+                            state = EvalState::ApplySpine {
+                                val: first_arg,
+                                spine: EMPTY_SPINE,
+                                spine_len: 0,
+                            };
+                            continue;
+                        }
                     }
                 }
 
@@ -1548,18 +1745,20 @@ fn eval_to_val<'a>(
                         op,
                         name,
                         const_ls,
-                        arg1,
+                        other_arg,
+                        arg1_first,
                         trailing,
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if let Some(n0) = val_as_nat(tc, env, ret_val) {
+                        if let Some(first_n) = val_as_nat(tc, env, ret_val) {
                             stack.push(WhnfFrame::NatBinOp2 {
                                 op,
                                 name,
                                 const_ls,
-                                n0,
-                                v0: ret_val,
+                                first_n,
+                                first_val: ret_val,
+                                arg1_first,
                                 trailing,
                                 prev_delta: delta,
                             });
@@ -1569,14 +1768,19 @@ fn eval_to_val<'a>(
                                 DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
                             };
                             state = EvalState::ApplySpine {
-                                val: arg1,
+                                val: other_arg,
                                 spine: EMPTY_SPINE,
                                 spine_len: 0,
                             };
                         } else {
+                            let (v0, v1) = if arg1_first {
+                                (other_arg, ret_val)
+                            } else {
+                                (ret_val, other_arg)
+                            };
                             let mut all_args = Vec::with_capacity(2 + trailing.len());
-                            all_args.push(ret_val);
-                            all_args.push(arg1);
+                            all_args.push(v0);
+                            all_args.push(v1);
                             all_args.extend_from_slice(&trailing);
                             let (sp, sp_len) = push_spine_vec(tc, EMPTY_SPINE, 0, &all_args);
                             if delta == DeltaMode::Full {
@@ -1601,15 +1805,25 @@ fn eval_to_val<'a>(
                         op,
                         name,
                         const_ls,
-                        n0,
-                        v0,
+                        first_n,
+                        first_val,
+                        arg1_first,
                         trailing,
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        let n1_opt = val_as_nat(tc, env, ret_val);
-                        let reduced = if let Some(ref n1) = n1_opt {
-                            eval_native_nat_binop(env, tc, op, &n0, n1)
+                        let second_n_opt = val_as_nat(tc, env, ret_val);
+                        let (v0, v1) = if arg1_first {
+                            (ret_val, first_val)
+                        } else {
+                            (first_val, ret_val)
+                        };
+                        let reduced = if let Some(ref second_n) = second_n_opt {
+                            if arg1_first {
+                                eval_native_nat_binop(env, tc, op, second_n, &first_n)
+                            } else {
+                                eval_native_nat_binop(env, tc, op, &first_n, second_n)
+                            }
                         } else {
                             None
                         };
@@ -1628,10 +1842,10 @@ fn eval_to_val<'a>(
                         } else {
                             let mut all_args = Vec::with_capacity(2 + trailing.len());
                             all_args.push(v0);
-                            all_args.push(ret_val);
+                            all_args.push(v1);
                             all_args.extend_from_slice(&trailing);
                             let (sp, sp_len) = push_spine_vec(tc, EMPTY_SPINE, 0, &all_args);
-                            if delta == DeltaMode::Full && n1_opt.is_none() {
+                            if delta == DeltaMode::Full && second_n_opt.is_none() {
                                 state = EvalState::DeltaUnfold {
                                     name,
                                     const_ls,
@@ -3799,5 +4013,366 @@ mod tests {
         let got_pr = whnf(&env, &mut tc, pr3).unwrap();
         assert_expr_struct_eq(&tc.pool, got_pr, pr3);
         let _ = prop;
+    }
+
+    #[test]
+    fn whnf_p2a_is_already_whnf_fast_and_p3a_p4a_contracts() {
+        use crate::types::ConstructorInfo;
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_sub = arena.intern_name_str(n_nat, "sub");
+        let n_pow = arena.intern_name_str(n_nat, "pow");
+        let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "Pair");
+        let n_pair_mk = arena.intern_name_str(n_pair, "mk");
+        let n_reg = arena.intern_name_str(NameId::ANONYMOUS, "regVal");
+        let n_abb = arena.intern_name_str(NameId::ANONYMOUS, "abbVal");
+        let n_reg_pair = arena.intern_name_str(NameId::ANONYMOUS, "regPair");
+        let n_abb_pair = arena.intern_name_str(NameId::ANONYMOUS, "abbPair");
+        let n_ax = arena.intern_name_str(NameId::ANONYMOUS, "ax");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let pair_c = arena.intern_const(n_pair, &[]);
+        let pair_mk_c = arena.intern_const(n_pair_mk, &[]);
+        let lit7 = arena.intern_nat_u64(7);
+        let lit9 = arena.intern_nat_u64(9);
+        let pair_7 = arena.intern_app(pair_mk_c, lit7);
+        let pair_7_9 = arena.intern_app(pair_7, lit9);
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat2_to_nat = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let nat_to_pair = arena.intern_forall(nx, nat_c, pair_c, BinderInfo::Default);
+        let pair_mk_ty = arena.intern_forall(nx, nat_c, nat_to_pair, BinderInfo::Default);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+            Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_sub, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_pow, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_ax, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+            Decl::Axiom { name: n_pair, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_pair_mk,
+                level_params: Box::new([]),
+                ty: pair_mk_ty,
+                indep_ind: n_pair,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_reg,
+                level_params: Box::new([]),
+                ty: nat_c,
+                val: lit7,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_reg]),
+            },
+            Decl::Definition {
+                name: n_abb,
+                level_params: Box::new([]),
+                ty: nat_c,
+                val: lit9,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_abb]),
+            },
+            Decl::Definition {
+                name: n_reg_pair,
+                level_params: Box::new([]),
+                ty: pair_c,
+                val: pair_7_9,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_reg_pair]),
+            },
+            Decl::Definition {
+                name: n_abb_pair,
+                level_params: Box::new([]),
+                ty: pair_c,
+                val: pair_7_9,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_abb_pair]),
+            },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (env, mut tc) = setup_env(&arena);
+
+        let ax_c = tc.pool.mk_const(n_ax, &[]);
+        let reg_c = tc.pool.mk_const(n_reg, &[]);
+        let abb_c = tc.pool.mk_const(n_abb, &[]);
+        let add_c = tc.pool.mk_const(n_add, &[]);
+        let sub_c = tc.pool.mk_const(n_sub, &[]);
+        let pow_c = tc.pool.mk_const(n_pow, &[]);
+        let lit2 = tc.pool.mk_nat_u64(2);
+        let lit3 = tc.pool.mk_nat_u64(3);
+        let lit5 = tc.pool.mk_nat_u64(5);
+
+        // 1. P2a `is_already_whnf_fast` checks
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, prop), Some(prop));
+        let mdata_prop = tc.pool.mk_mdata(prop);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_prop), Some(prop));
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, reg_c), Some(reg_c));
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, reg_c), Some(reg_c));
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, reg_c), None);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, abb_c), Some(abb_c));
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::AbbrevStrict, abb_c), None);
+        // MData on `fn` chain must NOT fast-path.
+        let mdata_ax = tc.pool.mk_mdata(ax_c);
+        let mdata_fn_app = tc.pool.mk_app(mdata_ax, lit2);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Full, mdata_fn_app), None);
+        // LetE and Proj must NEVER fast-path.
+        let b0 = tc.pool.mk_bvar(0);
+        let let_e = tc.pool.mk_let(nx, nat_c, lit2, b0, false);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, let_e), None);
+        let reg_pair_c = tc.pool.mk_const(n_reg_pair, &[]);
+        let abb_pair_c = tc.pool.mk_const(n_abb_pair, &[]);
+        let proj_reg = tc.pool.mk_proj(n_pair, 0, reg_pair_c);
+        let proj_abb = tc.pool.mk_proj(n_pair, 1, abb_pair_c);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, proj_reg), None);
+
+        // Non-let FVar fast-paths; let FVar does NOT.
+        let fv_local = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+        let fv_local_e = tc.pool.mk_fvar(fv_local);
+        let fv_let = tc.local_ctx.push_let(nat_c, lit2, BinderInfo::Default);
+        let fv_let_e = tc.pool.mk_fvar(fv_let);
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_local_e), Some(fv_local_e));
+        assert_eq!(is_already_whnf_fast(&env, &tc, DeltaMode::Off, fv_let_e), None);
+
+        // 2. P3a `NatBinOp` arg1-first operand order preservation (`sub`, `pow`)
+        let add_2 = tc.pool.mk_app(add_c, lit2);
+        let two_plus_three = tc.pool.mk_app(add_2, lit3);
+        let sub_lhs = tc.pool.mk_app(sub_c, two_plus_three);
+        let sub_expr = tc.pool.mk_app(sub_lhs, lit2);
+        assert_eq!(whnf_core(&env, &mut tc, sub_expr).unwrap(), lit3);
+        let lit1 = tc.pool.mk_nat_u64(1);
+        let add_1 = tc.pool.mk_app(add_c, lit1);
+        let one_plus_one = tc.pool.mk_app(add_1, lit1);
+        let pow_lhs = tc.pool.mk_app(pow_c, one_plus_one);
+        let pow_expr = tc.pool.mk_app(pow_lhs, lit3);
+        let lit8 = tc.pool.mk_nat_u64(8);
+        assert_eq!(whnf_core(&env, &mut tc, pow_expr).unwrap(), lit8);
+        // `arg0` already `LitNat`
+        let sub_5 = tc.pool.mk_app(sub_c, lit5);
+        let sub_lit = tc.pool.mk_app(sub_5, lit2);
+        assert_eq!(whnf_core(&env, &mut tc, sub_lit).unwrap(), lit3);
+
+        // 3. P3a `NatBinOp` stuck FVar guard & `AbbrevStrict` in `whnf_core`
+        let add_fv = tc.pool.mk_app(add_c, fv_local_e);
+        let stuck_add = tc.pool.mk_app(add_fv, two_plus_three);
+        assert_eq!(whnf_core(&env, &mut tc, stuck_add).unwrap(), stuck_add);
+        let add_reg = tc.pool.mk_app(add_c, reg_c);
+        let stuck_add_r = tc.pool.mk_app(add_reg, fv_local_e);
+        assert_eq!(whnf_core(&env, &mut tc, stuck_add_r).unwrap(), stuck_add_r);
+        let reg_plus_2 = tc.pool.mk_app(add_reg, lit2);
+        assert_eq!(whnf_core(&env, &mut tc, reg_plus_2).unwrap(), reg_plus_2);
+        let add_abb = tc.pool.mk_app(add_c, abb_c);
+        let abb_plus_2 = tc.pool.mk_app(add_abb, lit2);
+        let lit11 = tc.pool.mk_nat_u64(11);
+        assert_eq!(whnf_core(&env, &mut tc, abb_plus_2).unwrap(), lit11);
+
+        // 4. P4a `cheap_proj`: `whnf_core` keeps `Off` and `whnf_abbrev` keeps `AbbrevStrict` on `Proj`
+        assert_eq!(whnf_core(&env, &mut tc, proj_reg).unwrap(), proj_reg);
+        assert_eq!(whnf_abbrev(&env, &mut tc, proj_reg).unwrap(), proj_reg);
+        assert_eq!(whnf_abbrev(&env, &mut tc, proj_abb).unwrap(), lit9);
+        assert_eq!(whnf(&env, &mut tc, proj_reg).unwrap(), lit7);
+
+        // 5. P3a `whnf_cache` probe inside `eval_to_val` (Full only, isolated from Off/AbbrevStrict)
+        let lit42 = tc.pool.mk_nat_u64(42);
+        tc.scratch.whnf_cache.insert(ax_c.0, lit42.0);
+        let add_ax = tc.pool.mk_app(add_c, ax_c);
+        let ax_plus_1 = tc.pool.mk_app(add_ax, lit1);
+        assert_eq!(whnf_core(&env, &mut tc, ax_plus_1).unwrap(), ax_plus_1);
+        assert_eq!(whnf_abbrev(&env, &mut tc, ax_plus_1).unwrap(), ax_plus_1);
+        let lit43 = tc.pool.mk_nat_u64(43);
+        assert_eq!(whnf(&env, &mut tc, ax_plus_1).unwrap(), lit43);
+    }
+
+    #[test]
+    fn whnf_core_reduces_nat_add_ofnat_regular_inst() {
+        use crate::types::ConstructorInfo;
+
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_ofnat_cls = arena.intern_name_str(NameId::ANONYMOUS, "OfNat");
+        let n_ofnat_mk = arena.intern_name_str(n_ofnat_cls, "mk");
+        let n_ofnat_fn = arena.intern_name_str(n_ofnat_cls, "ofNat");
+        let n_inst_nat = arena.intern_name_str(NameId::ANONYMOUS, "instOfNatNat");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let ofnat_cls_c = arena.intern_const(n_ofnat_cls, &[]);
+        let ofnat_mk_c = arena.intern_const(n_ofnat_mk, &[]);
+        let b0 = arena.intern_bvar(0);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat2_to_nat = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let ofnat_app_nat = arena.intern_app(ofnat_cls_c, nat_c);
+        let ofnat_app_nat_n = arena.intern_app(ofnat_app_nat, b0);
+        let inst_ty = arena.intern_forall(nx, nat_c, ofnat_app_nat_n, BinderInfo::Default);
+        let ofnat_mk_app_b0 = arena.intern_app(ofnat_mk_c, b0);
+        let inst_val = arena.intern_lam(nx, nat_c, ofnat_mk_app_b0, BinderInfo::Default);
+
+        // `OfNat.ofNat : (α : Type) -> (n : Nat) -> OfNat α n -> α := fun α n inst => Proj(OfNat, 0, inst)`
+        let ofnat_proj = arena.intern_proj(n_ofnat_cls, 0, b0);
+        let ofnat_lam_inst = arena.intern_lam(nx, sort1, ofnat_proj, BinderInfo::Default);
+        let ofnat_lam_n = arena.intern_lam(nx, nat_c, ofnat_lam_inst, BinderInfo::Default);
+        let ofnat_val = arena.intern_lam(nx, sort1, ofnat_lam_n, BinderInfo::Default);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Axiom { name: n_zero, level_params: Box::new([]), ty: nat_c, is_unsafe: false },
+            Decl::Axiom { name: n_succ, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_add, level_params: Box::new([]), ty: nat2_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_ofnat_cls, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_ofnat_mk,
+                level_params: Box::new([]),
+                ty: sort1,
+                indep_ind: n_ofnat_cls,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_ofnat_fn,
+                level_params: Box::new([]),
+                ty: sort1,
+                val: ofnat_val,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_ofnat_fn]),
+            },
+            Decl::Definition {
+                name: n_inst_nat,
+                level_params: Box::new([]),
+                ty: inst_ty,
+                val: inst_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_inst_nat]),
+            },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (env, mut tc) = setup_env(&arena);
+
+        let nat_e = tc.pool.mk_const(n_nat, &[]);
+        let add_e = tc.pool.mk_const(n_add, &[]);
+        let ofnat_e = tc.pool.mk_const(n_ofnat_fn, &[]);
+        let inst_e = tc.pool.mk_const(n_inst_nat, &[]);
+        let lit_a = tc.pool.mk_nat_u64(17);
+        let lit_b = tc.pool.mk_nat_u64(25);
+        let lit_sum = tc.pool.mk_nat_u64(42);
+
+        let inst_a = tc.pool.mk_app(inst_e, lit_a);
+        let ofnat_a1 = tc.pool.mk_app(ofnat_e, nat_e);
+        let ofnat_a2 = tc.pool.mk_app(ofnat_a1, lit_a);
+        let ofnat_a = tc.pool.mk_app(ofnat_a2, inst_a);
+
+        let inst_b = tc.pool.mk_app(inst_e, lit_b);
+        let ofnat_b1 = tc.pool.mk_app(ofnat_e, nat_e);
+        let ofnat_b2 = tc.pool.mk_app(ofnat_b1, lit_b);
+        let ofnat_b = tc.pool.mk_app(ofnat_b2, inst_b);
+
+        let add_a = tc.pool.mk_app(add_e, ofnat_a);
+        let add_ab = tc.pool.mk_app(add_a, ofnat_b);
+
+        // `whnf_core` MUST reduce `Nat.add (OfNat.ofNat Nat 17 (instOfNatNat 17)) (OfNat.ofNat Nat 25 (instOfNatNat 25))` to `42`.
+        assert_eq!(whnf_core(&env, &mut tc, add_ab).unwrap(), lit_sum);
+
+        // `whnf_abbrev` MUST NOT unfold `Regular(1)` `instOfNatNat` inside `Proj(OfNat, 0, ...)`.
+        let proj_inst_a = tc.pool.mk_proj(n_ofnat_cls, 0, inst_a);
+        assert_eq!(whnf_abbrev(&env, &mut tc, ofnat_a).unwrap(), proj_inst_a);
+    }
+
+    #[test]
+    fn whnf_proj_one_step_extracts_without_unfolding_field() {
+        use crate::types::ConstructorInfo;
+
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_nat_add = arena.intern_name_str(n_nat, "add");
+        let n_add_cls = arena.intern_name_str(NameId::ANONYMOUS, "Add");
+        let n_add_mk = arena.intern_name_str(n_add_cls, "mk");
+        let n_inst_add_nat = arena.intern_name_str(NameId::ANONYMOUS, "instAddNat");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let nat_add_c = arena.intern_const(n_nat_add, &[]);
+        let add_cls_c = arena.intern_const(n_add_cls, &[]);
+        let add_mk_c = arena.intern_const(n_add_mk, &[]);
+        let b0 = arena.intern_bvar(0);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat2_to_nat = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let nat_add_body = arena.intern_lam(nx, nat_c, b0, BinderInfo::Default);
+        let nat_add_val = arena.intern_lam(nx, nat_c, nat_add_body, BinderInfo::Default);
+        let add_mk_nat_add = arena.intern_app(add_mk_c, nat_add_c);
+        let add_cls_nat = arena.intern_app(add_cls_c, nat_c);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Definition {
+                name: n_nat_add,
+                level_params: Box::new([]),
+                ty: nat2_to_nat,
+                val: nat_add_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_nat_add]),
+            },
+            Decl::Axiom { name: n_add_cls, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_add_mk,
+                level_params: Box::new([]),
+                ty: sort1,
+                indep_ind: n_add_cls,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Definition {
+                name: n_inst_add_nat,
+                level_params: Box::new([]),
+                ty: add_cls_nat,
+                val: add_mk_nat_add,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_inst_add_nat]),
+            },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (env, mut tc) = setup_env(&arena);
+
+        let inst_e = tc.pool.mk_const(n_inst_add_nat, &[]);
+        let nat_add_e = tc.pool.mk_const(n_nat_add, &[]);
+        let proj_add = tc.pool.mk_proj(n_add_cls, 0, inst_e);
+
+        // `whnf_core` leaves `Proj(Add, 0, instAddNat)` unreduced.
+        assert_eq!(whnf_core(&env, &mut tc, proj_add).unwrap(), proj_add);
+
+        // `whnf_proj_one_step` reduces `instAddNat` and returns `Nat.add` WITHOUT unfolding `Nat.add`.
+        assert_eq!(whnf_proj_one_step(&env, &mut tc, proj_add).unwrap(), nat_add_e);
     }
 }
