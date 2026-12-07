@@ -1,41 +1,32 @@
 # 续跑留档与下次唤醒 Roadmap (HANDOFF_ROADMAP.md)
 
 > **用途**：本文件是 `fast-lean-kernel` 项目的**唯一进度事实源（SSOT）与跨会话唤醒记忆**。
-> 下次新开对话或继续对话时，直接读取本文件即可快速恢复上下文，从已验收的 **Demo 1.0（Wave-2 全绿）** 衔接推进 **M3 / Demo 2.0（`.olean` 直读 + DAG 多核并发对标官方 `leck`）**。
+> 下次新开对话或继续对话时，直接读取本文件即可快速恢复上下文，从已验收的 **Demo 2.0（M3 并行 DAG + `.olean`/`.olean.private` 引擎全绿）** 衔接推进 **M4 单线程性能外科手术（Wave 1 P1–P6 & Wave 2 P7–P9，目标 238 Arena `< 2–3s` + 全量 668 模块 `Init`）**。
 
 ---
 
-## 一、最新检查点快照（Wave-2 / Demo 1.0 圆满达成）
+## 一、最新检查点快照（M3 / Demo 2.0 圆满达成）
 
-* **当前里程碑**：`M0` ✅ 完成 | `M1 (Wave-1)` ✅ 完成 | **`M2 (Wave-2 / Demo 1.0)` ✅ 全绿达成** → 下一步直奔 **`M3 / Demo 2.0`（`.olean` 直读 + 多核 DAG 并发对标官方 `leck`）**
+* **当前里程碑**：`M0` ✅ 完成 | `M1 (Wave-1)` ✅ 完成 | `M2 (Wave-2 / Demo 1.0)` ✅ 完成 | **`M3 (Demo 2.0)` ✅ 全绿达成（`origin/main` = `231fe12`，合入 PR #89/#90/#94/#96/#99）** → 下一步直奔 **`M4` 单线程性能外科手术（Wave 1 P1–P6 & Wave 2 P7–P9）**
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
-* **本机持久化仓**：`/root/fast-lean-kernel`（48 核 / 329 GiB 可用内存，自带 `/root/.cargo/bin/rustc 1.99.1` 与官方测试集 `/root/fast-lean-kernel-assets/`）
-* **历史云端基线（Wave-1 留档）**：首台竞价机 `ins-1zs17qvf`（`SA5.8XLARGE64`）运行后已回收，实付 `0.04` 元；本轮 Demo 1.0 238 全量基准已在 Spot VM 实机跑通并通过（`33.581s`）。
+* **云端验证节点**：Spot VM (`SA5.8XLARGE64` 32C64G, `ubuntu@124.223.7.92`) 实机全量跑通 238 Arena（`--jobs 16`, `--jobs 1`, `--threads 4`, `--threads 8`）与 Lean 4.36.0 `.olean` + `.olean.private` 验证。
 
 ---
 
 ## 二、实测战果与记分板
 
-### 1. Demo 1.0 Spot VM 238 用例全量对战成绩（post-PR-#77）
-* **执行命令**：`python3 scripts/run_arena_bench.py --jobs 16 --timeout 60`（Spot VM）
-* **`98 / 98` `bad/` 正确拒收**：**`0` unsound false accepts（红线绝对零失守）**
-* **`140 / 140` `good/` 正确通过**：**`0` false rejects、`0` crashes、`0` timeouts**
-* **总耗时**：**`33.581s`**（共 `238` 个用例）
+### 1. M3 / Demo 2.0 实机验收成绩（Spot VM & WSL，post-`231fe12`）
+* **238 Arena 多线程等价性与基准**：
+  * `--jobs 16`（Spot VM）：**`98 / 98` `bad/` Rejected**（`0` unsound false accepts）、**`140 / 140` `good/` Accepted**（`0` false rejects/crashes/timeouts），总耗时 **`33.371s`**（`--jobs 1` 单线程基线：**`222.387s`**）。
+  * `--threads 4`（`47.31s`）与 `--threads 8`（`79.64s`）全量遍历 238 Arena 同样达成 **`98 / 98` `bad/` Rejected + `140 / 140` `good/` Accepted**，并行结果与单线程 100% 一致。
+* **Lean 4.36.0 `.olean` + `.olean.private` 实测**：
+  * `Init.Prelude`（`--threads 8`）：**`ACCEPTED`**，`wall=0.114s`，`rss=13.7MiB`（`2,352` decls，`127` inductive blocks）。
+  * `Init.Core`（`--threads 8`）：**`ACCEPTED`**，`wall=0.283s`，`rss=26.7MiB`（`4,487` decls，`197` inductive blocks）。
 
-### 2. `cargo test --release` 全量测试验收
-* **汇总**：**`183 passed, 0 failed, 3 ignored`**（3 项为 `LEAN_INIT_LIB` 环境门控用例）
-  * **Lib 单元测试（`cargo test --release --lib`）**：**`134` passed, `0` failed**
-  * **集成测试（`tests/`，`49` passed, `0` failed, `3` ignored）**：
-    * `level_nat_boundary`: `12` passed
-    * `unit_level_nat`: `4` passed
-    * `unit_olean`: `4` passed
-    * `unit_olean_fast`: `2` passed + `1` `LEAN_INIT_LIB` ignored
-    * `unit_olean_loader`: `5` passed + `1` `LEAN_INIT_LIB` ignored
-    * `unit_parse_arena`: `9` passed
-    * `unit_quot_inductive`: `2` passed
-    * `unit_sched_cache`: `3` passed
-    * `unit_sched_dag`: `4` passed
-    * `unit_sched_weighted`: `4` passed + `1` `LEAN_INIT_LIB` ignored
+### 2. `cargo test --release` 全量测试验收（M3 本地最新）
+* **汇总**：**`212 passed, 0 failed, 12 ignored`**（环境门控用例；含新增 `tests/unit_parallel_kernel.rs` **12 / 12** 全绿）
+  * **Lib 单元测试（`cargo test --release --lib`）**：**`138` passed, `0` failed**
+  * **集成测试（`tests/`，`74` passed, `0` failed, `12` ignored）**：含 `unit_parallel_kernel`（`12` passed）、`unit_olean_private`（PR #90）、`unit_ndjson_fast`（PR #96）、`unit_sched_weighted` / `unit_sched_cache`（Issue #97 / PR #99）及原有 `level_nat_boundary`、`unit_level_nat`、`unit_olean*`、`unit_parse_arena`、`unit_quot_inductive`、`unit_sched_dag` 全部通过。
 
 ### 3. Arena 238 记分板演化
 
@@ -43,7 +34,8 @@
 | :--- | :---: | :---: | :---: | :---: | :--- |
 | 官方基线 (`official v4.35`) | 98 | 0 | 150 | — | Mathlib 12.1T 指令 / 37.2m / 9.9 GB |
 | Wave-1 (`main` 基线) | 0 (Declined) | **0** | 0 (Declined) | `89 / 89 ✅` | 前端解析/Arena/Level/Nat/Quot/Inductive 核心就绪 |
-| **Wave-2 (`Demo 1.0` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **`183 passed, 0 failed, 3 ignored` ✅** | Spot VM `scripts/run_arena_bench.py --jobs 16 --timeout 60` 总耗时 `33.581s`（post-PR-#77） |
+| Wave-2 (`Demo 1.0` ✅) | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | `183 passed, 0 failed, 3 ignored ✅` | Spot VM `--jobs 16 --timeout 60` 总耗时 `33.581s`（post-PR-#77） |
+| **M3 (`Demo 2.0` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **`212 passed, 0 failed, 12 ignored` ✅** | Spot VM `--jobs 16` `33.371s` / `--jobs 1` `222.387s`；`--threads 4/8` 等价全绿；`Init.Prelude`/`Init.Core` `.olean`+`.olean.private` `ACCEPTED` |
 
 ---
 
@@ -76,8 +68,15 @@
 
 ---
 
-## 五、下一步计划：M3 / Demo 2.0（`.olean` 直读 + DAG 多核并发对标官方 `leck`）
+## 五、下一步计划：M4 单线程性能外科手术（Wave 1 P1–P6 & Wave 2 P7–P9）
 
-1. **5 号 (`role-5-perf`) + `#9`**：基于已落地的 `src/sched/{dag,weighted,session_cache}.rs` 接通声明级 DAG 多核并行检验、单调会话缓存与火焰图剖析，消除热路径瓶颈。
-2. **1 号 (`role-1-frontend`) + `#10`**：打通 `src/parse/{olean,olean_fast,olean_loader}.rs` 在大规模 `.olean` / Mathlib 依赖闭包上的端到端加载与校验，对标并超越官方 `leck`。
-3. **4 号 (`role-4-redteam`)**：持续回归 `scripts/run_arena_bench.py --jobs 16 --timeout 60`（保持 `98/98` bad 零误放行、`140/140` good 全过）与 `cargo test --release` 全套测试。
+> 历史 M3 目标（`#9` DAG 并行调度与单调会话缓存、`#10` `.olean` + `.olean.private` 闭环加载、CLI `--olean` / `--threads`）已全部落地并合入 `origin/main`（`231fe12`）。
+
+1. **M4 Wave 1（Tier S 优化 P1–P6，4 条互不重叠文件轨道）**：
+   * **W1-A (`src/arena/intern.rs`, `src/kernel/expr_pool.rs`)**：`P2b`（`ExprPool::mk_*` 全局只读查重保留 `GlobalArena` `ExprId`）、`P5a`（`DeclMeta::body_head`）。
+   * **W1-B (`src/kernel/inductive.rs`, `src/kernel/infer.rs`)**：`P6`（`validate_proj_safety` 冗余 `whnf` 跳过与非依赖字段 `O(F)` 批量 `lower_bvars`）。
+   * **W1-C (`src/kernel/whnf.rs`)**：`P1`（停止在 `closed_memo` 拆分左嵌套 `App` 书脊）、`P2a`（零分配 `is_already_whnf_fast`）、`P3a`（`AbbrevStrict`、`NatBinOp` `FVar`/右操作数优先、`whnf_cache` 探针）、`P4a`（`whnf_core` 惰性 `Proj`）。
+   * **W1-D (`src/kernel/defeq.rs`)**：`P3b`（14 个原生 `Nat` 算子 `allow_shortcut` 与非结构 $\eta$ 构造子 `is_ground_value`）、`P4b`（`ProjShortcutArgs` 正向快捷键与惰性 `Proj`）、`P5b`（非递归消去器包装 `delta_priority`）。
+2. **M4 Wave 2（Tier A 架构优化 P7–P9）**：
+   * **`P7`**（`infer_type_fast` / `is_prop_fast`、Step 5 O(1) non-`Prop` 旁路与 `!p1` 短路）、**`P8`**（惰性 `bvar_env` + `(ExprId, top_fv)` 无碰撞 `open_cache` + `NbeEnvFrame` 斜二进制跳表指针）、**`P9`**（`NbeVal: Copy` 外部化 `BigUint`、零分配 `eval_to_val`、`DeclMeta::body_after_lams`、`used_args` 精确基元调用记忆化）。
+3. **M4 验收目标**：238 Arena 单线程（`--jobs 1`）总耗时从 `222.387s` 压降至 **`< 2–3s`**，`98/98` bad 零误放行、`140/140` good 全绿，并一次打通 **668 模块全量 Lean 4.36.0 `Init`**（消除 `Array.extract_*` / `String.utf8EncodeChar_*` 瓶颈）。

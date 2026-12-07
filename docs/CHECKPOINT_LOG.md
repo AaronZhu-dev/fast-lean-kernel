@@ -1,5 +1,21 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 03 — M3 / Demo 2.0 圆满达成 & `origin/main` (`231fe12`) 全绿验收
+- **里程碑**：M3 / Demo 2.0（`.olean` + `.olean.private` 并行 DAG 内核、`--olean` CLI、`topo_sort_olean_arena` 修复与 `shrink_if_bloated()`）；`origin/main` 已快进对齐至 `231fe12`（继承 PR #89、#90、#94、#96、#99）
+- **Arena 238 实机战果（Spot VM）**：
+  - **`--jobs 16`**：**`98 / 98` `bad/` Rejected**（`0` unsound false accepts）、**`140 / 140` `good/` Accepted**（`0` false rejects/crashes/timeouts），总耗时 **`33.371s`**（`--jobs 1` 单线程基线：**`222.387s`**）
+  - **多线程等价验证**：`--threads 4`（`47.31s`）与 `--threads 8`（`79.64s`）同样 **`98 / 98` `bad/` Rejected + `140 / 140` `good/` Accepted**
+- **Lean 4.36.0 `.olean` + `.olean.private` 实测**：
+  - **`Init.Prelude`**（`--threads 8`）：**`ACCEPTED`**，`wall=0.114s`，`rss=13.7MiB`（`2,352` decls，`127` inductive blocks）
+  - **`Init.Core`**（`--threads 8`）：**`ACCEPTED`**，`wall=0.283s`，`rss=26.7MiB`（`4,487` decls，`197` inductive blocks）
+- **`cargo test --release` 验收**：
+  - **`212` passed, `0` failed, `12` ignored**（含新增 `tests/unit_parallel_kernel.rs` **12 / 12** 全绿及 `138` lib 单元测试）
+- **M3 核心工程修复与交付**：
+  - **`topo_sort_olean_arena` & `DeclDag::build` 去伪环**：移除 `UnitSpan::Block` / `Decl::Inductive` 对 `outParam`/`semiOutParam`/`optParam`/`autoParam` 的无条件依赖边（保留真实 `ExprTag::Const` 边与传递边），消除 `Init.Core` 的 `InductiveBlock -> autoParam` 人造环
+  - **`shrink_if_bloated()` 内存防膨胀**：在 `TcState::reset_for_decl`（`src/kernel/mod.rs`、`src/kernel/expr_pool.rs`、`src/kernel/level.rs`、`src/arena/scratch.rs`）回收极端声明后残余的超阈值容量，防止多核常驻内存膨胀
+  - **并行 DAG 内核与 CLI**：`ParallelEnv` 前缀截断、单调跨线程会话缓存（`MonotonicSessionCache`）、加权工作窃取调度（`WeightedSchedule`）以及 `--olean`/`--lean-path`/`--public-only`/`--strict-arena`/`--allow-unsafe`/`--threads`/`--stats`/`--json` CLI 全部合入
+- **下一步入口**：见 `docs/HANDOFF_ROADMAP.md` 第五节（**M4 单线程性能外科手术：Wave 1 P1–P6 & Wave 2 P7–P9**，目标 238 Arena `< 2–3s` 与全量 668 模块 `Init` 中的 `Array.extract_*` / `String.utf8EncodeChar_*` 证明提速通关）
+
 ## Checkpoint 02 — Wave-2 圆满收官 & Demo 1.0 (238/238) 全绿达成
 - **里程碑**：M2 / Wave-2（Demo 1.0 主引擎联调）全绿达成；`#4` (NbE `whnf`/`infer`/`defeq`) 与 `#5` (`decl`/`inductive`/`recursor`) 闭环
 - **Arena 238 实机战果（Spot VM，`scripts/run_arena_bench.py --jobs 16 --timeout 60`，post-PR-#77）**：

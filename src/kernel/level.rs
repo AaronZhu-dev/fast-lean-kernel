@@ -96,6 +96,22 @@ impl<'a> LevelPool<'a> {
         self.norm_cache.clear();
     }
 
+    /// Release excess capacity if an extreme declaration bloated level scratch pools.
+    pub fn shrink_if_bloated(&mut self) {
+        if self.scratch.capacity() > 16_384 {
+            self.scratch.clear();
+            self.scratch.shrink_to(4_096);
+        }
+        if self.intern.capacity() > 16_384 {
+            self.intern.clear();
+            self.intern.shrink_to(4_096);
+        }
+        if self.norm_cache.capacity() > 16_384 {
+            self.norm_cache.clear();
+            self.norm_cache.shrink_to(4_096);
+        }
+    }
+
     /// Look up the `LevelNode` for `id`.
     #[inline(always)]
     pub fn get(&self, id: LevelId) -> LevelNode {

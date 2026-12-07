@@ -9,6 +9,7 @@ use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::inductive::{self, ProjOracle};
 use crate::kernel::level::LevelPool;
 use crate::kernel::{defeq, whnf, ExprStore, KernelEnv, TcState};
+use crate::sched::ClosedExprId;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, Decl, ExprHot, ExprId, ExprTag, FVarId, KernelError,
     LevelId, LevelNode, NameId,
@@ -216,6 +217,17 @@ pub fn infer_type<'a>(
     let res = infer_type_iter(env, tc, e);
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
+    } else if let Ok(ty) = res {
+        if let Some(sc) = env.session_cache {
+            if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
+                let hot = env.arena.get_expr(e);
+                if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                    if let Some(cty) = ClosedExprId::try_from_arena(env.arena, ty) {
+                        sc.insert_infer_type(ce, cty, tc.current_decl_id);
+                    }
+                }
+            }
+        }
     }
     res
 }
@@ -340,6 +352,18 @@ fn infer_type_iter<'a>(
                     state = InferState::Return(ExprId(cached));
                     continue;
                 }
+                if let Some(sc) = env.session_cache {
+                    if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                        if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
+                            if let Some(hit) = sc.get_infer_type(ce, tc.current_decl_id) {
+                                let hit_id = hit.expr_id();
+                                tc.scratch.infer_cache.insert(e.0, hit_id.0);
+                                state = InferState::Return(hit_id);
+                                continue;
+                            }
+                        }
+                    }
+                }
 
                 let clean = tc.pool.strip_mdata(e);
                 if clean != e {
@@ -391,7 +415,7 @@ fn infer_type_iter<'a>(
                                 "Nat must be declared before Nat literals",
                             ));
                         };
-                        if !env.registered.contains_key(&nat_name) {
+                        if !env.is_registered(tc.decl_cutoff, nat_name) {
                             return Err(KernelError::new(
                                 "UNKNOWN_CONST",
                                 "Nat must be registered before Nat literals",
@@ -408,7 +432,7 @@ fn infer_type_iter<'a>(
                                 "String must be declared before String literals",
                             ));
                         };
-                        if !env.registered.contains_key(&str_name) {
+                        if !env.is_registered(tc.decl_cutoff, str_name) {
                             return Err(KernelError::new(
                                 "UNKNOWN_CONST",
                                 "String must be registered before String literals",
@@ -421,7 +445,7 @@ fn infer_type_iter<'a>(
                     ExprTag::Const => {
                         let name = NameId(chot.a);
                         let (lps, raw_ty): (Vec<NameId>, ExprId) =
-                            if let Some(&did) = env.registered.get(&name) {
+                            if let Some(did) = env.get_registered(tc.decl_cutoff, name) {
                                 match env.arena.get_decl(did) {
                                     Decl::Axiom {
                                         level_params, ty, ..
@@ -442,7 +466,7 @@ fn infer_type_iter<'a>(
                                     Decl::Constructor(c) => (c.level_params.to_vec(), c.ty),
                                     Decl::Recursor(r) => (r.level_params.to_vec(), r.ty),
                                 }
-                            } else if let Some(ind) = env.temp_inds.get(&name) {
+                            } else if let Some(ind) = tc.temp_inds.get(&name) {
                                 (ind.level_params.to_vec(), ind.ty)
                             } else {
                                 return Err(KernelError::new(
@@ -643,15 +667,16 @@ fn infer_type_iter<'a>(
                         struct_expr,
                     } => {
                         let struct_expr_ty = ret_ty;
-                        let ind_meta = env.ind_metas.get(&struct_name).ok_or_else(|| {
-                            KernelError::new(
-                                "PROJ_UNKNOWN_STRUCT",
-                                format!(
-                                    "unknown inductive {} in Proj",
-                                    env.arena.format_name(struct_name)
-                                ),
-                            )
-                        })?;
+                        let ind_meta =
+                            env.get_ind_meta(tc.decl_cutoff, struct_name).ok_or_else(|| {
+                                KernelError::new(
+                                    "PROJ_UNKNOWN_STRUCT",
+                                    format!(
+                                        "unknown inductive {} in Proj",
+                                        env.arena.format_name(struct_name)
+                                    ),
+                                )
+                            })?;
                         if ind_meta.ctors.len() != 1 {
                             return Err(KernelError::new(
                                 "PROJ_NOT_STRUCTURE",
@@ -663,7 +688,7 @@ fn infer_type_iter<'a>(
                             ));
                         }
                         let ctor_name = ind_meta.ctors[0];
-                        let ctor = env.ctors.get(&ctor_name).ok_or_else(|| {
+                        let ctor = env.get_ctor(tc.decl_cutoff, ctor_name).ok_or_else(|| {
                             KernelError::new("PROJ_INVALID", "missing constructor metadata")
                         })?;
                         let mut oracle = EnvProjOracle {

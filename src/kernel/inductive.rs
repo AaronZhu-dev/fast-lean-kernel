@@ -596,7 +596,9 @@ impl<'a, 'b> InductiveOracle for EnvInductiveOracle<'a, 'b> {
     }
 
     fn lookup_external_inductive(&self, name: NameId) -> Option<ExternalInductiveView> {
-        self.env.external_views.get(&name).cloned()
+        self.env
+            .get_external_view(self.tc.decl_cutoff, name)
+            .cloned()
     }
 
     fn is_level_leq(&self, arena: &GlobalArena, lhs: LevelId, rhs: LevelId) -> bool {
@@ -2867,6 +2869,7 @@ const AUX_CTOR_NAME_BIT: u32 = 0xC000_0000;
 pub struct InductiveBlockSummary {
     pub ind_metas: Vec<InductiveMetadata>,
     pub external_views: Vec<ExternalInductiveView>,
+    pub raw_result_level: LevelId,
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -2913,7 +2916,7 @@ fn verify_identity_annotation<'a>(
     name: NameId,
     extra_args: usize,
 ) -> bool {
-    let Some(&decl_id) = env.registered.get(&name) else {
+    let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) else {
         return false;
     };
     let Decl::Definition {
@@ -2931,6 +2934,10 @@ fn verify_identity_annotation<'a>(
     }
     let u = level_params[0];
 
+    let saved_cutoff = tc.decl_cutoff;
+    let saved_decl_id = tc.current_decl_id;
+    tc.decl_cutoff = decl_id.0;
+    tc.current_decl_id = decl_id;
     tc.reset_for_decl(env, level_params);
     let base_mark = tc.local_ctx.len();
 
@@ -2994,6 +3001,8 @@ fn verify_identity_annotation<'a>(
     .unwrap_or(false);
 
     tc.local_ctx.pop_to(base_mark);
+    tc.decl_cutoff = saved_cutoff;
+    tc.current_decl_id = saved_decl_id;
     ok
 }
 
@@ -4094,21 +4103,21 @@ fn extract_rec_binder_domains(
 /// Full 6-stage verification of an atomic `InductiveBlockRef`:
 /// 1. `validate_inductive_block_structure` + `loose_bvar_range == 0`
 /// 2. `check_inductive_types` (peel params + indices via `whnf`, mutual `is_def_eq`, `Sort` result, `is_equiv`)
-/// 3. Register `block.types` in `env.temp_inds`; typecheck raw `ctor.ty` BEFORE nested expansion,
+/// 3. Register `block.types` in `tc.temp_inds`; typecheck raw `ctor.ty` BEFORE nested expansion,
 ///    verify param domains `is_def_eq`, `check_ctor_positivity`, `field_universe_constraint`
 /// 4. `elim_nested_inductive` (worklist expansion of nested & transitive nested inductives into `I_ext`)
-/// 5. `build_and_verify_inductive_metadata_in` + `positive_params` + `env.persist_level`
+/// 5. `build_and_verify_inductive_metadata_in` + `positive_params` (caller persists `raw_result_level`)
 /// 6. Synthesize recursors on `I_ext`, `restore_nested_rec`, match `block.recs` by name,
 ///    `validate_recursor_metadata`, and `expr_strict_alpha_eq_in` (ZERO proof irrelevance!)
 pub fn check_inductive_block<'a>(
-    env: &mut KernelEnv<'a>,
+    env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     block: &InductiveBlockRef<'_>,
 ) -> Result<InductiveBlockSummary, KernelError> {
     let arena = env.arena;
 
     // Stage 1: Structural & Namespace Validation + closedness (`loose_bvar_range == 0`).
-    validate_inductive_block_structure(arena, block, |n| env.registered.contains_key(&n))?;
+    validate_inductive_block_structure(arena, block, |n| env.is_registered(tc.decl_cutoff, n))?;
     let check_closed = |e: ExprId, decl: NameId| -> Result<(), KernelError> {
         let Some(hot) = arena.expr_hot.get(e.0 as usize) else {
             return Err(KernelError::new(
@@ -4292,10 +4301,10 @@ pub fn check_inductive_block<'a>(
         tc.local_ctx.pop_to(after_params_mark);
     }
 
-    // Stage 3: Register `block.types` in `env.temp_inds`, typecheck raw `ctor.ty` BEFORE nested expansion.
-    env.temp_inds.clear();
+    // Stage 3: Register `block.types` in `tc.temp_inds`, typecheck raw `ctor.ty` BEFORE nested expansion.
+    tc.temp_inds.clear();
     for ind in block.types {
-        env.temp_inds.insert(ind.name, ind.clone());
+        tc.temp_inds.insert(ind.name, ind.clone());
     }
 
     let res = check_inductive_block_stages_3_to_6(
@@ -4311,8 +4320,8 @@ pub fn check_inductive_block<'a>(
         &verified_anns,
     );
 
-    // Always clear `env.temp_inds` and `tc.local_ctx` even on failure!
-    env.temp_inds.clear();
+    // Always clear `tc.temp_inds` and `tc.local_ctx` even on failure!
+    tc.temp_inds.clear();
     tc.local_ctx.pop_to(base_ctx_mark);
     res
 }
@@ -4367,7 +4376,7 @@ fn find_or_push_nested<'a>(
         }
     }
 
-    let Some(&j_decl_id) = env.registered.get(&outer_ind) else {
+    let Some(j_decl_id) = env.get_registered(tc.decl_cutoff, outer_ind) else {
         return Err(PositivityError::NestedInductiveInvalid {
             ctor: ctor_name,
             outer_ind,
@@ -4490,7 +4499,7 @@ fn resolve_rec_target<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn check_inductive_block_stages_3_to_6<'a>(
-    env: &mut KernelEnv<'a>,
+    env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     block: &InductiveBlockRef<'_>,
     param_fvars: &[FVarId],
@@ -4702,16 +4711,36 @@ fn check_inductive_block_stages_3_to_6<'a>(
             )
         };
 
-        let Decl::Inductive(j_info) = &arena.decls[env.registered[&outer_ind].0 as usize] else {
-            unreachable!("validated in find_or_push_nested");
+        let diag_ctor = block.ctors.first().map_or(NameId::ANONYMOUS, |c| c.name);
+        let Some(j_decl_id) = env.get_registered(tc.decl_cutoff, outer_ind) else {
+            return Err(PositivityError::NestedInductiveInvalid {
+                ctor: diag_ctor,
+                outer_ind,
+                detail: "external inductive not declared".into(),
+            }
+            .into());
         };
-        let j_meta = &env.ind_metas[&outer_ind];
+        let Decl::Inductive(j_info) = &arena.decls[j_decl_id.0 as usize] else {
+            return Err(PositivityError::NestedInductiveInvalid {
+                ctor: diag_ctor,
+                outer_ind,
+                detail: "target is not an inductive type".into(),
+            }
+            .into());
+        };
+        let Some(j_meta) = env.get_ind_meta(tc.decl_cutoff, outer_ind) else {
+            return Err(PositivityError::NestedInductiveInvalid {
+                ctor: diag_ctor,
+                outer_ind,
+                detail: "missing inductive metadata for external inductive".into(),
+            }
+            .into());
+        };
         let aux_result_level = tc.pool.levels.instantiate_level_params(
             j_meta.result_level,
             &j_info.level_params,
             &inst_levels,
         );
-        let diag_ctor = block.ctors.first().map_or(NameId::ANONYMOUS, |c| c.name);
         if block_can_elim_if_nested
             && !(j_meta.can_elim_to_type || level_is_not_zero_in(&tc.pool, aux_result_level))
         {
@@ -4781,7 +4810,14 @@ fn check_inductive_block_stages_3_to_6<'a>(
         };
 
         for (c_j_idx, &orig_ctor_name) in j_info.ctors.iter().enumerate() {
-            let orig_ctor = &env.ctors[&orig_ctor_name];
+            let Some(orig_ctor) = env.get_ctor(tc.decl_cutoff, orig_ctor_name) else {
+                return Err(PositivityError::NestedInductiveInvalid {
+                    ctor: orig_ctor_name,
+                    outer_ind,
+                    detail: "missing constructor for external inductive".into(),
+                }
+                .into());
+            };
             let mut c_cur =
                 tc.pool
                     .subst_levels(orig_ctor.ty, &orig_ctor.level_params, &inst_levels);
@@ -4895,11 +4931,10 @@ fn check_inductive_block_stages_3_to_6<'a>(
 
     let computed_num_nested = nested_entries.len() as u32;
 
-    // Stage 5: Metadata verification + `positive_params` computation + level persistence
-    let persisted_result_level = env.persist_level(&tc.pool.levels, result_level_0);
+    // Stage 5: Metadata verification + `positive_params` computation (caller persists `raw_result_level`)
     let mut ind_metas = Vec::with_capacity(block.types.len());
     for (idx, ind) in block.types.iter().enumerate() {
-        let mut meta = build_and_verify_inductive_metadata_in(
+        let meta = build_and_verify_inductive_metadata_in(
             &tc.pool,
             ind,
             result_level_0,
@@ -4910,7 +4945,6 @@ fn check_inductive_block_stages_3_to_6<'a>(
             &ctor_elim_by_ind[idx],
             &ctor_nfields_by_ind[idx],
         )?;
-        meta.result_level = persisted_result_level;
         ind_metas.push(meta);
     }
 
@@ -5197,6 +5231,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
     Ok(InductiveBlockSummary {
         ind_metas,
         external_views,
+        raw_result_level: result_level_0,
     })
 }
 

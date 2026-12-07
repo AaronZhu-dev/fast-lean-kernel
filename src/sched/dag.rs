@@ -1,5 +1,5 @@
 //! Declaration dependencies and scoped execution over an immutable arena.
-use crate::arena::intern::GlobalArena;
+use crate::arena::intern::{GlobalArena, WellKnownNames};
 use crate::types::{Decl, DeclId, ExprId, ExprTag, NameId};
 use crossbeam_deque::{Injector, Steal, Stealer, Worker};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -65,6 +65,8 @@ fn scan(
     marks: &mut [usize],
     node: usize,
     mut reference: impl FnMut(NameId),
+    mut on_lit_nat: impl FnMut(),
+    mut on_lit_str: impl FnMut(),
 ) {
     while let Some(id) = stack.pop() {
         let mark = &mut marks[id.0 as usize];
@@ -84,8 +86,9 @@ fn scan(
                 stack.extend([ExprId(e.a), ExprId(e.b)])
             }
             ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-            ExprTag::Sort | ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {
-            }
+            ExprTag::LitNat => on_lit_nat(),
+            ExprTag::LitStr => on_lit_str(),
+            ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
         }
     }
 }
@@ -102,6 +105,19 @@ impl DeclDag {
 
     /// Names resolve against the prefix preceding the whole scheduling unit, as in the arena.
     pub fn from_arena(arena: &GlobalArena) -> Self {
+        Self::build(arena, false)
+    }
+
+    /// Full kernel-verification DAG: includes syntactic dependencies plus implicit kernel
+    /// dependencies (`LitNat` -> `Nat`, `LitStr` -> `String`/`List`/`Char`/`Nat`,
+    /// `Nat.beq`/`Nat.ble` -> `Bool`, `Decl::Quot` -> `Eq` and earlier `Quot` decls).
+    pub fn from_arena_checked(arena: &GlobalArena) -> Self {
+        Self::build(arena, true)
+    }
+
+    fn build(arena: &GlobalArena, include_implicit_deps: bool) -> Self {
+        let well_known = include_implicit_deps.then(|| WellKnownNames::from_arena(arena));
+        let mut quot_nodes: Vec<usize> = Vec::new();
         let mut spans = arena
             .inductive_blocks
             .iter()
@@ -124,11 +140,60 @@ impl DeclDag {
             for d in start..end {
                 roots_of(arena.get_decl(DeclId(d)), &mut stack);
             }
-            scan(arena, &mut stack, &mut marks, id, |name| {
-                if let Some((parent, _)) = names.get(&name) {
-                    parents.insert(*parent);
+            let mut saw_lit_nat = false;
+            let mut saw_lit_str = false;
+            let mut saw_nat_cmp = false;
+            let wk_nat_beq = well_known.as_ref().and_then(|w| w.nat_beq);
+            let wk_nat_ble = well_known.as_ref().and_then(|w| w.nat_ble);
+            scan(
+                arena,
+                &mut stack,
+                &mut marks,
+                id,
+                |name| {
+                    if let Some((parent, _)) = names.get(&name) {
+                        parents.insert(*parent);
+                    }
+                    if include_implicit_deps
+                        && (Some(name) == wk_nat_beq || Some(name) == wk_nat_ble)
+                    {
+                        saw_nat_cmp = true;
+                    }
+                },
+                || saw_lit_nat = true,
+                || saw_lit_str = true,
+            );
+            if let Some(ref wk) = well_known {
+                let mut add_opt = |opt: Option<NameId>| {
+                    if let Some(n) = opt {
+                        if let Some(&(parent, _)) = names.get(&n) {
+                            parents.insert(parent);
+                        }
+                    }
+                };
+                if saw_lit_nat {
+                    add_opt(wk.nat);
                 }
-            });
+                if saw_lit_str {
+                    add_opt(wk.string);
+                    add_opt(wk.string_of_list);
+                    add_opt(wk.string_mk);
+                    add_opt(wk.list);
+                    add_opt(wk.char_);
+                    add_opt(wk.char_of_nat);
+                    add_opt(wk.nat);
+                }
+                if saw_nat_cmp {
+                    add_opt(wk.bool_);
+                }
+                if let Decl::Quot { .. } = arena.get_decl(DeclId(start)) {
+                    add_opt(wk.eq);
+                    for &qn in &quot_nodes {
+                        parents.insert(qn);
+                    }
+                    quot_nodes.push(id);
+                }
+            }
             let mut predecessors: Vec<_> = parents.drain().collect();
             predecessors.sort_unstable();
             let mut level = 0;

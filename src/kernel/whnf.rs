@@ -7,6 +7,7 @@ use crate::arena::intern::NativeNatBinOp;
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::nat_fast::NatVal;
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, TcState};
+use crate::sched::ClosedExprId;
 use crate::types::{
     expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
     KernelError, LevelId, NameId, RecursorInfo, ReducibilityHints, SpineId, ValId,
@@ -119,8 +120,31 @@ pub fn whnf<'a>(
     if let Some(&cached) = tc.scratch.whnf_cache.get(&e.0) {
         return Ok(ExprId(cached));
     }
+    let session_key = env.session_cache.and_then(|sc| {
+        let ce = ClosedExprId::try_from_arena(env.arena, e)?;
+        let hot = env.arena.get_expr(e);
+        if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 && hot.tag != ExprTag::LitStr {
+            Some((sc, ce))
+        } else {
+            None
+        }
+    });
+    if let Some((sc, ce)) = session_key {
+        if let Some(hit) = sc.get_whnf(ce, tc.current_decl_id) {
+            let hit_id = hit.expr_id();
+            tc.scratch.whnf_cache.insert(e.0, hit_id.0);
+            return Ok(hit_id);
+        }
+    }
     let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Full, e)?;
     tc.scratch.whnf_cache.insert(e.0, res.0);
+    if let Some((sc, ce)) = session_key {
+        if res != e {
+            if let Some(cres) = ClosedExprId::try_from_arena(env.arena, res) {
+                sc.insert_whnf(ce, cres, tc.current_decl_id);
+            }
+        }
+    }
     Ok(res)
 }
 
@@ -185,7 +209,7 @@ pub fn unfold_definition_step<'a>(
     }
 
     let name = NameId(hot.a);
-    let Some(&decl_id) = env.registered.get(&name) else {
+    let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) else {
         return Ok(None);
     };
 
@@ -1049,7 +1073,7 @@ fn eval_to_val<'a>(
                 // 1. Native `Nat.succ` + 14 binary `Nat` ops (strictly excluding `Nat.log2`/`Nat.pred`).
                 if Some(name) == env.well_known.nat_succ
                     && spine_len >= 1
-                    && env.registered.contains_key(&name)
+                    && env.is_registered(tc.decl_cutoff, name)
                 {
                     let args = spine_to_vec(tc, spine, spine_len);
                     let arg0 = args[0];
@@ -1073,7 +1097,7 @@ fn eval_to_val<'a>(
                 }
 
                 if let Some(op) = env.well_known.nat_bin_op(name) {
-                    if spine_len >= 2 && env.registered.contains_key(&name) {
+                    if spine_len >= 2 && env.is_registered(tc.decl_cutoff, name) {
                         let args = spine_to_vec(tc, spine, spine_len);
                         let arg0 = args[0];
                         let arg1 = args[1];
@@ -1100,9 +1124,9 @@ fn eval_to_val<'a>(
                     }
                 }
 
-                // 2. Quotient reduction (`Quot.lift` / `Quot.ind`, gated on `env.quot_state`).
-                if env.quot_state.quot_ctor.is_some() {
-                    if env.quot_state.quot_lift == Some(name) && spine_len >= 6 {
+                // 2. Quotient reduction (`Quot.lift` / `Quot.ind`, gated on `env.quot_ctor`).
+                if env.quot_ctor(tc.decl_cutoff).is_some() {
+                    if env.quot_lift(tc.decl_cutoff) == Some(name) && spine_len >= 6 {
                         let args = spine_to_vec(tc, spine, spine_len);
                         let major = args[5];
                         stack.push(WhnfFrame::QuotReduce {
@@ -1124,7 +1148,7 @@ fn eval_to_val<'a>(
                         };
                         continue;
                     }
-                    if env.quot_state.quot_ind == Some(name) && spine_len >= 5 {
+                    if env.quot_ind(tc.decl_cutoff) == Some(name) && spine_len >= 5 {
                         let args = spine_to_vec(tc, spine, spine_len);
                         let major = args[4];
                         stack.push(WhnfFrame::QuotReduce {
@@ -1149,7 +1173,7 @@ fn eval_to_val<'a>(
                 }
 
                 // 3. Recursor iota reduction (major-only evaluation!).
-                if let Some(rec) = env.recs.get(&name) {
+                if let Some(rec) = env.get_rec(tc.decl_cutoff, name) {
                     let major_idx = (rec.num_params
                         + rec.num_motives
                         + rec.num_minors
@@ -1205,7 +1229,7 @@ fn eval_to_val<'a>(
                 spine_len,
             } => {
                 if delta != DeltaMode::Off {
-                    if let Some(&decl_id) = env.registered.get(&name) {
+                    if let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) {
                         let unfold_info = match env.arena.get_decl(decl_id) {
                             Decl::Definition {
                                 level_params,
@@ -1389,7 +1413,7 @@ fn eval_to_val<'a>(
                                 spine: c_spine,
                                 ..
                             } => {
-                                if let Some(ctor) = env.ctors.get(&c_name) {
+                                if let Some(ctor) = env.get_ctor(tc.decl_cutoff, c_name) {
                                     if ctor.indep_ind == struct_name {
                                         let c_args = collect_spine_vec(tc, c_spine);
                                         if c_args.len()
@@ -1457,7 +1481,7 @@ fn eval_to_val<'a>(
                             ..
                         } = tc.nbe.get_val(ret_val).clone()
                         {
-                            if let Some(ctor) = env.ctors.get(&c_name) {
+                            if let Some(ctor) = env.get_ctor(tc.decl_cutoff, c_name) {
                                 if ctor.indep_ind == struct_name {
                                     let c_args = collect_spine_vec(tc, c_spine);
                                     if c_args.len()
@@ -1645,7 +1669,7 @@ fn eval_to_val<'a>(
                             ..
                         } = tc.nbe.get_val(ret_val).clone()
                         {
-                            if Some(q_name) == env.quot_state.quot_ctor {
+                            if Some(q_name) == env.quot_ctor(tc.decl_cutoff) {
                                 let q_args = collect_spine_vec(tc, q_spine);
                                 if q_args.len() == 3 {
                                     // `Quot.lift α r β f h (Quot.mk α' r' a) => f a`
@@ -1684,7 +1708,9 @@ fn eval_to_val<'a>(
                     } => {
                         delta = prev_delta;
                         args[major_idx] = ret_val;
-                        let rec = env.recs.get(&name).expect("RecursorInfo must exist");
+                        let rec = env
+                            .get_rec(tc.decl_cutoff, name)
+                            .expect("RecursorInfo must exist");
 
                         let allow_infer_eta = delta != DeltaMode::AbbrevStrict;
                         match try_reduce_recursor_with_major(
@@ -1753,7 +1779,9 @@ fn eval_to_val<'a>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        let rec = env.recs.get(&rec_name).expect("RecursorInfo must exist");
+                        let rec = env
+                            .get_rec(tc.decl_cutoff, rec_name)
+                            .expect("RecursorInfo must exist");
                         let allow_infer_eta = delta != DeltaMode::AbbrevStrict;
                         match try_reduce_recursor_with_major(
                             env,
@@ -1834,7 +1862,7 @@ fn try_reduce_recursor_with_major<'a>(
         ..
     } = &major_cloned
     {
-        if let Some(ctor) = env.ctors.get(c_name) {
+        if let Some(ctor) = env.get_ctor(tc.decl_cutoff, *c_name) {
             let c_args = collect_spine_vec(tc, *c_spine);
             if c_args.len() == (ctor.num_params + ctor.num_fields) as usize {
                 if let Some(rule) = rec
@@ -2005,7 +2033,7 @@ fn try_structure_eta_recursor<'a>(
         return Ok(None);
     }
     let ind_name = rec.all[0];
-    let Some(ind_meta) = env.ind_metas.get(&ind_name) else {
+    let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ind_name) else {
         return Ok(None);
     };
     if !ind_meta.structure_eta.eligible {
@@ -2096,7 +2124,7 @@ fn try_k_like_reduction<'a>(
     }
     let ind_name = rec.all[0];
     let ctor_name = rec.rules[0].ctor;
-    let Some(ctor_info) = env.ctors.get(&ctor_name) else {
+    let Some(ctor_info) = env.get_ctor(tc.decl_cutoff, ctor_name) else {
         return Ok(false);
     };
 
@@ -2217,7 +2245,7 @@ fn eval_native_nat_binop(
             } else {
                 env.well_known.bool_false?
             };
-            if !env.registered.contains_key(&b_name) {
+            if !env.is_registered(tc.decl_cutoff, b_name) {
                 return None;
             }
             Some(tc.nbe.alloc_val(NbeVal::ConstLazy {
@@ -2967,18 +2995,18 @@ pub(crate) fn expand_lit_str<'a>(
     let char_of_nat_n = env.well_known.char_of_nat?;
     let list_nil_n = env.well_known.list_nil?;
     let list_cons_n = env.well_known.list_cons?;
-    if !env.registered.contains_key(&char_n)
-        || !env.registered.contains_key(&char_of_nat_n)
-        || !env.registered.contains_key(&list_nil_n)
-        || !env.registered.contains_key(&list_cons_n)
+    if !env.is_registered(tc.decl_cutoff, char_n)
+        || !env.is_registered(tc.decl_cutoff, char_of_nat_n)
+        || !env.is_registered(tc.decl_cutoff, list_nil_n)
+        || !env.is_registered(tc.decl_cutoff, list_cons_n)
     {
         return None;
     }
 
     let str_ctor_fn = match env.well_known.string_of_list {
-        Some(n) if env.registered.contains_key(&n) => n,
+        Some(n) if env.is_registered(tc.decl_cutoff, n) => n,
         _ => match env.well_known.string_mk {
-            Some(n) if env.registered.contains_key(&n) => n,
+            Some(n) if env.is_registered(tc.decl_cutoff, n) => n,
             _ => return None,
         },
     };

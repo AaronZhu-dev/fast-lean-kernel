@@ -102,6 +102,20 @@ impl<K: Eq, V> GenMap<K, V> {
     pub fn capacity(&self) -> usize {
         self.slots.len()
     }
+
+    /// Shrink back to `target_slots` (must be power of two `>= 1`) when capacity exceeds `max_slots`.
+    pub fn shrink_to_if_gt(&mut self, max_slots: usize, target_slots: usize) {
+        if self.slots.len() > max_slots {
+            let cap = target_slots.min(self.max_cap).max(1);
+            debug_assert!(cap.is_power_of_two());
+            let mut slots = Vec::with_capacity(cap);
+            slots.resize_with(cap, || None);
+            self.slots = slots;
+            self.mask = cap - 1;
+            self.gen = 1;
+            self.len = 0;
+        }
+    }
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
@@ -324,6 +338,14 @@ impl<T> ScratchPool<T> {
     pub fn clear(&mut self) {
         self.items.clear();
     }
+
+    #[inline]
+    pub fn shrink_to_if_gt(&mut self, max_cap: usize, target_cap: usize) {
+        if self.items.capacity() > max_cap {
+            self.items.clear();
+            self.items.shrink_to(target_cap);
+        }
+    }
 }
 
 /// Checkpoint handle for `TypedBumpArena`.
@@ -420,6 +442,12 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
+    }
+
+    pub fn shrink_if_bloated(&mut self) {
+        self.vals.shrink_to_if_gt(65_536, 16_384);
+        self.envs.shrink_to_if_gt(65_536, 16_384);
+        self.spines.shrink_to_if_gt(65_536, 16_384);
     }
 }
 
@@ -532,6 +560,30 @@ impl ScratchArena {
         self.bytes.clear();
         self.clear_caches_o1();
         self.reset_count += 1;
+    }
+
+    /// Shrink thread-local scratch buffers and `GenMap` tables if a single extreme declaration
+    /// bloated them past steady-state bounds.
+    pub fn shrink_if_bloated(&mut self) {
+        if self.expr_buf.capacity() > 65_536 {
+            self.expr_buf.clear();
+            self.expr_buf.shrink_to(16_384);
+        }
+        if self.level_buf.capacity() > 65_536 {
+            self.level_buf.clear();
+            self.level_buf.shrink_to(16_384);
+        }
+        if self.val_buf.capacity() > 65_536 {
+            self.val_buf.clear();
+            self.val_buf.shrink_to(16_384);
+        }
+        if self.bytes.capacity() > 65_536 {
+            self.bytes.clear();
+            self.bytes.shrink_to(16_384);
+        }
+        self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
+        self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
+        self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
     }
 
     #[inline]

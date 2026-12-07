@@ -392,6 +392,37 @@ impl<'a> ExprPool<'a> {
         self.levels.clear_scratch();
     }
 
+    /// Release excess capacity if a single extreme declaration bloated scratch tables/vectors.
+    pub fn shrink_if_bloated(&mut self) {
+        if self.scratch_exprs.capacity() > 65_536 {
+            self.scratch_exprs.clear();
+            self.scratch_exprs.shrink_to(16_384);
+        }
+        if self.scratch_cold_levels.capacity() > 65_536 {
+            self.scratch_cold_levels.clear();
+            self.scratch_cold_levels.shrink_to(16_384);
+        }
+        if self.scratch_cold_bignats.capacity() > 4_096 {
+            self.scratch_cold_bignats.clear();
+            self.scratch_cold_bignats.shrink_to(1_024);
+        }
+        if self.scratch_cold_strings.capacity() > 4_096 {
+            self.scratch_cold_strings.clear();
+            self.scratch_cold_strings.shrink_to(1_024);
+        }
+        if self.scratch_cold_binders.capacity() > 65_536 {
+            self.scratch_cold_binders.clear();
+            self.scratch_cold_binders.shrink_to(16_384);
+        }
+        if self.scratch_table.slots.capacity() > 131_072 {
+            self.scratch_table.slots.clear();
+            self.scratch_table.slots.shrink_to(0);
+            self.scratch_table.gen = 1;
+            self.scratch_table.len = 0;
+        }
+        self.levels.shrink_if_bloated();
+    }
+
     /// Replay `persistent_levels[arena.levels.len()..]` into `self.levels` after `clear_scratch`,
     /// keeping `LevelId`s 1-to-1 aligned with `KernelEnv::persistent_levels` without borrowing `env`.
     pub fn sync_persistent_levels(&mut self, persistent_levels: &[LevelNode]) {

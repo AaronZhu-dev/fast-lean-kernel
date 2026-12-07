@@ -8,6 +8,7 @@ use rustc_hash::FxHashMap;
 use crate::arena::intern::NativeNatBinOp;
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::{infer, whnf, ExprStore, KernelEnv, TcState};
+use crate::sched::ClosedExprId;
 use crate::types::{
     BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId,
     NameId, QuotKind, ReducibilityHints,
@@ -193,6 +194,18 @@ fn is_def_eq_iter<'a>(
                     state = DefEqState::Return(cached);
                     continue;
                 }
+                if let Some(sc) = env.session_cache {
+                    if let (Some(c1), Some(c2)) = (
+                        ClosedExprId::try_from_arena(env.arena, t1),
+                        ClosedExprId::try_from_arena(env.arena, t2),
+                    ) {
+                        if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
+                            tc.scratch.defeq_cache.insert(cache_key, true);
+                            state = DefEqState::Return(true);
+                            continue;
+                        }
+                    }
+                }
                 stack.push(DefEqFrame::CacheResult { cache_key });
 
                 // Step 2.5: Positive-only pre-`whnf_core` structural congruence for same-head `Recursor`
@@ -309,18 +322,19 @@ fn is_def_eq_iter<'a>(
                             .ok_or_else(|| KernelError::new("INVALID_EXPR", "invalid Const levels"))?
                             .to_vec();
 
-                        if env.ctors.contains_key(&cname) {
+                        if env.has_ctor(tc.decl_cutoff, cname) {
                             // Constructor: injective, strictly cheap-first comparison (Defense #5).
                             if !tc.pool.levels.is_equiv_slice(&ls1, &ls2) {
                                 state = DefEqState::Return(false);
                                 continue;
                             }
-                            let pairs = build_pairs_cheap_first(&tc.pool, env, &args1, &args2);
+                            let pairs =
+                                build_pairs_cheap_first(&tc.pool, env, tc.decl_cutoff, &args1, &args2);
                             state = enter_and_list(pairs, &mut stack);
                             continue;
                         }
 
-                        if is_unfoldable_def(env, cname) {
+                        if is_unfoldable_def(env, tc.decl_cutoff, cname) {
                             // Positive-only shortcut (skipping dead args via `DeclMeta::used_args`):
                             // 1. O(arity) syntactic/cached check for ALL definitions & theorems.
                             // 2. Pre-unfold arg comparison for:
@@ -328,7 +342,9 @@ fn is_def_eq_iter<'a>(
                             //    - `Nat.pow` / `Nat.mul` (avoid expensive BigUint evaluation when args are defeq)
                             //    - Any other definition whose differing used args are all strictly cheap.
                             if tc.pool.levels.is_equiv_slice(&ls1, &ls2) {
-                                let did = env.registered[&cname];
+                                let did = env
+                                    .get_registered(tc.decl_cutoff, cname)
+                                    .expect("unfoldable def must be registered");
                                 let meta = env.arena.get_decl_meta(did);
                                 let tracked = (meta.lam_arity as usize).min(64);
                                 let use_used_mask = tracked > 0 && args1.len() >= tracked;
@@ -359,8 +375,13 @@ fn is_def_eq_iter<'a>(
                                     diff_a1.push(a1);
                                     diff_a2.push(a2);
                                     if all_truly_cheap
-                                        && !(is_truly_cheap_expr(&tc.pool, env, s1)
-                                            && is_truly_cheap_expr(&tc.pool, env, s2))
+                                        && !(is_truly_cheap_expr(&tc.pool, env, tc.decl_cutoff, s1)
+                                            && is_truly_cheap_expr(
+                                                &tc.pool,
+                                                env,
+                                                tc.decl_cutoff,
+                                                s2,
+                                            ))
                                     {
                                         all_truly_cheap = false;
                                     }
@@ -371,19 +392,29 @@ fn is_def_eq_iter<'a>(
                                     continue;
                                 }
                                 let allow_shortcut = all_truly_cheap
-                                    || should_try_args_before_unfold(env, cname)
+                                    || should_try_args_before_unfold(env, tc.decl_cutoff, cname)
                                     || matches!(
                                         env.well_known.nat_bin_op(cname),
                                         Some(NativeNatBinOp::Pow | NativeNatBinOp::Mul)
                                     )
-                                    || (is_abbrev_def(env, cname)
+                                    || (is_abbrev_def(env, tc.decl_cutoff, cname)
                                         && diff_a1.iter().zip(diff_a2.iter()).any(|(&a1, &a2)| {
-                                            is_nat_rec_app(&tc.pool, env, a1)
-                                                && is_nat_rec_app(&tc.pool, env, a2)
+                                            is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, a1)
+                                                && is_nat_rec_app(
+                                                    &tc.pool,
+                                                    env,
+                                                    tc.decl_cutoff,
+                                                    a2,
+                                                )
                                         }));
                                 if allow_shortcut && !diff_a1.is_empty() {
-                                    let pairs =
-                                        build_pairs_cheap_first(&tc.pool, env, &diff_a1, &diff_a2);
+                                    let pairs = build_pairs_cheap_first(
+                                        &tc.pool,
+                                        env,
+                                        tc.decl_cutoff,
+                                        &diff_a1,
+                                        &diff_a2,
+                                    );
                                     let first = pairs[0];
                                     stack.push(DefEqFrame::DefShortcutArgs {
                                         cur1,
@@ -408,14 +439,14 @@ fn is_def_eq_iter<'a>(
             }
 
             DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 } => {
-                let p1 = delta_priority(env, &tc.pool, h1);
-                let p2 = delta_priority(env, &tc.pool, h2);
+                let p1 = delta_priority(env, &tc.pool, tc.decl_cutoff, h1);
+                let p2 = delta_priority(env, &tc.pool, tc.decl_cutoff, h2);
                 match (p1, p2) {
                     (None, None) => {
                         state = DefEqState::PostDelta { cur1, cur2 };
                     }
                     (Some(_), None) => {
-                        if is_ground_value(env, &tc.pool, cur2) {
+                        if is_ground_value(env, &tc.pool, tc.decl_cutoff, cur2) {
                             let w1_raw = whnf::whnf(env, tc, cur1)?;
                             let w1 = tc.pool.strip_mdata(w1_raw);
                             if w1 == cur1 {
@@ -441,7 +472,7 @@ fn is_def_eq_iter<'a>(
                         }
                     }
                     (None, Some(_)) => {
-                        if is_ground_value(env, &tc.pool, cur1) {
+                        if is_ground_value(env, &tc.pool, tc.decl_cutoff, cur1) {
                             let w2_raw = whnf::whnf(env, tc, cur2)?;
                             let w2 = tc.pool.strip_mdata(w2_raw);
                             if w2 == cur2 {
@@ -721,13 +752,15 @@ fn is_def_eq_iter<'a>(
                     (ExprTag::FVar, ExprTag::FVar) | (ExprTag::BVar, ExprTag::BVar)
                         if nh1.a == nh2.a =>
                     {
-                        let pairs = build_pairs_cheap_first(&tc.pool, env, &args1, &args2);
+                        let pairs =
+                            build_pairs_cheap_first(&tc.pool, env, tc.decl_cutoff, &args1, &args2);
                         state = enter_and_list(pairs, &mut stack);
                     }
                     (ExprTag::Proj, ExprTag::Proj) if nh1.a == nh2.a && nh1.b == nh2.b => {
                         let e1 = ExprId(nh1.c);
                         let e2 = ExprId(nh2.c);
-                        let pairs = build_pairs_cheap_first(&tc.pool, env, &args1, &args2);
+                        let pairs =
+                            build_pairs_cheap_first(&tc.pool, env, tc.decl_cutoff, &args1, &args2);
                         if e1 == e2 {
                             state = enter_and_list(pairs, &mut stack);
                         } else if pairs.is_empty() {
@@ -751,7 +784,13 @@ fn is_def_eq_iter<'a>(
                         if !tc.pool.levels.is_equiv_slice(&ls1, &ls2) {
                             state = DefEqState::Return(false);
                         } else {
-                            let pairs = build_pairs_cheap_first(&tc.pool, env, &args1, &args2);
+                            let pairs = build_pairs_cheap_first(
+                                &tc.pool,
+                                env,
+                                tc.decl_cutoff,
+                                &args1,
+                                &args2,
+                            );
                             state = enter_and_list(pairs, &mut stack);
                         }
                     }
@@ -768,6 +807,16 @@ fn is_def_eq_iter<'a>(
                 match frame {
                     DefEqFrame::CacheResult { cache_key } => {
                         tc.scratch.defeq_cache.insert(cache_key, res);
+                        if res {
+                            if let Some(sc) = env.session_cache {
+                                if let (Some(c1), Some(c2)) = (
+                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.0)),
+                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.1)),
+                                ) {
+                                    sc.insert_defeq_true(c1, c2, tc.current_decl_id);
+                                }
+                            }
+                        }
                         state = DefEqState::Return(res);
                     }
                     DefEqFrame::RestoreCtx { saved_len } => {
@@ -1020,8 +1069,8 @@ fn instantiate_with_fwd_fvars(
 }
 
 #[inline]
-fn is_unfoldable_def(env: &KernelEnv<'_>, name: NameId) -> bool {
-    let Some(&did) = env.registered.get(&name) else {
+fn is_unfoldable_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
+    let Some(did) = env.get_registered(cutoff, name) else {
         return false;
     };
     matches!(
@@ -1073,7 +1122,7 @@ fn try_rec_shortcut<'a>(
     }
 
     let rname = NameId(nh1.a);
-    let Some(rec) = env.recs.get(&rname) else {
+    let Some(rec) = env.get_rec(tc.decl_cutoff, rname) else {
         return Ok(None);
     };
     if rec.k || rec.all.first().copied() != env.well_known.nat {
@@ -1135,14 +1184,20 @@ fn try_rec_shortcut<'a>(
         pairs.push(mp);
     }
     if !rest_a1.is_empty() {
-        pairs.extend(build_pairs_cheap_first(&tc.pool, env, &rest_a1, &rest_a2));
+        pairs.extend(build_pairs_cheap_first(
+            &tc.pool,
+            env,
+            tc.decl_cutoff,
+            &rest_a1,
+            &rest_a2,
+        ));
     }
     Ok(Some(pairs))
 }
 
 #[inline]
-fn should_try_args_before_unfold(env: &KernelEnv<'_>, name: NameId) -> bool {
-    let Some(&did) = env.registered.get(&name) else {
+fn should_try_args_before_unfold(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
+    let Some(did) = env.get_registered(cutoff, name) else {
         return false;
     };
     matches!(
@@ -1156,8 +1211,8 @@ fn should_try_args_before_unfold(env: &KernelEnv<'_>, name: NameId) -> bool {
 }
 
 #[inline]
-fn is_abbrev_def(env: &KernelEnv<'_>, name: NameId) -> bool {
-    let Some(&did) = env.registered.get(&name) else {
+fn is_abbrev_def(env: &KernelEnv<'_>, cutoff: u32, name: NameId) -> bool {
+    let Some(did) = env.get_registered(cutoff, name) else {
         return false;
     };
     matches!(
@@ -1171,7 +1226,7 @@ fn is_abbrev_def(env: &KernelEnv<'_>, name: NameId) -> bool {
 }
 
 #[inline]
-fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> bool {
+fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: ExprId) -> bool {
     let mut cur = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(cur) else {
         return false;
@@ -1187,7 +1242,7 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> bool {
         match h.tag {
             ExprTag::App => cur = ExprId(h.a),
             ExprTag::Const => {
-                let Some(rec) = env.recs.get(&NameId(h.a)) else {
+                let Some(rec) = env.get_rec(cutoff, NameId(h.a)) else {
                     return false;
                 };
                 return !rec.k && rec.all.first().copied() == env.well_known.nat;
@@ -1198,14 +1253,14 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> bool {
 }
 
 #[inline]
-fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, e: ExprId) -> bool {
+fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, e: ExprId) -> bool {
     let clean = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(clean) else {
         return false;
     };
     match hot.tag {
         ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr => true,
-        ExprTag::Const => env.ctors.contains_key(&NameId(hot.a)),
+        ExprTag::Const => env.has_ctor(cutoff, NameId(hot.a)),
         _ => false,
     }
 }
@@ -1213,7 +1268,12 @@ fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, e: ExprId) -> bool 
 /// Strictly cheap expressions for pre-unfold arg shortcuts:
 /// contains NO `Definition` (not even `Abbrev` or native `Nat` ops), NO `Theorem`,
 /// NO `Lam`/`ForallE`/`LetE`, and at most 16 AST nodes.
-fn is_truly_cheap_expr(pool: &ExprPool<'_>, env: &KernelEnv<'_>, root: ExprId) -> bool {
+fn is_truly_cheap_expr(
+    pool: &ExprPool<'_>,
+    env: &KernelEnv<'_>,
+    cutoff: u32,
+    root: ExprId,
+) -> bool {
     let mut stack = vec![root];
     let mut budget = 16usize;
     while let Some(id) = stack.pop() {
@@ -1229,7 +1289,7 @@ fn is_truly_cheap_expr(pool: &ExprPool<'_>, env: &KernelEnv<'_>, root: ExprId) -
             ExprTag::LitNat | ExprTag::LitStr | ExprTag::Sort | ExprTag::FVar
             | ExprTag::BVar => {}
             ExprTag::Const => {
-                if is_unfoldable_def(env, NameId(hot.a)) {
+                if is_unfoldable_def(env, cutoff, NameId(hot.a)) {
                     return false;
                 }
             }
@@ -1250,13 +1310,18 @@ fn is_truly_cheap_expr(pool: &ExprPool<'_>, env: &KernelEnv<'_>, root: ExprId) -
 /// `Abbrev` > `Regular(h)` descending `h` > `Definition(Opaque)` > `Theorem`.
 /// Returns `None` for `Decl::Opaque`, `Decl::Axiom`, `Inductive`, `Constructor`, `Recursor`, `Quot`, non-`Const`.
 #[inline]
-fn delta_priority(env: &KernelEnv<'_>, pool: &ExprPool<'_>, head: ExprId) -> Option<(u8, u32)> {
+fn delta_priority(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    head: ExprId,
+) -> Option<(u8, u32)> {
     let hot = pool.get_expr(head)?;
     if hot.tag != ExprTag::Const {
         return None;
     }
     let name = NameId(hot.a);
-    let &did = env.registered.get(&name)?;
+    let did = env.get_registered(cutoff, name)?;
     match env.arena.get_decl(did) {
         Decl::Definition {
             hints,
@@ -1273,7 +1338,7 @@ fn delta_priority(env: &KernelEnv<'_>, pool: &ExprPool<'_>, head: ExprId) -> Opt
 }
 
 /// Cheapness weight for comparing `(a1, a2)` pairs in Constructor / Neutral spines (Defense #5).
-fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> u8 {
+fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: ExprId) -> u8 {
     let clean = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(clean) else {
         return 5;
@@ -1281,7 +1346,7 @@ fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> u8 {
     match hot.tag {
         ExprTag::LitNat | ExprTag::LitStr | ExprTag::Sort | ExprTag::FVar | ExprTag::BVar => 1,
         ExprTag::Const => {
-            if is_unfoldable_def(env, NameId(hot.a)) {
+            if is_unfoldable_def(env, cutoff, NameId(hot.a)) {
                 5
             } else {
                 1
@@ -1300,7 +1365,7 @@ fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> u8 {
                     ExprTag::FVar | ExprTag::BVar => return 3,
                     ExprTag::Const => {
                         let name = NameId(ch.a);
-                        if env.ctors.contains_key(&name) {
+                        if env.has_ctor(cutoff, name) {
                             return 3;
                         }
                         return 5;
@@ -1317,6 +1382,7 @@ fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, e: ExprId) -> u8 {
 fn build_pairs_cheap_first(
     pool: &ExprPool<'_>,
     env: &KernelEnv<'_>,
+    cutoff: u32,
     args1: &[ExprId],
     args2: &[ExprId],
 ) -> Vec<(ExprId, ExprId)> {
@@ -1341,8 +1407,8 @@ fn build_pairs_cheap_first(
         if s1 == s2 {
             continue;
         }
-        let w1 = expr_cheapness(pool, env, s1);
-        let w2 = expr_cheapness(pool, env, s2);
+        let w1 = expr_cheapness(pool, env, cutoff, s1);
+        let w2 = expr_cheapness(pool, env, cutoff, s2);
         let weight = if w1 == 1 && w2 == 1 {
             1
         } else if w1 == 1 || w2 == 1 {
@@ -1458,6 +1524,7 @@ fn enter_lam_eta<'a>(
 fn try_struct_ctor_app(
     pool: &ExprPool<'_>,
     env: &KernelEnv<'_>,
+    cutoff: u32,
     e: ExprId,
 ) -> Result<Option<(NameId, Vec<ExprId>)>, KernelError> {
     let (h, args) = whnf::unwrap_app_spine(pool, e)?;
@@ -1468,10 +1535,10 @@ fn try_struct_ctor_app(
         return Ok(None);
     }
     let cname = NameId(hh.a);
-    let Some(ctor) = env.ctors.get(&cname) else {
+    let Some(ctor) = env.get_ctor(cutoff, cname) else {
         return Ok(None);
     };
-    let Some(ind_meta) = env.ind_metas.get(&ctor.indep_ind) else {
+    let Some(ind_meta) = env.get_ind_meta(cutoff, ctor.indep_ind) else {
         return Ok(None);
     };
     if !ind_meta.structure_eta.eligible
@@ -1492,8 +1559,8 @@ fn enter_structure_eta<'a>(
     stack: &mut Vec<DefEqFrame>,
 ) -> Result<Option<DefEqState>, KernelError> {
     // Fast-path: check constructor shape before calling `infer_type` / `whnf` / `is_prop`!
-    let c1 = try_struct_ctor_app(&tc.pool, env, cur1)?;
-    let c2 = try_struct_ctor_app(&tc.pool, env, cur2)?;
+    let c1 = try_struct_ctor_app(&tc.pool, env, tc.decl_cutoff, cur1)?;
+    let c2 = try_struct_ctor_app(&tc.pool, env, tc.decl_cutoff, cur2)?;
 
     if let Some((ind_name, ctor_args, non_ctor)) = match (c1, c2) {
         (Some((i1, args1)), None) => Some((i1, args1, cur2)),
@@ -1511,7 +1578,7 @@ fn enter_structure_eta<'a>(
         if thot1.tag != ExprTag::Const || NameId(thot1.a) != ind_name {
             return Ok(None);
         }
-        let Some(ind_meta) = env.ind_metas.get(&ind_name) else {
+        let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ind_name) else {
             return Ok(None);
         };
         if targs1.len() != ind_meta.num_params as usize {
@@ -1528,7 +1595,13 @@ fn enter_structure_eta<'a>(
         for i in 0..nf {
             rhs_projs.push(tc.pool.mk_proj(ind_name, i as u32, non_ctor));
         }
-        let pairs = build_pairs_cheap_first(&tc.pool, env, &ctor_args[np..np + nf], &rhs_projs);
+        let pairs = build_pairs_cheap_first(
+            &tc.pool,
+            env,
+            tc.decl_cutoff,
+            &ctor_args[np..np + nf],
+            &rhs_projs,
+        );
 
         let ty2 = infer::infer_type(env, tc, cur2)?;
         let ty2_w = whnf::whnf(env, tc, ty2)?;
@@ -1563,12 +1636,12 @@ fn enter_structure_eta<'a>(
             ExprTag::Sort | ExprTag::ForallE => return Ok(None),
             ExprTag::Const => {
                 let n = NameId(rhot.a);
-                if let Some(m) = env.ind_metas.get(&n) {
+                if let Some(m) = env.get_ind_meta(tc.decl_cutoff, n) {
                     if !m.structure_eta.is_unit_like {
                         return Ok(None);
                     }
                 } else {
-                    let Some(&did) = env.registered.get(&n) else {
+                    let Some(did) = env.get_registered(tc.decl_cutoff, n) else {
                         return Ok(None);
                     };
                     match env.arena.get_decl(did) {
@@ -1598,7 +1671,7 @@ fn enter_structure_eta<'a>(
         return Ok(None);
     }
     let ind_name = NameId(thot1.a);
-    let Some(ind_meta) = env.ind_metas.get(&ind_name) else {
+    let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ind_name) else {
         return Ok(None);
     };
     if !ind_meta.structure_eta.is_unit_like
