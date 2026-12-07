@@ -1,31 +1,609 @@
 //! Tier-2 Thread-Local Scratch Bump Arena & Generation-Counter Map (Role 1 Exclusive Territory).
+//!
+//! Designed for zero-lock, zero-reallocation reuse across declarations on each worker thread.
 
-/// O(1)-clearable fixed-capacity open-addressing hash map using generation counters.
+use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
+use rustc_hash::FxHasher;
+use std::hash::{Hash, Hasher};
+
+/// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 open addressing.
+#[inline]
+fn hash_key<K: Hash>(key: &K) -> usize {
+    let mut h = FxHasher::default();
+    key.hash(&mut h);
+    let mut x = h.finish();
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x as usize
+}
+
+/// O(1)-clearable fixed-capacity power-of-2 open-addressing hash map using `u32` generation counters.
+///
+/// Clearing increments `gen` in O(1) without touching `slots` (except on `u32` wraparound once
+/// every ~4 billion clears).
+#[derive(Clone, Debug)]
 pub struct GenMap<K, V> {
     gen: u32,
+    len: usize,
+    mask: usize,
     slots: Vec<Option<(u32, K, V)>>,
 }
 
 impl<K: Eq, V> GenMap<K, V> {
+    /// Allocate a fixed-capacity map whose slot count `cap` is a power of two (`cap >= 1`).
     pub fn with_capacity_pow2(cap: usize) -> Self {
-        assert!(cap.is_power_of_two());
+        assert!(cap.is_power_of_two(), "GenMap capacity must be a power of two");
         let mut slots = Vec::with_capacity(cap);
         slots.resize_with(cap, || None);
-        Self { gen: 1, slots }
-    }
-
-    #[inline]
-    pub fn clear_o1(&mut self) {
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            self.gen = 1;
-            for s in &mut self.slots {
-                *s = None;
-            }
+        Self {
+            gen: 1,
+            len: 0,
+            mask: cap - 1,
+            slots,
         }
     }
 
+    /// Clear all entries in strict O(1) time by bumping the generation counter.
+    #[inline]
+    pub fn clear_o1(&mut self) {
+        self.len = 0;
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.reset_on_wrap();
+        }
+    }
+
+    #[cold]
+    fn reset_on_wrap(&mut self) {
+        self.gen = 1;
+        for s in &mut self.slots {
+            *s = None;
+        }
+    }
+
+    #[inline]
     pub fn generation(&self) -> u32 {
         self.gen
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.slots.len()
+    }
+}
+
+impl<K: Eq + Hash, V> GenMap<K, V> {
+    /// Look up `key` in the current generation.
+    #[inline]
+    pub fn get(&self, key: &K) -> Option<&V> {
+        let cap = self.slots.len();
+        let mut idx = hash_key(key) & self.mask;
+        for _ in 0..cap {
+            match &self.slots[idx] {
+                Some((g, k, v)) if *g == self.gen => {
+                    if k == key {
+                        return Some(v);
+                    }
+                    idx = (idx + 1) & self.mask;
+                }
+                // Empty or stale generation slot terminates the linear probe chain.
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// Look up a mutable reference to the value for `key` in the current generation.
+    #[inline]
+    pub fn get_mut(&mut self, key: &K) -> Option<&mut V> {
+        let cap = self.slots.len();
+        let mut idx = hash_key(key) & self.mask;
+        for _ in 0..cap {
+            let matches_current = match &self.slots[idx] {
+                Some((g, k, _)) if *g == self.gen => {
+                    if k == key {
+                        true
+                    } else {
+                        idx = (idx + 1) & self.mask;
+                        continue;
+                    }
+                }
+                _ => return None,
+            };
+            if matches_current {
+                return self.slots[idx].as_mut().map(|(_, _, v)| v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub fn contains_key(&self, key: &K) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Insert `(key, val)` into the current generation, returning the previous value if `key`
+    /// already existed in this generation.
+    ///
+    /// If the fixed-capacity table is completely full (`len == capacity`), evicts the home slot
+    /// for `key` so cache insertions never panic or loop forever and existing probe chains stay intact.
+    #[inline]
+    pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        let cap = self.slots.len();
+        let start = hash_key(&key) & self.mask;
+        let mut idx = start;
+        for _ in 0..cap {
+            match &mut self.slots[idx] {
+                Some((g, k, v)) if *g == self.gen => {
+                    if *k == key {
+                        return Some(std::mem::replace(v, val));
+                    }
+                    idx = (idx + 1) & self.mask;
+                }
+                slot => {
+                    *slot = Some((self.gen, key, val));
+                    self.len += 1;
+                    return None;
+                }
+            }
+        }
+        // Table is 100% full in current generation: evict home slot (keeps `self.gen` occupied,
+        // preserving probe chains for all other keys).
+        self.slots[start] = Some((self.gen, key, val));
+        None
+    }
+
+    /// Exact insertion that refuses eviction when the fixed-capacity table is 100% full.
+    #[inline]
+    pub fn try_insert(&mut self, key: K, val: V) -> Result<Option<V>, (K, V)> {
+        let cap = self.slots.len();
+        let mut idx = hash_key(&key) & self.mask;
+        for _ in 0..cap {
+            match &mut self.slots[idx] {
+                Some((g, k, v)) if *g == self.gen => {
+                    if *k == key {
+                        return Ok(Some(std::mem::replace(v, val)));
+                    }
+                    idx = (idx + 1) & self.mask;
+                }
+                slot => {
+                    *slot = Some((self.gen, key, val));
+                    self.len += 1;
+                    return Ok(None);
+                }
+            }
+        }
+        Err((key, val))
+    }
+}
+
+/// Lock-free bump-style typed pool with O(1) checkpoint/rollback and capacity-preserving `clear()`.
+#[derive(Clone, Debug)]
+pub struct ScratchPool<T> {
+    items: Vec<T>,
+}
+
+impl<T> Default for ScratchPool<T> {
+    fn default() -> Self {
+        Self { items: Vec::new() }
+    }
+}
+
+impl<T> ScratchPool<T> {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self {
+            items: Vec::with_capacity(cap),
+        }
+    }
+
+    #[inline]
+    pub fn alloc(&mut self, item: T) -> u32 {
+        let idx = u32::try_from(self.items.len()).expect("ScratchPool capacity exceeded u32::MAX");
+        self.items.push(item);
+        idx
+    }
+
+    #[inline]
+    pub fn alloc_slice(&mut self, slice: &[T]) -> (u32, u32)
+    where
+        T: Copy,
+    {
+        let start = u32::try_from(self.items.len()).expect("ScratchPool capacity exceeded u32::MAX");
+        let len = u32::try_from(slice.len()).expect("ScratchPool slice length exceeded u32::MAX");
+        self.items.extend_from_slice(slice);
+        (start, len)
+    }
+
+    #[inline]
+    pub fn get(&self, idx: u32) -> &T {
+        &self.items[idx as usize]
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, idx: u32) -> &mut T {
+        &mut self.items[idx as usize]
+    }
+
+    #[inline]
+    pub fn get_slice(&self, start: u32, len: u32) -> &[T] {
+        let s = start as usize;
+        &self.items[s..s + len as usize]
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    #[inline]
+    pub fn mark(&self) -> usize {
+        self.items.len()
+    }
+
+    #[inline]
+    pub fn rollback(&mut self, mark: usize) {
+        debug_assert!(mark <= self.items.len());
+        self.items.truncate(mark);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.items.clear();
+    }
+}
+
+/// Checkpoint handle for `TypedBumpArena`.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct TypedBumpMark {
+    pub vals: usize,
+    pub envs: usize,
+    pub spines: usize,
+}
+
+/// Generic lock-free thread-local bump arena for NbE `Val`/`Env`/`Spine` nodes.
+///
+/// Parameterized over Role 2's concrete node types while vending frozen `ValId`/`EnvId`/`SpineId`
+/// handles from `crate::types`.
+#[derive(Clone, Debug)]
+pub struct TypedBumpArena<V, E, S> {
+    pub vals: ScratchPool<V>,
+    pub envs: ScratchPool<E>,
+    pub spines: ScratchPool<S>,
+}
+
+impl<V, E, S> Default for TypedBumpArena<V, E, S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<V, E, S> TypedBumpArena<V, E, S> {
+    pub fn new() -> Self {
+        Self::with_capacities(1024, 512, 512)
+    }
+
+    pub fn with_capacities(vals_cap: usize, envs_cap: usize, spines_cap: usize) -> Self {
+        Self {
+            vals: ScratchPool::with_capacity(vals_cap),
+            envs: ScratchPool::with_capacity(envs_cap),
+            spines: ScratchPool::with_capacity(spines_cap),
+        }
+    }
+
+    #[inline]
+    pub fn alloc_val(&mut self, v: V) -> ValId {
+        ValId(self.vals.alloc(v))
+    }
+
+    #[inline]
+    pub fn get_val(&self, id: ValId) -> &V {
+        self.vals.get(id.0)
+    }
+
+    #[inline]
+    pub fn get_val_mut(&mut self, id: ValId) -> &mut V {
+        self.vals.get_mut(id.0)
+    }
+
+    #[inline]
+    pub fn alloc_env(&mut self, e: E) -> EnvId {
+        EnvId(self.envs.alloc(e))
+    }
+
+    #[inline]
+    pub fn get_env(&self, id: EnvId) -> &E {
+        self.envs.get(id.0)
+    }
+
+    #[inline]
+    pub fn alloc_spine(&mut self, s: S) -> SpineId {
+        SpineId(self.spines.alloc(s))
+    }
+
+    #[inline]
+    pub fn get_spine(&self, id: SpineId) -> &S {
+        self.spines.get(id.0)
+    }
+
+    #[inline]
+    pub fn mark(&self) -> TypedBumpMark {
+        TypedBumpMark {
+            vals: self.vals.mark(),
+            envs: self.envs.mark(),
+            spines: self.spines.mark(),
+        }
+    }
+
+    #[inline]
+    pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.vals.rollback(mark.vals);
+        self.envs.rollback(mark.envs);
+        self.spines.rollback(mark.spines);
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.vals.clear();
+        self.envs.clear();
+        self.spines.clear();
+    }
+}
+
+/// Checkpoint handle for `ScratchArena` bump buffers.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct ScratchMark {
+    pub expr_len: usize,
+    pub level_len: usize,
+    pub val_len: usize,
+    pub byte_len: usize,
+}
+
+/// Thread-local lock-free scratch workspace reused across declarations on a worker thread.
+///
+/// Combines reusable bump buffers (with O(1) mark/rollback) and O(1)-clearable `GenMap` caches.
+#[derive(Debug)]
+pub struct ScratchArena {
+    /// Reusable scratch storage for temporary `ExprId` sequences (args, spines, local ctx).
+    pub expr_buf: Vec<ExprId>,
+    /// Reusable scratch storage for temporary `LevelId` sequences (universe instantiation).
+    pub level_buf: Vec<LevelId>,
+    /// Reusable scratch storage for temporary `ValId` sequences (NbE envs/spines).
+    pub val_buf: Vec<ValId>,
+    /// Reusable raw byte bump buffer for scratch encoding/serialization.
+    pub bytes: Vec<u8>,
+    /// O(1)-clearable local definitional-equality cache.
+    pub defeq_cache: GenMap<(u32, u32), bool>,
+    /// O(1)-clearable local WHNF reduction cache.
+    pub whnf_cache: GenMap<u32, u32>,
+    /// O(1)-clearable local type-inference cache.
+    pub infer_cache: GenMap<u32, u32>,
+    reset_count: u64,
+}
+
+impl Default for ScratchArena {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ScratchArena {
+    pub const DEFAULT_DEFEQ_CAP: usize = 1 << 14; // 16384 slots
+    pub const DEFAULT_WHNF_CAP: usize = 1 << 13; // 8192 slots
+    pub const DEFAULT_INFER_CAP: usize = 1 << 13; // 8192 slots
+
+    pub fn new() -> Self {
+        Self::with_cache_capacities(
+            Self::DEFAULT_DEFEQ_CAP,
+            Self::DEFAULT_WHNF_CAP,
+            Self::DEFAULT_INFER_CAP,
+        )
+    }
+
+    pub fn with_cache_capacities(defeq_cap: usize, whnf_cap: usize, infer_cap: usize) -> Self {
+        Self {
+            expr_buf: Vec::with_capacity(256),
+            level_buf: Vec::with_capacity(64),
+            val_buf: Vec::with_capacity(256),
+            bytes: Vec::with_capacity(4096),
+            defeq_cache: GenMap::with_capacity_pow2(defeq_cap),
+            whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
+            infer_cache: GenMap::with_capacity_pow2(infer_cap),
+            reset_count: 0,
+        }
+    }
+
+    /// Snapshot current bump-buffer lengths for O(1) scoped rollback.
+    #[inline]
+    pub fn mark(&self) -> ScratchMark {
+        ScratchMark {
+            expr_len: self.expr_buf.len(),
+            level_len: self.level_buf.len(),
+            val_len: self.val_buf.len(),
+            byte_len: self.bytes.len(),
+        }
+    }
+
+    /// Roll back all bump buffers to a previously captured `ScratchMark`.
+    #[inline]
+    pub fn rollback(&mut self, mark: ScratchMark) {
+        debug_assert!(mark.expr_len <= self.expr_buf.len());
+        debug_assert!(mark.level_len <= self.level_buf.len());
+        debug_assert!(mark.val_len <= self.val_buf.len());
+        debug_assert!(mark.byte_len <= self.bytes.len());
+        self.expr_buf.truncate(mark.expr_len);
+        self.level_buf.truncate(mark.level_len);
+        self.val_buf.truncate(mark.val_len);
+        self.bytes.truncate(mark.byte_len);
+    }
+
+    /// Clear all `GenMap` caches in strict O(1) time.
+    #[inline]
+    pub fn clear_caches_o1(&mut self) {
+        self.defeq_cache.clear_o1();
+        self.whnf_cache.clear_o1();
+        self.infer_cache.clear_o1();
+    }
+
+    /// Reset all scratch buffers (keeping capacity) and clear all `GenMap` caches in O(1).
+    #[inline]
+    pub fn reset_o1(&mut self) {
+        self.expr_buf.clear();
+        self.level_buf.clear();
+        self.val_buf.clear();
+        self.bytes.clear();
+        self.clear_caches_o1();
+        self.reset_count += 1;
+    }
+
+    #[inline]
+    pub fn reset_count(&self) -> u64 {
+        self.reset_count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gen_map_basic_insert_get_update_clear() {
+        let mut map: GenMap<(u32, u32), bool> = GenMap::with_capacity_pow2(16);
+        assert!(map.is_empty());
+        assert_eq!(map.capacity(), 16);
+        assert_eq!(map.generation(), 1);
+
+        assert_eq!(map.insert((1, 2), true), None);
+        assert_eq!(map.insert((3, 4), false), None);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&(1, 2)), Some(&true));
+        assert_eq!(map.get(&(3, 4)), Some(&false));
+        assert_eq!(map.get(&(5, 6)), None);
+
+        // Update existing key.
+        assert_eq!(map.insert((1, 2), false), Some(true));
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&(1, 2)), Some(&false));
+
+        if let Some(v) = map.get_mut(&(3, 4)) {
+            *v = true;
+        }
+        assert_eq!(map.get(&(3, 4)), Some(&true));
+
+        // O(1) clear invalidates all previous entries.
+        map.clear_o1();
+        assert!(map.is_empty());
+        assert_eq!(map.generation(), 2);
+        assert_eq!(map.get(&(1, 2)), None);
+        assert_eq!(map.get(&(3, 4)), None);
+
+        // Re-inserting after clear works cleanly.
+        assert_eq!(map.insert((1, 2), true), None);
+        assert_eq!(map.len(), 1);
+        assert_eq!(map.get(&(1, 2)), Some(&true));
+    }
+
+    #[test]
+    fn gen_map_full_table_and_eviction_no_infinite_loop() {
+        let mut map: GenMap<u32, u32> = GenMap::with_capacity_pow2(4);
+        for k in 0..4 {
+            assert_eq!(map.try_insert(k, k * 10), Ok(None));
+        }
+        assert_eq!(map.len(), 4);
+        for k in 0..4 {
+            assert_eq!(map.get(&k), Some(&(k * 10)));
+        }
+        // `try_insert` rejects a 5th distinct key cleanly.
+        assert_eq!(map.try_insert(99, 990), Err((99, 990)));
+        // Updating an existing key still succeeds even when full.
+        assert_eq!(map.try_insert(2, 200), Ok(Some(20)));
+        assert_eq!(map.get(&2), Some(&200));
+
+        // `insert` evicts home slot instead of looping or panicking.
+        assert_eq!(map.insert(99, 990), None);
+        assert_eq!(map.get(&99), Some(&990));
+        // Lookup of missing key terminates cleanly even when 100% full.
+        assert_eq!(map.get(&12345), None);
+    }
+
+    #[test]
+    fn gen_map_generation_wraparound() {
+        let mut map: GenMap<u32, u32> = GenMap::with_capacity_pow2(8);
+        map.gen = u32::MAX;
+        map.insert(7, 77);
+        assert_eq!(map.get(&7), Some(&77));
+        // Wrapping u32::MAX -> 0 resets slots and sets gen = 1.
+        map.clear_o1();
+        assert_eq!(map.generation(), 1);
+        assert_eq!(map.get(&7), None);
+        assert!(map.is_empty());
+    }
+
+    #[test]
+    fn scratch_arena_mark_rollback_and_reset() {
+        let mut scratch = ScratchArena::with_cache_capacities(16, 16, 16);
+        scratch.expr_buf.push(ExprId(1));
+        scratch.level_buf.push(LevelId(2));
+        scratch.val_buf.push(ValId(3));
+        scratch.bytes.extend_from_slice(b"abc");
+
+        let m = scratch.mark();
+        scratch.expr_buf.push(ExprId(10));
+        scratch.level_buf.push(LevelId(20));
+        scratch.val_buf.push(ValId(30));
+        scratch.bytes.extend_from_slice(b"xyz");
+
+        scratch.rollback(m);
+        assert_eq!(scratch.expr_buf, vec![ExprId(1)]);
+        assert_eq!(scratch.level_buf, vec![LevelId(2)]);
+        assert_eq!(scratch.val_buf, vec![ValId(3)]);
+        assert_eq!(scratch.bytes, b"abc");
+
+        scratch.defeq_cache.insert((1, 2), true);
+        scratch.whnf_cache.insert(1, 9);
+        scratch.infer_cache.insert(1, 5);
+
+        scratch.reset_o1();
+        assert_eq!(scratch.reset_count(), 1);
+        assert!(scratch.expr_buf.is_empty());
+        assert!(scratch.defeq_cache.is_empty());
+        assert_eq!(scratch.defeq_cache.get(&(1, 2)), None);
+        assert_eq!(scratch.whnf_cache.get(&1), None);
+        assert_eq!(scratch.infer_cache.get(&1), None);
+    }
+
+    #[test]
+    fn typed_bump_arena_alloc_and_rollback() {
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::with_capacities(8, 8, 8);
+        let v0 = bump.alloc_val(100);
+        let e0 = bump.alloc_env(200);
+        let s0 = bump.alloc_spine(300);
+        assert_eq!(*bump.get_val(v0), 100);
+        assert_eq!(*bump.get_env(e0), 200);
+        assert_eq!(*bump.get_spine(s0), 300);
+
+        let mark = bump.mark();
+        let v1 = bump.alloc_val(999);
+        assert_eq!(*bump.get_val(v1), 999);
+        bump.rollback(mark);
+        assert_eq!(bump.vals.len(), 1);
+        assert_eq!(*bump.get_val(v0), 100);
     }
 }

@@ -1,11 +1,291 @@
 //! Tier-1 Global Immutable Arena (Role 1 Exclusive Territory).
+//!
+//! Provides 16-byte cache-aligned hot expression storage with full structural Hash-Consing
+//! for `Name`, `Level`, and `Expr`. Expression Hash-Consing strictly ignores `BinderName`
+//! and `BinderInfo` so alpha-equivalent expressions share the exact same `ExprId`.
 
 use crate::types::*;
 use num_bigint::BigUint;
-use rustc_hash::FxHashMap;
+use num_traits::ToPrimitive;
+use rustc_hash::{FxHashMap, FxHashSet, FxHasher};
+use std::hash::{Hash, Hasher};
 
-/// Global immutable environment tables populated by `EnvSource`.
-#[derive(Default, Debug)]
+// Re-verify frozen 16-byte cache-line layout invariant.
+const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
+
+const EMPTY_SLOT: u32 = u32::MAX;
+const MAX_GLOBAL_EXPR_ID: usize = 0x8000_0000;
+const PROP_FLAGS: u8 = expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM;
+
+/// Compact open-addressing hash table storing only 32-bit arena indices (4 bytes/slot).
+/// Keys are never duplicated; equality and rehashing read directly from the arena tables.
+#[derive(Clone, Debug, Default)]
+struct InternTable {
+    slots: Vec<u32>,
+    len: usize,
+}
+
+impl InternTable {
+    fn with_capacity(expected_items: usize) -> Self {
+        if expected_items == 0 {
+            return Self::default();
+        }
+        // Maintain <= 70% load factor.
+        let min_slots = ((expected_items * 10) / 7 + 1).max(64);
+        let cap = min_slots.next_power_of_two();
+        Self {
+            slots: vec![EMPTY_SLOT; cap],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    fn find(&self, hash: u64, mut eq: impl FnMut(u32) -> bool) -> Option<u32> {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[idx];
+            if slot == EMPTY_SLOT {
+                return None;
+            }
+            if eq(slot) {
+                return Some(slot);
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn insert_unique(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) {
+        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+            let new_cap = (self.slots.len() * 2).max(64);
+            self.grow(new_cap, rehash_fn);
+        }
+        let mask = self.slots.len() - 1;
+        let mut idx = (hash as usize) & mask;
+        loop {
+            if self.slots[idx] == EMPTY_SLOT {
+                self.slots[idx] = id;
+                self.len += 1;
+                return;
+            }
+            idx = (idx + 1) & mask;
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self, new_cap: usize, rehash_fn: impl Fn(u32) -> u64) {
+        debug_assert!(new_cap.is_power_of_two());
+        let mut new_slots = vec![EMPTY_SLOT; new_cap];
+        let mask = new_cap - 1;
+        for &slot in &self.slots {
+            if slot != EMPTY_SLOT {
+                let h = rehash_fn(slot);
+                let mut idx = (h as usize) & mask;
+                while new_slots[idx] != EMPTY_SLOT {
+                    idx = (idx + 1) & mask;
+                }
+                new_slots[idx] = slot;
+            }
+        }
+        self.slots = new_slots;
+    }
+}
+
+/// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 masking.
+#[inline]
+fn mix64(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn dec_loose(r: u16) -> u16 {
+    if r == u16::MAX {
+        u16::MAX
+    } else {
+        r.saturating_sub(1)
+    }
+}
+
+#[inline]
+fn hash_name_str(parent: NameId, s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    1u8.hash(&mut h);
+    parent.0.hash(&mut h);
+    s.as_bytes().hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_name_num(parent: NameId, n: u64) -> u64 {
+    let mut h = FxHasher::default();
+    2u8.hash(&mut h);
+    parent.0.hash(&mut h);
+    n.hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_name_node(node: &NameNode) -> u64 {
+    match node {
+        NameNode::Anonymous => 0,
+        NameNode::Str { parent, s } => hash_name_str(*parent, s),
+        NameNode::Num { parent, n } => hash_name_num(*parent, *n),
+    }
+}
+
+#[inline]
+fn hash_level_node(node: LevelNode) -> u64 {
+    let mut h = FxHasher::default();
+    node.hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_expr_u32_1(tag: ExprTag, a: u32) -> u64 {
+    mix64(((tag as u64) << 32) | (a as u64))
+}
+
+#[inline]
+fn hash_expr_u32_2(tag: ExprTag, a: u32, b: u32) -> u64 {
+    let lo = ((a as u64) << 32) | (b as u64);
+    mix64(lo ^ (tag as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+}
+
+#[inline]
+fn hash_expr_u32_3(tag: ExprTag, a: u32, b: u32, c: u32) -> u64 {
+    let ab = ((a as u64) << 32) | (b as u64);
+    let tc = ((tag as u64) << 32) | (c as u64);
+    mix64(ab ^ mix64(tc))
+}
+
+#[inline]
+fn hash_expr_const(name: NameId, levels: &[LevelId]) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::Const as u8).hash(&mut h);
+    name.0.hash(&mut h);
+    levels.len().hash(&mut h);
+    for &l in levels {
+        l.0.hash(&mut h);
+    }
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_expr_let(ty: ExprId, value: ExprId, body: ExprId, non_dep: bool) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::LetE as u8).hash(&mut h);
+    ty.0.hash(&mut h);
+    value.0.hash(&mut h);
+    body.0.hash(&mut h);
+    (non_dep as u8).hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_expr_nat_u64(v: u64) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::LitNat as u8).hash(&mut h);
+    0u8.hash(&mut h);
+    v.hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_expr_nat_big(v: &BigUint) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::LitNat as u8).hash(&mut h);
+    1u8.hash(&mut h);
+    v.hash(&mut h);
+    mix64(h.finish())
+}
+
+#[inline]
+fn hash_expr_str(s: &str) -> u64 {
+    let mut h = FxHasher::default();
+    (ExprTag::LitStr as u8).hash(&mut h);
+    s.as_bytes().hash(&mut h);
+    mix64(h.finish())
+}
+
+/// Precomputed per-declaration metadata for fast Lazy NbE evaluation.
+#[derive(Copy, Clone, Eq, PartialEq, Debug, Default)]
+pub struct DeclMeta {
+    /// Number of leading `Lam` binders in the declaration's value (0 if none).
+    pub lam_arity: u16,
+    /// Bit `i` (`0 <= i < lam_arity.min(64)`) is 1 iff outer lambda parameter `i` may occur
+    /// free in the inner body after peeling `lam_arity.min(64)` leading `Lam`s.
+    /// A `0` bit guarantees the argument is dead when applied to `>= lam_arity.min(64)` args.
+    pub used_args: u64,
+}
+
+/// Exact slice bounds in `GlobalArena::decls` corresponding to one atomic NDJSON `inductive` block.
+/// Enables Role 3 to validate mutual/nested inductive blocks, forged `all` lists, and orphan recursors.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+pub struct InductiveBlockSpan {
+    pub types_start: u32,
+    pub types_end: u32,
+    pub ctors_start: u32,
+    pub ctors_end: u32,
+    pub recs_start: u32,
+    pub recs_end: u32,
+}
+
+/// Zero-copy input descriptor for `GlobalArena::intern_expr`.
+#[derive(Clone, Debug)]
+pub enum ExprInput<'a> {
+    BVar(u32),
+    Sort(LevelId),
+    Const {
+        name: NameId,
+        levels: &'a [LevelId],
+    },
+    App {
+        fn_id: ExprId,
+        arg_id: ExprId,
+    },
+    Lam {
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    },
+    ForallE {
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    },
+    LetE {
+        binder_name: NameId,
+        ty: ExprId,
+        value: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    },
+    LitNatU64(u64),
+    LitNatBig(&'a BigUint),
+    LitStr(&'a str),
+    Proj {
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    },
+    MData {
+        inner: ExprId,
+    },
+}
+
+/// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
+#[derive(Debug)]
 pub struct GlobalArena {
     pub names: Vec<NameNode>,
     pub levels: Vec<LevelNode>,
@@ -16,13 +296,1166 @@ pub struct GlobalArena {
     pub cold_strings: Vec<Box<str>>,
     pub decls: Vec<Decl>,
     pub decl_by_name: FxHashMap<NameId, DeclId>,
+    /// Per-level flag: true iff the `LevelNode` transitively contains any `LevelNode::Param`.
+    pub level_has_param: Vec<bool>,
+    /// Per-declaration precomputed metadata (parallel to `decls`).
+    pub decl_meta: Vec<DeclMeta>,
+    /// Block grouping spans for atomic `inductive` declarations (parallel to NDJSON inductive lines).
+    pub inductive_blocks: Vec<InductiveBlockSpan>,
+    /// Optional export format version from `"meta"."format"."version"`.
+    pub format_version: Option<Box<str>>,
+
+    // Compact 4-byte-per-slot open-addressing hash-cons tables.
+    name_table: InternTable,
+    level_table: InternTable,
+    expr_table: InternTable,
+}
+
+impl Default for GlobalArena {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl GlobalArena {
     pub fn new() -> Self {
-        let mut a = Self::default();
-        a.names.push(NameNode::Anonymous);
-        a.levels.push(LevelNode::Zero);
-        a
+        Self::with_capacity(0, 0, 0, 0)
+    }
+
+    pub fn with_capacity(
+        names_cap: usize,
+        levels_cap: usize,
+        exprs_cap: usize,
+        decls_cap: usize,
+    ) -> Self {
+        let mut names = Vec::with_capacity(names_cap.max(1));
+        names.push(NameNode::Anonymous);
+
+        let mut levels = Vec::with_capacity(levels_cap.max(1));
+        levels.push(LevelNode::Zero);
+
+        let mut level_has_param = Vec::with_capacity(levels_cap.max(1));
+        level_has_param.push(false);
+
+        Self {
+            names,
+            levels,
+            expr_hot: Vec::with_capacity(exprs_cap),
+            cold_binders: Vec::with_capacity(exprs_cap / 4),
+            cold_levels: Vec::with_capacity(exprs_cap / 8),
+            cold_bignats: Vec::new(),
+            cold_strings: Vec::new(),
+            decls: Vec::with_capacity(decls_cap),
+            decl_by_name: FxHashMap::with_capacity_and_hasher(decls_cap, Default::default()),
+            level_has_param,
+            decl_meta: Vec::with_capacity(decls_cap),
+            inductive_blocks: Vec::new(),
+            format_version: None,
+            name_table: InternTable::with_capacity(names_cap),
+            level_table: InternTable::with_capacity(levels_cap),
+            expr_table: InternTable::with_capacity(exprs_cap),
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Name Interning & Queries
+    // -------------------------------------------------------------------------
+
+    /// Intern a hierarchical `NameNode` with structural Hash-Consing.
+    pub fn intern_name(&mut self, node: NameNode) -> NameId {
+        match node {
+            NameNode::Anonymous => NameId::ANONYMOUS,
+            NameNode::Str { parent, s } => self.intern_name_str_boxed(parent, s),
+            NameNode::Num { parent, n } => self.intern_name_num(parent, n),
+        }
+    }
+
+    /// Zero-allocation-on-hit interning for `NameNode::Str`.
+    pub fn intern_name_str(&mut self, parent: NameId, s: &str) -> NameId {
+        debug_assert!((parent.0 as usize) < self.names.len());
+        let h = hash_name_str(parent, s);
+        let names = &self.names;
+        if let Some(id) = self.name_table.find(h, |slot| {
+            matches!(
+                &names[slot as usize],
+                NameNode::Str { parent: p, s: existing } if *p == parent && existing.as_ref() == s
+            )
+        }) {
+            return NameId(id);
+        }
+        let id = self.names.len() as u32;
+        self.names.push(NameNode::Str {
+            parent,
+            s: s.into(),
+        });
+        let names = &self.names;
+        self.name_table
+            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+        NameId(id)
+    }
+
+    fn intern_name_str_boxed(&mut self, parent: NameId, s: Box<str>) -> NameId {
+        debug_assert!((parent.0 as usize) < self.names.len());
+        let h = hash_name_str(parent, &s);
+        let names = &self.names;
+        if let Some(id) = self.name_table.find(h, |slot| {
+            matches!(
+                &names[slot as usize],
+                NameNode::Str { parent: p, s: existing } if *p == parent && *existing == s
+            )
+        }) {
+            return NameId(id);
+        }
+        let id = self.names.len() as u32;
+        self.names.push(NameNode::Str { parent, s });
+        let names = &self.names;
+        self.name_table
+            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+        NameId(id)
+    }
+
+    /// Intern `NameNode::Num`.
+    pub fn intern_name_num(&mut self, parent: NameId, n: u64) -> NameId {
+        debug_assert!((parent.0 as usize) < self.names.len());
+        let h = hash_name_num(parent, n);
+        let names = &self.names;
+        if let Some(id) = self.name_table.find(h, |slot| {
+            matches!(
+                names[slot as usize],
+                NameNode::Num { parent: p, n: existing } if p == parent && existing == n
+            )
+        }) {
+            return NameId(id);
+        }
+        let id = self.names.len() as u32;
+        self.names.push(NameNode::Num { parent, n });
+        let names = &self.names;
+        self.name_table
+            .insert_unique(h, id, |slot| hash_name_node(&names[slot as usize]));
+        NameId(id)
+    }
+
+    #[inline]
+    pub fn get_name(&self, id: NameId) -> &NameNode {
+        &self.names[id.0 as usize]
+    }
+
+    /// Format a hierarchical `NameId` as a dot-separated string (for diagnostics).
+    pub fn format_name(&self, id: NameId) -> String {
+        if id == NameId::ANONYMOUS {
+            return "[anonymous]".to_string();
+        }
+        let mut parts: Vec<String> = Vec::new();
+        let mut cur = id;
+        while cur != NameId::ANONYMOUS {
+            match &self.names[cur.0 as usize] {
+                NameNode::Anonymous => break,
+                NameNode::Str { parent, s } => {
+                    parts.push(s.to_string());
+                    cur = *parent;
+                }
+                NameNode::Num { parent, n } => {
+                    parts.push(n.to_string());
+                    cur = *parent;
+                }
+            }
+        }
+        parts.reverse();
+        parts.join(".")
+    }
+
+    // -------------------------------------------------------------------------
+    // Level Interning & Queries
+    // -------------------------------------------------------------------------
+
+    /// Intern a universe `LevelNode` with structural Hash-Consing and `has_param` tracking.
+    pub fn intern_level(&mut self, node: LevelNode) -> LevelId {
+        if node == LevelNode::Zero {
+            return LevelId::ZERO;
+        }
+        let h = hash_level_node(node);
+        let levels = &self.levels;
+        if let Some(id) = self
+            .level_table
+            .find(h, |slot| levels[slot as usize] == node)
+        {
+            return LevelId(id);
+        }
+
+        let has_param = match node {
+            LevelNode::Zero => false,
+            LevelNode::Succ(u) => self.level_has_param[u.0 as usize],
+            LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
+                self.level_has_param[u.0 as usize] || self.level_has_param[v.0 as usize]
+            }
+            LevelNode::Param(_) => true,
+        };
+
+        let id = self.levels.len() as u32;
+        self.levels.push(node);
+        self.level_has_param.push(has_param);
+        let levels = &self.levels;
+        self.level_table
+            .insert_unique(h, id, |slot| hash_level_node(levels[slot as usize]));
+        LevelId(id)
+    }
+
+    #[inline]
+    pub fn get_level(&self, id: LevelId) -> LevelNode {
+        self.levels[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn level_has_param(&self, id: LevelId) -> bool {
+        self.level_has_param[id.0 as usize]
+    }
+
+    // -------------------------------------------------------------------------
+    // Expression Interning & Queries (Alpha-Equivalence Hash-Consing!)
+    // -------------------------------------------------------------------------
+
+    /// Rehash an already-interned `ExprHot` using the exact alpha-equivalence hash key.
+    #[inline]
+    fn rehash_expr_slot(
+        expr_hot: &[ExprHot],
+        cold_levels: &[LevelId],
+        cold_bignats: &[BigUint],
+        cold_strings: &[Box<str>],
+        slot: u32,
+    ) -> u64 {
+        let hot = expr_hot[slot as usize];
+        match hot.tag {
+            ExprTag::BVar => hash_expr_u32_1(ExprTag::BVar, hot.a),
+            ExprTag::Sort => hash_expr_u32_1(ExprTag::Sort, hot.a),
+            ExprTag::Const => {
+                let start = hot.b as usize;
+                let end = start + (hot.c as usize);
+                hash_expr_const(NameId(hot.a), &cold_levels[start..end])
+            }
+            ExprTag::App => hash_expr_u32_2(ExprTag::App, hot.a, hot.b),
+            // BinderName & BinderInfo (hot.c) are strictly ignored!
+            ExprTag::Lam => hash_expr_u32_2(ExprTag::Lam, hot.a, hot.b),
+            ExprTag::ForallE => hash_expr_u32_2(ExprTag::ForallE, hot.a, hot.b),
+            ExprTag::LetE => hash_expr_let(
+                ExprId(hot.a),
+                ExprId(hot.b),
+                ExprId(hot.c),
+                (hot.flags & expr_flags::NON_DEP_LET) != 0,
+            ),
+            ExprTag::LitNat => {
+                if hot.c == 0 {
+                    let v = ((hot.b as u64) << 32) | (hot.a as u64);
+                    hash_expr_nat_u64(v)
+                } else {
+                    hash_expr_nat_big(&cold_bignats[(hot.c - 1) as usize])
+                }
+            }
+            ExprTag::LitStr => hash_expr_str(&cold_strings[hot.a as usize]),
+            ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
+            ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
+        }
+    }
+
+    #[inline]
+    fn push_new_expr(&mut self, hash: u64, hot: ExprHot) -> ExprId {
+        assert!(
+            self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
+            "GlobalArena ExprId space exhausted (>= 2^31)"
+        );
+        let id = self.expr_hot.len() as u32;
+        self.expr_hot.push(hot);
+        let expr_hot = &self.expr_hot;
+        let cold_levels = &self.cold_levels;
+        let cold_bignats = &self.cold_bignats;
+        let cold_strings = &self.cold_strings;
+        self.expr_table.insert_unique(hash, id, |slot| {
+            Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+        });
+        ExprId(id)
+    }
+
+    /// Unified entry point for interning any expression node.
+    pub fn intern_expr(&mut self, input: ExprInput<'_>) -> ExprId {
+        match input {
+            ExprInput::BVar(idx) => self.intern_bvar(idx),
+            ExprInput::Sort(lvl) => self.intern_sort(lvl),
+            ExprInput::Const { name, levels } => self.intern_const(name, levels),
+            ExprInput::App { fn_id, arg_id } => self.intern_app(fn_id, arg_id),
+            ExprInput::Lam {
+                binder_name,
+                domain_ty,
+                body,
+                binder_info,
+            } => self.intern_lam(binder_name, domain_ty, body, binder_info),
+            ExprInput::ForallE {
+                binder_name,
+                domain_ty,
+                body,
+                binder_info,
+            } => self.intern_forall(binder_name, domain_ty, body, binder_info),
+            ExprInput::LetE {
+                binder_name,
+                ty,
+                value,
+                body,
+                non_dep,
+            } => self.intern_let(binder_name, ty, value, body, non_dep),
+            ExprInput::LitNatU64(v) => self.intern_nat_u64(v),
+            ExprInput::LitNatBig(v) => self.intern_nat_big(v),
+            ExprInput::LitStr(s) => self.intern_str(s),
+            ExprInput::Proj {
+                struct_name,
+                field_idx,
+                struct_expr,
+            } => self.intern_proj(struct_name, field_idx, struct_expr),
+            ExprInput::MData { inner } => self.intern_mdata(inner),
+        }
+    }
+
+    pub fn intern_bvar(&mut self, idx: u32) -> ExprId {
+        let h = hash_expr_u32_1(ExprTag::BVar, idx);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::BVar && e.a == idx
+        }) {
+            return ExprId(id);
+        }
+        let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::BVar,
+                flags: 0,
+                loose_bvar_range: loose,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+        )
+    }
+
+    pub fn intern_sort(&mut self, level: LevelId) -> ExprId {
+        debug_assert!((level.0 as usize) < self.levels.len());
+        let h = hash_expr_u32_1(ExprTag::Sort, level.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::Sort && e.a == level.0
+        }) {
+            return ExprId(id);
+        }
+        let flags = if self.level_has_param[level.0 as usize] {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::Sort,
+                flags,
+                loose_bvar_range: 0,
+                a: level.0,
+                b: 0,
+                c: 0,
+            },
+        )
+    }
+
+    pub fn intern_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
+        debug_assert!((name.0 as usize) < self.names.len());
+        let h = hash_expr_const(name, levels);
+        let expr_hot = &self.expr_hot;
+        let cold_levels = &self.cold_levels;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
+                return false;
+            }
+            let start = e.b as usize;
+            &cold_levels[start..start + levels.len()] == levels
+        }) {
+            return ExprId(id);
+        }
+
+        let mut flags = 0u8;
+        for &l in levels {
+            if self.level_has_param[l.0 as usize] {
+                flags |= expr_flags::HAS_LEVEL_PARAM;
+                break;
+            }
+        }
+        let start = self.cold_levels.len() as u32;
+        let len = u32::try_from(levels.len()).expect("const level list exceeds u32::MAX");
+        self.cold_levels.extend_from_slice(levels);
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::Const,
+                flags,
+                loose_bvar_range: 0,
+                a: name.0,
+                b: start,
+                c: len,
+            },
+        )
+    }
+
+    pub fn intern_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
+        }) {
+            return ExprId(id);
+        }
+        let f = self.expr_hot[fn_id.0 as usize];
+        let a = self.expr_hot[arg_id.0 as usize];
+        let flags = (f.flags | a.flags) & PROP_FLAGS;
+        let loose = f.loose_bvar_range.max(a.loose_bvar_range);
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::App,
+                flags,
+                loose_bvar_range: loose,
+                a: fn_id.0,
+                b: arg_id.0,
+                c: 0,
+            },
+        )
+    }
+
+    /// Intern `Lam`. Hash-Consing strictly ignores `binder_name` and `binder_info`!
+    pub fn intern_lam(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    ) -> ExprId {
+        let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
+        }) {
+            return ExprId(id);
+        }
+        let dom = self.expr_hot[domain_ty.0 as usize];
+        let bod = self.expr_hot[body.0 as usize];
+        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
+        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
+        let cold_idx = self.cold_binders.len() as u32;
+        self.cold_binders.push(ColdBinder {
+            name: binder_name,
+            info: binder_info,
+        });
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::Lam,
+                flags,
+                loose_bvar_range: loose,
+                a: domain_ty.0,
+                b: body.0,
+                c: cold_idx,
+            },
+        )
+    }
+
+    /// Intern `ForallE`. Hash-Consing strictly ignores `binder_name` and `binder_info`!
+    pub fn intern_forall(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    ) -> ExprId {
+        let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
+        }) {
+            return ExprId(id);
+        }
+        let dom = self.expr_hot[domain_ty.0 as usize];
+        let bod = self.expr_hot[body.0 as usize];
+        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
+        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
+        let cold_idx = self.cold_binders.len() as u32;
+        self.cold_binders.push(ColdBinder {
+            name: binder_name,
+            info: binder_info,
+        });
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::ForallE,
+                flags,
+                loose_bvar_range: loose,
+                a: domain_ty.0,
+                b: body.0,
+                c: cold_idx,
+            },
+        )
+    }
+
+    /// Intern `LetE`. Hash-Consing strictly ignores `binder_name`; preserves `non_dep` flag.
+    pub fn intern_let(
+        &mut self,
+        _binder_name: NameId,
+        ty: ExprId,
+        value: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    ) -> ExprId {
+        let h = hash_expr_let(ty, value, body, non_dep);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::LetE
+                && e.a == ty.0
+                && e.b == value.0
+                && e.c == body.0
+                && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
+        }) {
+            return ExprId(id);
+        }
+        let t = self.expr_hot[ty.0 as usize];
+        let v = self.expr_hot[value.0 as usize];
+        let b = self.expr_hot[body.0 as usize];
+        let mut flags = (t.flags | v.flags | b.flags) & PROP_FLAGS;
+        if non_dep {
+            flags |= expr_flags::NON_DEP_LET;
+        }
+        let loose = t
+            .loose_bvar_range
+            .max(v.loose_bvar_range)
+            .max(dec_loose(b.loose_bvar_range));
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::LetE,
+                flags,
+                loose_bvar_range: loose,
+                a: ty.0,
+                b: value.0,
+                c: body.0,
+            },
+        )
+    }
+
+    /// Intern an inline `u64` natural number literal (`c == 0`).
+    pub fn intern_nat_u64(&mut self, v: u64) -> ExprId {
+        let lo = v as u32;
+        let hi = (v >> 32) as u32;
+        let h = hash_expr_nat_u64(v);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
+        }) {
+            return ExprId(id);
+        }
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: lo,
+                b: hi,
+                c: 0,
+            },
+        )
+    }
+
+    /// Intern an arbitrary-precision `BigUint` natural literal.
+    /// Automatically canonicalizes values `<= u64::MAX` to the inline `u64` representation.
+    pub fn intern_nat_big(&mut self, v: &BigUint) -> ExprId {
+        if let Some(small) = v.to_u64() {
+            return self.intern_nat_u64(small);
+        }
+        let h = hash_expr_nat_big(v);
+        let expr_hot = &self.expr_hot;
+        let cold_bignats = &self.cold_bignats;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::LitNat && e.c != 0 && &cold_bignats[(e.c - 1) as usize] == v
+        }) {
+            return ExprId(id);
+        }
+        let idx = self.cold_bignats.len() as u32;
+        self.cold_bignats.push(v.clone());
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: 0,
+                b: 0,
+                c: idx + 1,
+            },
+        )
+    }
+
+    /// Zero-allocation-on-hit interning for string literal expressions.
+    pub fn intern_str(&mut self, s: &str) -> ExprId {
+        let h = hash_expr_str(s);
+        let expr_hot = &self.expr_hot;
+        let cold_strings = &self.cold_strings;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::LitStr && cold_strings[e.a as usize].as_ref() == s
+        }) {
+            return ExprId(id);
+        }
+        let idx = self.cold_strings.len() as u32;
+        self.cold_strings.push(s.into());
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::LitStr,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+        )
+    }
+
+    pub fn intern_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+        let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::Proj && e.a == struct_name.0 && e.b == field_idx && e.c == struct_expr.0
+        }) {
+            return ExprId(id);
+        }
+        let s = self.expr_hot[struct_expr.0 as usize];
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::Proj,
+                flags: s.flags & PROP_FLAGS,
+                loose_bvar_range: s.loose_bvar_range,
+                a: struct_name.0,
+                b: field_idx,
+                c: struct_expr.0,
+            },
+        )
+    }
+
+    pub fn intern_mdata(&mut self, inner: ExprId) -> ExprId {
+        let h = hash_expr_u32_1(ExprTag::MData, inner.0);
+        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.expr_table.find(h, |slot| {
+            let e = expr_hot[slot as usize];
+            e.tag == ExprTag::MData && e.a == inner.0
+        }) {
+            return ExprId(id);
+        }
+        let e = self.expr_hot[inner.0 as usize];
+        self.push_new_expr(
+            h,
+            ExprHot {
+                tag: ExprTag::MData,
+                flags: e.flags & PROP_FLAGS,
+                loose_bvar_range: e.loose_bvar_range,
+                a: inner.0,
+                b: 0,
+                c: 0,
+            },
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Fast Hot/Cold Expression Query Methods
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn get_expr(&self, id: ExprId) -> ExprHot {
+        self.expr_hot[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn get_expr_ref(&self, id: ExprId) -> &ExprHot {
+        &self.expr_hot[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn get_const_levels(&self, id: ExprId) -> &[LevelId] {
+        let hot = self.expr_hot[id.0 as usize];
+        self.get_const_levels_from_hot(hot)
+    }
+
+    #[inline]
+    pub fn get_const_levels_from_hot(&self, hot: ExprHot) -> &[LevelId] {
+        debug_assert_eq!(hot.tag, ExprTag::Const);
+        let start = hot.b as usize;
+        let len = hot.c as usize;
+        &self.cold_levels[start..start + len]
+    }
+
+    #[inline]
+    pub fn get_binder(&self, cold_idx: u32) -> ColdBinder {
+        self.cold_binders[cold_idx as usize]
+    }
+
+    #[inline]
+    pub fn get_expr_binder(&self, id: ExprId) -> Option<ColdBinder> {
+        let hot = self.expr_hot[id.0 as usize];
+        match hot.tag {
+            ExprTag::Lam | ExprTag::ForallE => Some(self.cold_binders[hot.c as usize]),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub fn get_lit_nat_u64(&self, id: ExprId) -> Option<u64> {
+        let hot = self.expr_hot[id.0 as usize];
+        if hot.tag == ExprTag::LitNat && hot.c == 0 {
+            Some(((hot.b as u64) << 32) | (hot.a as u64))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_lit_bignat(&self, id: ExprId) -> Option<&BigUint> {
+        let hot = self.expr_hot[id.0 as usize];
+        if hot.tag == ExprTag::LitNat && hot.c != 0 {
+            Some(&self.cold_bignats[(hot.c - 1) as usize])
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_lit_str(&self, id: ExprId) -> &str {
+        let hot = self.expr_hot[id.0 as usize];
+        debug_assert_eq!(hot.tag, ExprTag::LitStr);
+        &self.cold_strings[hot.a as usize]
+    }
+
+    #[inline]
+    pub fn expr_has_level_param(&self, id: ExprId) -> bool {
+        (self.expr_hot[id.0 as usize].flags & expr_flags::HAS_LEVEL_PARAM) != 0
+    }
+
+    #[inline]
+    pub fn expr_is_closed(&self, id: ExprId) -> bool {
+        self.expr_hot[id.0 as usize].loose_bvar_range == 0
+    }
+
+    #[inline]
+    pub fn loose_bvar_range(&self, id: ExprId) -> u16 {
+        self.expr_hot[id.0 as usize].loose_bvar_range
+    }
+
+    // -------------------------------------------------------------------------
+    // Declarations & Precomputed `used_args`
+    // -------------------------------------------------------------------------
+
+    /// Append a declaration, compute its `DeclMeta` (for `Definition`), and index its first occurrence in `decl_by_name`.
+    pub fn push_decl(&mut self, decl: Decl) -> DeclId {
+        let meta = match &decl {
+            Decl::Definition { val, .. } => self.compute_decl_meta(*val),
+            _ => DeclMeta::default(),
+        };
+        let id = DeclId(self.decls.len() as u32);
+        let name = decl.name();
+        self.decls.push(decl);
+        self.decl_meta.push(meta);
+        // Keep the first occurrence so Role 3 (`decl.rs`) can detect duplicate decl names cleanly.
+        self.decl_by_name.entry(name).or_insert(id);
+        id
+    }
+
+    /// Append an atomic `inductive` declaration block (`types`, `ctors`, `recs`) and record its span.
+    pub fn push_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    ) -> InductiveBlockSpan {
+        let types_start = self.decls.len() as u32;
+        for t in types {
+            self.push_decl(Decl::Inductive(t));
+        }
+        let types_end = self.decls.len() as u32;
+
+        let ctors_start = types_end;
+        for c in ctors {
+            self.push_decl(Decl::Constructor(c));
+        }
+        let ctors_end = self.decls.len() as u32;
+
+        let recs_start = ctors_end;
+        for r in recs {
+            self.push_decl(Decl::Recursor(r));
+        }
+        let recs_end = self.decls.len() as u32;
+
+        let span = InductiveBlockSpan {
+            types_start,
+            types_end,
+            ctors_start,
+            ctors_end,
+            recs_start,
+            recs_end,
+        };
+        self.inductive_blocks.push(span);
+        span
+    }
+
+    /// Compute leading lambda arity and conservative `used_args` bitmask (iterative, DAG-safe).
+    fn compute_decl_meta(&self, mut expr: ExprId) -> DeclMeta {
+        let mut arity: u16 = 0;
+        let mut body_after_64 = expr;
+        loop {
+            let hot = self.expr_hot[expr.0 as usize];
+            match hot.tag {
+                ExprTag::Lam => {
+                    if arity == u16::MAX {
+                        break;
+                    }
+                    arity += 1;
+                    expr = ExprId(hot.b);
+                    if arity <= 64 {
+                        body_after_64 = expr;
+                    }
+                }
+                ExprTag::MData => {
+                    expr = ExprId(hot.a);
+                    if arity < 64 {
+                        body_after_64 = expr;
+                    }
+                }
+                _ => break,
+            }
+        }
+        let tracked = (arity as u32).min(64);
+        if tracked == 0 {
+            return DeclMeta {
+                lam_arity: 0,
+                used_args: 0,
+            };
+        }
+        let full_mask: u64 = if tracked == 64 {
+            u64::MAX
+        } else {
+            (1u64 << tracked) - 1
+        };
+
+        let mut used: u64 = 0;
+        let mut stack: Vec<(ExprId, u32)> = Vec::with_capacity(32);
+        stack.push((body_after_64, 0));
+
+        // Lazy visited set & step cap prevent exponential blowup on heavily shared DAGs.
+        const VISIT_SET_THRESHOLD: usize = 64;
+        const MAX_STEPS: usize = 2048;
+        let mut visited: Option<FxHashSet<(u32, u32)>> = None;
+        let mut steps: usize = 0;
+
+        while let Some((cur, depth)) = stack.pop() {
+            let hot = self.expr_hot[cur.0 as usize];
+            // O(1) subtree pruning via precomputed `loose_bvar_range`!
+            if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
+                continue;
+            }
+            steps += 1;
+            if steps > MAX_STEPS {
+                // Conservative fallback: mark all tracked args as potentially used.
+                return DeclMeta {
+                    lam_arity: arity,
+                    used_args: full_mask,
+                };
+            }
+            if steps > VISIT_SET_THRESHOLD {
+                let set = visited.get_or_insert_with(FxHashSet::default);
+                if !set.insert((cur.0, depth)) {
+                    continue;
+                }
+            }
+
+            match hot.tag {
+                ExprTag::BVar => {
+                    if hot.a >= depth {
+                        let rel = hot.a - depth;
+                        if rel < tracked {
+                            let arg_idx = (tracked - 1) - rel;
+                            used |= 1u64 << arg_idx;
+                            if used == full_mask {
+                                break;
+                            }
+                        }
+                    }
+                }
+                ExprTag::App => {
+                    stack.push((ExprId(hot.b), depth));
+                    stack.push((ExprId(hot.a), depth));
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    stack.push((ExprId(hot.b), depth.saturating_add(1)));
+                    stack.push((ExprId(hot.a), depth));
+                }
+                ExprTag::LetE => {
+                    stack.push((ExprId(hot.c), depth.saturating_add(1)));
+                    stack.push((ExprId(hot.b), depth));
+                    stack.push((ExprId(hot.a), depth));
+                }
+                ExprTag::Proj => {
+                    stack.push((ExprId(hot.c), depth));
+                }
+                ExprTag::MData => {
+                    stack.push((ExprId(hot.a), depth));
+                }
+                ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr => {}
+            }
+        }
+
+        DeclMeta {
+            lam_arity: arity,
+            used_args: used,
+        }
+    }
+
+    #[inline]
+    pub fn get_decl(&self, id: DeclId) -> &Decl {
+        &self.decls[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn get_decl_id(&self, name: NameId) -> Option<DeclId> {
+        self.decl_by_name.get(&name).copied()
+    }
+
+    #[inline]
+    pub fn get_decl_by_name(&self, name: NameId) -> Option<(DeclId, &Decl)> {
+        let id = self.decl_by_name.get(&name).copied()?;
+        Some((id, &self.decls[id.0 as usize]))
+    }
+
+    #[inline]
+    pub fn get_decl_meta(&self, id: DeclId) -> DeclMeta {
+        self.decl_meta[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn num_names(&self) -> usize {
+        self.names.len()
+    }
+
+    #[inline]
+    pub fn num_levels(&self) -> usize {
+        self.levels.len()
+    }
+
+    #[inline]
+    pub fn num_exprs(&self) -> usize {
+        self.expr_hot.len()
+    }
+
+    #[inline]
+    pub fn num_decls(&self) -> usize {
+        self.decls.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expr_hot_is_strictly_16_bytes() {
+        assert_eq!(std::mem::size_of::<ExprHot>(), 16);
+    }
+
+    #[test]
+    fn name_and_level_hash_consing() {
+        let mut arena = GlobalArena::new();
+        assert_eq!(arena.get_name(NameId::ANONYMOUS), &NameNode::Anonymous);
+        assert_eq!(arena.get_level(LevelId::ZERO), LevelNode::Zero);
+        assert!(!arena.level_has_param(LevelId::ZERO));
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_nat2 = arena.intern_name(NameNode::Str {
+            parent: NameId::ANONYMOUS,
+            s: "Nat".into(),
+        });
+        assert_eq!(n_nat, n_nat2);
+
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_num = arena.intern_name_num(n_add, 42);
+        let n_num2 = arena.intern_name_num(n_add, 42);
+        assert_eq!(n_num, n_num2);
+        assert_eq!(arena.format_name(n_num), "Nat.add.42");
+
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let l1_dup = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        assert_eq!(l1, l1_dup);
+        assert!(!arena.level_has_param(l1));
+
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        assert!(arena.level_has_param(lu));
+        let lmax = arena.intern_level(LevelNode::Max(l1, lu));
+        let limax = arena.intern_level(LevelNode::IMax(lu, LevelId::ZERO));
+        assert!(arena.level_has_param(lmax));
+        assert!(arena.level_has_param(limax));
+        assert_eq!(arena.intern_level(LevelNode::Max(l1, lu)), lmax);
+    }
+
+    #[test]
+    fn expr_alpha_equiv_ignores_binder_name_and_info() {
+        let mut arena = GlobalArena::new();
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let ny = arena.intern_name_str(NameId::ANONYMOUS, "y");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+
+        let lam_x = arena.intern_lam(nx, prop, b0, BinderInfo::Default);
+        let lam_y = arena.intern_lam(ny, prop, b0, BinderInfo::Implicit);
+        let lam_z = arena.intern_expr(ExprInput::Lam {
+            binder_name: NameId::ANONYMOUS,
+            domain_ty: prop,
+            body: b0,
+            binder_info: BinderInfo::InstImplicit,
+        });
+        assert_eq!(lam_x, lam_y);
+        assert_eq!(lam_x, lam_z);
+        // Only one cold binder should have been allocated for all 3 alpha-eq lambdas.
+        assert_eq!(arena.cold_binders.len(), 1);
+
+        let pi_x = arena.intern_forall(nx, prop, b0, BinderInfo::StrictImplicit);
+        let pi_y = arena.intern_forall(ny, prop, b0, BinderInfo::Default);
+        assert_eq!(pi_x, pi_y);
+        assert_ne!(lam_x, pi_x);
+
+        let let_x = arena.intern_let(nx, prop, prop, b0, false);
+        let let_y = arena.intern_let(ny, prop, prop, b0, false);
+        assert_eq!(let_x, let_y);
+        let let_nondep = arena.intern_let(nx, prop, prop, b0, true);
+        assert_ne!(let_x, let_nondep);
+        assert_ne!(
+            arena.get_expr(let_nondep).flags & expr_flags::NON_DEP_LET,
+            0
+        );
+    }
+
+    #[test]
+    fn loose_bvar_range_and_has_level_param_flags() {
+        let mut arena = GlobalArena::new();
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let sort_u = arena.intern_sort(lu);
+        let sort_0 = arena.intern_sort(LevelId::ZERO);
+
+        assert!(arena.expr_has_level_param(sort_u));
+        assert!(!arena.expr_has_level_param(sort_0));
+        assert!(arena.expr_is_closed(sort_u));
+
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        assert_eq!(arena.loose_bvar_range(b0), 1);
+        assert_eq!(arena.loose_bvar_range(b1), 2);
+
+        // `fun (_ : Sort u) => #1` has loose_bvar_range = max(0, 2 - 1) = 1 and HAS_LEVEL_PARAM.
+        let lam1 = arena.intern_lam(NameId::ANONYMOUS, sort_u, b1, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(lam1), 1);
+        assert!(arena.expr_has_level_param(lam1));
+        assert!(!arena.expr_is_closed(lam1));
+
+        // Wrap in another lambda -> now closed!
+        let lam2 = arena.intern_lam(NameId::ANONYMOUS, sort_0, lam1, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(lam2), 0);
+        assert!(arena.expr_is_closed(lam2));
+        assert!(arena.expr_has_level_param(lam2));
+
+        // Sticky u16::MAX saturation check.
+        let b_huge = arena.intern_bvar(70_000);
+        assert_eq!(arena.loose_bvar_range(b_huge), u16::MAX);
+        let lam_huge = arena.intern_lam(NameId::ANONYMOUS, sort_0, b_huge, BinderInfo::Default);
+        assert_eq!(arena.loose_bvar_range(lam_huge), u16::MAX);
+
+        // NON_DEP_LET must NOT propagate upward to enclosing App.
+        let let_nd = arena.intern_let(NameId::ANONYMOUS, sort_0, sort_0, b0, true);
+        let app_nd = arena.intern_app(let_nd, sort_0);
+        assert_eq!(arena.get_expr(app_nd).flags & expr_flags::NON_DEP_LET, 0);
+
+        // Const level params propagation & slice query.
+        let nf = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let c1 = arena.intern_const(nf, &[LevelId::ZERO, lu]);
+        let c2 = arena.intern_const(nf, &[LevelId::ZERO, lu]);
+        assert_eq!(c1, c2);
+        assert!(arena.expr_has_level_param(c1));
+        assert_eq!(arena.get_const_levels(c1), &[LevelId::ZERO, lu]);
+    }
+
+    #[test]
+    fn literals_bignat_canonicalization_and_used_args() {
+        let mut arena = GlobalArena::new();
+        let n_small = arena.intern_nat_u64(42);
+        let n_big_small = arena.intern_nat_big(&BigUint::from(42u32));
+        assert_eq!(n_small, n_big_small);
+        assert_eq!(arena.get_lit_nat_u64(n_small), Some(42));
+        assert_eq!(arena.get_lit_bignat(n_small), None);
+
+        let huge = BigUint::parse_bytes(b"18446744073709551616", 10).unwrap();
+        let n_huge = arena.intern_nat_big(&huge);
+        let n_huge2 = arena.intern_nat_big(&huge);
+        assert_eq!(n_huge, n_huge2);
+        assert_eq!(arena.get_lit_nat_u64(n_huge), None);
+        assert_eq!(arena.get_lit_bignat(n_huge), Some(&huge));
+
+        let s1 = arena.intern_str("hello");
+        let s2 = arena.intern_str("hello");
+        assert_eq!(s1, s2);
+        assert_eq!(arena.get_lit_str(s1), "hello");
+
+        // Test `used_args`: `fun (a : Prop) (b : a) (c : Prop) => a`
+        // arg 0 = a (bvar 2), arg 1 = b (bvar 1, unused), arg 2 = c (bvar 0, unused).
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let b2 = arena.intern_bvar(2);
+        let l2 = arena.intern_lam(NameId::ANONYMOUS, prop, b2, BinderInfo::Default);
+        let l1 = arena.intern_lam(NameId::ANONYMOUS, b0, l2, BinderInfo::Default);
+        let l0 = arena.intern_lam(NameId::ANONYMOUS, prop, l1, BinderInfo::Default);
+
+        let nf = arena.intern_name_str(NameId::ANONYMOUS, "const_fn");
+        let did = arena.push_decl(Decl::Definition {
+            name: nf,
+            level_params: Box::new([]),
+            ty: prop,
+            val: l0,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nf]),
+        });
+        let meta = arena.get_decl_meta(did);
+        assert_eq!(meta.lam_arity, 3);
+        assert_eq!(meta.used_args, 0b001);
+        assert_eq!(arena.get_decl_id(nf), Some(did));
+        assert_eq!(arena.get_decl(did).name(), nf);
+    }
+
+    #[test]
+    fn rehash_stress_many_exprs() {
+        let mut arena = GlobalArena::new();
+        let mut ids = Vec::new();
+        for i in 0..500u32 {
+            ids.push(arena.intern_bvar(i));
+        }
+        for i in 0..500u32 {
+            assert_eq!(arena.intern_bvar(i), ids[i as usize]);
+        }
     }
 }
