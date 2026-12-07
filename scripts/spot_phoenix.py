@@ -20,14 +20,17 @@ import base64
 import datetime
 import hashlib
 import hmac
+import http.client
 import json
 import os
-import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
+
+ALLOWED_TC_HOSTS = {
+    "cvm": "cvm.tencentcloudapi.com",
+    "billing": "billing.tencentcloudapi.com",
+}
 
 STATE_DIR = Path.home() / ".config" / "fast-lean-kernel"
 STATE_FILE = STATE_DIR / "spot_state.json"
@@ -108,9 +111,10 @@ def load_credentials():
 
 
 def tc3_request(service: str, version: str, action: str, payload: dict, region: str = "ap-shanghai") -> dict:
+    host = ALLOWED_TC_HOSTS.get(service)
+    if host is None:
+        raise ValueError(f"unsupported Tencent Cloud service: {service}")
     sid, skey = load_credentials()
-    host = f"{service}.tencentcloudapi.com"
-    endpoint = f"https://{host}"
     body = json.dumps(payload, separators=(",", ":"))
     timestamp = int(time.time())
     date = datetime.datetime.fromtimestamp(timestamp, tz=datetime.timezone.utc).strftime("%Y-%m-%d")
@@ -147,13 +151,16 @@ def tc3_request(service: str, version: str, action: str, payload: dict, region: 
     if region:
         headers["X-TC-Region"] = region
 
-    req = urllib.request.Request(endpoint, data=body.encode("utf-8"), headers=headers, method="POST")
+    conn = http.client.HTTPSConnection(host, timeout=30)
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"HTTP {e.code} calling {service}.{action}: {detail}") from e
+        conn.request("POST", "/", body=body.encode("utf-8"), headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise RuntimeError(f"HTTP {resp.status} calling {service}.{action}: {raw}")
+        data = json.loads(raw)
+    finally:
+        conn.close()
     res = data.get("Response", data)
     if "Error" in res:
         err = res["Error"]
@@ -337,7 +344,10 @@ def cmd_up(args):
     if not chosen:
         raise RuntimeError(f"No matching {args.cpu}C{args.mem}G spot pool in {reg} <= {args.max_price} CNY/h")
     image_id, image_desc = find_image(reg, args.image)
-    key_path = Path(args.key_path).expanduser()
+    raw_key_path = Path(args.key_path)
+    if ".." in raw_key_path.parts:
+        raise ValueError(f"key path must not contain parent traversal: {args.key_path}")
+    key_path = raw_key_path.expanduser().resolve()
     key_id = ensure_keypair(reg, args.key_name, key_path, args.key_id)
 
     print(
