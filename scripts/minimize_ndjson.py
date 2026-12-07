@@ -8,6 +8,7 @@ Usage: python3 scripts/minimize_ndjson.py case.ndjson (--decl NAME | --max-decls
        python3 scripts/minimize_ndjson.py --self-test           # exit: 0 ok, 1 dangling refs, 2 bad input
 """
 import argparse, json, sys
+from pathlib import Path
 
 KINDS = ("def", "thm", "axiom", "opaque", "quot", "inductive")
 REF_KEYS = {k: "in" for k in ("pre", "name", "param", "levelParams", "all", "ctors", "induct", "ctor", "typeName")}
@@ -194,7 +195,16 @@ def main():
     print(" ".join(f"{k}={v}" for k, v in stats.items()), file=sys.stderr)
     if found:
         print(f"warning: {len(found)} dangling reference(s) already in the input are kept as-is", file=sys.stderr)
-    (open(args.out, "wb") if args.out else sys.stdout.buffer).write(out.encode("utf-8"))
+    data = out.encode("utf-8")
+    if args.out:
+        dest = Path(args.out)
+        if ".." in dest.parts:
+            print(f"error: refusing parent traversal in output path: {args.out}", file=sys.stderr)
+            sys.exit(2)
+        with dest.resolve().open("wb") as out_fh:
+            out_fh.write(data)
+    else:
+        sys.stdout.buffer.write(data)
 
 if __name__ == "__main__":
     main()
