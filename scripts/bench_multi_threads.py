@@ -185,8 +185,7 @@ def main(argv=None):
     text = json.dumps(report, indent=2)
     if args.out is not None:
         try:
-            with open(args.out, "w", encoding="utf-8") as fh:
-                fh.write(text + "\n")
+            args.out.resolve().write_text(text + "\n", encoding="utf-8")
         except OSError as exc:
             parser.error(str(exc))
         print(f"bench_multi_threads: {len(report['runs'])} thread count(s), {sum(run['ok'] for run in report['runs'])} ok -> {args.out}", file=sys.stderr)
