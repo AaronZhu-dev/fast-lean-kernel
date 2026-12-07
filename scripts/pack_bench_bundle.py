@@ -40,10 +40,12 @@ def pack(out, tag, commit, files):
     """Write the bundle and return its report; ValueError on an unusable output path, tag or input file."""
     if ".." in out.parts or not tag.strip() or (commit is not None and not commit.strip()):
         raise ValueError("the output path must not contain '..'; --tag and --commit must not be empty")
+    out_path = out.resolve()
     payloads, entries = {}, []
     for path in sorted(files, key=lambda path: path.name):
-        with open(path, "rb") as fh:
-            data = fh.read()
+        if ".." in path.parts:
+            raise ValueError(f"cannot pack {path}: input path must not contain '..'")
+        data = path.resolve().read_bytes()
         name = path.name
         if not safe_name(name) or name in payloads or name == MANIFEST:
             raise ValueError(f"cannot pack {path}: unsafe, duplicate or reserved member name {name!r}")
@@ -56,13 +58,15 @@ def pack(out, tag, commit, files):
         entries.append({"name": name, "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()})
     manifest = json.dumps({"tag": tag, "commit": commit, "files": entries}, indent=2, sort_keys=True) + "\n"
     payloads[MANIFEST] = manifest.encode("utf-8")
-    with open(out, "wb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as gz:
+    buf = io.BytesIO()
+    with gzip.GzipFile(filename="", mode="wb", fileobj=buf, mtime=0) as gz:
         with tarfile.open(fileobj=gz, mode="w", format=tarfile.PAX_FORMAT) as tar:
             for name in sorted(payloads):
                 info = tarfile.TarInfo(name)
                 info.size, info.mtime, info.uid, info.gid = len(payloads[name]), 0, 0, 0
                 tar.addfile(info, io.BytesIO(payloads[name]))
-    blob = out.read_bytes()
+    blob = buf.getvalue()
+    out_path.write_bytes(blob)
     return {"bundle": str(out), "tag": tag, "commit": commit, "files": entries, "bundle_bytes": len(blob),
             "bundle_sha256": hashlib.sha256(blob).hexdigest()}
 

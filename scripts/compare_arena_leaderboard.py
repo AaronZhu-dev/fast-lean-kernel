@@ -185,10 +185,8 @@ def main(argv=None):
     if args.ours is None or args.ref is None or not args.ours_name.strip() or not args.title.strip():
         parser.error("provide --ours and --ref; --ours-name and --title must not be empty")
     try:
-        with open(args.ours, encoding="utf-8-sig") as fh:
-            ours = load_ours(json.load(fh))
-        with open(args.ref, encoding="utf-8-sig") as fh:
-            checkers, ref = load_ref(json.load(fh), args.ours_name)
+        ours = load_ours(json.loads(args.ours.resolve().read_text(encoding="utf-8-sig")))
+        checkers, ref = load_ref(json.loads(args.ref.resolve().read_text(encoding="utf-8-sig")), args.ours_name)
         report = compare(ours, args.ours_name, checkers, ref, args.title)
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
