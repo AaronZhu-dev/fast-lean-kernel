@@ -11,7 +11,7 @@ Each FILE is what `fast-lean-kernel --olean ... --threads N --json` writes: {"ke
 - 1 / T) estimated only when T_min is 1 and T > 1, shown as is. Exit status: 0 = rendered, 1 = `--strict` and
 some run has ok == false, 2 = invalid arguments or input.
 """
-import argparse, contextlib, io, json, math, sys, tempfile
+import argparse, contextlib, io, json, math, pathlib, sys, tempfile
 
 BAR_WIDTH, FAIL = 16, "\N{LARGE RED CIRCLE} FAIL"
 
@@ -28,8 +28,7 @@ def number(value, what: str, zero_ok: bool = False) -> float:
 def load(path: str, metric: str) -> list:
     """Read one report into run records; raises ValueError when it is unreadable or malformed."""
     try:
-        with open(path, encoding="utf-8-sig") as f:
-            data = json.load(f)
+        data = json.loads(pathlib.Path(path).resolve().read_text(encoding="utf-8-sig"))
         form = isinstance(data, dict) and isinstance(data.get("runs"), list) and isinstance(data.get("kernel", ""), str)
         if not form:
             raise ValueError("expected an object with a string 'kernel' and a list 'runs'")
