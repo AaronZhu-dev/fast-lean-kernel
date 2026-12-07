@@ -4,7 +4,14 @@ Requires env var GITHUB_TOKEN with repo scope.
 Usage:
   GITHUB_TOKEN=ghp_xxx python3 scripts/github_seed_issues.py goldbach-proofs-resources/fast-lean-kernel
 """
-import json, os, sys, urllib.request, urllib.error
+import http.client
+import json
+import os
+import re
+import sys
+
+GITHUB_API_HOST = "api.github.com"
+REPO_SLUG_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 LABELS = [
     ("tier:S-critical", "b60205", "高危核心内核任务，严禁弱模型认领"),
@@ -65,22 +72,36 @@ ISSUES = [
      "独占文件：`src/parse/olean.rs`。直接 mmap 读取 ModuleData.constants，跳过 lean4export。"),
 ]
 
-def gh_req(token, method, url, body=None):
-    data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request(
-        url, data=data, method=method,
-        headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "Content-Type": "application/json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-    )
+
+def parse_repo_slug(raw: str):
+    if not REPO_SLUG_RE.fullmatch(raw) or ".." in raw:
+        raise ValueError(f"Invalid GitHub repo slug (expected owner/repo): {raw!r}")
+    owner, name = raw.split("/", 1)
+    return owner, name
+
+
+def gh_req(token: str, method: str, path: str, body=None):
+    if not path.startswith("/repos/") or ".." in path or "//" in path or "@" in path:
+        raise ValueError(f"Invalid GitHub API path: {path!r}")
+    data = json.dumps(body).encode("utf-8") if body is not None else None
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "fast-lean-kernel-seeder",
+        "X-GitHub-Api-Version": "2022-11-28",
+    }
+    conn = http.client.HTTPSConnection(GITHUB_API_HOST, timeout=15)
     try:
-        with urllib.request.urlopen(req, timeout=15) as r:
-            return r.status, json.loads(r.read().decode())
-    except urllib.error.HTTPError as e:
-        return e.code, e.read().decode()
+        conn.request(method, path, body=data, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if 200 <= resp.status < 300:
+            return resp.status, json.loads(raw) if raw else {}
+        return resp.status, raw
+    finally:
+        conn.close()
+
 
 def main():
     if len(sys.argv) < 2:
@@ -90,21 +111,25 @@ def main():
     if not token:
         print("Error: GITHUB_TOKEN not set", file=sys.stderr)
         sys.exit(1)
-    repo = sys.argv[1]
-    base = f"https://api.github.com/repos/{repo}"
+    try:
+        owner, repo_name = parse_repo_slug(sys.argv[1])
+    except ValueError as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    base_path = f"/repos/{owner}/{repo_name}"
 
     for name, color, desc in LABELS:
-        st, _ = gh_req(token, "POST", f"{base}/labels", {"name": name, "color": color, "description": desc})
+        st, _ = gh_req(token, "POST", f"{base_path}/labels", {"name": name, "color": color, "description": desc})
         print(f"Label {name}: HTTP {st}")
 
     ms_map = {}
-    st, existing = gh_req(token, "GET", f"{base}/milestones?state=all")
+    st, existing = gh_req(token, "GET", f"{base_path}/milestones?state=all")
     if st == 200:
         for m in existing:
             ms_map[m["title"]] = m["number"]
     for title, desc in MILESTONES:
         if title not in ms_map:
-            st, r = gh_req(token, "POST", f"{base}/milestones", {"title": title, "description": desc})
+            st, r = gh_req(token, "POST", f"{base_path}/milestones", {"title": title, "description": desc})
             if st in (200, 201):
                 ms_map[title] = r["number"]
             print(f"Milestone {title}: HTTP {st}")
@@ -113,8 +138,9 @@ def main():
         payload = {"title": title, "labels": labels, "body": body}
         if ms in ms_map:
             payload["milestone"] = ms_map[ms]
-        st, r = gh_req(token, "POST", f"{base}/issues", payload)
+        st, r = gh_req(token, "POST", f"{base_path}/issues", payload)
         print(f"Issue {title[:40]}...: HTTP {st}")
+
 
 if __name__ == "__main__":
     main()
