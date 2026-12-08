@@ -10,15 +10,14 @@ use crate::sched::{
     CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, WeightedSchedule,
 };
 use crate::types::{
-    ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, InductiveInfo, KernelError,
-    KernelOutcome, NameId, QuotKind, RecursorInfo,
+    expr_flags, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, InductiveInfo,
+    KernelError, KernelOutcome, NameId, QuotKind, RecursorInfo,
 };
 use memmap2::Mmap;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::fs::File;
-use std::ops::{Deref, DerefMut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -59,6 +58,14 @@ pub struct CheckStats {
     pub cache_stats: CacheStats,
     pub dag_time: Duration,
     pub check_time: Duration,
+}
+
+/// Profiling sample for one of the slowest checked declaration units.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SlowDeclSample {
+    pub decl_id: DeclId,
+    pub name: String,
+    pub elapsed_ns: u64,
 }
 
 pub fn check_file(path: &str) -> KernelOutcome {
@@ -128,7 +135,7 @@ pub fn check_ndjson_bytes_with_config(
 }
 
 pub fn check_arena(arena: &GlobalArena) -> KernelOutcome {
-    check_arena_sequential(arena).0
+    check_arena_with_config(arena, CheckConfig::default()).0
 }
 
 pub fn check_arena_parallel(arena: &GlobalArena, num_threads: usize) -> KernelOutcome {
@@ -146,33 +153,80 @@ pub fn check_arena_with_config(
     arena: &GlobalArena,
     config: CheckConfig,
 ) -> (KernelOutcome, CheckStats) {
+    let (outcome, stats, _) = check_arena_with_profile(arena, config, 0);
+    (outcome, stats)
+}
+
+/// Verify all declarations in `arena` under `config` and collect the `top_k` slowest
+/// declaration units (sorted by `elapsed_ns` descending, then `decl_id` ascending).
+///
+/// When `top_k == 0`, per-declaration timing is skipped completely and an empty `Vec` is returned.
+pub fn check_arena_with_profile(
+    arena: &GlobalArena,
+    config: CheckConfig,
+    top_k: usize,
+) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
     let effective_threads = if config.num_threads == 0 {
         std::thread::available_parallelism().map_or(1, |n| n.get())
     } else {
         config.num_threads
     };
     if effective_threads <= 1 && config.policy == CheckPolicy::StrictArena {
-        return check_arena_sequential(arena);
+        return check_arena_sequential(arena, config.cache_shard_limit, top_k);
     }
-    check_arena_dag_parallel(arena, config, effective_threads)
+    check_arena_dag_parallel(arena, config, effective_threads, top_k)
 }
 
-fn check_arena_sequential(arena: &GlobalArena) -> (KernelOutcome, CheckStats) {
+fn check_arena_sequential(
+    arena: &GlobalArena,
+    cache_shard_limit: usize,
+    top_k: usize,
+) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
     let start = Instant::now();
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),
         ..CheckStats::default()
     };
+    let session_cache =
+        (cache_shard_limit > 0).then(|| MonotonicSessionCache::new(arena, cache_shard_limit));
     let mut env = KernelEnv::new(arena);
+    env.session_cache = session_cache.as_ref();
     let mut tc = TcState::new(arena);
+    let mut ind_scratch = InductiveScratch::default();
+    let mut top_k_tracker = TopKTracker::new(top_k);
+    let profile_enabled = top_k > 0;
     let mut block_idx = 0usize;
     let mut decl_idx = 0usize;
+
+    let finalize = |outcome: KernelOutcome,
+                    mut stats: CheckStats,
+                    tracker: TopKTracker|
+     -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
+        stats.check_time = start.elapsed();
+        stats.cache_stats = session_cache
+            .as_ref()
+            .map_or_else(CacheStats::default, MonotonicSessionCache::stats);
+        let samples = tracker.into_sorted_samples(arena);
+        (outcome, stats, samples)
+    };
 
     while decl_idx < arena.decls.len() {
         // Check if an atomic `inductive` block starts at `decl_idx`.
         if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
             if span.types_start as usize == decl_idx {
-                match check_inductive_span(&mut env, &mut tc, span) {
+                let block_decl_id = DeclId(span.types_start);
+                tc.set_decl_context(u32::MAX, block_decl_id);
+                let decl_start = profile_enabled.then(Instant::now);
+                let block_res = check_inductive_span(&mut env, &mut tc, &mut ind_scratch, span);
+                if let Some(t0) = decl_start {
+                    let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                    let name_id = arena
+                        .decls
+                        .get(span.types_start as usize)
+                        .map_or(NameId::ANONYMOUS, Decl::name);
+                    top_k_tracker.record(block_decl_id, name_id, elapsed_ns);
+                }
+                match block_res {
                     Ok(()) => {
                         let block_len = (span.recs_end - span.types_start) as usize;
                         stats.inductive_blocks += 1;
@@ -182,344 +236,335 @@ fn check_arena_sequential(arena: &GlobalArena) -> (KernelOutcome, CheckStats) {
                         continue;
                     }
                     Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
+                        return finalize(KernelOutcome::Declined(e.detail), stats, top_k_tracker);
                     }
                     Err(mut e) => {
-                        let ind_name = match &arena.decls[span.types_start as usize] {
-                            Decl::Inductive(ind) => quot::name_to_string(arena, ind.name),
+                        let ind_name = match arena.decls.get(span.types_start as usize) {
+                            Some(Decl::Inductive(ind)) => quot::name_to_string(arena, ind.name),
                             _ => format!("ind_block@{}", span.types_start),
                         };
                         prefix_decl_name(&mut e, &ind_name);
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
+                        return finalize(KernelOutcome::Rejected(e), stats, top_k_tracker);
                     }
                 }
             } else if (span.types_start as usize) < decl_idx {
-                stats.check_time = start.elapsed();
-                return (
+                return finalize(
                     KernelOutcome::Rejected(KernelError::new(
                         "INVALID_IND_BLOCK_SPAN",
                         "inductive block span out of order",
                     )),
                     stats,
+                    top_k_tracker,
                 );
             }
         }
 
         let decl_id = DeclId(decl_idx as u32);
-        match &arena.decls[decl_idx] {
-            Decl::Axiom {
-                name,
-                level_params,
-                ty,
-                is_unsafe,
-            } => {
-                if env.well_known.is_decline_axiom(*name) {
-                    stats.check_time = start.elapsed();
-                    return (
-                        KernelOutcome::Declined(format!(
-                            "unsupported compiler axiom: {}",
-                            quot::name_to_string(arena, *name)
-                        )),
-                        stats,
-                    );
-                }
-                if *is_unsafe {
-                    stats.check_time = start.elapsed();
-                    return (
-                        KernelOutcome::Rejected(KernelError::new(
-                            "UNSAFE_AXIOM",
-                            format!("unsafe axiom: {}", quot::name_to_string(arena, *name)),
-                        )),
-                        stats,
-                    );
-                }
-                if let Err(mut e) =
-                    check_common_header(arena, &env, tc.decl_cutoff, *name, level_params, &[*ty])
-                {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                tc.reset_for_decl(&env, level_params);
-                match infer_and_ensure_sort(&env, &mut tc, *ty) {
-                    Ok(()) => {
-                        env.registered.insert(*name, decl_id);
-                        stats.safe_checked += 1;
-                    }
-                    Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
-                    }
-                    Err(mut e) => {
-                        prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
-                    }
-                }
-            }
-            Decl::Definition {
-                name,
-                level_params,
-                ty,
-                val,
-                hints: _,
-                safety,
-                all: _,
-            } => {
-                if *safety != DefinitionSafety::Safe {
-                    stats.check_time = start.elapsed();
-                    return (
-                        KernelOutcome::Rejected(KernelError::new(
-                            "UNSAFE_DEF",
-                            format!(
-                                "non-safe definition {} ({safety:?})",
-                                quot::name_to_string(arena, *name)
-                            ),
-                        )),
-                        stats,
-                    );
-                }
-                if let Err(mut e) = check_common_header(
-                    arena,
-                    &env,
-                    tc.decl_cutoff,
-                    *name,
-                    level_params,
-                    &[*ty, *val],
-                ) {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                tc.reset_for_decl(&env, level_params);
-                match check_typed_value(&env, &mut tc, *name, *ty, *val, false) {
-                    Ok(()) => {
-                        env.registered.insert(*name, decl_id);
-                        stats.safe_checked += 1;
-                    }
-                    Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
-                    }
-                    Err(mut e) => {
-                        prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
-                    }
-                }
-            }
-            Decl::Opaque {
-                name,
-                level_params,
-                ty,
-                val,
-                is_unsafe,
-                all: _,
-            } => {
-                if *is_unsafe {
-                    stats.check_time = start.elapsed();
-                    return (
-                        KernelOutcome::Rejected(KernelError::new(
-                            "UNSAFE_OPAQUE",
-                            format!("unsafe opaque: {}", quot::name_to_string(arena, *name)),
-                        )),
-                        stats,
-                    );
-                }
-                if let Err(mut e) = check_common_header(
-                    arena,
-                    &env,
-                    tc.decl_cutoff,
-                    *name,
-                    level_params,
-                    &[*ty, *val],
-                ) {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                tc.reset_for_decl(&env, level_params);
-                match check_typed_value(&env, &mut tc, *name, *ty, *val, false) {
-                    Ok(()) => {
-                        env.registered.insert(*name, decl_id);
-                        stats.safe_checked += 1;
-                    }
-                    Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
-                    }
-                    Err(mut e) => {
-                        prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
-                    }
-                }
-            }
-            Decl::Theorem {
-                name,
-                level_params,
-                ty,
-                val,
-                all: _,
-            } => {
-                if let Err(mut e) = check_common_header(
-                    arena,
-                    &env,
-                    tc.decl_cutoff,
-                    *name,
-                    level_params,
-                    &[*ty, *val],
-                ) {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                tc.reset_for_decl(&env, level_params);
-                match check_typed_value(&env, &mut tc, *name, *ty, *val, true) {
-                    Ok(()) => {
-                        env.registered.insert(*name, decl_id);
-                        stats.safe_checked += 1;
-                    }
-                    Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
-                    }
-                    Err(mut e) => {
-                        prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
-                    }
-                }
-            }
-            Decl::Quot {
-                name,
-                level_params,
-                ty,
-                kind,
-            } => {
-                if let Err(mut e) =
-                    check_common_header(arena, &env, tc.decl_cutoff, *name, level_params, &[*ty])
-                {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                if let Err(mut e) = quot::validate_quot_decl(
-                    arena,
-                    *name,
-                    level_params,
-                    *ty,
-                    *kind,
-                    &mut env.quot_state,
-                ) {
-                    prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                    stats.check_time = start.elapsed();
-                    return (KernelOutcome::Rejected(e), stats);
-                }
-                tc.reset_for_decl(&env, level_params);
-                match infer_and_ensure_sort(&env, &mut tc, *ty) {
-                    Ok(()) => {
-                        env.registered.insert(*name, decl_id);
-                        stats.safe_checked += 1;
-                    }
-                    Err(e) if e.code == "UNIMPLEMENTED" => {
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Declined(e.detail), stats);
-                    }
-                    Err(mut e) => {
-                        prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
-                        stats.check_time = start.elapsed();
-                        return (KernelOutcome::Rejected(e), stats);
-                    }
-                }
-            }
-            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
-                stats.check_time = start.elapsed();
-                return (
-                    KernelOutcome::Rejected(KernelError::new(
-                        "ORPHAN_IND_DECL",
-                        "inductive/constructor/recursor declaration outside inductive block",
-                    )),
-                    stats,
-                );
-            }
+        tc.set_decl_context(u32::MAX, decl_id);
+        let decl_start = profile_enabled.then(Instant::now);
+        let decl_res = check_single_decl_sequential(&mut env, &mut tc, decl_id);
+        if let Some(t0) = decl_start {
+            let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            top_k_tracker.record(decl_id, arena.decls[decl_idx].name(), elapsed_ns);
+        }
+        match decl_res {
+            Ok(()) => stats.safe_checked += 1,
+            Err(outcome) => return finalize(outcome, stats, top_k_tracker),
         }
         decl_idx += 1;
     }
 
     if block_idx != arena.inductive_blocks.len() {
-        stats.check_time = start.elapsed();
-        return (
+        return finalize(
             KernelOutcome::Rejected(KernelError::new(
                 "INVALID_IND_BLOCK_SPAN",
                 "unconsumed inductive block spans",
             )),
             stats,
+            top_k_tracker,
         );
     }
 
-    stats.check_time = start.elapsed();
-    (KernelOutcome::Accepted, stats)
+    finalize(KernelOutcome::Accepted, stats, top_k_tracker)
 }
 
-struct TcPool<'a> {
-    arena: &'a GlobalArena,
-    states: Mutex<Vec<TcState<'a>>>,
+fn check_single_decl_sequential<'a>(
+    env: &mut KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    decl_id: DeclId,
+) -> Result<(), KernelOutcome> {
+    let arena = env.arena;
+    match &arena.decls[decl_id.0 as usize] {
+        Decl::Axiom {
+            name,
+            level_params,
+            ty,
+            is_unsafe,
+        } => {
+            if env.well_known.is_decline_axiom(*name) {
+                return Err(KernelOutcome::Declined(format!(
+                    "unsupported compiler axiom: {}",
+                    quot::name_to_string(arena, *name)
+                )));
+            }
+            if *is_unsafe {
+                return Err(KernelOutcome::Rejected(KernelError::new(
+                    "UNSAFE_AXIOM",
+                    format!("unsafe axiom: {}", quot::name_to_string(arena, *name)),
+                )));
+            }
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty]),
+            )?;
+            tc.reset_for_decl(env, level_params);
+            map_kernel_outcome(arena, *name, infer_and_ensure_sort(env, tc, *ty))?;
+            env.registered.insert(*name, decl_id);
+            Ok(())
+        }
+        Decl::Definition {
+            name,
+            level_params,
+            ty,
+            val,
+            hints: _,
+            safety,
+            all: _,
+        } => {
+            if *safety != DefinitionSafety::Safe {
+                return Err(KernelOutcome::Rejected(KernelError::new(
+                    "UNSAFE_DEF",
+                    format!(
+                        "non-safe definition {} ({safety:?})",
+                        quot::name_to_string(arena, *name)
+                    ),
+                )));
+            }
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
+            )?;
+            tc.reset_for_decl(env, level_params);
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_typed_value(env, tc, *name, *ty, *val, false),
+            )?;
+            env.registered.insert(*name, decl_id);
+            Ok(())
+        }
+        Decl::Opaque {
+            name,
+            level_params,
+            ty,
+            val,
+            is_unsafe,
+            all: _,
+        } => {
+            if *is_unsafe {
+                return Err(KernelOutcome::Rejected(KernelError::new(
+                    "UNSAFE_OPAQUE",
+                    format!("unsafe opaque: {}", quot::name_to_string(arena, *name)),
+                )));
+            }
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
+            )?;
+            tc.reset_for_decl(env, level_params);
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_typed_value(env, tc, *name, *ty, *val, false),
+            )?;
+            env.registered.insert(*name, decl_id);
+            Ok(())
+        }
+        Decl::Theorem {
+            name,
+            level_params,
+            ty,
+            val,
+            all: _,
+        } => {
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
+            )?;
+            tc.reset_for_decl(env, level_params);
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_typed_value(env, tc, *name, *ty, *val, true),
+            )?;
+            env.registered.insert(*name, decl_id);
+            Ok(())
+        }
+        Decl::Quot {
+            name,
+            level_params,
+            ty,
+            kind,
+        } => {
+            map_kernel_outcome(
+                arena,
+                *name,
+                check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty]),
+            )?;
+            map_kernel_outcome(
+                arena,
+                *name,
+                quot::validate_quot_decl(arena, *name, level_params, *ty, *kind, &mut env.quot_state),
+            )?;
+            tc.reset_for_decl(env, level_params);
+            map_kernel_outcome(arena, *name, infer_and_ensure_sort(env, tc, *ty))?;
+            env.registered.insert(*name, decl_id);
+            Ok(())
+        }
+        Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
+            Err(KernelOutcome::Rejected(KernelError::new(
+                "ORPHAN_IND_DECL",
+                "inductive/constructor/recursor declaration outside inductive block",
+            )))
+        }
+    }
 }
 
-impl<'a> TcPool<'a> {
-    fn new(arena: &'a GlobalArena, capacity: usize) -> Self {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct RawSlowSample {
+    decl_id: DeclId,
+    name_id: NameId,
+    elapsed_ns: u64,
+}
+
+impl RawSlowSample {
+    #[inline]
+    fn sort_key(&self) -> (Reverse<u64>, DeclId) {
+        (Reverse(self.elapsed_ns), self.decl_id)
+    }
+}
+
+impl Ord for RawSlowSample {
+    #[inline]
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.sort_key().cmp(&other.sort_key())
+    }
+}
+
+impl PartialOrd for RawSlowSample {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+#[derive(Default)]
+struct TopKTracker {
+    limit: usize,
+    heap: BinaryHeap<RawSlowSample>,
+}
+
+impl TopKTracker {
+    fn new(limit: usize) -> Self {
         Self {
-            arena,
-            states: Mutex::new(Vec::with_capacity(capacity)),
+            limit,
+            heap: BinaryHeap::new(),
         }
     }
 
-    fn checkout(&self) -> TcLease<'_, 'a> {
-        let tc = self
-            .states
-            .lock()
-            .expect("TcPool lock")
-            .pop()
-            .unwrap_or_else(|| TcState::new(self.arena));
-        TcLease {
-            pool: self,
-            tc: Some(tc),
-        }
-    }
-}
-
-struct TcLease<'p, 'a> {
-    pool: &'p TcPool<'a>,
-    tc: Option<TcState<'a>>,
-}
-
-impl<'a> Deref for TcLease<'_, 'a> {
-    type Target = TcState<'a>;
     #[inline]
-    fn deref(&self) -> &Self::Target {
-        self.tc.as_ref().expect("TcLease active")
-    }
-}
-
-impl<'a> DerefMut for TcLease<'_, 'a> {
-    #[inline]
-    fn deref_mut(&mut self) -> &mut Self::Target {
-        self.tc.as_mut().expect("TcLease active")
-    }
-}
-
-impl Drop for TcLease<'_, '_> {
-    fn drop(&mut self) {
-        if std::thread::panicking() {
+    fn record(&mut self, decl_id: DeclId, name_id: NameId, elapsed_ns: u64) {
+        if self.limit == 0 {
             return;
         }
-        if let Some(tc) = self.tc.take() {
-            if let Ok(mut guard) = self.pool.states.lock() {
-                guard.push(tc);
+        let sample = RawSlowSample {
+            decl_id,
+            name_id,
+            elapsed_ns,
+        };
+        if self.heap.len() < self.limit {
+            self.heap.push(sample);
+        } else if let Some(mut worst) = self.heap.peek_mut() {
+            if sample < *worst {
+                *worst = sample;
             }
+        }
+    }
+
+    fn merge_from(&mut self, other: Self) {
+        if self.limit == 0 {
+            return;
+        }
+        for s in other.heap {
+            self.record(s.decl_id, s.name_id, s.elapsed_ns);
+        }
+    }
+
+    fn into_sorted_samples(self, arena: &GlobalArena) -> Vec<SlowDeclSample> {
+        if self.limit == 0 {
+            return Vec::new();
+        }
+        let mut raw = self.heap.into_vec();
+        raw.sort_unstable_by_key(RawSlowSample::sort_key);
+        raw.truncate(self.limit);
+        raw.into_iter()
+            .map(|s| SlowDeclSample {
+                decl_id: s.decl_id,
+                name: quot::name_to_string(arena, s.name_id),
+                elapsed_ns: s.elapsed_ns,
+            })
+            .collect()
+    }
+}
+
+#[derive(Default)]
+struct InductiveScratch {
+    types: Vec<InductiveInfo>,
+    ctors: Vec<ConstructorInfo>,
+    recs: Vec<RecursorInfo>,
+}
+
+impl InductiveScratch {
+    fn clear(&mut self) {
+        self.types.clear();
+        self.ctors.clear();
+        self.recs.clear();
+    }
+
+    fn as_block_ref(&self) -> InductiveBlockRef<'_> {
+        InductiveBlockRef {
+            types: &self.types,
+            ctors: &self.ctors,
+            recs: &self.recs,
+        }
+    }
+}
+
+struct WorkerState<'a> {
+    arena: &'a GlobalArena,
+    tc: Option<TcState<'a>>,
+    ind_scratch: InductiveScratch,
+    top_k: TopKTracker,
+}
+
+#[repr(align(64))]
+struct WorkerSlot<'a> {
+    state: Mutex<WorkerState<'a>>,
+}
+
+impl<'a> WorkerSlot<'a> {
+    fn new(arena: &'a GlobalArena, top_k_limit: usize) -> Self {
+        Self {
+            state: Mutex::new(WorkerState {
+                arena,
+                tc: None,
+                ind_scratch: InductiveScratch::default(),
+                top_k: TopKTracker::new(top_k_limit),
+            }),
         }
     }
 }
@@ -915,7 +960,8 @@ fn check_arena_dag_parallel(
     arena: &GlobalArena,
     config: CheckConfig,
     num_threads: usize,
-) -> (KernelOutcome, CheckStats) {
+    top_k: usize,
+) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
     let dag_start = Instant::now();
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),
@@ -924,7 +970,7 @@ fn check_arena_dag_parallel(
 
     if let Err(e) = validate_inductive_block_spans(arena) {
         stats.dag_time = dag_start.elapsed();
-        return (KernelOutcome::Rejected(e), stats);
+        return (KernelOutcome::Rejected(e), stats, Vec::new());
     }
 
     let dag = DeclDag::from_arena_checked(arena);
@@ -944,6 +990,7 @@ fn check_arena_dag_parallel(
                                 quot::name_to_string(arena, *name)
                             )),
                             stats,
+                            Vec::new(),
                         );
                     }
                 }
@@ -952,72 +999,141 @@ fn check_arena_dag_parallel(
         let dup_name = quot::name_to_string(arena, first_dup.name);
         let mut e = KernelError::new("DUP_DECL", format!("duplicate declaration: {dup_name}"));
         prefix_decl_name(&mut e, &dup_name);
-        return (KernelOutcome::Rejected(e), stats);
+        return (KernelOutcome::Rejected(e), stats, Vec::new());
     }
 
     let schedule = WeightedSchedule::from_arena(arena, &dag);
     stats.ideal_weighted_speedup = schedule.stats().ideal_weighted_speedup;
 
     let parallel_env = ParallelEnv::new(arena);
-    let session_cache = MonotonicSessionCache::new(arena, config.cache_shard_limit);
-    let env = KernelEnv::new_parallel(arena, &parallel_env, Some(&session_cache), config.policy);
+    let session_cache = (config.cache_shard_limit > 0)
+        .then(|| MonotonicSessionCache::new(arena, config.cache_shard_limit));
+    let env = KernelEnv::new_parallel(arena, &parallel_env, session_cache.as_ref(), config.policy);
     stats.dag_time = dag_start.elapsed();
 
     let check_start = Instant::now();
-    let tc_pool = TcPool::new(arena, num_threads);
+    let worker_count = if dag.nodes().is_empty() {
+        0
+    } else {
+        num_threads.max(1).min(dag.nodes().len())
+    };
+    let worker_slots: Vec<WorkerSlot<'_>> = (0..worker_count)
+        .map(|_| WorkerSlot::new(arena, top_k))
+        .collect();
     let safe_checked = AtomicUsize::new(0);
     let inductive_blocks = AtomicUsize::new(0);
     let unsafe_skipped = AtomicUsize::new(0);
     let trust_axioms = AtomicUsize::new(0);
+    let profile_enabled = top_k > 0;
 
-    let exec_res = ParallelDagExecutor::new(num_threads).execute_weighted(&schedule, |_, node| {
-        let mut tc = tc_pool.checkout();
-        let cutoff = node.declarations.start;
-        let decl_id = DeclId(cutoff);
-        tc.set_decl_context(cutoff, decl_id);
+    let exec_res = ParallelDagExecutor::new(num_threads).execute_weighted_with_worker(
+        &schedule,
+        |_, node, worker_id| {
+            let mut guard = worker_slots[worker_id]
+                .state
+                .lock()
+                .expect("worker slot lock");
+            let state = &mut *guard;
+            let tc = state.tc.get_or_insert_with(|| TcState::new(state.arena));
+            let cutoff = node.declarations.start;
+            let decl_id = DeclId(cutoff);
+            tc.set_decl_context(cutoff, decl_id);
 
-        if let Ok(span_idx) = arena
-            .inductive_blocks
-            .binary_search_by_key(&cutoff, |s| s.types_start)
-        {
-            let span = arena.inductive_blocks[span_idx];
-            return check_inductive_span_parallel(
-                &env,
-                &parallel_env,
-                &mut tc,
-                span,
-                config.policy,
-                &safe_checked,
-                &inductive_blocks,
-                &unsafe_skipped,
-            );
-        }
-
-        check_single_decl_parallel(
-            &env,
-            &parallel_env,
-            &mut tc,
-            decl_id,
-            cutoff,
-            config.policy,
-            &safe_checked,
-            &unsafe_skipped,
-            &trust_axioms,
-        )
-    });
+            let started = profile_enabled.then(Instant::now);
+            let res = if matches!(arena.decls[cutoff as usize], Decl::Inductive(_)) {
+                if let Ok(span_idx) = arena
+                    .inductive_blocks
+                    .binary_search_by_key(&cutoff, |s| s.types_start)
+                {
+                    let span = arena.inductive_blocks[span_idx];
+                    check_inductive_span_parallel(
+                        &env,
+                        &parallel_env,
+                        tc,
+                        &mut state.ind_scratch,
+                        span,
+                        config.policy,
+                        &safe_checked,
+                        &inductive_blocks,
+                        &unsafe_skipped,
+                    )
+                } else {
+                    check_single_decl_parallel(
+                        &env,
+                        &parallel_env,
+                        tc,
+                        decl_id,
+                        cutoff,
+                        config.policy,
+                        &safe_checked,
+                        &unsafe_skipped,
+                        &trust_axioms,
+                    )
+                }
+            } else {
+                check_single_decl_parallel(
+                    &env,
+                    &parallel_env,
+                    tc,
+                    decl_id,
+                    cutoff,
+                    config.policy,
+                    &safe_checked,
+                    &unsafe_skipped,
+                    &trust_axioms,
+                )
+            };
+            if let Some(t0) = started {
+                let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let name_id = arena.decls[cutoff as usize].name();
+                state.top_k.record(decl_id, name_id, elapsed_ns);
+            }
+            res
+        },
+    );
 
     stats.check_time = check_start.elapsed();
     stats.safe_checked = safe_checked.load(Ordering::Relaxed);
     stats.inductive_blocks = inductive_blocks.load(Ordering::Relaxed);
     stats.unsafe_skipped = unsafe_skipped.load(Ordering::Relaxed);
     stats.trust_axioms = trust_axioms.load(Ordering::Relaxed);
-    stats.cache_stats = session_cache.stats();
+    stats.cache_stats = session_cache
+        .as_ref()
+        .map_or_else(CacheStats::default, MonotonicSessionCache::stats);
+
+    let slow_samples = if profile_enabled {
+        let mut merged = TopKTracker::new(top_k);
+        for slot in worker_slots {
+            if let Ok(ws) = slot.state.into_inner() {
+                merged.merge_from(ws.top_k);
+            }
+        }
+        merged.into_sorted_samples(arena)
+    } else {
+        Vec::new()
+    };
 
     let outcome = match exec_res {
         Ok(()) => KernelOutcome::Accepted,
         Err(outcome) => outcome,
     };
-    (outcome, stats)
+    (outcome, stats, slow_samples)
+}
+
+#[inline]
+fn map_kernel_outcome(
+    arena: &GlobalArena,
+    name: NameId,
+    res: Result<(), KernelError>,
+) -> Result<(), KernelOutcome> {
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.code == "UNIMPLEMENTED" => Err(KernelOutcome::Declined(e.detail)),
+        Err(mut e) => {
+            prefix_decl_name(&mut e, &quot::name_to_string(arena, name));
+            Err(KernelOutcome::Rejected(e))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1034,14 +1150,7 @@ fn check_single_decl_parallel<'a>(
 ) -> Result<(), KernelOutcome> {
     let arena = env.arena;
     let map_err = |res: Result<(), KernelError>, name: NameId| -> Result<(), KernelOutcome> {
-        match res {
-            Ok(()) => Ok(()),
-            Err(e) if e.code == "UNIMPLEMENTED" => Err(KernelOutcome::Declined(e.detail)),
-            Err(mut e) => {
-                prefix_decl_name(&mut e, &quot::name_to_string(arena, name));
-                Err(KernelOutcome::Rejected(e))
-            }
-        }
+        map_kernel_outcome(arena, name, res)
     };
 
     match &arena.decls[decl_id.0 as usize] {
@@ -1207,11 +1316,77 @@ fn check_single_decl_parallel<'a>(
     }
 }
 
+fn scan_inductive_span_safety(
+    arena: &GlobalArena,
+    span: InductiveBlockSpan,
+    policy: CheckPolicy,
+) -> Result<bool, (KernelError, NameId)> {
+    for idx in span.types_start..span.recs_end {
+        let (code, label, name) = match &arena.decls[idx as usize] {
+            Decl::Inductive(info) if info.is_unsafe => ("UNSAFE_IND", "inductive", info.name),
+            Decl::Constructor(info) if info.is_unsafe => {
+                ("UNSAFE_CTOR", "constructor", info.name)
+            }
+            Decl::Recursor(info) if info.is_unsafe => ("UNSAFE_REC", "recursor", info.name),
+            _ => continue,
+        };
+        if policy == CheckPolicy::StrictArena {
+            let decl_name = quot::name_to_string(arena, name);
+            return Err((KernelError::new(code, format!("unsafe {label}: {decl_name}")), name));
+        }
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn populate_inductive_scratch(
+    arena: &GlobalArena,
+    span: InductiveBlockSpan,
+    scratch: &mut InductiveScratch,
+) -> Result<(), KernelError> {
+    scratch.clear();
+    for idx in span.types_start..span.types_end {
+        match &arena.decls[idx as usize] {
+            Decl::Inductive(info) => scratch.types.push(info.clone()),
+            _ => {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "expected Inductive decl in types slice",
+                ));
+            }
+        }
+    }
+    for idx in span.ctors_start..span.ctors_end {
+        match &arena.decls[idx as usize] {
+            Decl::Constructor(info) => scratch.ctors.push(info.clone()),
+            _ => {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "expected Constructor decl in ctors slice",
+                ));
+            }
+        }
+    }
+    for idx in span.recs_start..span.recs_end {
+        match &arena.decls[idx as usize] {
+            Decl::Recursor(info) => scratch.recs.push(info.clone()),
+            _ => {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "expected Recursor decl in recs slice",
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn check_inductive_span_parallel<'a>(
     env: &KernelEnv<'a>,
     parallel_env: &ParallelEnv,
     tc: &mut TcState<'a>,
+    scratch: &mut InductiveScratch,
     span: InductiveBlockSpan,
     policy: CheckPolicy,
     safe_checked: &AtomicUsize,
@@ -1221,97 +1396,25 @@ fn check_inductive_span_parallel<'a>(
     let arena = env.arena;
     let block_len = (span.recs_end - span.types_start) as usize;
 
-    // Fast safety scan before cloning block declarations.
-    let mut any_unsafe = false;
-    for idx in span.types_start..span.recs_end {
-        match &arena.decls[idx as usize] {
-            Decl::Inductive(info) if info.is_unsafe => {
-                if policy == CheckPolicy::StrictArena {
-                    let ind_name = quot::name_to_string(arena, info.name);
-                    let mut e =
-                        KernelError::new("UNSAFE_IND", format!("unsafe inductive: {ind_name}"));
-                    prefix_decl_name(&mut e, &ind_name);
-                    return Err(KernelOutcome::Rejected(e));
-                }
-                any_unsafe = true;
-            }
-            Decl::Constructor(info) if info.is_unsafe => {
-                if policy == CheckPolicy::StrictArena {
-                    let ctor_name = quot::name_to_string(arena, info.name);
-                    let mut e =
-                        KernelError::new("UNSAFE_CTOR", format!("unsafe constructor: {ctor_name}"));
-                    prefix_decl_name(&mut e, &ctor_name);
-                    return Err(KernelOutcome::Rejected(e));
-                }
-                any_unsafe = true;
-            }
-            Decl::Recursor(info) if info.is_unsafe => {
-                if policy == CheckPolicy::StrictArena {
-                    let rec_name = quot::name_to_string(arena, info.name);
-                    let mut e =
-                        KernelError::new("UNSAFE_REC", format!("unsafe recursor: {rec_name}"));
-                    prefix_decl_name(&mut e, &rec_name);
-                    return Err(KernelOutcome::Rejected(e));
-                }
-                any_unsafe = true;
-            }
-            _ => {}
+    // Fast safety scan before populating scratch block buffers.
+    match scan_inductive_span_safety(arena, span, policy) {
+        Ok(true) => {
+            unsafe_skipped.fetch_add(block_len, Ordering::Relaxed);
+            return Ok(());
         }
-    }
-    if any_unsafe {
-        unsafe_skipped.fetch_add(block_len, Ordering::Relaxed);
-        return Ok(());
-    }
-
-    let mut types: Vec<InductiveInfo> =
-        Vec::with_capacity((span.types_end - span.types_start) as usize);
-    for idx in span.types_start..span.types_end {
-        match &arena.decls[idx as usize] {
-            Decl::Inductive(info) => types.push(info.clone()),
-            _ => {
-                return Err(KernelOutcome::Rejected(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Inductive decl in types slice",
-                )));
-            }
+        Ok(false) => {}
+        Err((mut e, name)) => {
+            prefix_decl_name(&mut e, &quot::name_to_string(arena, name));
+            return Err(KernelOutcome::Rejected(e));
         }
     }
 
-    let mut ctors: Vec<ConstructorInfo> =
-        Vec::with_capacity((span.ctors_end - span.ctors_start) as usize);
-    for idx in span.ctors_start..span.ctors_end {
-        match &arena.decls[idx as usize] {
-            Decl::Constructor(info) => ctors.push(info.clone()),
-            _ => {
-                return Err(KernelOutcome::Rejected(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Constructor decl in ctors slice",
-                )));
-            }
-        }
+    if let Err(e) = populate_inductive_scratch(arena, span, scratch) {
+        return Err(KernelOutcome::Rejected(e));
     }
 
-    let mut recs: Vec<RecursorInfo> =
-        Vec::with_capacity((span.recs_end - span.recs_start) as usize);
-    for idx in span.recs_start..span.recs_end {
-        match &arena.decls[idx as usize] {
-            Decl::Recursor(info) => recs.push(info.clone()),
-            _ => {
-                return Err(KernelOutcome::Rejected(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Recursor decl in recs slice",
-                )));
-            }
-        }
-    }
-
-    let block_ref = InductiveBlockRef {
-        types: &types,
-        ctors: &ctors,
-        recs: &recs,
-    };
-
-    let ind_name = || quot::name_to_string(arena, types[0].name);
+    let block_ref = scratch.as_block_ref();
+    let ind_name = || quot::name_to_string(arena, scratch.types[0].name);
     let mut summary = match inductive::check_inductive_block(env, tc, &block_ref) {
         Ok(s) => s,
         Err(e) if e.code == "UNIMPLEMENTED" => return Err(KernelOutcome::Declined(e.detail)),
@@ -1322,12 +1425,14 @@ fn check_inductive_span_parallel<'a>(
     };
 
     // Special prerequisite for `Eq` (`quot::validate_eq_prereq`).
-    if types.len() == 1 && quot::name_matches_str_path(arena, types[0].name, &["Eq"]) {
-        if let Err(mut e) = quot::validate_eq_prereq(arena, &types[0]) {
+    if scratch.types.len() == 1
+        && quot::name_matches_str_path(arena, scratch.types[0].name, &["Eq"])
+    {
+        if let Err(mut e) = quot::validate_eq_prereq(arena, &scratch.types[0]) {
             prefix_decl_name(&mut e, &ind_name());
             return Err(KernelOutcome::Rejected(e));
         }
-        if !parallel_env.publish_eq(types[0].name, DeclId(span.types_start)) {
+        if !parallel_env.publish_eq(scratch.types[0].name, DeclId(span.types_start)) {
             let mut e = KernelError::new("DUP_DECL", "duplicate Eq inductive");
             prefix_decl_name(&mut e, &ind_name());
             return Err(KernelOutcome::Rejected(e));
@@ -1377,17 +1482,35 @@ fn check_common_header(
             format!("duplicate declaration: {}", quot::name_to_string(arena, name)),
         ));
     }
-    let mut seen_lps = FxHashSet::default();
-    for &lp in level_params {
-        if !seen_lps.insert(lp) {
-            return Err(KernelError::new(
-                "DUP_LEVEL_PARAM",
-                format!(
-                    "duplicate level parameter {} in {}",
-                    quot::name_to_string(arena, lp),
-                    quot::name_to_string(arena, name)
-                ),
-            ));
+    if level_params.len() > 1 {
+        if level_params.len() <= 16 {
+            for (i, &lp) in level_params.iter().enumerate() {
+                if level_params[..i].contains(&lp) {
+                    return Err(KernelError::new(
+                        "DUP_LEVEL_PARAM",
+                        format!(
+                            "duplicate level parameter {} in {}",
+                            quot::name_to_string(arena, lp),
+                            quot::name_to_string(arena, name)
+                        ),
+                    ));
+                }
+            }
+        } else {
+            let mut seen_lps =
+                FxHashSet::with_capacity_and_hasher(level_params.len(), Default::default());
+            for &lp in level_params {
+                if !seen_lps.insert(lp) {
+                    return Err(KernelError::new(
+                        "DUP_LEVEL_PARAM",
+                        format!(
+                            "duplicate level parameter {} in {}",
+                            quot::name_to_string(arena, lp),
+                            quot::name_to_string(arena, name)
+                        ),
+                    ));
+                }
+            }
         }
     }
     for &e in exprs {
@@ -1411,7 +1534,9 @@ fn check_common_header(
                 ),
             ));
         }
-        inductive::check_expr_level_params_closed(arena, e, level_params)?;
+        if (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
+            inductive::check_expr_level_params_closed(arena, e, level_params)?;
+        }
     }
     Ok(())
 }
@@ -1495,7 +1620,8 @@ fn check_typed_value<'a>(
 fn check_inductive_span<'a>(
     env: &mut KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    span: crate::arena::intern::InductiveBlockSpan,
+    scratch: &mut InductiveScratch,
+    span: InductiveBlockSpan,
 ) -> Result<(), KernelError> {
     let arena = env.arena;
     if !(span.types_start <= span.types_end
@@ -1511,84 +1637,13 @@ fn check_inductive_span<'a>(
         ));
     }
 
-    let mut types: Vec<InductiveInfo> =
-        Vec::with_capacity((span.types_end - span.types_start) as usize);
-    for idx in span.types_start..span.types_end {
-        match &arena.decls[idx as usize] {
-            Decl::Inductive(info) => {
-                if info.is_unsafe {
-                    return Err(KernelError::new(
-                        "UNSAFE_IND",
-                        format!("unsafe inductive: {}", quot::name_to_string(arena, info.name)),
-                    ));
-                }
-                types.push(info.clone());
-            }
-            _ => {
-                return Err(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Inductive decl in types slice",
-                ));
-            }
-        }
+    if let Err((e, _)) = scan_inductive_span_safety(arena, span, CheckPolicy::StrictArena) {
+        return Err(e);
     }
 
-    let mut ctors: Vec<ConstructorInfo> =
-        Vec::with_capacity((span.ctors_end - span.ctors_start) as usize);
-    for idx in span.ctors_start..span.ctors_end {
-        match &arena.decls[idx as usize] {
-            Decl::Constructor(info) => {
-                if info.is_unsafe {
-                    return Err(KernelError::new(
-                        "UNSAFE_CTOR",
-                        format!(
-                            "unsafe constructor: {}",
-                            quot::name_to_string(arena, info.name)
-                        ),
-                    ));
-                }
-                ctors.push(info.clone());
-            }
-            _ => {
-                return Err(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Constructor decl in ctors slice",
-                ));
-            }
-        }
-    }
+    populate_inductive_scratch(arena, span, scratch)?;
 
-    let mut recs: Vec<RecursorInfo> =
-        Vec::with_capacity((span.recs_end - span.recs_start) as usize);
-    for idx in span.recs_start..span.recs_end {
-        match &arena.decls[idx as usize] {
-            Decl::Recursor(info) => {
-                if info.is_unsafe {
-                    return Err(KernelError::new(
-                        "UNSAFE_REC",
-                        format!(
-                            "unsafe recursor: {}",
-                            quot::name_to_string(arena, info.name)
-                        ),
-                    ));
-                }
-                recs.push(info.clone());
-            }
-            _ => {
-                return Err(KernelError::new(
-                    "INVALID_IND_BLOCK_SPAN",
-                    "expected Recursor decl in recs slice",
-                ));
-            }
-        }
-    }
-
-    let block_ref = InductiveBlockRef {
-        types: &types,
-        ctors: &ctors,
-        recs: &recs,
-    };
-
+    let block_ref = scratch.as_block_ref();
     let mut summary = inductive::check_inductive_block(env, tc, &block_ref)?;
     let persisted = env.persist_level(&tc.pool.levels, summary.raw_result_level);
     for meta in &mut summary.ind_metas {
@@ -1596,29 +1651,35 @@ fn check_inductive_span<'a>(
     }
 
     // Special prerequisite for `Eq` (`quot::validate_eq_prereq`).
-    if types.len() == 1 && quot::name_matches_str_path(arena, types[0].name, &["Eq"]) {
+    if scratch.types.len() == 1
+        && quot::name_matches_str_path(arena, scratch.types[0].name, &["Eq"])
+    {
         if env.quot_state.eq_name.is_some() {
             return Err(KernelError::new("DUP_DECL", "duplicate Eq inductive"));
         }
-        quot::validate_eq_prereq(arena, &types[0])?;
-        env.quot_state.eq_name = Some(types[0].name);
+        quot::validate_eq_prereq(arena, &scratch.types[0])?;
+        env.quot_state.eq_name = Some(scratch.types[0].name);
     }
 
-    // Register ONLY after all checks pass!
-    for (idx, ind) in types.iter().enumerate() {
+    // Register ONLY after all checks pass! Zero-clone move of verified metadata & views.
+    for (idx, (meta, ext_view)) in summary
+        .ind_metas
+        .into_iter()
+        .zip(summary.external_views)
+        .enumerate()
+    {
         let decl_id = DeclId(span.types_start + idx as u32);
-        env.registered.insert(ind.name, decl_id);
-        env.ind_metas
-            .insert(ind.name, summary.ind_metas[idx].clone());
-        env.external_views
-            .insert(ind.name, summary.external_views[idx].clone());
+        let ind_name = meta.name;
+        env.registered.insert(ind_name, decl_id);
+        env.ind_metas.insert(ind_name, meta);
+        env.external_views.insert(ind_name, ext_view);
     }
-    for (idx, ctor) in ctors.into_iter().enumerate() {
+    for (idx, ctor) in scratch.ctors.drain(..).enumerate() {
         let decl_id = DeclId(span.ctors_start + idx as u32);
         env.registered.insert(ctor.name, decl_id);
         env.ctors.insert(ctor.name, ctor);
     }
-    for (idx, rec) in recs.into_iter().enumerate() {
+    for (idx, rec) in scratch.recs.drain(..).enumerate() {
         let decl_id = DeclId(span.recs_start + idx as u32);
         env.registered.insert(rec.name, decl_id);
         env.recs.insert(rec.name, rec);
@@ -1630,7 +1691,7 @@ fn check_inductive_span<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::{LevelId, LevelNode, ReducibilityHints};
+    use crate::types::{BinderInfo, LevelId, LevelNode, RecursorRule, ReducibilityHints};
 
     #[test]
     fn unsafe_and_partial_defs_return_rejected_exit_1() {
@@ -2285,5 +2346,690 @@ mod tests {
             matches!(outcome3, KernelOutcome::Accepted),
             "genuine identity outParam must be verified & stripped in recursor synthesis, got {outcome3:?}"
         );
+    }
+
+    struct TestArenaBuilder {
+        arena: GlobalArena,
+    }
+
+    impl TestArenaBuilder {
+        fn new() -> Self {
+            Self {
+                arena: GlobalArena::new(),
+            }
+        }
+
+        fn name(&mut self, path: &[&str]) -> NameId {
+            path.iter().fold(NameId::ANONYMOUS, |p, seg| {
+                self.arena.intern_name_str(p, seg)
+            })
+        }
+
+        fn l_param(&mut self, n: NameId) -> LevelId {
+            self.arena.intern_level(LevelNode::Param(n))
+        }
+
+        fn l_succ(&mut self, l: LevelId) -> LevelId {
+            self.arena.intern_level(LevelNode::Succ(l))
+        }
+
+        fn sort(&mut self, l: LevelId) -> ExprId {
+            self.arena.intern_sort(l)
+        }
+
+        fn prop(&mut self) -> ExprId {
+            self.sort(LevelId::ZERO)
+        }
+
+        fn type0(&mut self) -> ExprId {
+            let l1 = self.l_succ(LevelId::ZERO);
+            self.sort(l1)
+        }
+
+        fn bvar(&mut self, idx: u32) -> ExprId {
+            self.arena.intern_bvar(idx)
+        }
+
+        fn cnst(&mut self, n: NameId, ls: &[LevelId]) -> ExprId {
+            self.arena.intern_const(n, ls)
+        }
+
+        fn app(&mut self, f: ExprId, args: &[ExprId]) -> ExprId {
+            args.iter()
+                .fold(f, |cur, &arg| self.arena.intern_app(cur, arg))
+        }
+
+        fn pi(&mut self, doms: &[ExprId], body: ExprId) -> ExprId {
+            doms.iter().rev().fold(body, |cur, &d| {
+                self.arena
+                    .intern_forall(NameId::ANONYMOUS, d, cur, BinderInfo::Default)
+            })
+        }
+
+        fn lam(&mut self, doms: &[ExprId], body: ExprId) -> ExprId {
+            doms.iter().rev().fold(body, |cur, &d| {
+                self.arena
+                    .intern_lam(NameId::ANONYMOUS, d, cur, BinderInfo::Default)
+            })
+        }
+
+        fn add_eq(&mut self) -> (NameId, NameId) {
+            let eq_n = self.name(&["Eq"]);
+            let refl_n = self.name(&["Eq", "refl"]);
+            let rec_n = self.name(&["Eq", "rec"]);
+            let u = self.name(&["u"]);
+            let u1 = self.name(&["u_1"]);
+            let lu = self.l_param(u);
+            let lu1 = self.l_param(u1);
+            let sort_u = self.sort(lu);
+            let sort_u1 = self.sort(lu1);
+            let prop = self.prop();
+            let b0 = self.bvar(0);
+            let b1 = self.bvar(1);
+            let b2 = self.bvar(2);
+            let b3 = self.bvar(3);
+            let b4 = self.bvar(4);
+
+            let eq_u = self.cnst(eq_n, &[lu]);
+            let refl_u = self.cnst(refl_n, &[lu]);
+            let eq_ty = self.pi(&[sort_u, b0, b1], prop);
+            let refl_ret = self.app(eq_u, &[b1, b0, b0]);
+            let refl_ty = self.pi(&[sort_u, b0], refl_ret);
+
+            let eq_in_mot = self.app(eq_u, &[b2, b1, b0]);
+            let mot_ty = self.pi(&[b1, eq_in_mot], sort_u1);
+            let refl_in_minor = self.app(refl_u, &[b2, b1]);
+            let minor_ty = self.app(b0, &[b1, refl_in_minor]);
+            let eq_major = self.app(eq_u, &[b4, b3, b0]);
+            let rec_ret = self.app(b3, &[b1, b0]);
+            let rec_ty = self.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], rec_ret);
+            let rhs = self.lam(&[sort_u, b0, mot_ty, minor_ty], b0);
+
+            self.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: eq_n,
+                    level_params: Box::new([u]),
+                    ty: eq_ty,
+                    num_params: 2,
+                    num_indices: 1,
+                    all: Box::new([eq_n]),
+                    ctors: Box::new([refl_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: refl_n,
+                    level_params: Box::new([u]),
+                    ty: refl_ty,
+                    indep_ind: eq_n,
+                    cidx: 0,
+                    num_params: 2,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([u1, u]),
+                    ty: rec_ty,
+                    all: Box::new([eq_n]),
+                    num_params: 2,
+                    num_indices: 1,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: refl_n,
+                        nfields: 0,
+                        rhs,
+                    }]),
+                    k: true,
+                    is_unsafe: false,
+                }],
+            );
+            (eq_n, refl_n)
+        }
+
+        fn add_bool(&mut self) -> (NameId, NameId, NameId, NameId) {
+            let bool_n = self.name(&["Bool"]);
+            let false_n = self.name(&["Bool", "false"]);
+            let true_n = self.name(&["Bool", "true"]);
+            let rec_n = self.name(&["Bool", "rec"]);
+            let u = self.name(&["u"]);
+            let lu = self.l_param(u);
+            let sort_u = self.sort(lu);
+            let type0 = self.type0();
+            let bc = self.cnst(bool_n, &[]);
+            let fc = self.cnst(false_n, &[]);
+            let tc = self.cnst(true_n, &[]);
+            let b0 = self.bvar(0);
+            let b1 = self.bvar(1);
+            let b3 = self.bvar(3);
+
+            let mot = self.pi(&[bc], sort_u);
+            let m_false = self.app(b0, &[fc]);
+            let m_true = self.app(b1, &[tc]);
+            let ret = self.app(b3, &[b0]);
+            let rec_ty = self.pi(&[mot, m_false, m_true, bc], ret);
+            let rhs_false = self.lam(&[mot, m_false, m_true], b1);
+            let rhs_true = self.lam(&[mot, m_false, m_true], b0);
+
+            self.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: bool_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([bool_n]),
+                    ctors: Box::new([false_n, true_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![
+                    ConstructorInfo {
+                        name: false_n,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bool_n,
+                        cidx: 0,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                    ConstructorInfo {
+                        name: true_n,
+                        level_params: Box::new([]),
+                        ty: bc,
+                        indep_ind: bool_n,
+                        cidx: 1,
+                        num_params: 0,
+                        num_fields: 0,
+                        is_unsafe: false,
+                    },
+                ],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([bool_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 2,
+                    rules: Box::new([
+                        RecursorRule {
+                            ctor: false_n,
+                            nfields: 0,
+                            rhs: rhs_false,
+                        },
+                        RecursorRule {
+                            ctor: true_n,
+                            nfields: 0,
+                            rhs: rhs_true,
+                        },
+                    ]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            (bool_n, false_n, true_n, rec_n)
+        }
+    }
+
+    fn build_reducible_bool_arena(
+        branches: usize,
+        bad_theorem: bool,
+    ) -> (GlobalArena, NameId, ExprId, ExprId, ExprId, ExprId) {
+        let mut b = TestArenaBuilder::new();
+        let (eq_n, refl_n) = b.add_eq();
+        let (bool_n, false_n, true_n, bool_rec_n) = b.add_bool();
+
+        let l1 = b.l_succ(LevelId::ZERO);
+        let bool_c = b.cnst(bool_n, &[]);
+        let false_c = b.cnst(false_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let eq1 = b.cnst(eq_n, &[l1]);
+        let refl1 = b.cnst(refl_n, &[l1]);
+        let rec1 = b.cnst(bool_rec_n, &[l1]);
+
+        let mot = b.lam(&[bool_c], bool_c);
+        let not_n = b.name(&["bnot"]);
+        let b0 = b.bvar(0);
+        let not_body = b.app(rec1, &[mot, true_c, false_c, b0]);
+        let not_ty = b.pi(&[bool_c], bool_c);
+        let not_val = b.lam(&[bool_c], not_body);
+        b.arena.push_decl(Decl::Definition {
+            name: not_n,
+            level_params: Box::new([]),
+            ty: not_ty,
+            val: not_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([not_n]),
+        });
+        let not_c = b.cnst(not_n, &[]);
+        let not_true = b.app(not_c, &[true_c]);
+        let not_not_true = b.app(not_c, &[not_true]);
+
+        // Deep chain for one intentionally heavier theorem in profiling tests.
+        let mut deep_not_true = true_c;
+        for _ in 0..8 {
+            deep_not_true = b.app(not_c, &[deep_not_true]);
+        }
+
+        for i in 0..branches {
+            let thm_n = b.name(&[&format!("thm_{i}")]);
+            let (lhs, rhs) = if i + 1 == branches {
+                (deep_not_true, true_c)
+            } else if i % 2 == 0 {
+                (not_true, false_c)
+            } else {
+                (not_not_true, true_c)
+            };
+            let thm_ty = b.app(eq1, &[bool_c, lhs, rhs]);
+            let thm_val = b.app(refl1, &[bool_c, rhs]);
+            b.arena.push_decl(Decl::Theorem {
+                name: thm_n,
+                level_params: Box::new([]),
+                ty: thm_ty,
+                val: thm_val,
+                all: Box::new([thm_n]),
+            });
+        }
+
+        if bad_theorem {
+            let bad_n = b.name(&["bad_not_eq"]);
+            let bad_ty = b.app(eq1, &[bool_c, not_true, true_c]);
+            let bad_val = b.app(refl1, &[bool_c, true_c]);
+            b.arena.push_decl(Decl::Theorem {
+                name: bad_n,
+                level_params: Box::new([]),
+                ty: bad_ty,
+                val: bad_val,
+                all: Box::new([bad_n]),
+            });
+        }
+
+        (b.arena, bool_n, eq1, refl1, bool_c, true_c)
+    }
+
+    #[test]
+    fn sequential_session_cache_stats_and_zero_disable_equivalence() {
+        let (arena, _, _, _, _, _) = build_reducible_bool_arena(12, false);
+
+        let (out_cached, stats_cached) = check_arena_with_config(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 4096,
+            },
+        );
+        assert!(matches!(out_cached, KernelOutcome::Accepted));
+        assert_eq!(stats_cached.total_decls, arena.decls.len());
+        assert_eq!(stats_cached.safe_checked, arena.decls.len());
+        assert_eq!(stats_cached.inductive_blocks, 2);
+        assert_eq!(stats_cached.dag_nodes, 0);
+        assert!(
+            stats_cached.cache_stats.inserts > 0,
+            "sequential path must populate MonotonicSessionCache when cache_shard_limit > 0"
+        );
+        assert!(
+            stats_cached.cache_stats.hits > 0,
+            "repeated closed terms across sequential decls must hit MonotonicSessionCache, got {:?}",
+            stats_cached.cache_stats
+        );
+        assert!(stats_cached.cache_stats.misses > 0);
+
+        let (out_disabled, stats_disabled) = check_arena_with_config(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 0,
+            },
+        );
+        assert!(matches!(out_disabled, KernelOutcome::Accepted));
+        assert_eq!(stats_disabled.total_decls, stats_cached.total_decls);
+        assert_eq!(stats_disabled.safe_checked, stats_cached.safe_checked);
+        assert_eq!(
+            stats_disabled.inductive_blocks,
+            stats_cached.inductive_blocks
+        );
+        assert_eq!(stats_disabled.cache_stats, CacheStats::default());
+
+        // Tight shard limit exercises eviction counting without hurting soundness.
+        let (out_small, stats_small) = check_arena_with_config(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 1,
+            },
+        );
+        assert!(matches!(out_small, KernelOutcome::Accepted));
+        assert!(stats_small.cache_stats.inserts > 0);
+        let _ = stats_small.cache_stats.evictions;
+
+        // Invalid theorem must still be Rejected with populated cache stats on sequential path.
+        let (bad_arena, _, _, _, _, _) = build_reducible_bool_arena(6, true);
+        for limit in [0usize, 4096] {
+            let (out_bad, stats_bad) = check_arena_with_config(
+                &bad_arena,
+                CheckConfig {
+                    num_threads: 1,
+                    policy: CheckPolicy::StrictArena,
+                    cache_shard_limit: limit,
+                },
+            );
+            assert!(
+                matches!(out_bad, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+                "sequential mode with cache_shard_limit={limit} must reject bad theorem, got {out_bad:?}"
+            );
+            if limit > 0 {
+                assert!(stats_bad.cache_stats.inserts > 0);
+            } else {
+                assert_eq!(stats_bad.cache_stats, CacheStats::default());
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_worker_tc_state_correctness_and_cancellation_safety() {
+        let (mut arena, _, eq1, refl1, bool_c, true_c) = build_reducible_bool_arena(24, false);
+        // Add an extra independent inductive block and dependent theorems to exercise worker-local InductiveScratch.
+        let unit_n = arena.intern_name_str(NameId::ANONYMOUS, "MyUnit");
+        let unit_mk = arena.intern_name_str(unit_n, "mk");
+        let unit_rec = arena.intern_name_str(unit_n, "rec");
+        let u_n = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u_n));
+        let sort_u = arena.intern_sort(lu);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let unit_c = arena.intern_const(unit_n, &[]);
+        let unit_mk_c = arena.intern_const(unit_mk, &[]);
+        let b0 = arena.intern_bvar(0);
+        let b2 = arena.intern_bvar(2);
+        let mot = arena.intern_forall(NameId::ANONYMOUS, unit_c, sort_u, BinderInfo::Default);
+        let minor = arena.intern_app(b0, unit_mk_c);
+        let ret = arena.intern_app(b2, b0);
+        let t_pi = arena.intern_forall(NameId::ANONYMOUS, unit_c, ret, BinderInfo::Default);
+        let s_pi = arena.intern_forall(NameId::ANONYMOUS, minor, t_pi, BinderInfo::Default);
+        let rec_ty = arena.intern_forall(NameId::ANONYMOUS, mot, s_pi, BinderInfo::Default);
+        let rhs_inner = arena.intern_lam(NameId::ANONYMOUS, minor, b0, BinderInfo::Default);
+        let rhs = arena.intern_lam(NameId::ANONYMOUS, mot, rhs_inner, BinderInfo::Default);
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: unit_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([unit_n]),
+                ctors: Box::new([unit_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: unit_mk,
+                level_params: Box::new([]),
+                ty: unit_c,
+                indep_ind: unit_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: unit_rec,
+                level_params: Box::new([u_n]),
+                ty: rec_ty,
+                all: Box::new([unit_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: unit_mk,
+                    nfields: 0,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let eq_unit_ty = {
+            let t = arena.intern_app(eq1, unit_c);
+            let t = arena.intern_app(t, unit_mk_c);
+            arena.intern_app(t, unit_mk_c)
+        };
+        let eq_unit_val = {
+            let t = arena.intern_app(refl1, unit_c);
+            arena.intern_app(t, unit_mk_c)
+        };
+        let unit_thm = arena.intern_name_str(NameId::ANONYMOUS, "unit_refl_thm");
+        arena.push_decl(Decl::Theorem {
+            name: unit_thm,
+            level_params: Box::new([]),
+            ty: eq_unit_ty,
+            val: eq_unit_val,
+            all: Box::new([unit_thm]),
+        });
+
+        // Also add an unsafe axiom + partial def to verify OleanLibrary policy across 1T and 4T.
+        let olean_arena = {
+            let mut b = TestArenaBuilder::new();
+            let (eq_n2, refl_n2) = b.add_eq();
+            let (bool_n2, false_n2, true_n2, _) = b.add_bool();
+            let l1_2 = b.l_succ(LevelId::ZERO);
+            let bool_c2 = b.cnst(bool_n2, &[]);
+            let false_c2 = b.cnst(false_n2, &[]);
+            let true_c2 = b.cnst(true_n2, &[]);
+            let eq1_2 = b.cnst(eq_n2, &[l1_2]);
+            let refl1_2 = b.cnst(refl_n2, &[l1_2]);
+            let u_ax = b.name(&["unsafe_ax"]);
+            b.arena.push_decl(Decl::Axiom {
+                name: u_ax,
+                level_params: Box::new([]),
+                ty: bool_c2,
+                is_unsafe: true,
+            });
+            let p_def = b.name(&["partial_def"]);
+            b.arena.push_decl(Decl::Definition {
+                name: p_def,
+                level_params: Box::new([]),
+                ty: bool_c2,
+                val: false_c2,
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Partial,
+                all: Box::new([p_def]),
+            });
+            let ok_thm = b.name(&["ok_thm"]);
+            let ok_ty = b.app(eq1_2, &[bool_c2, true_c2, true_c2]);
+            let ok_val = b.app(refl1_2, &[bool_c2, true_c2]);
+            b.arena.push_decl(Decl::Theorem {
+                name: ok_thm,
+                level_params: Box::new([]),
+                ty: ok_ty,
+                val: ok_val,
+                all: Box::new([ok_thm]),
+            });
+            b.arena
+        };
+
+        for policy in [CheckPolicy::StrictArena, CheckPolicy::OleanLibrary] {
+            let mut baseline: Option<CheckStats> = None;
+            for threads in [1usize, 4, 8] {
+                let (out, stats) = check_arena_with_config(
+                    &arena,
+                    CheckConfig {
+                        num_threads: threads,
+                        policy,
+                        cache_shard_limit: 4096,
+                    },
+                );
+                assert!(matches!(out, KernelOutcome::Accepted));
+                assert_eq!(stats.safe_checked, arena.decls.len());
+                assert_eq!(stats.inductive_blocks, 3);
+                if let Some(prev) = baseline {
+                    assert_eq!(stats.total_decls, prev.total_decls);
+                    assert_eq!(stats.safe_checked, prev.safe_checked);
+                    assert_eq!(stats.inductive_blocks, prev.inductive_blocks);
+                } else {
+                    baseline = Some(stats);
+                }
+            }
+        }
+
+        for threads in [1usize, 4] {
+            let (out, stats) = check_arena_with_config(
+                &olean_arena,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::OleanLibrary,
+                    cache_shard_limit: 4096,
+                },
+            );
+            assert!(matches!(out, KernelOutcome::Accepted));
+            assert_eq!(stats.unsafe_skipped, 1);
+            assert_eq!(stats.safe_checked + stats.unsafe_skipped, olean_arena.decls.len());
+        }
+
+        // Cancellation safety under 4 threads when one parallel branch rejects while peers work.
+        let (mut bad_arena, _, bad_eq1, bad_refl1, bad_bool_c, bad_true_c) =
+            build_reducible_bool_arena(16, true);
+        let tail_n = bad_arena.intern_name_str(NameId::ANONYMOUS, "tail_ok");
+        let tail_ty = {
+            let t = bad_arena.intern_app(bad_eq1, bad_bool_c);
+            let t = bad_arena.intern_app(t, bad_true_c);
+            bad_arena.intern_app(t, bad_true_c)
+        };
+        let tail_val = {
+            let t = bad_arena.intern_app(bad_refl1, bad_bool_c);
+            bad_arena.intern_app(t, bad_true_c)
+        };
+        bad_arena.push_decl(Decl::Theorem {
+            name: tail_n,
+            level_params: Box::new([]),
+            ty: tail_ty,
+            val: tail_val,
+            all: Box::new([tail_n]),
+        });
+        let _ = (bool_c, true_c);
+        for _ in 0..8 {
+            let (out, _, samples) = check_arena_with_profile(
+                &bad_arena,
+                CheckConfig {
+                    num_threads: 4,
+                    policy: CheckPolicy::StrictArena,
+                    cache_shard_limit: 4096,
+                },
+                5,
+            );
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+                "4-thread cancellation must reject cleanly, got {out:?}"
+            );
+            assert!(samples.len() <= 5);
+        }
+    }
+
+    #[test]
+    fn profile_top_k_ordering_tie_breaking_and_zero_mode() {
+        // 1. Deterministic tie-breaking & cross-worker merge check on TopKTracker.
+        let mut a = GlobalArena::new();
+        let names: Vec<NameId> = (0..12)
+            .map(|i| a.intern_name_str(NameId::ANONYMOUS, &format!("d{i}")))
+            .collect();
+        let mut w0 = TopKTracker::new(3);
+        w0.record(DeclId(10), names[10], 500);
+        w0.record(DeclId(5), names[5], 500);
+        w0.record(DeclId(0), names[0], 200);
+
+        let mut w1 = TopKTracker::new(3);
+        w1.record(DeclId(2), names[2], 500);
+        w1.record(DeclId(8), names[8], 500);
+        w1.record(DeclId(1), names[1], 1000);
+
+        w0.merge_from(w1);
+        let sorted = w0.into_sorted_samples(&a);
+        assert_eq!(
+            sorted,
+            vec![
+                SlowDeclSample {
+                    decl_id: DeclId(1),
+                    name: "d1".to_string(),
+                    elapsed_ns: 1000,
+                },
+                SlowDeclSample {
+                    decl_id: DeclId(2),
+                    name: "d2".to_string(),
+                    elapsed_ns: 500,
+                },
+                SlowDeclSample {
+                    decl_id: DeclId(5),
+                    name: "d5".to_string(),
+                    elapsed_ns: 500,
+                },
+            ]
+        );
+
+        // 2. End-to-end check_arena_with_profile in 1-thread and 4-thread modes.
+        let (arena, _, _, _, _, _) = build_reducible_bool_arena(10, false);
+        // Unit count = 2 inductive blocks + 1 def (`bnot`) + 10 theorems = 13 units.
+        let expected_units = 13usize;
+
+        for (threads, policy) in [
+            (1usize, CheckPolicy::StrictArena),
+            (4usize, CheckPolicy::StrictArena),
+            (1usize, CheckPolicy::OleanLibrary),
+            (4usize, CheckPolicy::OleanLibrary),
+        ] {
+            let cfg = CheckConfig {
+                num_threads: threads,
+                policy,
+                cache_shard_limit: 4096,
+            };
+
+            let (out0, stats0, samples0) = check_arena_with_profile(&arena, cfg, 0);
+            assert!(matches!(out0, KernelOutcome::Accepted));
+            assert_eq!(stats0.safe_checked, arena.decls.len());
+            assert!(samples0.is_empty(), "top_k=0 must return empty Vec");
+
+            let (out3, stats3, samples3) = check_arena_with_profile(&arena, cfg, 3);
+            assert!(matches!(out3, KernelOutcome::Accepted));
+            assert_eq!(stats3.safe_checked, arena.decls.len());
+            assert_eq!(samples3.len(), 3);
+            for w in samples3.windows(2) {
+                assert!(
+                    w[0].elapsed_ns > w[1].elapsed_ns
+                        || (w[0].elapsed_ns == w[1].elapsed_ns && w[0].decl_id < w[1].decl_id),
+                    "Top-K samples not sorted (elapsed_ns desc, decl_id asc): {samples3:?}"
+                );
+            }
+            let mut seen_ids = FxHashSet::default();
+            for s in &samples3 {
+                assert!(seen_ids.insert(s.decl_id), "duplicate decl_id in {samples3:?}");
+                let expected_name =
+                    quot::name_to_string(&arena, arena.decls[s.decl_id.0 as usize].name());
+                assert_eq!(s.name, expected_name);
+            }
+
+            let (out_all, _, samples_all) = check_arena_with_profile(&arena, cfg, 1000);
+            assert!(matches!(out_all, KernelOutcome::Accepted));
+            assert_eq!(samples_all.len(), expected_units);
+            for w in samples_all.windows(2) {
+                assert!(
+                    w[0].elapsed_ns > w[1].elapsed_ns
+                        || (w[0].elapsed_ns == w[1].elapsed_ns && w[0].decl_id < w[1].decl_id),
+                    "All samples not sorted properly: {samples_all:?}"
+                );
+            }
+        }
     }
 }
