@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Run the Arena cases under several thread counts; every verdict must match and no bad case may be accepted.
+"""Run Arena cases under several thread counts; every verdict must match and no bad case may be accepted.
 
 Usage: python3 scripts/run_mt_arena_matrix.py --bin BIN --assets DIR [--threads 1,4,8] [--timeout SEC] [--limit N]
-       [--json] [-o OUT.json] [--strict] | --self-test
-bad/ cases: exit 1 = PASS, 0 = UNSOUND_FALSE_ACCEPT, 2 = DECLINED, anything else CRASH(rc), a timeout TIMEOUT.
-good/ cases: exit 0 = PASS, 1 = FALSE_REJECT, 2 = DECLINED, anything else CRASH(rc), a timeout TIMEOUT.
-The smallest thread count is the reference; a case whose status differs under another count is a divergence.
-Exit: 0 = done, 1 = a false accept or a divergence (or --strict and not ok), 2 = invalid arguments or paths.
+       [--jobs N] [--json] [-o/--out/--json-out OUT.json] [--strict] | --self-test
+bad/ cases: exit 1 = PASS, 0 = UNSOUND_FALSE_ACCEPT, 2 = DECLINED, else CRASH(rc)/TIMEOUT.
+good/ cases: exit 0 = PASS, 1 = FALSE_REJECT, 2 = DECLINED, else CRASH(rc)/TIMEOUT.
+Exit: 0 = done, 1 = false accept or divergence (or --strict and not ok), 2 = invalid arguments or paths.
 """
-import argparse, collections, contextlib, io, json, math, os, shutil, subprocess, sys, tempfile, time
+import argparse, collections, concurrent.futures, contextlib, io, json, math, os, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 
 STUB_ENV = "RUN_MT_ARENA_STUB"      # only used by --self-test to tell the mock checker what to do
@@ -16,15 +15,12 @@ STUB = '''import json, os, sys, time
 cfg = json.loads(os.environ["RUN_MT_ARENA_STUB"])
 args = sys.argv[1:]
 threads, path = args[args.index("--threads") + 1], args[-1].replace("\\\\", "/")
-with open(cfg["log"], "a", encoding="utf-8") as fh:
-    fh.write(" ".join(args) + "\\n")
+with open(cfg["log"], "a", encoding="utf-8") as fh: fh.write(" ".join(args) + "\\n")
 for suffix, seconds in cfg["sleep"].items():
-    if path.endswith(suffix):
-        time.sleep(seconds)
+    if path.endswith(suffix): time.sleep(seconds)
 code = 1 if "/bad/" in path else 0
 for key, exit_code in cfg["exit"].items():
-    if key.split(" ", 1)[0] == threads and path.endswith(key.split(" ", 1)[1]):
-        code = exit_code
+    if key.split(" ", 1)[0] == threads and path.endswith(key.split(" ", 1)[1]): code = exit_code
 sys.exit(code)
 '''
 
@@ -49,22 +45,24 @@ def discover(assets, limit):
 def run_case(bin_path, threads, suite, path, timeout):
     """(status, seconds) for one case; a timeout or a spawn failure becomes a status instead of an exception."""
     start = time.perf_counter()
-    try:
-        code = subprocess.run([bin_path, "--threads", str(threads), str(path)], shell=False, capture_output=True, timeout=timeout).returncode
-    except subprocess.TimeoutExpired:
-        code = None
-    except OSError:
-        code = "spawn"
+    try: code = subprocess.run([bin_path, "--threads", str(threads), str(path)], shell=False, capture_output=True, timeout=timeout).returncode
+    except subprocess.TimeoutExpired: code = None
+    except OSError: code = "spawn"
     passed = {1: "PASS", 0: "UNSOUND_FALSE_ACCEPT", 2: "DECLINED"} if suite == "bad" else {0: "PASS", 1: "FALSE_REJECT", 2: "DECLINED"}
     return passed.get(code, "TIMEOUT" if code is None else f"CRASH({code})"), time.perf_counter() - start
 
-def matrix(bin_path, assets, cases, threads, timeout):
+def matrix(bin_path, assets, cases, threads, timeout, jobs=1):
     """Run every case under every thread count; returns the report dict."""
     results, tiers = {}, []
     for count in sorted(threads):
         start = time.perf_counter()
+        if jobs > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=jobs) as pool:
+                outcomes = list(pool.map(lambda c: run_case(bin_path, count, c[0], c[1], timeout), cases))
+        else:
+            outcomes = [run_case(bin_path, count, suite, path, timeout) for suite, path, _ in cases]
         rows = [{"path": rel, "suite": suite, "status": status, "seconds": seconds}
-                for suite, path, rel in cases for status, seconds in [run_case(bin_path, count, suite, path, timeout)]]
+                for (suite, _, rel), (status, seconds) in zip(cases, outcomes)]
         results[count] = rows
         counts = collections.Counter(row["status"] for row in rows)
         bad = [row for row in rows if row["suite"] == "bad"]
@@ -102,23 +100,18 @@ def self_test():
     """Mock checker (a Python stub run with sys.executable): green matrix, a race divergence, a false accept, timeouts, bad args."""
     def run(*argv):
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            try:
-                return main(argv)
-            except SystemExit as exc:
-                return exc.code
+            try: return main(argv)
+            except SystemExit as exc: return exc.code
 
     with tempfile.TemporaryDirectory() as temp:
         root = Path(temp)
         (root / "stub.py").write_text(STUB, encoding="utf-8")
         launcher = root / ("stub.cmd" if os.name == "nt" else "stub.sh")     # the --bin the driver runs
-        if os.name == "nt":
-            launcher.write_text(f'@"{sys.executable}" "{root / "stub.py"}" %*\n', encoding="utf-8")
-        else:
-            launcher.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{root / "stub.py"}" "$@"\n', encoding="utf-8")
-            launcher.chmod(0o755)
+        launcher.write_text(f'@"{sys.executable}" "{root / "stub.py"}" %*\n' if os.name == "nt"
+                            else f'#!/bin/sh\nexec "{sys.executable}" "{root / "stub.py"}" "$@"\n', encoding="utf-8")
+        if os.name != "nt": launcher.chmod(0o755)
         for rel in ("bad/b1.ndjson", "bad/unsound.ndjson", "good/g1.ndjson", "good/race.ndjson", "good/sub/g2.ndjson", "slow/good/slow.ndjson"):
-            (root / rel).parent.mkdir(parents=True, exist_ok=True)
-            (root / rel).write_text("{}\n", encoding="utf-8")
+            (root / rel).parent.mkdir(parents=True, exist_ok=True); (root / rel).write_text("{}\n", encoding="utf-8")
         (root / "empty" / "bad").mkdir(parents=True)
         log, out, good, base = root / "calls.log", root / "report.json", ("--bin", str(launcher), "--assets", str(root)), ("--threads", "8,1,4")
         os.environ[STUB_ENV] = json.dumps({"log": str(log), "sleep": {}, "exit": {}})
@@ -148,12 +141,18 @@ def self_test():
             assert run(*slow_run) == 0 and run(*slow_run, "--strict") == 1
             report = json.loads(out.read_text(encoding="utf-8"))
             assert [r["status"] for r in report["results"]["1"]] == ["TIMEOUT"] and not report["ok"] and not report["divergences"]
+            j1, j2 = root / "j1.json", root / "j2.json"
+            os.environ[STUB_ENV] = json.dumps({"log": str(log), "sleep": {"bad/b1.ndjson": 0.05}, "exit": {"8 good/race.ndjson": 1, "4 bad/unsound.ndjson": 0}})
+            assert run(*good, *base, "--jobs", "1", "--json-out", str(j1)) == 1 and run(*good, *base, "--jobs", "2", "--json-out", str(j2)) == 1
+            strip_t = lambda r: {**r, "tiers": [{k: v for k, v in t.items() if k != "wall_s"} for t in r["tiers"]],
+                                 "results": {k: [{x: y for x, y in row.items() if x != "seconds"} for row in rows] for k, rows in r["results"].items()}}
+            assert strip_t(json.loads(j1.read_text(encoding="utf-8"))) == strip_t(json.loads(j2.read_text(encoding="utf-8")))
             before = len(log.read_text(encoding="utf-8").splitlines())
             for argv in ((), good[:2], good[2:], (*good[2:], str(root / "absent")), (*good[:2], "--assets", str(root / "stub.py")),
                          (*good[:2], "--assets", str(root / "empty")), ("--bin", str(root), *good[2:]), ("--bin", str(root / "absent"), *good[2:]),
                          (*good, "--threads", ""), (*good, "--threads", "1,1"), (*good, "--threads", "1,0"), (*good, "--threads", "1,x"), (*good, "--timeout", "0"),
-                         (*good, "--timeout", "nan"), (*good, "--timeout", "inf"), (*good, "--limit", "0"), (*good, "--limit", "-1"), (*good, "-o", str(root / ".." / "x.json")),
-                         (*good, "-o", str(root / "absent" / "x.json"))):
+                         (*good, "--timeout", "nan"), (*good, "--timeout", "inf"), (*good, "--limit", "0"), (*good, "--limit", "-1"), (*good, "--jobs", "0"),
+                         (*good, "--jobs", "-1"), (*good, "-o", str(root / ".." / "x.json")), (*good, "-o", str(root / "absent" / "x.json"))):
                 assert run(*argv) == 2, argv
             assert len(log.read_text(encoding="utf-8").splitlines()) == before          # rejected arguments run nothing
         finally:
@@ -161,33 +160,31 @@ def self_test():
     print("self-test passed")
 
 def main(argv=None):
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8", errors="replace")      # Markdown is UTF-8 whatever the console code page is
+    if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--bin", help="checker executable")
     parser.add_argument("--assets", type=Path, help="directory holding the bad/ and good/ .ndjson cases")
     parser.add_argument("--threads", default="1,4,8", help="comma-separated thread counts (default 1,4,8)")
     parser.add_argument("--timeout", type=float, default=60.0, help="seconds per case (default 60)")
     parser.add_argument("--limit", type=int, help="only the first N cases of each suite")
+    parser.add_argument("--jobs", type=int, default=1, help="concurrent case workers per thread tier (default 1)")
     parser.add_argument("--json", action="store_true", help="print JSON instead of the Markdown matrix")
-    parser.add_argument("-o", "--out", type=Path, help="also write the JSON report to this file")
+    parser.add_argument("-o", "--out", "--json-out", dest="out", type=Path, help="also write the JSON report to this file")
     parser.add_argument("--strict", action="store_true", help="exit 1 unless the matrix is ok")
     parser.add_argument("--self-test", action="store_true", help="run built-in regression checks")
     args = parser.parse_args(argv)
-    if args.self_test:
-        self_test()
-        return 0
+    if args.self_test: self_test(); return 0
     try:
         threads, cases = parse_threads(args.threads), discover(args.assets, args.limit) if args.assets is not None else []
     except ValueError as exc:
         parser.error(str(exc))
     if not args.bin or args.assets is None or shutil.which(args.bin) is None or not args.assets.is_dir() or not cases:
         parser.error("--bin must be an executable; --assets a directory with bad/ or good/ .ndjson cases")
-    if (args.limit is not None and args.limit < 1) or args.timeout <= 0 or not math.isfinite(args.timeout):
-        parser.error("--limit must be a positive integer and --timeout a finite positive number")
+    if (args.limit is not None and args.limit < 1) or args.jobs < 1 or args.timeout <= 0 or not math.isfinite(args.timeout):
+        parser.error("--limit and --jobs must be positive integers and --timeout a finite positive number")
     if args.out is not None and (".." in args.out.parts or args.out.is_dir() or not args.out.parent.is_dir()):
-        parser.error("-o must be a file path without '..' whose parent directory exists")
-    report = matrix(args.bin, args.assets, cases, threads, args.timeout)
+        parser.error("-o/--json-out must be a file path without '..' whose parent directory exists")
+    report = matrix(args.bin, args.assets, cases, threads, args.timeout, args.jobs)
     if args.out is not None:
         try:
             args.out.resolve().write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
