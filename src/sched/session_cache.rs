@@ -50,6 +50,23 @@ pub struct CacheStats {
     pub evictions: u64,
 }
 
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TableCacheStats {
+    pub tls_hits: u64,
+    pub rwlock_hits: u64,
+    pub misses: u64,
+    /// New resident entries, including reinsertions after eviction.
+    pub inserts: u64,
+    pub evictions: u64,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DetailedCacheStats {
+    pub whnf: TableCacheStats,
+    pub infer_type: TableCacheStats,
+    pub defeq_true: TableCacheStats,
+}
+
 #[derive(Clone, Copy)]
 struct Entry {
     valid_from: DeclId,
@@ -70,6 +87,22 @@ impl MemoKey for (ExprId, ExprId) {
     }
 }
 
+#[derive(Clone, Copy)]
+enum TableKind {
+    Whnf,
+    InferType,
+    DefeqTrue,
+}
+impl TableKind {
+    fn with_memo<R>(self, f: impl FnOnce(&[Cell<Option<Memo>>; MEMOS]) -> R) -> R {
+        match self {
+            Self::Whnf => WHNF_MEMO.with(f),
+            Self::InferType => INFER_MEMO.with(f),
+            Self::DefeqTrue => DEFEQ_MEMO.with(f),
+        }
+    }
+}
+
 // No borrowed data survives on a thread. A memo must match the exact key,
 // the lifetime-unique table ID, and the shard's current revision.
 #[derive(Clone, Copy)]
@@ -81,11 +114,19 @@ struct Memo {
 }
 const MEMOS: usize = 64;
 thread_local! {
-    static MEMO: [Cell<Option<Memo>>; MEMOS] = const { [const { Cell::new(None) }; MEMOS] };
+    static WHNF_MEMO: [Cell<Option<Memo>>; MEMOS] = const { [const { Cell::new(None) }; MEMOS] };
+    static INFER_MEMO: [Cell<Option<Memo>>; MEMOS] = const { [const { Cell::new(None) }; MEMOS] };
+    static DEFEQ_MEMO: [Cell<Option<Memo>>; MEMOS] = const { [const { Cell::new(None) }; MEMOS] };
     static STRIPE: usize = {
         static NEXT: AtomicUsize = AtomicUsize::new(0);
-        NEXT.fetch_add(1,Relaxed) % SHARDS
+        NEXT.fetch_add(1, Relaxed) % SHARDS
     };
+}
+
+enum LookupOutcome {
+    TlsHit(ExprId),
+    RwLockHit(ExprId),
+    Miss,
 }
 
 struct Entries<K> {
@@ -100,22 +141,25 @@ struct Revision(AtomicU64);
 struct Shard<K> {
     entries: RwLock<Entries<K>>,
     revision: Revision,
+    len: AtomicUsize,
 }
 #[derive(Default)]
 #[repr(align(64))]
 struct ReadStats {
-    hits: AtomicU64,
+    tls_hits: AtomicU64,
+    rwlock_hits: AtomicU64,
     misses: AtomicU64,
 }
 
 struct Table<K> {
     id: u64,
+    kind: TableKind,
     shards: Box<[Shard<K>]>,
     readers: Box<[ReadStats]>,
     limit: usize,
 }
 impl<K: MemoKey> Table<K> {
-    fn new(limit: usize) -> Self {
+    fn new(kind: TableKind, limit: usize) -> Self {
         static NEXT_TABLE: std::sync::Mutex<u64> = std::sync::Mutex::new(1);
         // On exhaustion disable memoization for new tables, never reuse an ID.
         let id = {
@@ -135,62 +179,104 @@ impl<K: MemoKey> Table<K> {
                     evictions: 0,
                 }),
                 revision: Revision(AtomicU64::new(0)),
+                len: AtomicUsize::new(0),
             })
             .collect();
         Self {
             id,
+            kind,
             shards,
             readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
             limit,
         }
     }
     fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
-        let value = if same_arena && self.limit != 0 {
+        let outcome = if same_arena && self.limit != 0 {
             let hash = FxBuildHasher.hash_one(key) as usize;
             let shard = &self.shards[hash % SHARDS];
-            MEMO.with(|slots| {
+            let key_bits = key.bits();
+            self.kind.with_memo(|slots| {
                 let slot = &slots[hash % MEMOS];
                 if let Some(m) = slot.get() {
                     if m.table == self.id
-                        && m.key == key.bits()
+                        && m.key == key_bits
                         && m.revision == shard.revision.0.load(Acquire)
                     {
-                        return (m.entry.valid_from <= current).then_some(m.entry.value);
+                        return if m.entry.valid_from <= current {
+                            LookupOutcome::TlsHit(m.entry.value)
+                        } else {
+                            LookupOutcome::Miss
+                        };
                     }
                 }
+                if shard.len.load(Acquire) == 0 {
+                    return LookupOutcome::Miss;
+                }
                 let entries = shard.entries.read().expect("session cache reader");
-                let entry = *entries.map.get(&key)?;
+                let Some(&entry) = entries.map.get(&key) else {
+                    return LookupOutcome::Miss;
+                };
                 // Capture the witness and revision under the same read lock.
                 let revision = shard.revision.0.load(Relaxed);
                 if self.id != 0 && revision != u64::MAX {
                     slot.set(Some(Memo {
                         table: self.id,
-                        key: key.bits(),
+                        key: key_bits,
                         revision,
                         entry,
                     }));
                 }
-                (entry.valid_from <= current).then_some(entry.value)
+                if entry.valid_from <= current {
+                    LookupOutcome::RwLockHit(entry.value)
+                } else {
+                    LookupOutcome::Miss
+                }
             })
         } else {
-            None
+            LookupOutcome::Miss
         };
         STRIPE.with(|&idx| {
             let stats = &self.readers[idx];
-            if value.is_some() {
-                &stats.hits
-            } else {
-                &stats.misses
+            match outcome {
+                LookupOutcome::TlsHit(_) => &stats.tls_hits,
+                LookupOutcome::RwLockHit(_) => &stats.rwlock_hits,
+                LookupOutcome::Miss => &stats.misses,
             }
             .fetch_add(1, Relaxed);
         });
-        value
+        match outcome {
+            LookupOutcome::TlsHit(v) | LookupOutcome::RwLockHit(v) => Some(v),
+            LookupOutcome::Miss => None,
+        }
     }
     fn insert(&self, key: K, value: ExprId, valid_from: DeclId) {
         if self.limit == 0 {
             return;
         }
-        let shard = &self.shards[FxBuildHasher.hash_one(key) as usize % SHARDS];
+        let hash = FxBuildHasher.hash_one(key) as usize;
+        let shard = &self.shards[hash % SHARDS];
+        let key_bits = key.bits();
+        let covered_by_tls = self.kind.with_memo(|slots| {
+            if let Some(m) = slots[hash % MEMOS].get() {
+                m.table == self.id
+                    && m.key == key_bits
+                    && m.revision == shard.revision.0.load(Acquire)
+                    && m.entry.valid_from <= valid_from
+            } else {
+                false
+            }
+        });
+        if covered_by_tls {
+            return;
+        }
+        if shard.len.load(Acquire) != 0 {
+            let entries = shard.entries.read().expect("session cache reader");
+            if let Some(&old) = entries.map.get(&key) {
+                if valid_from >= old.valid_from {
+                    return;
+                }
+            }
+        }
         let mut entries = shard.entries.write().expect("session cache writer");
         let revised = if let Some(old) = entries.map.get_mut(&key) {
             if valid_from >= old.valid_from {
@@ -211,6 +297,9 @@ impl<K: MemoKey> Table<K> {
             entries.map.insert(key, Entry { valid_from, value });
             entries.fifo.push_back(key);
             entries.inserts += 1;
+            if !full {
+                shard.len.store(entries.map.len(), Release);
+            }
             full
         };
         if revised {
@@ -220,9 +309,42 @@ impl<K: MemoKey> Table<K> {
             shard.revision.0.store(revision, Release);
         }
     }
-    fn add_stats(&self, s: &mut CacheStats) {
+    fn retain_below(&self, base_decl_id: u32) {
+        if self.limit == 0 {
+            return;
+        }
+        for shard in &self.shards {
+            if shard.len.load(Acquire) == 0 {
+                continue;
+            }
+            let mut guard = shard.entries.write().expect("session cache retain");
+            let Entries {
+                map,
+                fifo,
+                evictions,
+                ..
+            } = &mut *guard;
+            let before = map.len();
+            if before == 0 {
+                continue;
+            }
+            map.retain(|_, entry| entry.valid_from.0 < base_decl_id);
+            let after = map.len();
+            let removed = before - after;
+            if removed > 0 {
+                fifo.retain(|k| map.contains_key(k));
+                *evictions += removed as u64;
+                shard.len.store(after, Release);
+                let revision = shard.revision.0.load(Relaxed).saturating_add(1);
+                shard.revision.0.store(revision, Release);
+            }
+        }
+    }
+    fn stats(&self) -> TableCacheStats {
+        let mut s = TableCacheStats::default();
         for stripe in &self.readers {
-            s.hits += stripe.hits.load(Relaxed);
+            s.tls_hits += stripe.tls_hits.load(Relaxed);
+            s.rwlock_hits += stripe.rwlock_hits.load(Relaxed);
             s.misses += stripe.misses.load(Relaxed);
         }
         for shard in &self.shards {
@@ -230,6 +352,7 @@ impl<K: MemoKey> Table<K> {
             s.inserts += entries.inserts;
             s.evictions += entries.evictions;
         }
+        s
     }
 }
 
@@ -245,9 +368,9 @@ impl<'a> MonotonicSessionCache<'a> {
     pub fn new(arena: &'a GlobalArena, max_entries_per_shard: usize) -> Self {
         Self {
             arena,
-            whnf: Table::new(max_entries_per_shard),
-            infer_type: Table::new(max_entries_per_shard),
-            defeq_true: Table::new(max_entries_per_shard),
+            whnf: Table::new(TableKind::Whnf, max_entries_per_shard),
+            infer_type: Table::new(TableKind::InferType, max_entries_per_shard),
+            defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard),
         }
     }
     fn owns(&self, id: ClosedExprId<'_>) -> bool {
@@ -312,20 +435,391 @@ impl<'a> MonotonicSessionCache<'a> {
                 .insert((a.id.min(b.id), a.id.max(b.id)), a.id, valid_from)
         }
     }
+    /// Retain cached entries with `valid_from < DeclId(base_decl_id)` across all
+    /// three tables, evicting entries with `valid_from >= DeclId(base_decl_id)` and
+    /// bumping modified shard revisions to invalidate stale worker TLS memos.
+    pub fn retain_below(&self, base_decl_id: u32) {
+        self.whnf.retain_below(base_decl_id);
+        self.infer_type.retain_below(base_decl_id);
+        self.defeq_true.retain_below(base_decl_id);
+    }
+    /// Per-table, per-counter relaxed snapshots; exact once workers have joined.
+    pub fn detailed_stats(&self) -> DetailedCacheStats {
+        DetailedCacheStats {
+            whnf: self.whnf.stats(),
+            infer_type: self.infer_type.stats(),
+            defeq_true: self.defeq_true.stats(),
+        }
+    }
     /// Per-counter relaxed snapshots; exact once workers have joined.
     pub fn stats(&self) -> CacheStats {
+        let d = self.detailed_stats();
         let mut s = CacheStats::default();
-        self.whnf.add_stats(&mut s);
-        self.infer_type.add_stats(&mut s);
-        self.defeq_true.add_stats(&mut s);
+        for t in [d.whnf, d.infer_type, d.defeq_true] {
+            s.hits += t.tls_hits + t.rwlock_hits;
+            s.misses += t.misses;
+            s.inserts += t.inserts;
+            s.evictions += t.evictions;
+        }
         s
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Barrier;
+
     #[test]
     fn shards_are_cache_line_aligned() {
         assert!(std::mem::align_of::<Shard<ExprId>>() >= 64);
+    }
+
+    #[test]
+    fn empty_shard_fast_path_skips_rwlock() {
+        let mut arena = GlobalArena::new();
+        let raw_a = arena.intern_nat_u64(1);
+        let raw_b = arena.intern_nat_u64(2);
+        let a = ClosedExprId::try_from_arena(&arena, raw_a).unwrap();
+        let b = ClosedExprId::try_from_arena(&arena, raw_b).unwrap();
+        let cache = MonotonicSessionCache::new(&arena, 8);
+
+        let whnf_shard = FxBuildHasher.hash_one(a.id) as usize % SHARDS;
+        let defeq_key = (a.id.min(b.id), a.id.max(b.id));
+        let defeq_shard = FxBuildHasher.hash_one(defeq_key) as usize % SHARDS;
+
+        // Holding write guards on empty shards proves get_* never touches RwLock::read().
+        {
+            let _whnf_w = cache.whnf.shards[whnf_shard].entries.write().unwrap();
+            let _infer_w = cache.infer_type.shards[whnf_shard].entries.write().unwrap();
+            let _defeq_w = cache.defeq_true.shards[defeq_shard]
+                .entries
+                .write()
+                .unwrap();
+            assert_eq!(cache.get_whnf(a, DeclId(10)), None);
+            assert_eq!(cache.get_infer_type(a, DeclId(10)), None);
+            assert!(!cache.get_defeq_true(a, b, DeclId(10)));
+        }
+
+        let d = cache.detailed_stats();
+        for t in [d.whnf, d.infer_type, d.defeq_true] {
+            assert_eq!(t.tls_hits, 0);
+            assert_eq!(t.rwlock_hits, 0);
+            assert_eq!(t.misses, 1);
+            assert_eq!(t.inserts, 0);
+            assert_eq!(t.evictions, 0);
+        }
+        assert_eq!(cache.stats().misses, 3);
+
+        // Emptying a shard via retain_below also restores the zero-lock empty-shard fast path
+        // and invalidates any previously warmed TLS memo.
+        cache.insert_whnf(a, b, DeclId(10));
+        assert_eq!(cache.get_whnf(a, DeclId(10)), Some(b));
+        cache.retain_below(10);
+        {
+            let _whnf_w = cache.whnf.shards[whnf_shard].entries.write().unwrap();
+            assert_eq!(cache.get_whnf(a, DeclId(20)), None);
+        }
+        let d2 = cache.detailed_stats();
+        assert_eq!(d2.whnf.tls_hits, 0);
+        assert_eq!(d2.whnf.rwlock_hits, 1);
+        assert_eq!(d2.whnf.misses, 2);
+        assert_eq!(d2.whnf.inserts, 1);
+        assert_eq!(d2.whnf.evictions, 1);
+    }
+
+    #[test]
+    fn per_table_tls_isolation_and_detailed_stats_accuracy() {
+        let mut arena = GlobalArena::new();
+        let raw_a = arena.intern_nat_u64(10);
+        let raw_b = arena.intern_nat_u64(20);
+        let raw_c = arena.intern_nat_u64(30);
+        let a = ClosedExprId::try_from_arena(&arena, raw_a).unwrap();
+        let b = ClosedExprId::try_from_arena(&arena, raw_b).unwrap();
+        let c = ClosedExprId::try_from_arena(&arena, raw_c).unwrap();
+        let cache = MonotonicSessionCache::new(&arena, 8);
+
+        cache.insert_whnf(a, b, DeclId(5));
+        cache.insert_infer_type(a, c, DeclId(5));
+        cache.insert_defeq_true(a, b, DeclId(5));
+
+        // First lookup in each table hits RwLock and warms that table's isolated TLS slot.
+        assert_eq!(cache.get_whnf(a, DeclId(5)), Some(b));
+        assert_eq!(cache.get_infer_type(a, DeclId(5)), Some(c));
+        assert!(cache.get_defeq_true(a, b, DeclId(5)));
+
+        // Interleaved lookups on identical ExprId `a` do not evict one another across tables.
+        for d in 5..15 {
+            assert_eq!(cache.get_whnf(a, DeclId(d)), Some(b));
+            assert_eq!(cache.get_infer_type(a, DeclId(d)), Some(c));
+            assert!(cache.get_defeq_true(b, a, DeclId(d)));
+        }
+
+        // TLS slot matches (table, key, revision) with valid_from > current -> miss, not hit.
+        assert_eq!(cache.get_whnf(a, DeclId(4)), None);
+
+        let d = cache.detailed_stats();
+        assert_eq!(
+            d.whnf,
+            TableCacheStats {
+                tls_hits: 10,
+                rwlock_hits: 1,
+                misses: 1,
+                inserts: 1,
+                evictions: 0,
+            }
+        );
+        assert_eq!(
+            d.infer_type,
+            TableCacheStats {
+                tls_hits: 10,
+                rwlock_hits: 1,
+                misses: 0,
+                inserts: 1,
+                evictions: 0,
+            }
+        );
+        assert_eq!(
+            d.defeq_true,
+            TableCacheStats {
+                tls_hits: 10,
+                rwlock_hits: 1,
+                misses: 0,
+                inserts: 1,
+                evictions: 0,
+            }
+        );
+        assert_eq!(
+            cache.stats(),
+            CacheStats {
+                hits: 33,
+                misses: 1,
+                inserts: 3,
+                evictions: 0,
+            }
+        );
+
+        // Verify insert avoids RwLock::write() on both TLS hit and read-lock hit.
+        let shard_idx = FxBuildHasher.hash_one(a.id) as usize % SHARDS;
+        let b1 = Barrier::new(2);
+        let b2 = Barrier::new(2);
+        let b3 = Barrier::new(2);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // Warm worker TLS memo, then verify insert runs while write guard is held.
+                assert_eq!(cache.get_whnf(a, DeclId(5)), Some(b));
+                b1.wait();
+                b2.wait();
+                cache.insert_whnf(a, c, DeclId(5));
+                cache.insert_whnf(a, c, DeclId(12));
+                b3.wait();
+            });
+            b1.wait();
+            let write_guard = cache.whnf.shards[shard_idx].entries.write().unwrap();
+            b2.wait();
+            b3.wait();
+            drop(write_guard);
+        });
+
+        // Cold-TLS worker avoids write() via read() check while main thread holds read guard.
+        std::thread::scope(|s| {
+            let _read_guard = cache.whnf.shards[shard_idx].entries.read().unwrap();
+            s.spawn(|| {
+                cache.insert_whnf(a, c, DeclId(9));
+            })
+            .join()
+            .unwrap();
+        });
+
+        // Earlier valid_from still updates the entry.
+        cache.insert_whnf(a, c, DeclId(3));
+        assert_eq!(cache.get_whnf(a, DeclId(3)), Some(c));
+        let d_after = cache.detailed_stats();
+        assert_eq!(d_after.whnf.inserts, 1);
+        assert_eq!(d_after.whnf.evictions, 0);
+    }
+
+    #[test]
+    fn retain_below_multi_thread_soundness() {
+        let mut arena = GlobalArena::new();
+        let raw_ids: Vec<_> = (0..512).map(|n| arena.intern_nat_u64(n)).collect();
+        let all_ids: Vec<_> = raw_ids
+            .into_iter()
+            .map(|id| ClosedExprId::try_from_arena(&arena, id).unwrap())
+            .collect();
+        // Pick 16 keys with distinct TLS slots for whnf/infer_type, and 16 pairs with
+        // distinct TLS slots for defeq_true, so every entry sits in TLS before retain_below.
+        let mut used_slots = [false; MEMOS];
+        let mut ids = Vec::with_capacity(16);
+        for &id in &all_ids {
+            let slot = FxBuildHasher.hash_one(id.id) as usize % MEMOS;
+            if !used_slots[slot] {
+                used_slots[slot] = true;
+                ids.push(id);
+                if ids.len() == 16 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(ids.len(), 16);
+
+        let mut used_pair_slots = [false; MEMOS];
+        let mut pairs = Vec::with_capacity(16);
+        for (i, &a) in all_ids.iter().enumerate() {
+            for &b in all_ids.iter().skip(i + 1) {
+                let key = (a.id.min(b.id), a.id.max(b.id));
+                let slot = FxBuildHasher.hash_one(key) as usize % MEMOS;
+                if !used_pair_slots[slot] {
+                    used_pair_slots[slot] = true;
+                    pairs.push((a, b));
+                    break;
+                }
+            }
+            if pairs.len() == 16 {
+                break;
+            }
+        }
+        assert_eq!(pairs.len(), 16);
+
+        let cache = MonotonicSessionCache::new(&arena, 8);
+        let base = 50u32;
+        let expected_kept = 7u64;
+        let expected_evicted = 9u64;
+        for i in 0..16 {
+            let vf = DeclId((i as u32) * 5 + 15); // 0..7 => <50 (15..45), 7..16 => >=50 (50..90)
+            let val = ids[(i + 1) % ids.len()];
+            cache.insert_whnf(ids[i], val, vf);
+            cache.insert_infer_type(ids[i], val, vf);
+            cache.insert_defeq_true(pairs[i].0, pairs[i].1, vf);
+        }
+
+        let workers = 4;
+        let b_warmed = Barrier::new(workers + 1);
+        let b_retained = Barrier::new(workers + 1);
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                let (ids, pairs, cache, b_warmed, b_retained) =
+                    (&ids, &pairs, &cache, &b_warmed, &b_retained);
+                s.spawn(move || {
+                    // Phase 1: two passes guarantee every worker holds all 16 entries in TLS.
+                    for _ in 0..2 {
+                        for i in 0..16 {
+                            let val = ids[(i + 1) % ids.len()];
+                            assert_eq!(cache.get_whnf(ids[i], DeclId(200)), Some(val));
+                            assert_eq!(cache.get_infer_type(ids[i], DeclId(200)), Some(val));
+                            assert!(cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)));
+                        }
+                    }
+                    b_warmed.wait();
+                    b_retained.wait();
+
+                    // Phase 2: entries < base survive; entries >= base are invalidated even in TLS.
+                    for round in 0..2 {
+                        for i in 0..16 {
+                            let vf = (i as u32) * 5 + 15;
+                            let val = ids[(i + 1) % ids.len()];
+                            if vf < base {
+                                assert_eq!(
+                                    cache.get_whnf(ids[i], DeclId(200)),
+                                    Some(val),
+                                    "whnf round {round} idx {i}"
+                                );
+                                assert_eq!(
+                                    cache.get_infer_type(ids[i], DeclId(200)),
+                                    Some(val),
+                                    "infer round {round} idx {i}"
+                                );
+                                assert!(
+                                    cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)),
+                                    "defeq round {round} idx {i}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    cache.get_whnf(ids[i], DeclId(200)),
+                                    None,
+                                    "whnf stale round {round} idx {i}"
+                                );
+                                assert_eq!(
+                                    cache.get_infer_type(ids[i], DeclId(200)),
+                                    None,
+                                    "infer stale round {round} idx {i}"
+                                );
+                                assert!(
+                                    !cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)),
+                                    "defeq stale round {round} idx {i}"
+                                );
+                            }
+                        }
+                    }
+                });
+            }
+            b_warmed.wait();
+            cache.retain_below(base);
+            b_retained.wait();
+        });
+
+        let d = cache.detailed_stats();
+        for t in [d.whnf, d.infer_type, d.defeq_true] {
+            assert_eq!(t.inserts, 16);
+            assert_eq!(t.evictions, expected_evicted);
+            assert_eq!(t.inserts - t.evictions, expected_kept);
+            assert_eq!(t.misses, (workers as u64) * 2 * expected_evicted);
+            assert_eq!(
+                t.tls_hits + t.rwlock_hits,
+                (workers as u64) * (2 * 16 + 2 * expected_kept)
+            );
+            assert!(t.tls_hits >= (workers as u64) * (16 + expected_kept));
+        }
+
+        // retain_below(0) evicts all remaining entries across all 3 tables.
+        cache.retain_below(0);
+        let d0 = cache.detailed_stats();
+        for t in [d0.whnf, d0.infer_type, d0.defeq_true] {
+            assert_eq!(t.evictions, 16);
+        }
+        for i in 0..16 {
+            assert_eq!(cache.get_whnf(ids[i], DeclId(200)), None);
+            assert_eq!(cache.get_infer_type(ids[i], DeclId(200)), None);
+            assert!(!cache.get_defeq_true(pairs[i].0, pairs[i].1, DeclId(200)));
+        }
+    }
+
+    #[test]
+    fn retain_below_preserves_fifo_order_for_subsequent_evictions() {
+        let mut arena = GlobalArena::new();
+        let raw_ids: Vec<_> = (0..512).map(|n| arena.intern_nat_u64(n)).collect();
+        let ids: Vec<_> = raw_ids
+            .into_iter()
+            .map(|id| ClosedExprId::try_from_arena(&arena, id).unwrap())
+            .collect();
+        // Pick 3 keys mapping to the exact same shard.
+        let target_shard = FxBuildHasher.hash_one(ids[0].id) as usize % SHARDS;
+        let same_shard: Vec<_> = ids
+            .iter()
+            .copied()
+            .filter(|k| FxBuildHasher.hash_one(k.id) as usize % SHARDS == target_shard)
+            .take(3)
+            .collect();
+        assert_eq!(same_shard.len(), 3);
+        let [k0, k1, k2] = [same_shard[0], same_shard[1], same_shard[2]];
+
+        let cache = MonotonicSessionCache::new(&arena, 2);
+        cache.insert_whnf(k0, k0, DeclId(5));
+        cache.insert_whnf(k1, k1, DeclId(20));
+        // Evict k1 (>= 10), keep k0 (< 10).
+        cache.retain_below(10);
+        assert_eq!(cache.get_whnf(k0, DeclId(50)), Some(k0));
+        assert_eq!(cache.get_whnf(k1, DeclId(50)), None);
+        // Shard now has len 1 (< limit 2), so inserting k2 does not evict k0.
+        cache.insert_whnf(k2, k2, DeclId(8));
+        assert_eq!(cache.get_whnf(k0, DeclId(50)), Some(k0));
+        assert_eq!(cache.get_whnf(k2, DeclId(50)), Some(k2));
+        // Inserting k1 now fills past limit 2 and must evict oldest surviving key k0.
+        cache.insert_whnf(k1, k1, DeclId(9));
+        assert_eq!(cache.get_whnf(k0, DeclId(50)), None);
+        assert_eq!(cache.get_whnf(k1, DeclId(50)), Some(k1));
+        assert_eq!(cache.get_whnf(k2, DeclId(50)), Some(k2));
+        let w = cache.detailed_stats().whnf;
+        assert_eq!(w.inserts, 4);
+        assert_eq!(w.evictions, 2);
     }
 }
