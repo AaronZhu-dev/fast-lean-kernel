@@ -289,6 +289,13 @@ fn check_arena_sequential(
         );
     }
 
+    if !arena.extra_theorems.is_empty() {
+        env.session_cache = None;
+        if let Err(outcome) = verify_arena_extra_theorems(arena, &env, &mut stats) {
+            return finalize(outcome, stats, top_k_tracker);
+        }
+    }
+
     finalize(KernelOutcome::Accepted, stats, top_k_tracker)
 }
 
@@ -1659,6 +1666,14 @@ fn check_arena_dag_parallel(
         &mut stats,
     );
 
+    let exec_res = exec_res.and_then(|()| {
+        if arena.extra_theorems.is_empty() {
+            return Ok(());
+        }
+        let env = KernelEnv::new_parallel(arena, &parallel_env, None, config.policy);
+        verify_arena_extra_theorems(arena, &env, &mut stats)
+    });
+
     let outcome = match exec_res {
         Ok(()) => KernelOutcome::Accepted,
         Err(outcome) => outcome,
@@ -1736,6 +1751,14 @@ impl IncrementalCheckSession {
             &[],
             &mut stats,
         );
+
+        let exec_res = exec_res.and_then(|()| {
+            if arena.extra_theorems.is_empty() {
+                return Ok(());
+            }
+            let env = KernelEnv::new_parallel(arena, &parallel_env, None, config.policy);
+            verify_arena_extra_theorems(arena, &env, &mut stats)
+        });
 
         match exec_res {
             Ok(()) => {
@@ -2017,7 +2040,7 @@ impl IncrementalCheckSession {
         min_upgraded_base_decl: Option<u32>,
     ) -> RetainStats {
         self.parallel_env.rollback(&self.base_env_ckpt);
-        if let Some(cache) = &self.session_cache {
+        if let Some(cache) = &mut self.session_cache {
             let base = self.base_decl_len as u32;
             let retain_cutoff = min_upgraded_base_decl.map_or(base, |idx| idx.min(base));
             cache.retain_below_with_stats(retain_cutoff)
@@ -2445,7 +2468,7 @@ impl StreamingOleanSession {
                 KernelOutcome::Accepted
             }
             Err(outcome) => {
-                if let Some(cache) = &self.session_cache {
+                if let Some(cache) = &mut self.session_cache {
                     cache.retain_below(wave_decl_start as u32);
                 }
                 self.accumulate_wave_stats(&wave_stats);
@@ -2699,7 +2722,7 @@ impl StreamingOleanSession {
         // Unconditionally purge all ephemeral theorem-phase cache entries (`valid_from >= durable_end`)
         // BEFORE Phase-D demotes theorems and rolls back `proof_ckpt`, while retaining 100% of
         // verified durable entries (`valid_from < durable_end`, `< proof_ckpt.exprs_len`).
-        if let Some(cache) = &self.session_cache {
+        if let Some(cache) = &mut self.session_cache {
             cache.retain_below(cutoff);
         }
         self.stats.check_time += check_start.elapsed();
@@ -2925,7 +2948,7 @@ impl StreamingOleanSession {
             // Evict all entries inserted during this single-phase wave (`valid_from >= wave_decl_start`)
             // because single-phase waves may contain ephemeral theorem proof `ExprId`s that get
             // rolled back by the caller after `verify_wave` returns.
-            if let Some(cache) = &self.session_cache {
+            if let Some(cache) = &mut self.session_cache {
                 cache.retain_below(wave_decl_start as u32);
             }
             res
@@ -3787,6 +3810,25 @@ fn check_reexport_and_upgrade_cycles(
     Ok(())
 }
 
+fn verify_arena_extra_theorems<'a>(
+    arena: &'a GlobalArena,
+    env: &KernelEnv<'a>,
+    stats: &mut CheckStats,
+) -> Result<(), KernelOutcome> {
+    if arena.extra_theorems.is_empty() {
+        return Ok(());
+    }
+    check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)?;
+    let mut tc = TcState::new(arena);
+    let cutoff = arena.decls.len() as u32;
+    tc.set_decl_context(cutoff, DeclId(cutoff));
+    for decl in &arena.extra_theorems {
+        check_reexported_theorem(arena, env, &mut tc, decl)?;
+        stats.safe_checked += 1;
+    }
+    Ok(())
+}
+
 fn check_reexported_theorem<'a>(
     arena: &'a GlobalArena,
     env: &KernelEnv<'a>,
@@ -4312,6 +4354,15 @@ fn check_header_without_dup(
                     "expression in {} contains loose BVar (range={})",
                     quot::name_to_string(arena, name),
                     hot.loose_bvar_range
+                ),
+            ));
+        }
+        if (hot.flags & expr_flags::HAS_FVAR) != 0 {
+            return Err(KernelError::new(
+                "LOOSE_FVAR",
+                format!(
+                    "expression in {} contains free variable (FVar)",
+                    quot::name_to_string(arena, name),
                 ),
             ));
         }
