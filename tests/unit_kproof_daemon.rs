@@ -369,3 +369,28 @@ fn control_commands_preserve_optional_id() {
         assert!(run(input.as_bytes()).2.contains("\"id\":\"job\""));
     }
 }
+
+#[test]
+fn semantic_errors_preserve_id_in_either_field_order() {
+    for fields in [
+        r#""id":"job","cmd":"check""#,
+        r#""cmd":"check","id":"job""#,
+        r#""id":"job","cmd":"unknown""#,
+        r#""cmd":"unknown","id":"job""#,
+    ] {
+        let input = format!("{{{fields}}}");
+        let (summary, backend, output, _) = run(input.as_bytes());
+        assert_eq!(summary.errors, 1);
+        assert!(backend.requests.is_empty());
+        assert!(output.contains(r#""id":"job""#));
+    }
+    for input in [
+        r#"{"id":"job","cmd":1}"#,
+        r#"{"id":"job","id":"other","cmd":"check"}"#,
+        r#"{"id":"job","cmd":"check""#,
+    ] {
+        let (summary, _, output, _) = run(input.as_bytes());
+        assert_eq!(summary.errors, 1);
+        assert!(!output.contains(r#""id":"#));
+    }
+}
