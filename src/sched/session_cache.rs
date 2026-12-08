@@ -1,5 +1,6 @@
-//! Shared positive results for a single immutable declaration environment.
+//! Shared positive results for a single declaration environment.
 use crate::arena::intern::GlobalArena;
+use crate::kernel::CheckPolicy;
 use crate::types::{expr_flags::HAS_FVAR, DeclId, ExprId};
 use rustc_hash::{FxBuildHasher, FxHashMap};
 use std::{
@@ -9,7 +10,7 @@ use std::{
     sync::{
         atomic::{
             AtomicU64, AtomicUsize,
-            Ordering::{Acquire, Relaxed, Release},
+            Ordering::{AcqRel, Acquire, Relaxed, Release},
         },
         RwLock,
     },
@@ -35,7 +36,7 @@ impl<'a> ClosedExprId<'a> {
 }
 impl PartialEq for ClosedExprId<'_> {
     fn eq(&self, rhs: &Self) -> bool {
-        self.id == rhs.id && std::ptr::eq(self.arena, rhs.arena)
+        self.id == rhs.id && self.arena.arena_id() == rhs.arena.arena_id()
     }
 }
 impl Eq for ClosedExprId<'_> {}
@@ -65,6 +66,22 @@ pub struct DetailedCacheStats {
     pub whnf: TableCacheStats,
     pub infer_type: TableCacheStats,
     pub defeq_true: TableCacheStats,
+}
+
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetainStats {
+    pub shards_scanned: usize,
+    pub entries_visited: usize,
+    pub entries_evicted: usize,
+}
+
+impl RetainStats {
+    #[inline]
+    fn add_assign(&mut self, other: Self) {
+        self.shards_scanned += other.shards_scanned;
+        self.entries_visited += other.entries_visited;
+        self.entries_evicted += other.entries_evicted;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -157,9 +174,11 @@ struct Table<K> {
     shards: Box<[Shard<K>]>,
     readers: Box<[ReadStats]>,
     limit: usize,
+    base_cutoff: u32,
+    dirty_shards: AtomicU64,
 }
 impl<K: MemoKey> Table<K> {
-    fn new(kind: TableKind, limit: usize) -> Self {
+    fn new(kind: TableKind, limit: usize, base_cutoff: u32) -> Self {
         static NEXT_TABLE: std::sync::Mutex<u64> = std::sync::Mutex::new(1);
         // On exhaustion disable memoization for new tables, never reuse an ID.
         let id = {
@@ -188,7 +207,29 @@ impl<K: MemoKey> Table<K> {
             shards,
             readers: (0..SHARDS).map(|_| ReadStats::default()).collect(),
             limit,
+            base_cutoff,
+            dirty_shards: AtomicU64::new(0),
         }
+    }
+    fn mark_base_cutoff(&mut self, base_decl_id: u32) {
+        self.base_cutoff = base_decl_id;
+        if self.limit == 0 {
+            *self.dirty_shards.get_mut() = 0;
+            return;
+        }
+        // Exclusive `&mut self` statically guarantees no concurrent worker inserts while
+        // recomputing exact dirty bits for pre-existing `valid_from >= base_decl_id` entries.
+        let mut mask = 0u64;
+        for (shard_idx, shard) in self.shards.iter_mut().enumerate() {
+            if *shard.len.get_mut() == 0 {
+                continue;
+            }
+            let entries = shard.entries.get_mut().expect("session cache cutoff scan");
+            if entries.map.values().any(|e| e.valid_from.0 >= base_decl_id) {
+                mask |= 1u64 << shard_idx;
+            }
+        }
+        *self.dirty_shards.get_mut() = mask;
     }
     fn get(&self, key: K, current: DeclId, same_arena: bool) -> Option<ExprId> {
         let outcome = if same_arena && self.limit != 0 {
@@ -254,7 +295,8 @@ impl<K: MemoKey> Table<K> {
             return;
         }
         let hash = FxBuildHasher.hash_one(key) as usize;
-        let shard = &self.shards[hash % SHARDS];
+        let shard_idx = hash % SHARDS;
+        let shard = &self.shards[shard_idx];
         let key_bits = key.bits();
         let covered_by_tls = self.kind.with_memo(|slots| {
             if let Some(m) = slots[hash % MEMOS].get() {
@@ -302,6 +344,12 @@ impl<K: MemoKey> Table<K> {
             }
             full
         };
+        if valid_from.0 >= self.base_cutoff {
+            let bit = 1u64 << shard_idx;
+            if (self.dirty_shards.load(Acquire) & bit) == 0 {
+                self.dirty_shards.fetch_or(bit, Release);
+            }
+        }
         if revised {
             // Only positive lookups are memoized. An insertion without eviction
             // leaves all existing witnesses valid. Saturation permanently disables hits.
@@ -309,15 +357,28 @@ impl<K: MemoKey> Table<K> {
             shard.revision.0.store(revision, Release);
         }
     }
-    fn retain_below(&self, base_decl_id: u32) {
+    fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+        let mut stats = RetainStats::default();
         if self.limit == 0 {
-            return;
+            return stats;
         }
-        for shard in &self.shards {
+        const _: () = assert!(SHARDS == 64);
+        let cutoff = self.base_cutoff;
+        let mut mask = if base_decl_id >= cutoff {
+            self.dirty_shards.swap(0, AcqRel)
+        } else {
+            self.dirty_shards.store(0, Release);
+            u64::MAX
+        };
+        while mask != 0 {
+            let shard_idx = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let shard = &self.shards[shard_idx];
             if shard.len.load(Acquire) == 0 {
                 continue;
             }
             let mut guard = shard.entries.write().expect("session cache retain");
+            stats.shards_scanned += 1;
             let Entries {
                 map,
                 fifo,
@@ -328,17 +389,26 @@ impl<K: MemoKey> Table<K> {
             if before == 0 {
                 continue;
             }
+            stats.entries_visited += before;
             map.retain(|_, entry| entry.valid_from.0 < base_decl_id);
             let after = map.len();
             let removed = before - after;
             if removed > 0 {
                 fifo.retain(|k| map.contains_key(k));
                 *evictions += removed as u64;
+                stats.entries_evicted += removed;
                 shard.len.store(after, Release);
                 let revision = shard.revision.0.load(Relaxed).saturating_add(1);
                 shard.revision.0.store(revision, Release);
             }
+            // Partial cleanup (`base_decl_id > cutoff`) can retain entries with
+            // `cutoff <= valid_from < base_decl_id`; keep this shard's dirty bit set so
+            // a subsequent tighter `retain_below(cutoff)` will still evict them.
+            if base_decl_id > cutoff && map.values().any(|entry| entry.valid_from.0 >= cutoff) {
+                self.dirty_shards.fetch_or(1u64 << shard_idx, Release);
+            }
         }
+        stats
     }
     fn stats(&self) -> TableCacheStats {
         let mut s = TableCacheStats::default();
@@ -356,54 +426,100 @@ impl<K: MemoKey> Table<K> {
     }
 }
 
-pub struct MonotonicSessionCache<'a> {
-    arena: &'a GlobalArena,
+pub struct MonotonicSessionCache {
+    arena_id: u64,
+    policy: Option<CheckPolicy>,
     whnf: Table<ExprId>,
     infer_type: Table<ExprId>,
     defeq_true: Table<(ExprId, ExprId)>,
 }
-impl<'a> MonotonicSessionCache<'a> {
+impl MonotonicSessionCache {
     /// Each of the three tables has 64 independent, FIFO-bounded shards.
     /// A zero capacity disables storage while retaining lookup statistics.
-    pub fn new(arena: &'a GlobalArena, max_entries_per_shard: usize) -> Self {
+    ///
+    /// Bound to `arena.arena_id()` rather than borrowing `&GlobalArena`, allowing
+    /// persistent daemon sessions to mutably append/roll back `GlobalArena` between
+    /// requests while retaining `< base_decl_id` cache entries via `retain_below`.
+    pub fn new(arena: &GlobalArena, max_entries_per_shard: usize) -> Self {
+        Self::build(arena.arena_id(), None, max_entries_per_shard, u32::MAX)
+    }
+
+    /// Create a session cache tagged with a specific `CheckPolicy` so mismatched
+    /// policy reuse is rejected when attached to a `KernelEnv`.
+    pub fn new_with_policy(
+        arena: &GlobalArena,
+        max_entries_per_shard: usize,
+        policy: CheckPolicy,
+    ) -> Self {
+        Self::build(arena.arena_id(), Some(policy), max_entries_per_shard, u32::MAX)
+    }
+
+    /// Create a policy-tagged session cache with a known base declaration boundary so
+    /// base inserts (`valid_from < base_decl_id`) never mark delta dirty bits.
+    pub fn new_with_policy_and_base_cutoff(
+        arena: &GlobalArena,
+        max_entries_per_shard: usize,
+        policy: CheckPolicy,
+        base_decl_id: u32,
+    ) -> Self {
+        Self::build(
+            arena.arena_id(),
+            Some(policy),
+            max_entries_per_shard,
+            base_decl_id,
+        )
+    }
+
+    fn build(
+        arena_id: u64,
+        policy: Option<CheckPolicy>,
+        max_entries_per_shard: usize,
+        base_cutoff: u32,
+    ) -> Self {
         Self {
-            arena,
-            whnf: Table::new(TableKind::Whnf, max_entries_per_shard),
-            infer_type: Table::new(TableKind::InferType, max_entries_per_shard),
-            defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard),
+            arena_id,
+            policy,
+            whnf: Table::new(TableKind::Whnf, max_entries_per_shard, base_cutoff),
+            infer_type: Table::new(TableKind::InferType, max_entries_per_shard, base_cutoff),
+            defeq_true: Table::new(TableKind::DefeqTrue, max_entries_per_shard, base_cutoff),
         }
     }
+
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
+    }
+
+    #[inline]
+    pub fn policy(&self) -> Option<CheckPolicy> {
+        self.policy
+    }
+
     fn owns(&self, id: ClosedExprId<'_>) -> bool {
-        std::ptr::eq(self.arena, id.arena)
+        self.arena_id == id.arena.arena_id()
     }
-    fn closed(&self, id: ExprId) -> ClosedExprId<'a> {
-        ClosedExprId {
-            arena: self.arena,
-            id,
-        }
-    }
-    pub fn get_whnf(
+    pub fn get_whnf<'a>(
         &self,
-        key: ClosedExprId<'_>,
+        key: ClosedExprId<'a>,
         current_decl: DeclId,
     ) -> Option<ClosedExprId<'a>> {
         self.whnf
             .get(key.id, current_decl, self.owns(key))
-            .map(|id| self.closed(id))
+            .and_then(|id| ClosedExprId::try_from_arena(key.arena, id))
     }
     pub fn insert_whnf(&self, key: ClosedExprId<'_>, value: ClosedExprId<'_>, valid_from: DeclId) {
         if self.owns(key) && self.owns(value) {
             self.whnf.insert(key.id, value.id, valid_from)
         }
     }
-    pub fn get_infer_type(
+    pub fn get_infer_type<'a>(
         &self,
-        key: ClosedExprId<'_>,
+        key: ClosedExprId<'a>,
         current_decl: DeclId,
     ) -> Option<ClosedExprId<'a>> {
         self.infer_type
             .get(key.id, current_decl, self.owns(key))
-            .map(|id| self.closed(id))
+            .and_then(|id| ClosedExprId::try_from_arena(key.arena, id))
     }
     pub fn insert_infer_type(
         &self,
@@ -435,13 +551,32 @@ impl<'a> MonotonicSessionCache<'a> {
                 .insert((a.id.min(b.id), a.id.max(b.id)), a.id, valid_from)
         }
     }
+    /// Record the verified base declaration boundary so subsequent `retain_below(base_decl_id)`
+    /// calls only lock and scan shards that received entries with `valid_from >= base_decl_id`.
+    ///
+    /// Takes `&mut self` to statically enforce exclusive access (no concurrent worker inserts)
+    /// while recomputing the dirty-shard bitmask against pre-existing entries.
+    pub fn mark_base_cutoff(&mut self, base_decl_id: u32) {
+        self.whnf.mark_base_cutoff(base_decl_id);
+        self.infer_type.mark_base_cutoff(base_decl_id);
+        self.defeq_true.mark_base_cutoff(base_decl_id);
+    }
     /// Retain cached entries with `valid_from < DeclId(base_decl_id)` across all
     /// three tables, evicting entries with `valid_from >= DeclId(base_decl_id)` and
     /// bumping modified shard revisions to invalidate stale worker TLS memos.
     pub fn retain_below(&self, base_decl_id: u32) {
-        self.whnf.retain_below(base_decl_id);
-        self.infer_type.retain_below(base_decl_id);
-        self.defeq_true.retain_below(base_decl_id);
+        let _ = self.retain_below_with_stats(base_decl_id);
+    }
+    /// Like `retain_below`, returning cleanup scan/eviction counters.
+    pub fn retain_below_with_stats(&self, base_decl_id: u32) -> RetainStats {
+        let mut total = self.whnf.retain_below_with_stats(base_decl_id);
+        total.add_assign(self.infer_type.retain_below_with_stats(base_decl_id));
+        total.add_assign(self.defeq_true.retain_below_with_stats(base_decl_id));
+        total
+    }
+    /// Evict all cached entries across all three tables and invalidate TLS memos.
+    pub fn clear(&self) {
+        self.retain_below(0);
     }
     /// Per-table, per-counter relaxed snapshots; exact once workers have joined.
     pub fn detailed_stats(&self) -> DetailedCacheStats {
@@ -821,5 +956,54 @@ mod tests {
         let w = cache.detailed_stats().whnf;
         assert_eq!(w.inserts, 4);
         assert_eq!(w.evictions, 2);
+    }
+
+    #[test]
+    fn decoupled_cache_survives_arena_mutation_and_rollback() {
+        let mut arena = GlobalArena::new();
+        let base_a = arena.intern_nat_u64(100);
+        let base_b = arena.intern_nat_u64(200);
+        let base_ckpt = arena.checkpoint();
+
+        let cache = MonotonicSessionCache::new_with_policy(&arena, 8, CheckPolicy::OleanLibrary);
+        assert_eq!(cache.arena_id(), arena.arena_id());
+        assert_eq!(cache.policy(), Some(CheckPolicy::OleanLibrary));
+
+        {
+            let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+            let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+            cache.insert_whnf(ca, cb, DeclId(3));
+            cache.insert_infer_type(ca, cb, DeclId(3));
+            cache.insert_defeq_true(ca, cb, DeclId(3));
+        }
+
+        // Mutate `arena` while `cache` remains alive (impossible when `cache` borrowed `&arena`).
+        let delta_x = arena.intern_nat_u64(999);
+        {
+            let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+            let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+            let cx = ClosedExprId::try_from_arena(&arena, delta_x).unwrap();
+            cache.insert_whnf(cx, cb, DeclId(10));
+            cache.insert_defeq_true(ca, cx, DeclId(10));
+            assert_eq!(cache.get_whnf(ca, DeclId(12)), Some(cb));
+            assert_eq!(cache.get_whnf(cx, DeclId(12)), Some(cb));
+            assert!(cache.get_defeq_true(ca, cx, DeclId(12)));
+        }
+
+        // Roll back delta declarations and arena while keeping base cache entries.
+        cache.retain_below(10);
+        arena.rollback(base_ckpt);
+
+        let ca = ClosedExprId::try_from_arena(&arena, base_a).unwrap();
+        let cb = ClosedExprId::try_from_arena(&arena, base_b).unwrap();
+        assert_eq!(cache.get_whnf(ca, DeclId(12)), Some(cb));
+        assert_eq!(cache.get_infer_type(ca, DeclId(12)), Some(cb));
+        assert!(cache.get_defeq_true(ca, cb, DeclId(12)));
+        assert!(ClosedExprId::try_from_arena(&arena, delta_x).is_none());
+
+        cache.clear();
+        assert_eq!(cache.get_whnf(ca, DeclId(12)), None);
+        assert_eq!(cache.get_infer_type(ca, DeclId(12)), None);
+        assert!(!cache.get_defeq_true(ca, cb, DeclId(12)));
     }
 }

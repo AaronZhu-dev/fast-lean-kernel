@@ -1,0 +1,63 @@
+{
+  "milestone": "M5-Checkpoint08",
+  "commit": "fc713bb",
+  "pr": 212,
+  "issue": 172,
+  "lean_toolchain": "Lean 4.36.0 (.olean + .olean.private)",
+  "wave_budget_mib": 24,
+  "host": "linux-x86_64-container",
+  "unsound": [],
+  "closures": [
+    {
+      "module": "Init",
+      "modules": 668,
+      "decls": 66150,
+      "waves": 16,
+      "eager_retained_exprs": 6328008,
+      "lazy_retained_exprs": 1225602,
+      "lazy_peak_exprs": 1669560,
+      "lazy_reclaimed_exprs": 5389968,
+      "reclaimed_pct": 81.5,
+      "eager_peak_rss_mib": 549.5,
+      "eager_load_rss_mib": 364.7,
+      "lazy_peak_rss_mib": 202.4,
+      "lazy_load_rss_mib": 176.8,
+      "rss_reduction_pct": 63.2,
+      "post_strip_kernel_check": "ACCEPTED"
+    },
+    {
+      "module": "Std",
+      "modules": 994,
+      "decls": 111901,
+      "waves": 27,
+      "eager_retained_exprs": 9795968,
+      "lazy_retained_exprs": 2332443,
+      "lazy_peak_exprs": 2505672,
+      "lazy_reclaimed_exprs": 7854685,
+      "reclaimed_pct": 77.1,
+      "eager_peak_rss_mib": 631.3,
+      "eager_load_rss_mib": 483.3,
+      "lazy_peak_rss_mib": 274.4,
+      "lazy_load_rss_mib": 230.8,
+      "rss_reduction_pct": 56.5,
+      "post_strip_kernel_check": "ACCEPTED"
+    },
+    {
+      "module": "Lean",
+      "modules": 2419,
+      "decls": 212552,
+      "waves": 70,
+      "eager_retained_exprs": 13164455,
+      "lazy_retained_exprs": 4863700,
+      "lazy_peak_exprs": 4868853,
+      "lazy_reclaimed_exprs": 8770169,
+      "reclaimed_pct": 64.3,
+      "eager_peak_rss_mib": 849.0,
+      "eager_load_rss_mib": 849.0,
+      "lazy_peak_rss_mib": 364.8,
+      "lazy_load_rss_mib": 364.8,
+      "rss_reduction_pct": 57.0,
+      "post_strip_kernel_check": "LOAD_ONLY"
+    }
+  ]
+}

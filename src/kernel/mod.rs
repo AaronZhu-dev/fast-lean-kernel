@@ -102,6 +102,17 @@ impl TypeAnnotationNames {
     }
 }
 
+/// Watermarks for rolling `ParallelEnv` back to a verified base checkpoint.
+#[derive(Clone, Copy, Debug)]
+pub struct ParallelEnvCheckpoint {
+    first_decl_by_name_len: usize,
+    decls_len: usize,
+    ind_slots_len: usize,
+    type_ann_names: TypeAnnotationNames,
+    verified_type_ann_present: [bool; 4],
+    persistent_levels_len: usize,
+}
+
 /// Lock-free / minimal-lock shared environment backing for parallel DAG verification.
 ///
 /// Every visibility check enforces `dep_decl_id.0 < tc.decl_cutoff`, guaranteeing exact
@@ -122,6 +133,8 @@ pub struct ParallelEnv {
     base_levels_len: usize,
     persistent_len: AtomicUsize,
     persistent_levels: RwLock<PersistentLevelTable>,
+    checkpoint_base_names_len: usize,
+    delta_first_decl_overrides: Vec<(usize, u32)>,
 }
 
 fn is_decl_unsafe(decl: &Decl) -> bool {
@@ -243,17 +256,199 @@ impl ParallelEnv {
                 levels: arena.levels.clone(),
                 intern: FxHashMap::default(),
             }),
+            checkpoint_base_names_len: 0,
+            delta_first_decl_overrides: Vec::new(),
+        }
+    }
+
+    /// Snapshot the verified base environment so subsequent delta extensions can be rolled back
+    /// in O(delta) time without re-verifying the base library.
+    pub fn checkpoint(&mut self) -> ParallelEnvCheckpoint {
+        let persistent_levels_len = self.persistent_len.load(Ordering::Acquire);
+        self.checkpoint_base_names_len = self.first_decl_by_name.len();
+        self.delta_first_decl_overrides.clear();
+        ParallelEnvCheckpoint {
+            first_decl_by_name_len: self.first_decl_by_name.len(),
+            decls_len: self.ind_slot_of_decl.len(),
+            ind_slots_len: self.ind_slots.len(),
+            type_ann_names: self.type_ann_names,
+            verified_type_ann_present: std::array::from_fn(|i| {
+                self.verified_type_anns[i].get().is_some()
+            }),
+            persistent_levels_len,
+        }
+    }
+
+    /// Extend `ParallelEnv` for delta declarations appended at `base_decl_len..arena.decls.len()`.
+    pub fn extend_for_delta(&mut self, arena: &GlobalArena, base_decl_len: usize) {
+        assert!(
+            arena.decls.len() < u32::MAX as usize,
+            "arena decl count exceeds u32::MAX sentinel range"
+        );
+        assert_eq!(
+            self.ind_slot_of_decl.len(),
+            base_decl_len,
+            "ParallelEnv must be at base checkpoint before extend_for_delta"
+        );
+        let new_total = arena.decls.len();
+        let delta_len = new_total.saturating_sub(base_decl_len);
+        if arena.num_names() > self.first_decl_by_name.len() {
+            self.first_decl_by_name.resize(arena.num_names(), u32::MAX);
+        }
+        self.type_ann_names = TypeAnnotationNames::from_arena(arena);
+        if delta_len == 0 {
+            return;
+        }
+
+        let mut skip_unsafe = vec![false; delta_len];
+        for (off, decl) in arena.decls[base_decl_len..].iter().enumerate() {
+            if is_decl_unsafe(decl) {
+                skip_unsafe[off] = true;
+            }
+        }
+        let first_span = arena
+            .inductive_blocks
+            .partition_point(|s| (s.types_start as usize) < base_decl_len);
+        for span in &arena.inductive_blocks[first_span..] {
+            let start = (span.types_start as usize).saturating_sub(base_decl_len);
+            let end = (span.recs_end as usize)
+                .min(new_total)
+                .saturating_sub(base_decl_len);
+            if start < end && skip_unsafe[start..end].iter().any(|&u| u) {
+                skip_unsafe[start..end].fill(true);
+            }
+        }
+
+        let mut next_ind_slot = self.ind_slots.len() as u32;
+        self.ind_slot_of_decl.reserve(delta_len);
+        for (off, decl) in arena.decls[base_decl_len..].iter().enumerate() {
+            let idx = base_decl_len + off;
+            let did = DeclId(idx as u32);
+            if !skip_unsafe[off] && !is_compiler_partial(arena, decl) {
+                let name_idx = decl.name().0 as usize;
+                if name_idx >= self.first_decl_by_name.len() {
+                    let new_len = name_idx.checked_add(1).expect("NameId index overflow");
+                    self.first_decl_by_name.resize(new_len, u32::MAX);
+                }
+                if self.first_decl_by_name[name_idx] == u32::MAX {
+                    if name_idx < self.checkpoint_base_names_len {
+                        self.delta_first_decl_overrides.push((name_idx, u32::MAX));
+                    }
+                    self.first_decl_by_name[name_idx] = did.0;
+                }
+            }
+            if matches!(decl, Decl::Inductive(_)) {
+                self.ind_slot_of_decl.push(next_ind_slot);
+                next_ind_slot += 1;
+            } else {
+                self.ind_slot_of_decl.push(u32::MAX);
+            }
+        }
+        self.ind_slots
+            .resize_with(next_ind_slot as usize, OnceLock::new);
+    }
+
+    /// Roll `ParallelEnv` back to `ckpt`, purging all delta visibility, inductive metadata,
+    /// quotient registrations, type annotations, and persisted delta levels.
+    pub fn rollback(&mut self, ckpt: &ParallelEnvCheckpoint) {
+        for (name_idx, prev) in self.delta_first_decl_overrides.drain(..).rev() {
+            if name_idx < self.first_decl_by_name.len() {
+                self.first_decl_by_name[name_idx] = prev;
+            }
+        }
+        if self.delta_first_decl_overrides.capacity() > 4_096 {
+            self.delta_first_decl_overrides.shrink_to(1_024);
+        }
+        self.first_decl_by_name.truncate(ckpt.first_decl_by_name_len);
+        if self.first_decl_by_name.capacity()
+            > ckpt
+                .first_decl_by_name_len
+                .saturating_mul(2)
+                .saturating_add(65_536)
+        {
+            self.first_decl_by_name
+                .shrink_to(ckpt.first_decl_by_name_len);
+        }
+        self.ind_slot_of_decl.truncate(ckpt.decls_len);
+        if self.ind_slot_of_decl.capacity()
+            > ckpt.decls_len.saturating_mul(2).saturating_add(65_536)
+        {
+            self.ind_slot_of_decl.shrink_to(ckpt.decls_len);
+        }
+        self.ind_slots.truncate(ckpt.ind_slots_len);
+        if self.ind_slots.capacity() > ckpt.ind_slots_len.saturating_mul(2).saturating_add(4_096) {
+            self.ind_slots.shrink_to(ckpt.ind_slots_len);
+        }
+
+        let reset_if_delta = |slot: &mut OnceLock<(NameId, DeclId)>| {
+            if slot
+                .get()
+                .is_some_and(|&(_, did)| (did.0 as usize) >= ckpt.decls_len)
+            {
+                *slot = OnceLock::new();
+            }
+        };
+        reset_if_delta(&mut self.quot_eq);
+        reset_if_delta(&mut self.quot_type);
+        reset_if_delta(&mut self.quot_ctor);
+        reset_if_delta(&mut self.quot_lift);
+        reset_if_delta(&mut self.quot_ind);
+
+        self.type_ann_names = ckpt.type_ann_names;
+        for i in 0..4 {
+            if !ckpt.verified_type_ann_present[i]
+                || self.verified_type_anns[i]
+                    .get()
+                    .is_some_and(|&(did, _)| (did.0 as usize) >= ckpt.decls_len)
+            {
+                self.verified_type_anns[i] = OnceLock::new();
+            }
+        }
+
+        if self.persistent_len.load(Ordering::Acquire) > ckpt.persistent_levels_len {
+            let mut table = self
+                .persistent_levels
+                .write()
+                .expect("ParallelEnv persistent_levels rollback lock");
+            table.levels.truncate(ckpt.persistent_levels_len);
+            if table.levels.capacity()
+                > ckpt
+                    .persistent_levels_len
+                    .saturating_mul(2)
+                    .saturating_add(4_096)
+            {
+                table.levels.shrink_to(ckpt.persistent_levels_len);
+            }
+            table
+                .intern
+                .retain(|_, id| (id.0 as usize) < ckpt.persistent_levels_len);
+            let intern_len = table.intern.len();
+            if table.intern.capacity() > intern_len.saturating_mul(2).saturating_add(4_096) {
+                table.intern.shrink_to(intern_len);
+            }
+            self.persistent_len
+                .store(ckpt.persistent_levels_len, Ordering::Release);
         }
     }
 
     #[inline]
-    pub(crate) fn insert_compiler_partial(&mut self, name: NameId, did: DeclId) {
+    pub(crate) fn insert_compiler_partial(&mut self, name: NameId, did: DeclId) -> u32 {
         let name_idx = name.0 as usize;
         if name_idx >= self.first_decl_by_name.len() {
             let new_len = name_idx.checked_add(1).expect("NameId index overflow");
             self.first_decl_by_name.resize(new_len, u32::MAX);
         }
+        let prev = self.first_decl_by_name[name_idx];
         self.first_decl_by_name[name_idx] = did.0;
+        prev
+    }
+
+    #[inline]
+    pub(crate) fn restore_compiler_partial(&mut self, name: NameId, prev: u32) {
+        let name_idx = name.0 as usize;
+        if name_idx < self.first_decl_by_name.len() {
+            self.first_decl_by_name[name_idx] = prev;
+        }
     }
 
     #[inline]
@@ -900,7 +1095,7 @@ pub struct KernelEnv<'a> {
     /// Optional lock-free parallel backing (when `Some`, overrides sequential maps using `tc.decl_cutoff`).
     pub parallel: Option<&'a ParallelEnv>,
     /// Optional cross-thread monotonic positive result cache for closed global expressions.
-    pub session_cache: Option<&'a MonotonicSessionCache<'a>>,
+    pub session_cache: Option<&'a MonotonicSessionCache>,
     /// Policy for `unsafe`/`partial` declarations and compiler-trust axioms.
     pub policy: CheckPolicy,
 }
@@ -941,9 +1136,17 @@ impl<'a> KernelEnv<'a> {
     pub fn new_parallel(
         arena: &'a GlobalArena,
         parallel: &'a ParallelEnv,
-        session_cache: Option<&'a MonotonicSessionCache<'a>>,
+        session_cache: Option<&'a MonotonicSessionCache>,
         policy: CheckPolicy,
     ) -> Self {
+        if let Some(sc) = session_cache {
+            if let Some(cache_policy) = sc.policy() {
+                assert_eq!(
+                    cache_policy, policy,
+                    "MonotonicSessionCache policy mismatch: cache={cache_policy:?}, env={policy:?}"
+                );
+            }
+        }
         Self {
             arena,
             well_known: WellKnownNames::from_arena(arena),
@@ -1098,7 +1301,11 @@ impl<'a> KernelEnv<'a> {
     /// without clearing `pool`'s scratch levels or locking when `id` is already in `arena.levels`.
     #[inline]
     pub fn resolve_persisted_level(&self, pool: &mut LevelPool<'_>, id: LevelId) -> LevelId {
-        let base_len = self.arena.levels.len();
+        let base_len = if let Some(p) = self.parallel {
+            p.base_levels_len
+        } else {
+            self.arena.levels.len()
+        };
         if (id.0 as usize) < base_len {
             return id;
         }
@@ -1494,5 +1701,60 @@ mod tests {
         assert!(env.get_rec(u32::MAX, NameId(u32::MAX)).is_none());
         assert!(env.get_ind_meta(u32::MAX, NameId(u32::MAX)).is_none());
         assert!(env.get_external_view(u32::MAX, NameId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn parallel_env_rollback_shrinks_peak_spike_capacities_including_persistent_levels() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let base_n = arena.intern_name_str(NameId::ANONYMOUS, "BaseAx");
+        arena.push_decl(Decl::Axiom {
+            name: base_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let mut penv = ParallelEnv::new(&arena);
+        let base_ckpt = penv.checkpoint();
+        let arena_ckpt = arena.checkpoint();
+
+        // Simulate an abnormally large delta spike (> 65_536 decls/names and > 4_096 persisted levels).
+        let spike_decls = 70_000usize;
+        for i in 0..spike_decls {
+            let n = arena.intern_name_num(NameId::ANONYMOUS, i as u64);
+            arena.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        penv.extend_for_delta(&arena, arena_ckpt.decls_len);
+        assert!(penv.first_decl_by_name.capacity() >= spike_decls);
+        assert!(penv.ind_slot_of_decl.capacity() >= spike_decls);
+
+        let mut lpool = LevelPool::from_arena(&arena);
+        let mut cur_lvl = LevelId::ZERO;
+        for _ in 0..5_000 {
+            cur_lvl = lpool.mk_succ(cur_lvl);
+            let _ = penv.persist_level(&lpool, cur_lvl);
+        }
+        {
+            let tbl = penv.persistent_levels.read().unwrap();
+            assert!(tbl.levels.capacity() >= 5_000);
+            assert!(tbl.intern.capacity() >= 4_096);
+        }
+
+        // Roll back and confirm all spike capacities shrink back down.
+        penv.rollback(&base_ckpt);
+        arena.rollback(arena_ckpt);
+        assert!(penv.first_decl_by_name.capacity() < 4_096);
+        assert!(penv.ind_slot_of_decl.capacity() < 4_096);
+        let tbl = penv.persistent_levels.read().unwrap();
+        assert_eq!(tbl.levels.len(), base_ckpt.persistent_levels_len);
+        assert!(tbl.levels.capacity() < 4_096);
+        assert_eq!(tbl.intern.len(), 0);
+        assert!(tbl.intern.capacity() < 4_096);
     }
 }

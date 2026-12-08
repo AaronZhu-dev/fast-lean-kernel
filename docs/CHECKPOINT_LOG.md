@@ -1,5 +1,30 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 08 — Wave-2b (`#131`/`#203`/`#205`) 实盘提速 3.35× + M5 零冲突双 PR 合入（PR `#212` Gruszka 惰性回收 `-57%~-63%` RSS + PR `#213` `prop-struct-projections` `69.1×`）@ 2026-12-08 23:35 CST
+- **里程碑**：合入 M4-Wave2b 收尾修复（`#199`–`#205`、`#131` `NbeVal: Copy`、Structure-Eta 互递归对齐、`#208` Windows PGO `scripts/pgo.sh`）并落地 M5 首批两笔零冲突核心 PR——**PR `#212` (`fc713bb`, `#172` `src/parse/olean_lazy.rs`)** 与 **PR `#213` (`d394fd4`, `src/kernel/inductive.rs` `loose_bvar_range` 剪枝)**；在 32 核竞价机（`SA5.8XLARGE64` 32C64G）+ 本地 Docker 容器双端完成实盘数据飞轮与 `perf` 热点摸底，随后安全销毁云端实例（`0` 运行中，`0 CNY` 闲置费用）
+- **32 核实盘数据飞轮跃迁（`96990a9` Wave-2a → `239e9ca` Wave-2b → `d394fd4` M5-CP08）**：
+  - **Arena 238 健全性与吞吐**：全程 **`98/98 bad` (0 unsound, A–I 九大域 100%) + `140/140 good` = `238/238 PASS`**（`--jobs 10` 及 `--threads 4 --jobs 8` 全绿）
+  - **总 CPU 和大幅坍缩**：`517.08s (Base) → 308.87s (Wave1) → 92.68s (Wave2a) → 27.69s (Wave2b) →` **`26.30s` (M5-CP08)**（较 Base **`19.66×`**、较 Wave-2a **`3.52×`**）
+  - **墙钟与分位延迟**：`--jobs 10` 墙钟 `26.46s → 8.59s (Wave2b) / 8.78s (CP08)`（**`3.01×–3.08×`** vs Wave-2a）；`P50 = 1.24–1.28 ms`、**`P90 = 11.48 ms`**（较 Base `1,042.7 ms` 提速 **`90.8×`**、较 Wave-2a `28.71 ms` 提速 **`2.50×`**）、`P99 = 3.25 s`（vs Wave-2a `12.40 s` = **`3.82×`**）
+  - **PR `#213` (`d394fd4`) 外科剪枝收益**：`perf record` 查明 `good/perf/prop-struct-projections.ndjson` (`2.004s`, Rank #11) **97.5% CPU 耗在 `inductive.rs::has_loose_bvar_in` 重复分配与哈希**；接入 `loose_bvar_range` O(1) 子树剪枝（严格保留 `u16::MAX` 饱和安全语义）后耗时直降至 **`0.029s` (Rank #5，提速 `69.1×`)**
+  - **全球 Arena 45 公共用例 PK（`45/45` PASS, `d394fd4`）**：
+    - vs **`official`**：胜率 **`95.6%` (43/45)**、几何平均 **`22.70×`**、总耗时 **`8.54×`**
+    - vs **`con-ron`**：胜率 **`97.8%` (44/45)**、几何平均 **`16.18×`**、总耗时 **`5.94×`**
+    - vs **`alien`**：胜率 **`77.8%` (35/45)**、几何平均 **`5.31×`**、总耗时 **`6.24×`**
+    - vs **`nanoda`**：胜率 **`77.8%` (35/45)**、几何平均 **`7.24×`**、总耗时 **`7.13×`**
+    - vs **`pestka`**：胜率 **`71.1%` (32/45)**、几何平均 **`1.86×`**、总耗时 **`2.08×`**
+- **PR `#212` (`fc713bb`, `#172`) Gruszka 式 `.olean` 惰性证明块物化与即验即毁实测（Lean 4.36.0 真库, 24 MiB waves）**：
+  - **`Init`（668 模块 / 66,150 声明）**：峰值 RSS **`549.5 → 202.4 MiB` (`-63.2%`)**，回收 `5,389,968` expr (`81.5%`)，常驻表达式 `6.33M → 1.23M` (`-80.6%`)，剥离后全量内核校验 **`ACCEPTED PASS`**
+  - **`Std`（994 模块 / 111,901 声明）**：峰值 RSS **`631.3 → 274.4 MiB` (`-56.5%`)**，回收 `7,854,685` expr (`77.1%`)，常驻表达式 `9.80M → 2.33M` (`-76.2%`)，剥离后全量内核校验 **`ACCEPTED PASS`**
+  - **`Lean`（2,419 模块 / 212,552 声明）**：加载峰值 RSS **`849.0 → 364.8 MiB` (`-57.0%`)**，回收 `8,770,169` expr (`64.3%`)
+- **Post-`#131` 32C64G `perf record` 剩余头号热点（已回写 `#171` 并解除 `status:blocked`）**：
+  - `magma-list-deep-n36` (`8.24s / 7.80 GiB`)：`49.36% eval_to_val_inner` + `~20%` Linux 缺页 + `5.40% LevelPool::instantiate_level_params` + `4.23% try_reduce_recursor_with_major`
+  - `grind-field-kernel-cancel` (`5.29s / 256 MiB`)：`59.23% eval_to_val_inner` + `~15%` 缺页
+  - `gf3-matrix-product` (`3.23s / 3.66 GiB`)：`47.30% num_bigint::mac3` + `~23%` 缺页
+  - `shared-subterm` (`0.69s / 5.5 MiB`)：`~31% HashMap` rehash/insert + `15.0% subst_levels` + `8.45% instantiate_bvars`
+- **基线归档 & 离线仪表舱验证**：归档 `bench_data/baselines/{m4_wave2b_32c_arena238,m4_wave2b_32c_profile238,m5_cp08_32c_arena238,m5_cp08_32c_profile238,m5_cp08_olean_lazy_rss}.json`，同步追加 `bench_data/history.jsonl`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/HANDOFF_ROADMAP.md`，通过 `scripts/validate_baselines_schema.py --root bench_data --strict`（31/31）及 `scripts/render_html_dashboard.py` 全基线渲染验证
+- **下一步入口**：PR `#207`（`8cd89cc`, `#174` `--serve-kproof` 常驻守护模式 + `#197` 无借用耦合 `MonotonicSessionCache`）已同步合入 `main`，已彻底解锁 `#172` `--lazy-proofs` CLI 端到端接线（将 `IncrementalCheckSession::check_delta` 接入 `src/parse/olean_lazy.rs`，冲刺全量 Mathlib `< 2.5 GB` RSS）；在途 Draft PR `#206`（NbE 内存界限）等待作者响应；并行推进零冲突 CI/发布加固队列（`#209` `scripts/check_arena_266_parity.py`、`#210` Arena MT 冒烟、`#211` Windows PGO 回归）与 `#171` Value-Level DefEq / `shared-subterm` 热点优化
+
 ## Checkpoint 07 — Wave-5 (13/13) 全胜合入（日累计 56/56）+ 全量 668 模块 `Init` 首通（20.42s / 1.33 GiB）+ Arena 238 总 CPU 4.68× 提速与 `.olean` 10.22× 超越官方 `leck` @ 2026-12-08 18:30 CST
 - **里程碑**：Wave-5 全部 **13 / 13 路并发任务**（5×独立内核主轨 `#158`/`#169`/`#170`/`#132`/`#133` + 8×Junior Pool `#175`–`#182`）+ 4 项外包 PR（`#188` `src/daemon.rs`、`#189` 离线 HTML 指挥舱、`#190` NDJSON 快路径、`#192` Mathlib 语料画像）+ `fueled-chain` 回归外科修复（`96990a9`）全部完成验收，11 阶段数据飞轮（`scripts/flywheel_run.py`）全绿通关（`budget_check` 0 违规、`98/98 bad` 0 误放行、`140/140 good` 全绿）
 - **历史性三大实盘突破（48 核 Linux，`96990a9`）**：
