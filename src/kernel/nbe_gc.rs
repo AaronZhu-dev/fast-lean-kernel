@@ -16,15 +16,52 @@ enum Root {
     Spine(SpineId),
 }
 
+// One bit per suffix slot. Padding bits are permanently marked so sweeping
+// whole words cannot manufacture a free handle beyond the end of an arena.
+struct MarkBits {
+    words: Vec<u64>,
+    len: usize,
+}
+
+impl MarkBits {
+    fn new(len: usize) -> Self {
+        let mut words = vec![0; len.div_ceil(64)];
+        if !len.is_multiple_of(64) { *words.last_mut().unwrap() = u64::MAX << (len % 64); }
+        Self { words, len }
+    }
+
+    #[inline]
+    fn claim(&mut self, index: usize) -> bool {
+        assert!(index < self.len, "GC suffix handle out of bounds");
+        let word = &mut self.words[index / 64];
+        let bit = 1u64 << (index % 64);
+        let unseen = *word & bit == 0;
+        *word |= bit;
+        unseen
+    }
+
+    fn dead_indices(&self) -> impl Iterator<Item = usize> + '_ {
+        self.words.iter().enumerate().flat_map(|(index, &word)| {
+            let mut dead = !word;
+            std::iter::from_fn(move || {
+                if dead == 0 { return None; }
+                let bit = dead.trailing_zeros() as usize;
+                dead &= dead - 1;
+                Some(index * 64 + bit)
+            })
+        })
+    }
+}
+
 // Mark before enqueueing: sentinels, protected prefixes and repeated graph
 // edges never occupy the worklist. Every queued node is visited exactly once.
 struct MarkWork {
     floor: TypedBumpMark,
     big_floor: usize,
-    vals: Vec<bool>,
-    envs: Vec<bool>,
-    spines: Vec<bool>,
-    bigs: Vec<bool>,
+    vals: MarkBits,
+    envs: MarkBits,
+    spines: MarkBits,
+    bigs: MarkBits,
     pending: Vec<Root>,
     #[cfg(test)]
     queued_nodes: usize,
@@ -33,10 +70,10 @@ struct MarkWork {
 impl MarkWork {
     fn new(tc: &TcState<'_>, floor: TypedBumpMark, big_floor: usize) -> Self {
         Self { floor, big_floor,
-            vals: vec![false; tc.nbe.vals.len() - floor.vals],
-            envs: vec![false; tc.nbe.envs.len() - floor.envs],
-            spines: vec![false; tc.nbe.spines.len() - floor.spines],
-            bigs: vec![false; tc.scratch.big_nats.len() - big_floor],
+            vals: MarkBits::new(tc.nbe.vals.len() - floor.vals),
+            envs: MarkBits::new(tc.nbe.envs.len() - floor.envs),
+            spines: MarkBits::new(tc.nbe.spines.len() - floor.spines),
+            bigs: MarkBits::new(tc.scratch.big_nats.len() - big_floor),
             pending: Vec::new(),
             #[cfg(test)] queued_nodes: 0,
         }
@@ -45,7 +82,7 @@ impl MarkWork {
     #[inline]
     fn mark_val(&mut self, id: ValId) {
         if (id.0 as usize) < self.floor.vals { return; }
-        if !std::mem::replace(&mut self.vals[id.0 as usize - self.floor.vals], true) {
+        if self.vals.claim(id.0 as usize - self.floor.vals) {
             self.pending.push(Root::Val(id));
             #[cfg(test)] { self.queued_nodes += 1; }
         }
@@ -54,7 +91,7 @@ impl MarkWork {
     #[inline]
     fn claim_env(&mut self, id: EnvId) -> bool {
         id != EMPTY_ENV && (id.0 as usize) >= self.floor.envs
-            && !std::mem::replace(&mut self.envs[id.0 as usize - self.floor.envs], true)
+            && self.envs.claim(id.0 as usize - self.floor.envs)
     }
 
     #[inline]
@@ -68,7 +105,7 @@ impl MarkWork {
     #[inline]
     fn claim_spine(&mut self, id: SpineId) -> bool {
         id != EMPTY_SPINE && (id.0 as usize) >= self.floor.spines
-            && !std::mem::replace(&mut self.spines[id.0 as usize - self.floor.spines], true)
+            && self.spines.claim(id.0 as usize - self.floor.spines)
     }
 
     #[inline]
@@ -80,7 +117,7 @@ impl MarkWork {
     }
 
     fn mark_big(&mut self, id: u32) {
-        if (id as usize) >= self.big_floor { self.bigs[id as usize - self.big_floor] = true; }
+        if (id as usize) >= self.big_floor { self.bigs.claim(id as usize - self.big_floor); }
     }
 }
 
@@ -254,42 +291,33 @@ impl Collector {
         tc.nbe.reuse_slots().vals.clear();
         tc.nbe.reuse_slots().envs.clear();
         tc.nbe.reuse_slots().spines.clear();
-        for (i, live) in vals.iter().enumerate() {
-            if !live {
-                let i = i + self.floor.vals;
-                tc.nbe.reuse_slots().vals.push(i as u32);
-            }
+        for i in vals.dead_indices() {
+            tc.nbe.reuse_slots().vals.push((i + self.floor.vals) as u32);
         }
-        for (i, live) in envs.iter().enumerate() {
-            if !live {
-                let i = i + self.floor.envs;
-                tc.nbe.reuse_slots().envs.push(i as u32);
-            }
+        for i in envs.dead_indices() {
+            tc.nbe.reuse_slots().envs.push((i + self.floor.envs) as u32);
         }
-        for (i, live) in spines.iter().enumerate() {
-            if !live {
-                let i = i + self.floor.spines;
-                tc.nbe.reuse_slots().spines.push(i as u32);
-            }
+        for i in spines.dead_indices() {
+            tc.nbe.reuse_slots().spines.push((i + self.floor.spines) as u32);
         }
         tc.scratch.big_nat_free.clear();
-        for (i, live) in bigs.iter().enumerate() {
-            if !live {
-                let i = i + self.big_floor;
-                // Release the limbs as well as recycling the cold handle.
-                tc.scratch.big_nats[i] = BigUint::default();
-                tc.scratch.big_nat_free.push(i as u32);
-            }
+        for i in bigs.dead_indices() {
+            let i = i + self.big_floor;
+            // Release the limbs as well as recycling the cold handle.
+            tc.scratch.big_nats[i] = BigUint::default();
+            tc.scratch.big_nat_free.push(i as u32);
         }
-        let live = vals.iter().filter(|&&x| x).count()
-            + envs.iter().filter(|&&x| x).count()
-            + spines.iter().filter(|&&x| x).count();
+        // The rebuilt lists contain exactly the unmarked suffix handles.
+        // Derive the live count without scanning the marks a second time.
+        let free = tc.nbe.reuse_slots();
+        let live = vals.len + envs.len + spines.len
+            - free.vals.len() - free.envs.len() - free.spines.len();
         #[cfg(test)]
         SAMPLES.with(|s| s.borrow_mut().push(CollectionSample {
             prefix_protected: self.floor.vals + self.floor.envs + self.floor.spines,
             prefix_scanned: tc.nbe.prefix_writes_since(self.mutation_start).iter()
                 .filter(|id| (id.0 as usize) < self.floor.vals).count(),
-            suffix_slots: vals.len() + envs.len() + spines.len(),
+            suffix_slots: vals.len + envs.len + spines.len,
             live_slots: live,
             used_limb_bytes_before: limb_bytes_before,
             queued_nodes,
@@ -330,6 +358,24 @@ fn trace_value(value: &NbeVal, marks: &mut MarkWork) {
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
+
+    #[test]
+    fn packed_marks_cover_empty_partial_and_full_words_without_padding_handles() {
+        for len in [0, 1, 7, 8, 63, 64, 65, 127, 128, 129, 1001] {
+            let mut marks = MarkBits::new(len);
+            assert_eq!(marks.dead_indices().collect::<Vec<_>>(), (0..len).collect::<Vec<_>>());
+            for i in (0..len).step_by(3) {
+                assert!(marks.claim(i));
+                assert!(!marks.claim(i));
+            }
+            assert_eq!(marks.dead_indices().collect::<Vec<_>>(),
+                (0..len).filter(|i| i % 3 != 0).collect::<Vec<_>>());
+            for i in 0..len { marks.claim(i); }
+            assert_eq!(marks.dead_indices().next(), None);
+        }
+        let marks = MarkBits::new(1_048_576);
+        assert_eq!(marks.words.len() * std::mem::size_of::<u64>(), 131_072);
+    }
 
     #[test]
     fn dense_alias_roots_queue_each_reachable_node_once() {
