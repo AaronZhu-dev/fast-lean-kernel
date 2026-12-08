@@ -29,6 +29,9 @@ pub struct LevelPool<'a> {
     scratch: Vec<LevelNode>,
     intern: FxHashMap<LevelNode, LevelId>,
     norm_cache: FxHashMap<LevelId, LevelId>,
+    inst_stack: Vec<(LevelId, bool)>,
+    inst_memo: FxHashMap<LevelId, LevelId>,
+    inst_param_map: FxHashMap<NameId, LevelId>,
 }
 
 impl Default for LevelPool<'static> {
@@ -45,6 +48,9 @@ impl LevelPool<'static> {
             scratch: Vec::new(),
             intern: FxHashMap::default(),
             norm_cache: FxHashMap::default(),
+            inst_stack: Vec::new(),
+            inst_memo: FxHashMap::default(),
+            inst_param_map: FxHashMap::default(),
         }
     }
 }
@@ -62,6 +68,9 @@ impl<'a> LevelPool<'a> {
             scratch: Vec::new(),
             intern: FxHashMap::default(),
             norm_cache: FxHashMap::default(),
+            inst_stack: Vec::new(),
+            inst_memo: FxHashMap::default(),
+            inst_param_map: FxHashMap::default(),
         }
     }
 
@@ -94,6 +103,9 @@ impl<'a> LevelPool<'a> {
         self.scratch.clear();
         self.intern.clear();
         self.norm_cache.clear();
+        self.inst_stack.clear();
+        self.inst_memo.clear();
+        self.inst_param_map.clear();
     }
 
     /// Release excess capacity if an extreme declaration bloated level scratch pools.
@@ -109,6 +121,18 @@ impl<'a> LevelPool<'a> {
         if self.norm_cache.capacity() > 16_384 {
             self.norm_cache.clear();
             self.norm_cache.shrink_to(4_096);
+        }
+        if self.inst_stack.capacity() > 16_384 {
+            self.inst_stack.clear();
+            self.inst_stack.shrink_to(4_096);
+        }
+        if self.inst_memo.capacity() > 16_384 {
+            self.inst_memo.clear();
+            self.inst_memo.shrink_to(2_048);
+        }
+        if self.inst_param_map.capacity() > 1_024 {
+            self.inst_param_map.clear();
+            self.inst_param_map.shrink_to(128);
         }
     }
 
@@ -175,7 +199,14 @@ impl<'a> LevelPool<'a> {
     }
 
     /// Wrap `l` in `k` layers of `Succ` iteratively.
+    #[inline]
     pub fn add_offset(&mut self, mut l: LevelId, k: u32) -> LevelId {
+        if k == 0 {
+            return l;
+        }
+        if k == 1 {
+            return self.mk_succ(l);
+        }
         for _ in 0..k {
             l = self.mk_succ(l);
         }
@@ -408,13 +439,13 @@ impl<'a> LevelPool<'a> {
         out.dedup();
     }
 
-    /// Generic iterative DAG predicate check (zero allocation for small levels).
+    /// Generic iterative DAG predicate check (zero heap allocation for small levels).
     fn any_node(&self, l: LevelId, pred: impl Fn(LevelNode) -> bool) -> bool {
         if l == LevelId::ZERO {
             return pred(LevelNode::Zero);
         }
         let mut cur = l;
-        let mut stack: Vec<LevelId> = Vec::new();
+        let mut stack = SmallLevelStack::new();
         let mut visited: Option<FxHashSet<LevelId>> = None;
         let mut steps: u32 = 0;
 
@@ -448,6 +479,48 @@ impl<'a> LevelPool<'a> {
                 LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
                     if a != b {
                         stack.push(b);
+                    }
+                    cur = a;
+                }
+            }
+        }
+    }
+
+    /// Bounded zero-allocation check for whether `l` syntactically contains any `Param`.
+    /// Returns `Some(true/false)` when resolved within 32 steps and stack depth <= 32,
+    /// or `None` when the expression exceeds the inline budget.
+    #[inline]
+    fn has_param_bounded(&self, l: LevelId) -> Option<bool> {
+        if l == LevelId::ZERO {
+            return Some(false);
+        }
+        let mut cur = l;
+        let mut stack = [LevelId::ZERO; 32];
+        let mut sp: usize = 0;
+        let mut steps: u32 = 0;
+
+        loop {
+            steps += 1;
+            if steps > 32 {
+                return None;
+            }
+            match self.get(cur) {
+                LevelNode::Param(_) => return Some(true),
+                LevelNode::Zero => {
+                    if sp == 0 {
+                        return Some(false);
+                    }
+                    sp -= 1;
+                    cur = stack[sp];
+                }
+                LevelNode::Succ(a) => cur = a,
+                LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                    if a != b {
+                        if sp == stack.len() {
+                            return None;
+                        }
+                        stack[sp] = b;
+                        sp += 1;
                     }
                     cur = a;
                 }
@@ -831,6 +904,57 @@ impl<'a> LevelPool<'a> {
         Ordering::Equal
     }
 
+    /// Fast path for `Zero`, `Param`, and `Succ^k(Zero | Param)` chains.
+    /// Returns `Ok(result)` with zero heap allocation, or `Err((base, k, base_node))`
+    /// where `base_node` is `Max` or `IMax` and `id` equals `Succ^k(base)`.
+    #[inline]
+    fn try_inst_chain_or_base(
+        &mut self,
+        id: LevelId,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> Result<LevelId, (LevelId, u32, LevelNode)> {
+        if id == LevelId::ZERO {
+            return Ok(LevelId::ZERO);
+        }
+        let mut base = id;
+        let mut k: u32 = 0;
+        let base_node = loop {
+            let node = self.get(base);
+            match node {
+                LevelNode::Succ(inner) => {
+                    base = inner;
+                    k = k.saturating_add(1);
+                }
+                _ => break node,
+            }
+        };
+        match base_node {
+            LevelNode::Zero => {
+                if k == 0 {
+                    Ok(LevelId::ZERO)
+                } else if base == LevelId::ZERO {
+                    Ok(id)
+                } else {
+                    Ok(self.add_offset(LevelId::ZERO, k))
+                }
+            }
+            LevelNode::Param(p) => {
+                if let Some(rep) = lookup_param_linear(p, params, args) {
+                    if rep == base {
+                        Ok(id)
+                    } else {
+                        Ok(self.add_offset(rep, k))
+                    }
+                } else {
+                    Ok(id)
+                }
+            }
+            LevelNode::Max(_, _) | LevelNode::IMax(_, _) => Err((base, k, base_node)),
+            LevelNode::Succ(_) => unreachable!("loop stripped all outer Succs"),
+        }
+    }
+
     /// Substitute universe parameters `params[i] -> args[i]` in `root` (iterative, DAG-memoized).
     ///
     /// If `params` has duplicate names, the first occurrence wins (matching Lean 4).
@@ -848,101 +972,160 @@ impl<'a> LevelPool<'a> {
         let params = &params[..n];
         let args = &args[..n];
 
-        // Single-node fast path (avoids HashMap allocation for common `Param` / `Succ(Param)`).
-        match self.get(root) {
-            LevelNode::Zero => return LevelId::ZERO,
-            LevelNode::Param(p) => {
-                for i in 0..n {
-                    if params[i] == p {
-                        return args[i];
+        // Fast path 1: `Zero`, `Param`, and `Succ^k(Zero | Param)` chains (zero heap alloc).
+        let (base, k, base_node) = match self.try_inst_chain_or_base(root, params, args) {
+            Ok(res) => return res,
+            Err(parts) => parts,
+        };
+
+        // Fast path 2: depth-1 `Max` / `IMax` whose children are `Zero`, `Param`, or `Succ^m(...)`.
+        match base_node {
+            LevelNode::Max(x, y) => {
+                if let Ok(rx) = self.try_inst_chain_or_base(x, params, args) {
+                    if x == y {
+                        return if rx == x {
+                            root
+                        } else {
+                            self.add_offset(rx, k)
+                        };
+                    }
+                    if let Ok(ry) = self.try_inst_chain_or_base(y, params, args) {
+                        if rx == x && ry == y {
+                            return root;
+                        }
+                        let res = self.mk_max(rx, ry);
+                        return if res == base {
+                            root
+                        } else {
+                            self.add_offset(res, k)
+                        };
                     }
                 }
-                return root;
             }
-            _ => {}
+            LevelNode::IMax(x, y) => {
+                if let Ok(ry) = self.try_inst_chain_or_base(y, params, args) {
+                    if ry == LevelId::ZERO && ry != y {
+                        return self.add_offset(LevelId::ZERO, k);
+                    }
+                    if let Ok(rx) = self.try_inst_chain_or_base(x, params, args) {
+                        if rx == x && ry == y {
+                            return root;
+                        }
+                        let res = self.mk_imax(rx, ry);
+                        return if res == base {
+                            root
+                        } else {
+                            self.add_offset(res, k)
+                        };
+                    }
+                }
+            }
+            _ => unreachable!("try_inst_chain_or_base only returns Max or IMax"),
         }
 
-        let mut memo: FxHashMap<LevelId, LevelId> = FxHashMap::default();
-        let mut stack: Vec<(LevelId, bool)> = vec![(root, false)];
+        // Fast path 3: pure constant `Max` / `IMax` subtrees without universe params (zero alloc).
+        if self.has_param_bounded(base) == Some(false) {
+            return root;
+        }
 
-        while let Some((id, ready)) = stack.pop() {
-            if memo.contains_key(&id) {
+        // General DAG fallback: reuse `self.inst_stack` and small inline memo (spilling to `self.inst_memo`).
+        if !self.inst_stack.is_empty() {
+            self.inst_stack.clear();
+        }
+        self.inst_stack.push((base, false));
+
+        let use_param_map = n > 16;
+        if use_param_map {
+            if !self.inst_param_map.is_empty() {
+                self.inst_param_map.clear();
+            }
+            self.inst_param_map.reserve(n);
+            for (&p, &a) in params.iter().zip(args.iter()) {
+                self.inst_param_map.entry(p).or_insert(a);
+            }
+        }
+
+        let mut memo = InstMemo::new();
+
+        while let Some((id, ready)) = self.inst_stack.pop() {
+            if !ready && memo.get(&self.inst_memo, id).is_some() {
                 continue;
             }
             if id == LevelId::ZERO {
-                memo.insert(id, LevelId::ZERO);
+                memo.insert(&mut self.inst_memo, id, LevelId::ZERO);
                 continue;
             }
-            match self.get(id) {
+            let node = self.get(id);
+            match node {
                 LevelNode::Zero => {
-                    memo.insert(id, LevelId::ZERO);
+                    memo.insert(&mut self.inst_memo, id, LevelId::ZERO);
                 }
                 LevelNode::Param(p) => {
-                    let mut res = id;
-                    for i in 0..n {
-                        if params[i] == p {
-                            res = args[i];
-                            break;
-                        }
-                    }
-                    memo.insert(id, res);
+                    let res = if use_param_map {
+                        self.inst_param_map.get(&p).copied().unwrap_or(id)
+                    } else {
+                        lookup_param_linear(p, params, args).unwrap_or(id)
+                    };
+                    memo.insert(&mut self.inst_memo, id, res);
                 }
                 LevelNode::Succ(inner) => {
                     if !ready {
-                        stack.push((id, true));
-                        if !memo.contains_key(&inner) {
-                            stack.push((inner, false));
+                        self.inst_stack.push((id, true));
+                        if memo.get(&self.inst_memo, inner).is_none() {
+                            self.inst_stack.push((inner, false));
                         }
                     } else {
-                        let r = memo[&inner];
+                        let r = memo
+                            .get(&self.inst_memo, inner)
+                            .expect("child Succ inner must be memoized");
                         let out = if r == inner { id } else { self.mk_succ(r) };
-                        memo.insert(id, out);
+                        memo.insert(&mut self.inst_memo, id, out);
                     }
                 }
-                LevelNode::Max(x, y) => {
+                LevelNode::Max(x, y) | LevelNode::IMax(x, y) => {
                     if !ready {
-                        stack.push((id, true));
-                        if !memo.contains_key(&y) {
-                            stack.push((y, false));
+                        self.inst_stack.push((id, true));
+                        if memo.get(&self.inst_memo, y).is_none() {
+                            self.inst_stack.push((y, false));
                         }
-                        if x != y && !memo.contains_key(&x) {
-                            stack.push((x, false));
+                        if x != y && memo.get(&self.inst_memo, x).is_none() {
+                            self.inst_stack.push((x, false));
                         }
                     } else {
-                        let rx = memo[&x];
-                        let ry = memo[&y];
+                        let rx = memo
+                            .get(&self.inst_memo, x)
+                            .expect("child Max/IMax lhs must be memoized");
+                        let ry = memo
+                            .get(&self.inst_memo, y)
+                            .expect("child Max/IMax rhs must be memoized");
                         let out = if rx == x && ry == y {
                             id
+                        } else if matches!(node, LevelNode::IMax(_, _)) {
+                            self.mk_imax(rx, ry)
                         } else {
                             self.mk_max(rx, ry)
                         };
-                        memo.insert(id, out);
-                    }
-                }
-                LevelNode::IMax(x, y) => {
-                    if !ready {
-                        stack.push((id, true));
-                        if !memo.contains_key(&y) {
-                            stack.push((y, false));
-                        }
-                        if x != y && !memo.contains_key(&x) {
-                            stack.push((x, false));
-                        }
-                    } else {
-                        let rx = memo[&x];
-                        let ry = memo[&y];
-                        let out = if rx == x && ry == y {
-                            id
-                        } else {
-                            self.mk_imax(rx, ry)
-                        };
-                        memo.insert(id, out);
+                        memo.insert(&mut self.inst_memo, id, out);
                     }
                 }
             }
         }
 
-        memo[&root]
+        let res = memo
+            .get(&self.inst_memo, base)
+            .expect("root base must be memoized");
+        self.inst_stack.clear();
+        if memo.use_map && !self.inst_memo.is_empty() {
+            self.inst_memo.clear();
+        }
+        if use_param_map && !self.inst_param_map.is_empty() {
+            self.inst_param_map.clear();
+        }
+        if res == base {
+            root
+        } else {
+            self.add_offset(res, k)
+        }
     }
 
     /// Substitute a single universe parameter `param -> replacement` in `l`.
@@ -1175,6 +1358,120 @@ impl<'a> LevelPool<'a> {
             }
         }
         true
+    }
+}
+
+struct SmallLevelStack {
+    inline: [LevelId; 32],
+    inline_len: usize,
+    spilled: bool,
+    heap: Vec<LevelId>,
+}
+
+impl SmallLevelStack {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            inline: [LevelId::ZERO; 32],
+            inline_len: 0,
+            spilled: false,
+            heap: Vec::new(),
+        }
+    }
+
+    #[inline(always)]
+    fn push(&mut self, id: LevelId) {
+        if !self.spilled {
+            if self.inline_len < self.inline.len() {
+                self.inline[self.inline_len] = id;
+                self.inline_len += 1;
+            } else {
+                self.spilled = true;
+                self.heap.extend_from_slice(&self.inline);
+                self.heap.push(id);
+            }
+        } else {
+            self.heap.push(id);
+        }
+    }
+
+    #[inline(always)]
+    fn pop(&mut self) -> Option<LevelId> {
+        if self.spilled {
+            self.heap.pop()
+        } else if self.inline_len > 0 {
+            self.inline_len -= 1;
+            Some(self.inline[self.inline_len])
+        } else {
+            None
+        }
+    }
+}
+
+#[inline(always)]
+fn lookup_param_linear(p: NameId, params: &[NameId], args: &[LevelId]) -> Option<LevelId> {
+    for (&param, &arg) in params.iter().zip(args.iter()) {
+        if param == p {
+            return Some(arg);
+        }
+    }
+    None
+}
+
+struct InstMemo {
+    small: [(LevelId, LevelId); 16],
+    small_len: usize,
+    use_map: bool,
+}
+
+impl InstMemo {
+    #[inline(always)]
+    fn new() -> Self {
+        Self {
+            small: [(LevelId::ZERO, LevelId::ZERO); 16],
+            small_len: 0,
+            use_map: false,
+        }
+    }
+
+    #[inline]
+    fn get(&self, map: &FxHashMap<LevelId, LevelId>, id: LevelId) -> Option<LevelId> {
+        if !self.use_map {
+            for &(k, v) in &self.small[..self.small_len] {
+                if k == id {
+                    return Some(v);
+                }
+            }
+            None
+        } else {
+            map.get(&id).copied()
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, map: &mut FxHashMap<LevelId, LevelId>, id: LevelId, val: LevelId) {
+        if !self.use_map {
+            for entry in &mut self.small[..self.small_len] {
+                if entry.0 == id {
+                    entry.1 = val;
+                    return;
+                }
+            }
+            if self.small_len < self.small.len() {
+                self.small[self.small_len] = (id, val);
+                self.small_len += 1;
+                return;
+            }
+            self.use_map = true;
+            if !map.is_empty() {
+                map.clear();
+            }
+            map.reserve(32);
+            for &(k, v) in &self.small {
+                map.insert(k, v);
+            }
+        }
+        map.insert(id, val);
     }
 }
 
@@ -1983,5 +2280,276 @@ mod tests {
         let n4 = p.normalize(s_im);
         assert_eq!(n3, n4);
         assert!(p.is_equiv(e3, s_im));
+    }
+
+    #[test]
+    fn test_31_instantiate_zero_alloc_fast_paths() {
+        let (mut p, u, v, w, _) = pool_with_uvwz();
+        let zero = p.mk_zero();
+        let c1 = p.mk_const(1);
+        let c2 = p.mk_const(2);
+        let c3 = p.mk_const(3);
+        let c5 = p.mk_const(5);
+        let c64 = p.mk_const(64);
+        let su = p.mk_succ(u);
+        let su3 = p.add_offset(u, 3);
+        let sw5 = p.add_offset(w, 5);
+
+        // 1. Succ^k(Zero): exact identity return, zero scratch/workstack allocation.
+        let scratch_before = p.scratch_len();
+        for &c in &[zero, c1, c2, c5, c64] {
+            assert_eq!(p.instantiate_level_params(c, &[U, V], &[c3, v]), c);
+        }
+        assert_eq!(p.scratch_len(), scratch_before);
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+        assert_eq!(p.inst_param_map.capacity(), 0);
+
+        // 2. Succ^k(Param): unbound and identity substitutions return exact ID without new nodes.
+        assert_eq!(p.instantiate_level_params(sw5, &[U, V], &[c3, c5]), sw5);
+        assert_eq!(p.instantiate_level_params(su3, &[U, V], &[u, v]), su3);
+        assert_eq!(p.scratch_len(), scratch_before);
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+
+        // 3. Succ^k(Param) replacement + duplicate param first-match semantics.
+        let replaced_const = p.instantiate_level_params(su3, &[U, U, V], &[c2, c5, v]);
+        assert_eq!(replaced_const, c5);
+        let sv = p.mk_succ(v);
+        assert_eq!(p.instantiate_level_params(su, &[U], &[v]), sv);
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+
+        // 4. Pure constant Max/IMax subtree (`has_param == false`) returns untouched without alloc.
+        let m_c1_c2 = p.mk_max_raw(c1, c2);
+        let im_c3_c1 = p.mk_imax_raw(c3, c1);
+        let const_tree = p.mk_max_raw(m_c1_c2, im_c3_c1);
+        let scratch_before_const = p.scratch_len();
+        assert_eq!(
+            p.instantiate_level_params(const_tree, &[U, V], &[c5, c64]),
+            const_tree
+        );
+        assert_eq!(p.scratch_len(), scratch_before_const);
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+
+        // 5. Depth-1 Max/IMax fast paths: simultaneous swap, unbound, and RHS -> 0 collapse.
+        let asym = p.mk_max_raw(su, v);
+        let swapped = p.instantiate_level_params(asym, &[U, V], &[v, u]);
+        let expected_swapped = p.mk_max_raw(sv, u);
+        assert!(p.is_equiv(swapped, expected_swapped));
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+
+        let unbound_max = p.instantiate_level_params(asym, &[W], &[c5]);
+        assert_eq!(unbound_max, asym);
+
+        let deep_lhs = p.mk_max_raw(u, w);
+        let imax_rhs_zero = p.mk_imax_raw(deep_lhs, v);
+        assert_eq!(
+            p.instantiate_level_params(imax_rhs_zero, &[V], &[zero]),
+            zero
+        );
+        let s_imax = p.mk_succ(imax_rhs_zero);
+        assert_eq!(p.instantiate_level_params(s_imax, &[V], &[zero]), c1);
+        assert_eq!(p.inst_stack.capacity(), 0);
+        assert_eq!(p.inst_memo.capacity(), 0);
+    }
+
+    #[test]
+    fn test_32_instantiate_deep_dag_reuse_and_shrink_if_bloated() {
+        let (mut p, u, v, w, z) = pool_with_uvwz();
+        let zero = p.mk_zero();
+        let c1 = p.mk_const(1);
+        let c2 = p.mk_const(2);
+        let su = p.mk_succ(u);
+        let sv = p.mk_succ(v);
+
+        // Build a shared Max/IMax DAG with > 16 distinct nodes (triggers `SmallMemo` -> `inst_memo`).
+        let mut dag = p.mk_imax_raw(su, v);
+        for i in 0..24u32 {
+            let lhs = if i % 2 == 0 {
+                p.mk_max_raw(dag, w)
+            } else {
+                p.mk_imax_raw(dag, z)
+            };
+            let rhs = p.mk_succ(dag);
+            dag = p.mk_max_raw(lhs, rhs);
+        }
+        let wrapped = p.add_offset(dag, 4);
+
+        // Simultaneous swap U <-> V with duplicate U binding (first wins) and unbound W/Z.
+        let swapped = p.instantiate_level_params(wrapped, &[U, V, U], &[v, u, c2]);
+        assert!(p.inst_stack.is_empty());
+        assert!(p.inst_memo.is_empty());
+        let expected_leaf = p.mk_imax_raw(sv, u);
+        // Since `w := 0` and `z := 1`, each step `max(lhs, succ(dag))` collapses to `succ(dag)`.
+        let expected_base = p.add_offset(expected_leaf, 24 + 4);
+        let eval_swap_at = |pool: &mut LevelPool<'_>, l: LevelId, a: LevelId, b: LevelId| {
+            let r = pool.instantiate_level_params(l, &[U, V, W, Z], &[a, b, zero, c1]);
+            pool.normalize(r)
+        };
+        assert_eq!(
+            eval_swap_at(&mut p, swapped, c1, c2),
+            eval_swap_at(&mut p, expected_base, c1, c2)
+        );
+        assert_eq!(
+            eval_swap_at(&mut p, swapped, zero, c2),
+            eval_swap_at(&mut p, expected_base, zero, c2)
+        );
+
+        // Bloat internal working buffers (> 16,384 nodes) and verify `shrink_if_bloated` + reuse.
+        let mut chain = p.mk_max_raw(u, v);
+        for i in 0..17_000u32 {
+            let leaf = if i % 2 == 0 { w } else { z };
+            chain = p.mk_max_raw(chain, leaf);
+        }
+        let sub_chain = p.instantiate_level_params(chain, &[U, V, W, Z], &[c1, c2, zero, c1]);
+        assert_eq!(p.normalize(sub_chain), c2);
+        assert!(p.inst_stack.is_empty());
+        assert!(p.inst_memo.is_empty());
+        assert!(p.inst_stack.capacity() > 16_384 || p.inst_memo.capacity() > 16_384);
+
+        p.shrink_if_bloated();
+        assert!(p.inst_stack.capacity() <= 4_096);
+        assert!(p.inst_memo.capacity() <= 4_096);
+
+        p.clear_scratch();
+        let u2 = p.mk_param(U);
+        let v2 = p.mk_param(V);
+        let c4 = p.mk_const(4);
+        // Exercise `params.len() > 16` (`inst_param_map` path) with duplicate names after shrink.
+        let mut many_params = Vec::with_capacity(20);
+        let mut many_args = Vec::with_capacity(20);
+        many_params.push(U);
+        many_args.push(c4);
+        for idx in 10..29u32 {
+            many_params.push(NameId(idx));
+            many_args.push(c1);
+        }
+        many_params.push(U);
+        many_args.push(c2); // duplicate U must be ignored (first wins)
+
+        let deep_again = {
+            let mut acc = p.mk_max_raw(u2, v2);
+            for _ in 0..20 {
+                let s_acc = p.mk_succ(acc);
+                acc = p.mk_max_raw(acc, s_acc);
+            }
+            acc
+        };
+        let res_many = p.instantiate_level_params(deep_again, &many_params, &many_args);
+        assert!(p.inst_param_map.is_empty());
+        let expected_leaf_many = p.mk_max_raw(c4, v2);
+        let expected_many = p.add_offset(expected_leaf_many, 20);
+        assert!(p.is_equiv(res_many, expected_many));
+    }
+
+    #[test]
+    fn test_33_instantiate_semantic_parity_against_evaluation() {
+        fn eval(p: &LevelPool<'_>, l: LevelId, env: [u32; 4]) -> u32 {
+            match p.get(l) {
+                LevelNode::Zero => 0,
+                LevelNode::Param(NameId(1)) => env[0],
+                LevelNode::Param(NameId(2)) => env[1],
+                LevelNode::Param(NameId(3)) => env[2],
+                LevelNode::Param(NameId(4)) => env[3],
+                LevelNode::Param(_) => 0,
+                LevelNode::Succ(a) => eval(p, a, env) + 1,
+                LevelNode::Max(a, b) => eval(p, a, env).max(eval(p, b, env)),
+                LevelNode::IMax(a, b) => {
+                    let bv = eval(p, b, env);
+                    if bv == 0 {
+                        0
+                    } else {
+                        eval(p, a, env).max(bv)
+                    }
+                }
+            }
+        }
+
+        let (mut p, u, v, w, z) = pool_with_uvwz();
+        let zero = p.mk_zero();
+        let c1 = p.mk_const(1);
+        let c2 = p.mk_const(2);
+        let su = p.mk_succ(u);
+        let sv2 = p.add_offset(v, 2);
+        let m_uv = p.mk_max_raw(u, v);
+        let im_uw = p.mk_imax_raw(u, w);
+        let m_im = p.mk_max_raw(im_uw, sv2);
+        let s_m_im = p.mk_succ(m_im);
+        let nested_imax = p.mk_imax_raw(s_m_im, z);
+        let m_c1_c2 = p.mk_max_raw(c1, c2);
+        let im_c2_c1 = p.mk_imax_raw(c2, c1);
+        let const_mix = p.mk_max_raw(m_c1_c2, im_c2_c1);
+        let outer_raw = p.mk_max_raw(nested_imax, const_mix);
+        let wrapped = p.add_offset(outer_raw, 2);
+
+        let levels = [
+            zero,
+            c1,
+            c2,
+            u,
+            su,
+            sv2,
+            m_uv,
+            im_uw,
+            m_im,
+            nested_imax,
+            const_mix,
+            wrapped,
+        ];
+        let subst_sets: &[(&[NameId], &[LevelId])] = &[
+            (&[], &[]),
+            (&[U], &[zero]),
+            (&[U, V], &[v, u]),
+            (&[U, V, U], &[sv2, su, zero]),
+            (&[Z, W], &[zero, u]),
+            (&[U, V, W, Z], &[c1, zero, su, m_uv]),
+        ];
+
+        for &(params, args) in subst_sets {
+            for &lvl in &levels {
+                let inst = p.instantiate_level_params(lvl, params, args);
+                for a in 0..3 {
+                    for b in 0..3 {
+                        for c in 0..3 {
+                            for d in 0..3 {
+                                let env = [a, b, c, d];
+                                let subst_env = [
+                                    params
+                                        .iter()
+                                        .position(|&x| x == U)
+                                        .and_then(|i| args.get(i))
+                                        .map_or(a, |&rep| eval(&p, rep, env)),
+                                    params
+                                        .iter()
+                                        .position(|&x| x == V)
+                                        .and_then(|i| args.get(i))
+                                        .map_or(b, |&rep| eval(&p, rep, env)),
+                                    params
+                                        .iter()
+                                        .position(|&x| x == W)
+                                        .and_then(|i| args.get(i))
+                                        .map_or(c, |&rep| eval(&p, rep, env)),
+                                    params
+                                        .iter()
+                                        .position(|&x| x == Z)
+                                        .and_then(|i| args.get(i))
+                                        .map_or(d, |&rep| eval(&p, rep, env)),
+                                ];
+                                assert_eq!(
+                                    eval(&p, inst, env),
+                                    eval(&p, lvl, subst_env),
+                                    "semantic mismatch for lvl={:?} params={:?}",
+                                    p.get(lvl),
+                                    params
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
