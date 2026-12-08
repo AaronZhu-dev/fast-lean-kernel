@@ -512,6 +512,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.prefix_writes.retain(|id| (id.0 as usize) < mark.vals);
         self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
         self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
         self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
@@ -978,6 +979,20 @@ mod tests {
         assert_eq!(scratch.whnf_cache.get(&1), None);
         assert_eq!(scratch.infer_cache.get(&1), None);
         assert_eq!(scratch.prop_cache.get(&7), None);
+    }
+
+    #[test]
+    fn typed_bump_rollback_drops_truncated_prefix_writes() {
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let mark = bump.mark();
+        let val = bump.alloc_val(7);
+        let outer = bump.begin_reuse_scope();
+        *bump.get_val_mut(val) = 9;
+        assert_eq!(bump.prefix_writes, vec![val]);
+        bump.rollback(mark);
+        assert!(bump.prefix_writes.is_empty());
+        bump.end_reuse_scope(outer);
+        assert_eq!(bump.alloc_val(11).0, 0);
     }
 
     #[test]
