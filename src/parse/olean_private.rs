@@ -4,15 +4,17 @@ use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
     olean_loader::{
-        metadata, LoadOptions, ModuleClosureSummary, OleanSearchPath, ResolveCache,
+        metadata_with_private, LoadOptions, ModuleClosureSummary, OleanSearchPath, ResolveCache,
     },
 };
 use crate::{arena::intern::GlobalArena, types::*};
+use rustc_hash::FxHashMap;
 use std::{
-    fs,
-    io::{self, Cursor},
+    fs::{self, File},
+    io::{self, BufReader, Read},
     ops::Deref,
     path::{Path, PathBuf},
+    sync::Mutex,
     thread,
     time::Instant,
 };
@@ -40,7 +42,7 @@ impl Deref for PrivateClosureSummary {
 }
 
 // A missing optional part is normal. A dangling link or an unreadable part is an error.
-fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
+fn open_sibling(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
     let path = public.with_extension(extension);
     // Linux O_PATH pins the referent without opening special files for I/O.
     // procfs gives its resolved location and lets us read that same inode even
@@ -50,10 +52,7 @@ fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        use std::{
-            io::Read,
-            os::{fd::AsRawFd, unix::fs::OpenOptionsExt},
-        };
+        use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         const O_PATH: i32 = 0o10000000;
         match fs::OpenOptions::new()
             .read(true)
@@ -76,19 +75,8 @@ fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
                             "sidecar is not a regular file",
                         ));
                     }
-                    let len = usize::try_from(meta.len())
-                        .map_err(|_| invalid("sidecar length overflow"))?;
-                    let mut bytes = Vec::new();
-                    bytes
-                        .try_reserve_exact(len)
-                        .map_err(|_| invalid("sidecar too large"))?;
-                    bytes.resize(len, 0);
-                    let mut file = fs::File::open(fd).map_err(io_error)?;
-                    file.read_exact(&mut bytes).map_err(io_error)?;
-                    if file.read(&mut [0]).map_err(io_error)? != 0 {
-                        return Err(KernelError::new("olean_io", "sidecar grew during read"));
-                    }
-                    return Ok(Some(bytes));
+                    let file = File::open(fd).map_err(io_error)?;
+                    return Ok(Some((file, meta.len())));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -107,13 +95,32 @@ fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
             path.display().to_string(),
         ));
     }
-    if !fs::metadata(&resolved).map_err(io_error)?.is_file() {
+    let file = File::open(&resolved).map_err(io_error)?;
+    let meta = file.metadata().map_err(io_error)?;
+    if !meta.is_file() {
         return Err(KernelError::new(
             "olean_io",
             format!("{} is not a regular file", path.display()),
         ));
     }
-    fs::read(resolved).map(Some).map_err(io_error)
+    Ok(Some((file, meta.len())))
+}
+
+fn sibling(public: &Path, extension: &str) -> Result<Option<Vec<u8>>> {
+    let Some((mut file, raw_len)) = open_sibling(public, extension)? else {
+        return Ok(None);
+    };
+    let len = usize::try_from(raw_len).map_err(|_| invalid("sidecar length overflow"))?;
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|_| invalid("sidecar too large"))?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes).map_err(io_error)?;
+    if file.read(&mut [0]).map_err(io_error)? != 0 {
+        return Err(KernelError::new("olean_io", "sidecar grew during read"));
+    }
+    Ok(Some(bytes))
 }
 
 pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
@@ -218,13 +225,33 @@ fn load_parts(file: Buffered) -> Result<DecodedShard> {
     if let Some(private) = sibling(&file.path, "olean.private")? {
         let server = sibling(&file.path, "olean.server")?;
         let (arena, constants, upgrades) =
-            lower_private_parts(&file.bytes, server.as_deref(), &private)?;
+            match lower_private_parts(&file.bytes, server.as_deref(), &private) {
+                Ok(res) => res,
+                Err(e)
+                    if e.code == "olean_format"
+                        && e.detail == "public and private import lists differ" =>
+                {
+                    let mut pub_arena = GlobalArena::new();
+                    let pub_stats = load_olean_into_arena(&file.bytes, &mut pub_arena)?;
+                    let mut priv_arena = GlobalArena::new();
+                    let priv_stats = load_olean_into_arena(&private, &mut priv_arena)?;
+                    let upgrades = reconcile(&mut pub_arena, priv_arena)?;
+                    (
+                        pub_arena,
+                        pub_stats.constants + priv_stats.constants,
+                        upgrades,
+                    )
+                }
+                Err(e) => return Err(e),
+            };
         Ok(DecodedShard {
             arena,
             constants,
             upgrades,
             has_private: true,
-            bytes: (file.bytes.len() + private.len() + server.as_ref().map_or(0, Vec::len)) as u64,
+            bytes: (file.bytes.len() as u64)
+                .saturating_add(private.len() as u64)
+                .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
         })
     } else {
         let mut arena = GlobalArena::new();
@@ -237,6 +264,88 @@ fn load_parts(file: Buffered) -> Result<DecodedShard> {
             bytes: file.bytes.len() as u64,
         })
     }
+}
+
+fn available_prealloc_budget() -> u64 {
+    #[cfg(target_os = "linux")]
+    if let Ok(info) = fs::read_to_string("/proc/meminfo") {
+        let mut mem_available_kb: Option<u64> = None;
+        let mut mem_total_kb: Option<u64> = None;
+        for line in info.lines() {
+            if let Some(rest) = line.strip_prefix("MemAvailable:") {
+                mem_available_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok());
+            } else if let Some(rest) = line.strip_prefix("MemTotal:") {
+                mem_total_kb = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|v| v.parse::<u64>().ok());
+            }
+        }
+        if let Some(kb) = mem_available_kb.or_else(|| mem_total_kb.map(|t| t / 2)) {
+            return kb.saturating_mul(1024) / 3;
+        }
+    }
+    2u64 << 30
+}
+
+fn estimate_closure_capacities(
+    module_count: usize,
+    with_private_bytes: u64,
+    public_only_bytes: u64,
+    mem_budget_bytes: u64,
+) -> (usize, usize, usize, usize) {
+    if module_count == 0 {
+        return (0, 0, 0, 0);
+    }
+    // Keep table capacities well within `InternTable::with_capacity`'s
+    // `(n * 10 / 7 + 1).next_power_of_two()` and `u32` arena index bounds.
+    const MAX_TABLE_CAP: usize = if usize::BITS >= 64 { 1 << 29 } else { 1 << 24 };
+
+    let total_bytes = with_private_bytes.saturating_add(public_only_bytes);
+    let has_private = with_private_bytes > 0;
+    let mods = module_count as u64;
+
+    let raw_names = (with_private_bytes / 650)
+        .saturating_add(public_only_bytes / 512)
+        .max(mods.saturating_mul(if has_private { 16 } else { 8 }));
+    let raw_levels = if total_bytes < 4096 && module_count < 32 {
+        mods.saturating_mul(2).max(16)
+    } else {
+        (with_private_bytes / 32_768)
+            .saturating_add(public_only_bytes / 65_536)
+            .max(mods.saturating_mul(2))
+            .max(64)
+    };
+    let raw_exprs = (with_private_bytes / 56)
+        .saturating_add(public_only_bytes / 72)
+        .max(mods.saturating_mul(4));
+    let raw_decls = (with_private_bytes / 4800)
+        .saturating_add(public_only_bytes / 1600)
+        .max(mods.saturating_mul(if has_private { 32 } else { 16 }));
+
+    let mut names = raw_names.min(MAX_TABLE_CAP as u64) as usize;
+    let mut levels = raw_levels.min(MAX_TABLE_CAP as u64) as usize;
+    let mut exprs = raw_exprs.min(MAX_TABLE_CAP as u64) as usize;
+    let mut decls = raw_decls.min(MAX_TABLE_CAP as u64) as usize;
+
+    // Worst-case bytes reserved inside `GlobalArena::with_capacity`:
+    // names ~36B/item, levels ~28B/item, exprs ~31B/item, decls ~128B/item.
+    let est_bytes =
+        (names as u128) * 36 + (levels as u128) * 28 + (exprs as u128) * 31 + (decls as u128) * 128;
+    let budget = mem_budget_bytes as u128;
+    if est_bytes > budget {
+        if budget == 0 {
+            return (0, 0, 0, 0);
+        }
+        names = ((names as u128 * budget) / est_bytes) as usize;
+        levels = ((levels as u128 * budget) / est_bytes) as usize;
+        exprs = ((exprs as u128 * budget) / est_bytes) as usize;
+        decls = ((decls as u128 * budget) / est_bytes) as usize;
+    }
+    (names, levels, exprs, decls)
 }
 
 /// Decode each module's related regions on one worker and merge modules in public import order.
@@ -253,47 +362,85 @@ pub fn load_module_closure_with_private(
     } else {
         num_threads
     };
+    struct SidecarStats {
+        has_private: bool,
+        sidecar_bytes: u64,
+    }
+    struct PrivateJob {
+        file: Buffered,
+        total_bytes: u64,
+    }
+
     let cache = ResolveCache::new(search);
+    let sidecar_stats = Mutex::new(FxHashMap::<String, SidecarStats>::default());
     let mut files = discover(entries, threads, |name| {
         let (path, bytes) = cache.resolve_and_read(name)?;
-        let meta = metadata(Cursor::new(&bytes), bytes.len() as u64)?;
+        let priv_sidecar = open_sibling(&path, "olean.private")?;
+        let has_private = priv_sidecar.is_some();
+        let mut sidecar_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let srv_sidecar = if has_private {
+            open_sibling(&path, "olean.server")?
+        } else {
+            None
+        };
+        if let Some((_, srv_len)) = &srv_sidecar {
+            sidecar_bytes = sidecar_bytes.saturating_add(*srv_len);
+        }
+        let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
+        let meta = metadata_with_private(
+            &bytes,
+            priv_sidecar.map(|(f, len)| (BufReader::new(f), len)),
+            || Ok(srv_slot.take()),
+        )?;
+        sidecar_stats.lock().expect("sidecar stats").insert(
+            name.to_owned(),
+            SidecarStats {
+                has_private,
+                sidecar_bytes,
+            },
+        );
         Ok(Buffered { path, bytes, meta })
     });
     let load_order = postorder(&files, entries, options)?;
     let loading = Instant::now();
-    let mut public_bytes = 0usize;
+    let mut sidecar_stats = sidecar_stats.into_inner().expect("sidecar stats");
+    let mut with_private_bytes = 0u64;
+    let mut public_only_bytes = 0u64;
     let mut jobs = Vec::with_capacity(load_order.len());
     for name in &load_order {
         let file = files.remove(name).expect("discovered module")?;
-        public_bytes = public_bytes.saturating_add(file.bytes.len());
-        jobs.push(file);
+        let stats = sidecar_stats.remove(name).unwrap_or(SidecarStats {
+            has_private: false,
+            sidecar_bytes: 0,
+        });
+        let mod_bytes = (file.bytes.len() as u64).saturating_add(stats.sidecar_bytes);
+        if stats.has_private {
+            with_private_bytes = with_private_bytes.saturating_add(mod_bytes);
+        } else {
+            public_only_bytes = public_only_bytes.saturating_add(mod_bytes);
+        }
+        jobs.push(PrivateJob {
+            file,
+            total_bytes: mod_bytes,
+        });
     }
     drop(files);
 
+    let module_count = load_order.len();
+    let prealloc_budget = available_prealloc_budget();
     let merged = load_and_merge_ranges(
         &load_order,
         jobs,
         threads,
-        |file| file.bytes.len().max(4096),
-        |_idx, file| load_parts(file),
-        |has_private| {
-            if has_private {
-                let exprs_cap = (public_bytes / 20 + public_bytes.min(100_000_000) / 50)
-                    .min(64 << 20);
-                (
-                    (public_bytes / 180).min(8 << 20),
-                    load_order.len().clamp(64, 8192),
-                    exprs_cap,
-                    (public_bytes / 1700).min(2 << 20),
-                )
-            } else {
-                (
-                    (public_bytes / 512).min(4 << 20),
-                    load_order.len().clamp(64, 4096),
-                    (public_bytes / 48).min(16 << 20),
-                    (public_bytes / 1600).min(2 << 20),
-                )
-            }
+        |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
+        |_idx, job| load_parts(job.file),
+        |_has_private| {
+            estimate_closure_capacities(
+                module_count,
+                with_private_bytes,
+                public_only_bytes,
+                prealloc_budget,
+            )
         },
     )?;
 
@@ -445,5 +592,291 @@ mod tests {
             assert_eq!(e.code, "olean_private_conflict");
             assert!(e.detail.contains(field), "{e}");
         }
+    }
+
+    struct OleanTestWriter {
+        base: u64,
+        bytes: Vec<u8>,
+    }
+
+    impl OleanTestWriter {
+        fn new(base: u64) -> Self {
+            let mut bytes = vec![0; 96];
+            bytes[..6].copy_from_slice(b"olean\x02");
+            bytes[7..13].copy_from_slice(b"4.36.0");
+            bytes[40..80].fill(b'a');
+            bytes[80..88].copy_from_slice(&base.to_le_bytes());
+            Self { base, bytes }
+        }
+        fn at(&self) -> u64 {
+            self.base + self.bytes.len() as u64
+        }
+        fn object(&mut self, tag: u8, other: u8, size: u16, words: &[u64], tail: &[u8]) -> u64 {
+            let addr = self.at();
+            self.bytes.extend([0; 4]);
+            self.bytes.extend(size.to_le_bytes());
+            self.bytes.extend([other, tag]);
+            for w in words {
+                self.bytes.extend(w.to_le_bytes());
+            }
+            self.bytes.extend(tail);
+            self.bytes.resize(self.bytes.len().next_multiple_of(8), 0);
+            addr
+        }
+        fn ctor(&mut self, tag: u8, fields: &[u64], tail: &[u8]) -> u64 {
+            self.object(
+                tag,
+                fields.len() as u8,
+                (8 + 8 * fields.len() + tail.len()).next_multiple_of(8) as u16,
+                fields,
+                tail,
+            )
+        }
+        fn array(&mut self, fields: &[u64]) -> u64 {
+            let n = fields.len() as u64;
+            let mut words = vec![n, n];
+            words.extend(fields);
+            self.object(246, 0, 1, &words, &[])
+        }
+        fn name(&mut self, s: &str) -> u64 {
+            let mut p = 1;
+            for comp in s.split('.') {
+                let mut text = comp.as_bytes().to_vec();
+                text.push(0);
+                let n = text.len() as u64;
+                let string = self.object(249, 0, 1, &[n, n, comp.chars().count() as u64], &text);
+                p = self.ctor(1, &[p, string], &[0; 8]);
+            }
+            p
+        }
+        fn axiom_decl(&mut self, name_str: &str) -> (u64, u64) {
+            let name = self.name(name_str);
+            let prop = self.ctor(3, &[1], &[0; 8]);
+            let common = self.ctor(0, &[name, 1, prop], &[]);
+            let val = self.ctor(0, &[common], &[0]);
+            let info = self.ctor(0, &[val], &[]);
+            (name, info)
+        }
+        fn thm_decl(&mut self, name_str: &str) -> (u64, u64) {
+            let name = self.name(name_str);
+            let prop = self.ctor(3, &[1], &[0; 8]);
+            let common = self.ctor(0, &[name, 1, prop], &[]);
+            let all = self.ctor(1, &[name, 1], &[]);
+            let b0 = self.ctor(0, &[1], &[0; 8]);
+            let val = self.ctor(0, &[common, b0, all], &[]);
+            let info = self.ctor(2, &[val], &[]);
+            (name, info)
+        }
+        fn finish(mut self, imports: &[(&str, bool)], entries: &[(u64, u64)]) -> Vec<u8> {
+            let imp_objs: Vec<_> = imports
+                .iter()
+                .map(|&(s, exported)| {
+                    let n = self.name(s);
+                    self.ctor(0, &[n], &[0, u8::from(exported), 0])
+                })
+                .collect();
+            let imports = self.array(&imp_objs);
+            let names: Vec<_> = entries.iter().map(|&(n, _)| n).collect();
+            let infos: Vec<_> = entries.iter().map(|&(_, c)| c).collect();
+            let names = self.array(&names);
+            let infos = self.array(&infos);
+            let empty = self.array(&[]);
+            let root = self.ctor(0, &[imports, names, infos, empty, empty], &[1]);
+            self.bytes[88..96].copy_from_slice(&root.to_le_bytes());
+            self.bytes
+        }
+    }
+
+    struct ScratchDir(PathBuf);
+    impl ScratchDir {
+        fn new() -> Self {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            loop {
+                let p = std::env::temp_dir().join(format!(
+                    "flk-priv-unit-{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match fs::create_dir(&p) {
+                    Ok(()) => return Self(p),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        }
+    }
+    impl Drop for ScratchDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn write_mod(root: &Path, module: &str, ext: &str, bytes: &[u8]) {
+        let mut path = root.to_owned();
+        for seg in module.split('.') {
+            path.push(seg);
+        }
+        path.set_extension(ext);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn mixed_public_and_private_imports_discovery_dedup_and_cycles() {
+        let dir = ScratchDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+
+        // Leaf & DeepPriv have no sidecars (absent .olean.private must not fail).
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("leaf_d");
+        write_mod(&dir.0, "Leaf", "olean", &w.finish(&[], &[d]));
+
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("deep_priv_d");
+        write_mod(&dir.0, "DeepPriv", "olean", &w.finish(&[], &[d]));
+
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("shared_d");
+        write_mod(
+            &dir.0,
+            "Shared",
+            "olean",
+            &w.finish(&[("Leaf", true)], &[d]),
+        );
+
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("pub_left_d");
+        write_mod(
+            &dir.0,
+            "PubLeft",
+            "olean",
+            &w.finish(&[("Leaf", true)], &[d]),
+        );
+
+        // PrivDep has no public imports, but `.olean.private` imports DeepPriv and Leaf.
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("priv_dep_pub");
+        write_mod(&dir.0, "PrivDep", "olean", &w.finish(&[], &[d]));
+        let mut pw = OleanTestWriter::new(0x40000);
+        let pd1 = pw.thm_decl("priv_dep_pub");
+        let pd2 = pw.axiom_decl("priv_dep_only");
+        write_mod(
+            &dir.0,
+            "PrivDep",
+            "olean.private",
+            &pw.finish(&[("DeepPriv", false), ("Leaf", false)], &[pd1, pd2]),
+        );
+
+        // Root publicly imports PubLeft and Shared (with duplicate), and privately imports PrivDep + Shared.
+        let mut w = OleanTestWriter::new(0x10000);
+        let d = w.axiom_decl("root_pub");
+        write_mod(
+            &dir.0,
+            "Root",
+            "olean",
+            &w.finish(
+                &[("PubLeft", true), ("Shared", true), ("PubLeft", true)],
+                &[d],
+            ),
+        );
+        let mut pw = OleanTestWriter::new(0x40000);
+        let rp = pw.thm_decl("root_pub");
+        let ro = pw.axiom_decl("root_priv_only");
+        write_mod(
+            &dir.0,
+            "Root",
+            "olean.private",
+            &pw.finish(
+                &[("Shared", false), ("PrivDep", false), ("PubLeft", true)],
+                &[rp, ro],
+            ),
+        );
+
+        let expected_order = ["Leaf", "PubLeft", "Shared", "DeepPriv", "PrivDep", "Root"];
+        for threads in [1, 2, 4] {
+            let (arena, sum) = load_module_closure_with_private(
+                &search,
+                &["Root"],
+                LoadOptions::default(),
+                threads,
+            )
+            .unwrap();
+            assert_eq!(sum.load_order, expected_order);
+            assert_eq!(sum.modules, 6);
+            assert_eq!(sum.private_files_loaded, 2);
+            assert_eq!(sum.upgraded_stubs, 2);
+            assert_eq!(arena.num_decls(), 8);
+            for decl_name in ["deep_priv_d", "priv_dep_only", "root_priv_only", "leaf_d"] {
+                let nid = arena.lookup_name_path(&[decl_name]).unwrap();
+                assert!(arena.get_decl_id(nid).is_some(), "missing {decl_name}");
+            }
+        }
+
+        // Cycle introduced strictly through `.olean.private` must be detected cleanly.
+        let mut pw_cycle = OleanTestWriter::new(0x40000);
+        let pd1 = pw_cycle.thm_decl("priv_dep_pub");
+        write_mod(
+            &dir.0,
+            "PrivDep",
+            "olean.private",
+            &pw_cycle.finish(&[("DeepPriv", false), ("Root", false)], &[pd1]),
+        );
+        let err = load_module_closure_with_private(&search, &["Root"], LoadOptions::default(), 2)
+            .unwrap_err();
+        assert_eq!(err.code, "olean_import_cycle", "{err}");
+        assert_eq!(err.detail, "Root -> PrivDep -> Root");
+
+        // Missing module imported only via `.olean.private` must report clear context.
+        let mut pw_missing = OleanTestWriter::new(0x40000);
+        let pd1 = pw_missing.thm_decl("priv_dep_pub");
+        write_mod(
+            &dir.0,
+            "PrivDep",
+            "olean.private",
+            &pw_missing.finish(&[("DeepPriv", false), ("AbsentPriv", false)], &[pd1]),
+        );
+        let err = load_module_closure_with_private(&search, &["Root"], LoadOptions::default(), 2)
+            .unwrap_err();
+        assert_eq!(err.code, "olean_missing_module", "{err}");
+        assert!(err.detail.contains("PrivDep imports AbsentPriv"), "{err}");
+    }
+
+    #[test]
+    fn capacity_estimation_scales_beyond_old_caps_and_prevents_oom() {
+        assert_eq!(estimate_closure_capacities(0, 0, 0, 1 << 30), (0, 0, 0, 0));
+
+        // Tiny closure stays small and safe.
+        let tiny = estimate_closure_capacities(2, 600, 0, 1 << 30);
+        assert!(
+            tiny.0 <= 64 && tiny.1 <= 64 && tiny.2 <= 64 && tiny.3 <= 64,
+            "{tiny:?}"
+        );
+
+        // Large closure scales dynamically past legacy 8192 decls/levels and 64<<20 exprs caps.
+        let large = estimate_closure_capacities(12_000, 6_000_000_000, 0, 64 << 30);
+        assert!(large.0 > (8 << 20), "names={}", large.0);
+        assert!(large.1 > 8192, "levels={}", large.1);
+        assert!(large.2 > (64 << 20), "exprs={}", large.2);
+        assert!(large.3 > 8192, "decls={}", large.3);
+
+        // Many small modules still scale decls/levels beyond 8192.
+        let many_small = estimate_closure_capacities(16_384, 16_000_000, 0, 4 << 30);
+        assert!(many_small.1 > 8192 && many_small.3 > 8192, "{many_small:?}");
+
+        // Adversarial / tight-RAM inputs never overflow and honor the OOM budget.
+        let budget = 1u64 << 20;
+        let capped = estimate_closure_capacities(100_000, u64::MAX, u64::MAX, budget);
+        let est_bytes = (capped.0 as u128) * 36
+            + (capped.1 as u128) * 28
+            + (capped.2 as u128) * 31
+            + (capped.3 as u128) * 128;
+        assert!(est_bytes <= budget as u128, "est_bytes={est_bytes}");
+        let arena = GlobalArena::with_capacity(capped.0, capped.1, capped.2, capped.3);
+        assert_eq!(arena.num_decls(), 0);
+        assert_eq!(
+            estimate_closure_capacities(10, 1_000_000, 0, 0),
+            (0, 0, 0, 0)
+        );
     }
 }
