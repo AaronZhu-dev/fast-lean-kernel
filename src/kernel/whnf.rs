@@ -1413,56 +1413,79 @@ fn eval_to_val_inner<'a>(
                 match hot.tag {
                     ExprTag::MData => unreachable!("strip_mdata stripped MData"),
                     ExprTag::App => {
-                        let fn_id = ExprId(hot.a);
-                        let arg_id = ExprId(hot.b);
-                        let arg_val = if let Some(ah) = tc.pool.get_expr(arg_id) {
-                            match ah.tag {
-                                ExprTag::BVar if ah.a < env_len => {
-                                    env_lookup(tc, env_id, ah.a)
-                                }
-                                ExprTag::LitNat if ah.c == 0 => {
-                                    let n = ((ah.b as u64) << 32) | (ah.a as u64);
-                                    tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
-                                }
-                                ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(arg_id)),
-                                ExprTag::Sort
-                                    if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 =>
-                                {
-                                    tc.nbe.alloc_val(NbeVal::Sort(LevelId(ah.a)))
-                                }
-                                _ => {
-                                    let (arg_env, arg_lp, arg_la) = if ah.loose_bvar_range == 0
-                                        && (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                        let mut fn_id;
+                        loop {
+                            fn_id = ExprId(hot.a);
+                            let arg_id = ExprId(hot.b);
+                            let arg_val = if let Some(ah) = tc.pool.get_expr(arg_id) {
+                                match ah.tag {
+                                    ExprTag::BVar if ah.a < env_len => {
+                                        env_lookup(tc, env_id, ah.a)
+                                    }
+                                    ExprTag::LitNat if ah.c == 0 => {
+                                        let n = ((ah.b as u64) << 32) | (ah.a as u64);
+                                        tc.nbe.alloc_val(NbeVal::LitNatSmall(n))
+                                    }
+                                    ExprTag::LitStr => tc.nbe.alloc_val(NbeVal::LitStr(arg_id)),
+                                    ExprTag::Sort
+                                        if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 =>
                                     {
-                                        (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else if ah.loose_bvar_range == 0 {
-                                        (EMPTY_ENV, lp, la)
-                                    } else if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                                        (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
-                                    } else {
-                                        (env_id, lp, la)
-                                    };
-                                    tc.nbe.alloc_val(NbeVal::Thunk {
-                                        expr: arg_id,
-                                        env: arg_env,
-                                        level_params: arg_lp,
-                                        level_args: arg_la,
-                                    })
+                                        tc.nbe.alloc_val(NbeVal::Sort(LevelId(ah.a)))
+                                    }
+                                    _ => {
+                                        let (arg_env, arg_lp, arg_la) = if ah.loose_bvar_range == 0
+                                            && (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                                        {
+                                            (EMPTY_ENV, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                        } else if ah.loose_bvar_range == 0 {
+                                            (EMPTY_ENV, lp, la)
+                                        } else if (ah.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                                            (env_id, EMPTY_LEVEL_SLICE, EMPTY_LEVEL_SLICE)
+                                        } else {
+                                            (env_id, lp, la)
+                                        };
+                                        tc.nbe.alloc_val(NbeVal::Thunk {
+                                            expr: arg_id,
+                                            env: arg_env,
+                                            level_params: arg_lp,
+                                            level_args: arg_la,
+                                        })
+                                    }
                                 }
+                            } else {
+                                tc.nbe.alloc_val(NbeVal::Thunk {
+                                    expr: arg_id,
+                                    env: env_id,
+                                    level_params: lp,
+                                    level_args: la,
+                                })
+                            };
+                            spine = tc.nbe.alloc_spine(NbeSpine {
+                                arg: arg_val,
+                                prev: spine,
+                            });
+                            spine_len += 1;
+                            // Open/universe-dependent application prefixes have no
+                            // closed-expression or global WHNF memo to consult.
+                            // Descend them without rebuilding/dispatching an EvalState
+                            // at every node. Stop at eligible memo boundaries and at
+                            // GC pressure; the resumed state owns all new roots.
+                            if (hot.loose_bvar_range == 0
+                                && hot.flags & expr_flags::HAS_LEVEL_PARAM == 0)
+                                || collector.due(tc)
+                            {
+                                break;
                             }
-                        } else {
-                            tc.nbe.alloc_val(NbeVal::Thunk {
-                                expr: arg_id,
-                                env: env_id,
-                                level_params: lp,
-                                level_args: la,
-                            })
-                        };
-                        spine = tc.nbe.alloc_spine(NbeSpine {
-                            arg: arg_val,
-                            prev: spine,
-                        });
-                        spine_len += 1;
+                            let next = tc.pool.strip_mdata(fn_id);
+                            let Some(next_hot) = tc.pool.get_expr(next) else { break; };
+                            if next_hot.tag != ExprTag::App
+                                || (next_hot.loose_bvar_range == 0
+                                    && next_hot.flags & expr_flags::HAS_LEVEL_PARAM == 0)
+                            {
+                                break;
+                            }
+                            hot = next_hot;
+                        }
                         state = EvalState::EvalExpr {
                             expr: fn_id,
                             env: env_id,
@@ -5099,6 +5122,103 @@ mod tests {
     }
     use crate::arena::intern::GlobalArena;
     use crate::types::{LevelNode, QuotKind, ReducibilityHints};
+
+    #[test]
+    fn open_application_descent_preserves_capture_metadata_and_universe_instantiation() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+        for name in [p, q] {
+            arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        }
+        let p_expr = arena.intern_const(p, &[]);
+        let q_expr = arena.intern_const(q, &[]);
+        let b0 = arena.intern_bvar(0);
+        let mut roots = Vec::new();
+        for selected in [2, 1, 0] {
+            let mut function = arena.intern_bvar(selected);
+            for _ in 0..3 { function = arena.intern_lam(NameId::ANONYMOUS, prop, function, BinderInfo::Default); }
+            let mut body = arena.intern_app(function, b0);
+            body = arena.intern_mdata(body);
+            body = arena.intern_app(body, q_expr);
+            body = arena.intern_app(body, b0);
+            let outer = arena.intern_lam(NameId::ANONYMOUS, prop, body, BinderInfo::Default);
+            roots.push((arena.intern_app(outer, p_expr), if selected == 1 { q_expr } else { p_expr }));
+        }
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let param = arena.intern_level(LevelNode::Param(u));
+        let succ = arena.intern_level(LevelNode::Succ(param));
+        let domain = arena.intern_sort(succ);
+        let argument = arena.intern_sort(param);
+        let b1 = arena.intern_bvar(1);
+        let inner = arena.intern_lam(NameId::ANONYMOUS, domain, b1, BinderInfo::Default);
+        let function = arena.intern_lam(NameId::ANONYMOUS, domain, inner, BinderInfo::Default);
+        let applied = arena.intern_app(function, argument);
+        let applied = arena.intern_app(applied, argument);
+        let poly = arena.intern_name_str(NameId::ANONYMOUS, "polyApplication");
+        arena.push_decl(Decl::Definition {
+            name: poly, level_params: Box::new([u]), ty: domain, val: applied,
+            hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([poly]),
+        });
+        assert!(matches!(crate::kernel::decl::check_arena(&arena), crate::types::KernelOutcome::Accepted));
+        let poly_zero = arena.intern_const(poly, &[LevelId::ZERO]);
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort_one = arena.intern_sort(one);
+        let poly_one = arena.intern_const(poly, &[one]);
+        let (env, mut tc) = setup_env(&arena);
+        for (root, expected) in roots {
+            let inferred = infer::infer_type(&env, &mut tc, root).unwrap();
+            assert_expr_struct_eq(&tc.pool, inferred, prop);
+            let reduced = whnf(&env, &mut tc, root).unwrap();
+            assert_expr_struct_eq(&tc.pool, reduced, expected);
+            let reduced = whnf_core(&env, &mut tc, root).unwrap();
+            assert_expr_struct_eq(&tc.pool, reduced, expected);
+        }
+        for (root, expected) in [(poly_zero, prop), (poly_one, sort_one)] {
+            let reduced = whnf(&env, &mut tc, root).unwrap();
+            assert_expr_struct_eq(&tc.pool, reduced, expected);
+        }
+    }
+
+    #[test]
+    fn long_open_application_descent_collects_before_finishing_the_spine() {
+        const ARITY: usize = 70_000;
+        let mut arena = GlobalArena::new();
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let domain = arena.intern_sort(one);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "longFunction");
+        let mut ty = domain;
+        for _ in 0..ARITY { ty = arena.intern_forall(NameId::ANONYMOUS, domain, ty, BinderInfo::Default); }
+        arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty, is_unsafe: false });
+        let mut body = arena.intern_const(name, &[]);
+        let b0 = arena.intern_bvar(0);
+        for i in 0..ARITY {
+            body = arena.intern_app(body, b0);
+            if i % 4096 == 0 { body = arena.intern_mdata(body); }
+        }
+        let function = arena.intern_lam(NameId::ANONYMOUS, domain, body, BinderInfo::Default);
+        let root = arena.intern_app(function, prop);
+        let (env, mut tc) = setup_env(&arena);
+        for _ in 0..17 { tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO)); }
+        gc::take_samples();
+        let result = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+        let NbeVal::ConstLazy { name: got_name, mut spine, .. } = *tc.nbe.get_val(result) else {
+            panic!("expected a neutral application");
+        };
+        assert_eq!(got_name, name);
+        for _ in 0..ARITY {
+            let frame = tc.nbe.get_spine(spine);
+            assert!(matches!(tc.nbe.get_val(frame.arg), NbeVal::Sort(LevelId::ZERO)));
+            spine = frame.prev;
+        }
+        assert_eq!(spine, EMPTY_SPINE);
+        let samples = gc::take_samples();
+        assert!(!samples.is_empty(), "batch descent must respect GC pressure");
+        assert!(samples[0].suffix_slots < ARITY, "collect before the whole spine is allocated");
+        assert_eq!(samples[0].prefix_protected, 17);
+    }
 
     fn finalize_arena(mut arena: GlobalArena, decls: Vec<Decl>) -> GlobalArena {
         for d in decls {
