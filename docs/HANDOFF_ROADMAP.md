@@ -1,7 +1,15 @@
 # 续跑留档与下次唤醒 Roadmap (HANDOFF_ROADMAP.md)
 
 > **用途**：本文件是 `fast-lean-kernel` 项目的**唯一进度事实源（SSOT）与跨会话唤醒记忆**。
-> 下次新开对话或继续对话时，直接读取本文件即可快速恢复上下文，从已验收的 **M4 Wave-2b + M5 Checkpoint 08（`d394fd4`，Arena 238 总 CPU `26.30s` / `19.66×` vs Base、45 题对 `official` `95.6% / 22.70×`、`#172` Gruszka 惰性证明块回收 `-56.5%~-63.2%` RSS）** 衔接推进 **M5/M6 下一波（`#171` Value-Level DefEq、`#172` `--lazy-proofs` CLI 接线、`#174` `--serve-kproof`、CI/发布加固 `#209`–`#211`）**。
+>
+> **⚠️ 2026-12-09 02:45 CST 严格审查纠偏与反形式主义接管指令（对齐 `origin/main @ 9105f1b`）**：
+> - **反形式主义禁令生效**：0 号总控及全体角色必须严格遵守 `docs/agents/ROLE_0_LEAD.md` 第 3 节与 `docs/agents/TEAM_CHARTER.md` 铁律 4，**立即冻结非必要周边脚本 / 仪表盘刷单，严禁任何未实测 / 空钩子 / 跨机 / 挑对手战报**。
+> - **历史战报纠偏声明**：下方 Checkpoint 08 引用的 `bench_data/baselines/m5_cp08_olean_lazy_rss.json`（PR `#212`）实测调用了空钩子 `load_closure_stripped`（跳过 100% 定理证明校验，`Lean` 为 `LOAD_ONLY`），**已标废，不得再作为“全量核验通过”依据**；PR `#231`（`9105f1b`）已接通真实两阶段 `--lazy-proofs` CLI，但其真实端到端基线尚未落盘（见 `#236`）。此外 `45` 题榜单 PK 仅覆盖 `official` 算力的 `5.46%`（缺失 10 个大库），18 道重题上我们仍落后 `nano-lean`/`rpylean`/`gruszka`/`kefir`/`mathgraph`（真实处于第 6–8 名梯队）；`.olean` 对比 `leck` 的 `10.22×` 为 8T 内部计时对比默认线程外部计时（1T 实际 `2.05×`）且 RSS 被跨进程求和。
+> - **当前最高优先级 P0/P1 真实阻断队列（先清零再开新波）**：
+>   - **P0 健全性与策略阻断**：`#232`（`verify_identity_annotation` 导致守护模式与 `--lazy-proofs` 跨请求/跨波次 `MonotonicSessionCache` 缓存投毒 + `HAS_FVAR` 漏检）、`#234`（`--olean` + `--kproof`/`--serve-kproof` 策略降级放行 `unsafe`、守护 `"roots": []` 绕过公理审计、互归纳漏扫 `info.all`）、`#235`（`.olean.private` `private import` 断链回退、重复定理不同证明体静默丢弃、`.olean.server` 漏载）。
+>   - **P0 诚实基准与闭环**：`#236`（撤回 `#212` 空钩子假 RSS 基线并落盘真实 `--lazy-proofs` 端到端实测）、`#237`（清理 `whnf.rs` 重复大数 helper/unwrap、加 `Nat.pow`/`shiftLeft` 位宽 DoS 上界并落盘 `#229` 实测）、`#238`（同机 A/B 重测 `d394fd4` vs `9105f1b` 含 `#206` NbE GC + Peak RSS + 缺失 10 个官方 Arena 大库 + 10 家全量 honest 榜单）。
+>   - **P1 性能/CI/加固与主线**：`#239`（`shared-subterm` 200× 退化与 session_cache 守卫）、`#171`（Value-Level `is_def_eq_val`）、`#240`（消灭假绿 CI 与橡皮图章 `check_release_readiness.py`）、`#241`（`kproof`/`ndjson`/`rollback`/OS 栈递归 DoS 加固）、`#242`（文档漂移清理与 `scripts/` 减负，协同 `#216`）。
+> - **历史归档区说明**：以下第 1–5 节保留 Checkpoint 08 及更早快照作历史追溯，待 `#238` 与 `#242` 收口后整体重写清理。
 
 ---
 
