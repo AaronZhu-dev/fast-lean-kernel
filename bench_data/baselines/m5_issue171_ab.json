@@ -1,0 +1,250 @@
+{
+  "summary": {
+    "total": 266,
+    "arena_266_t1": {
+      "total": 266,
+      "bad_pass": 98,
+      "bad_total": 98,
+      "good_pass": 140,
+      "good_total": 140,
+      "unsound_false_accept": 0,
+      "declined": 0,
+      "timeouts": 0,
+      "crashes": 0,
+      "wall_s": 11.533,
+      "ok": true
+    },
+    "arena_266_t4": {
+      "total": 266,
+      "bad_pass": 98,
+      "bad_total": 98,
+      "good_pass": 140,
+      "good_total": 140,
+      "unsound_false_accept": 0,
+      "declined": 0,
+      "timeouts": 0,
+      "crashes": 0,
+      "wall_s": 12.979,
+      "ok": true
+    },
+    "main_arena_266_t1_wall_s": 31.92,
+    "arena_266_t1_speedup": 2.77,
+    "ab_corpora": 11
+  },
+  "unsound": [],
+  "meta": {
+    "timestamp": "2026-12-08T23:46:27Z",
+    "host": "2c-linux-x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz (2 vCPU)",
+    "base_commit": "319d503",
+    "branch": "perf/171-value-level-defeq",
+    "pr": 252,
+    "issue": 171,
+    "limitations": [
+      "No local Lean 4.36.0 .olean library installed on 2C VM (LEAN_INIT_LIB checks skipped)",
+      "Measured on 2-vCPU x86_64 VM via interleaved os.wait4 + --json peak_rss_mib (not 32C CP08)"
+    ]
+  },
+  "ab_j1": [
+    {
+      "case": "good/perf/church-numerals.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0206,
+      "base_rss_mib": 6.1,
+      "new_wall_s": 0.0304,
+      "new_rss_mib": 11.05,
+      "speedup": 0.68
+    },
+    {
+      "case": "good/perf/magma-list-pair-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 5.7703,
+      "base_rss_mib": 741.23,
+      "new_wall_s": 3.7618,
+      "new_rss_mib": 413.29,
+      "speedup": 1.53
+    },
+    {
+      "case": "good/perf/magma-list-deep-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 2.1255,
+      "base_rss_mib": 42.85,
+      "new_wall_s": 0.2087,
+      "new_rss_mib": 12.39,
+      "speedup": 10.18
+    },
+    {
+      "case": "good/perf/magma-list-deep-n36.ndjson",
+      "reps": 3,
+      "base_wall_s": 19.807,
+      "base_rss_mib": 312.33,
+      "new_wall_s": 2.1487,
+      "new_rss_mib": 15.28,
+      "speedup": 9.22
+    },
+    {
+      "case": "good/perf/grind-field-kernel-cancel.ndjson",
+      "reps": 3,
+      "base_wall_s": 10.6497,
+      "base_rss_mib": 16.85,
+      "new_wall_s": 6.3894,
+      "new_rss_mib": 18.86,
+      "speedup": 1.67
+    },
+    {
+      "case": "good/perf/grind-ring-5.ndjson",
+      "reps": 3,
+      "base_wall_s": 1.1516,
+      "base_rss_mib": 23.47,
+      "new_wall_s": 0.9508,
+      "new_rss_mib": 24.2,
+      "speedup": 1.21
+    },
+    {
+      "case": "good/perf/gf3-matrix-product.ndjson",
+      "reps": 5,
+      "base_wall_s": 1.0012,
+      "base_rss_mib": 19.81,
+      "new_wall_s": 1.0368,
+      "new_rss_mib": 19.02,
+      "speedup": 0.97
+    },
+    {
+      "case": "good/perf/shared-subterm.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.018,
+      "base_rss_mib": 5.49,
+      "new_wall_s": 0.015,
+      "new_rss_mib": 8.54,
+      "speedup": 1.2
+    },
+    {
+      "case": "good/perf/fueled-chain.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0643,
+      "base_rss_mib": 7.81,
+      "new_wall_s": 0.0594,
+      "new_rss_mib": 7.43,
+      "speedup": 1.08
+    },
+    {
+      "case": "good/init-prelude.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.1193,
+      "base_rss_mib": 11.01,
+      "new_wall_s": 0.1177,
+      "new_rss_mib": 11.3,
+      "speedup": 1.01
+    },
+    {
+      "case": "good/perf/app-lam.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0248,
+      "base_rss_mib": 10.09,
+      "new_wall_s": 0.0254,
+      "new_rss_mib": 10.5,
+      "speedup": 0.98
+    }
+  ],
+  "ab_j2": [
+    {
+      "case": "good/perf/church-numerals.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.022,
+      "base_rss_mib": 6.81,
+      "new_wall_s": 0.0319,
+      "new_rss_mib": 11.92,
+      "speedup": 0.69
+    },
+    {
+      "case": "good/perf/magma-list-pair-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 5.8558,
+      "base_rss_mib": 742.38,
+      "new_wall_s": 3.773,
+      "new_rss_mib": 414.27,
+      "speedup": 1.55
+    },
+    {
+      "case": "good/perf/magma-list-deep-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 2.1392,
+      "base_rss_mib": 44.25,
+      "new_wall_s": 0.204,
+      "new_rss_mib": 14.11,
+      "speedup": 10.49
+    },
+    {
+      "case": "good/perf/magma-list-deep-n36.ndjson",
+      "reps": 3,
+      "base_wall_s": 19.9484,
+      "base_rss_mib": 313.69,
+      "new_wall_s": 2.1325,
+      "new_rss_mib": 16.55,
+      "speedup": 9.35
+    },
+    {
+      "case": "good/perf/grind-field-kernel-cancel.ndjson",
+      "reps": 3,
+      "base_wall_s": 5.4678,
+      "base_rss_mib": 26.97,
+      "new_wall_s": 3.3402,
+      "new_rss_mib": 30.3,
+      "speedup": 1.64
+    },
+    {
+      "case": "good/perf/grind-ring-5.ndjson",
+      "reps": 3,
+      "base_wall_s": 0.8682,
+      "base_rss_mib": 26.26,
+      "new_wall_s": 0.7093,
+      "new_rss_mib": 27.3,
+      "speedup": 1.22
+    },
+    {
+      "case": "good/perf/gf3-matrix-product.ndjson",
+      "reps": 5,
+      "base_wall_s": 1.0077,
+      "base_rss_mib": 20.63,
+      "new_wall_s": 1.048,
+      "new_rss_mib": 20.5,
+      "speedup": 0.96
+    },
+    {
+      "case": "good/perf/shared-subterm.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0198,
+      "base_rss_mib": 6.2,
+      "new_wall_s": 0.0165,
+      "new_rss_mib": 9.44,
+      "speedup": 1.2
+    },
+    {
+      "case": "good/perf/fueled-chain.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0491,
+      "base_rss_mib": 10.34,
+      "new_wall_s": 0.0431,
+      "new_rss_mib": 9.47,
+      "speedup": 1.14
+    },
+    {
+      "case": "good/init-prelude.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0755,
+      "base_rss_mib": 13.15,
+      "new_wall_s": 0.0753,
+      "new_rss_mib": 13.71,
+      "speedup": 1.0
+    },
+    {
+      "case": "good/perf/app-lam.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0268,
+      "base_rss_mib": 11.07,
+      "new_wall_s": 0.027,
+      "new_rss_mib": 11.66,
+      "speedup": 0.99
+    }
+  ]
+}

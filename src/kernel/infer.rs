@@ -360,12 +360,14 @@ pub fn infer_type<'a>(
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
     } else if let Ok(ty) = res {
-        if let Some(sc) = env.session_cache {
-            if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
-                let hot = env.arena.get_expr(e);
-                if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                    if let Some(cty) = ClosedExprId::try_from_arena(env.arena, ty) {
-                        sc.insert_infer_type(ce, cty, tc.current_decl_id);
+        if tc.temp_inds.is_empty() {
+            if let Some(sc) = env.session_cache {
+                if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
+                    let hot = env.arena.get_expr(e);
+                    if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                        if let Some(cty) = ClosedExprId::try_from_arena(env.arena, ty) {
+                            sc.insert_infer_type(ce, cty, tc.current_decl_id);
+                        }
                     }
                 }
             }
@@ -3150,5 +3152,159 @@ mod tests {
             infer_type(&env, &mut tc, deep_bad).unwrap_err().code,
             "LOOSE_BVAR"
         );
+    }
+
+    #[test]
+    fn issue239_infer_type_does_not_publish_session_cache_while_temp_inds_non_empty() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::{DeclId, InductiveInfo};
+
+        let mut arena = GlobalArena::new();
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let p_c = arena.intern_const(n_p, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: n_p,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        env.registered.insert(n_p, DeclId(0));
+        let mut tc = TcState::new(&arena);
+        tc.set_decl_context(1, DeclId(1));
+
+        // Simulate `check_inductive_block` phase 2 with speculative `temp_inds` present.
+        tc.temp_inds.insert(
+            n_p,
+            InductiveInfo {
+                name: n_p,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_p]),
+                ctors: Box::new([]),
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+                num_nested: 0,
+            },
+        );
+        assert_eq!(infer_type(&env, &mut tc, p_c).unwrap(), prop);
+        let ce = ClosedExprId::try_from_arena(&arena, p_c).unwrap();
+        assert!(
+            cache.get_infer_type(ce, DeclId(1)).is_none(),
+            "infer_type must NOT publish into MonotonicSessionCache while tc.temp_inds is non-empty"
+        );
+    }
+
+    #[test]
+    fn infer_type_only_matches_valid_terms_and_never_poisons_caches() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::DeclId;
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_id = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let zero_c = arena.intern_const(n_zero, &[]);
+        let id_ty = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+        let b0 = arena.intern_bvar(0);
+        let id_lam = arena.intern_lam(n_x, nat_c, b0, BinderInfo::Default);
+
+        // Well-typed expressions & ill-typed closed expressions that `infer_type_only` skips checks on.
+        let valid_let = arena.intern_let(n_x, nat_c, zero_c, b0, false);
+        let valid_app = arena.intern_app(id_lam, zero_c);
+        let bad_lam_dom = arena.intern_lam(n_x, zero_c, zero_c, BinderInfo::Default);
+        let bad_app_arg = arena.intern_app(id_lam, prop);
+        let bad_let_val = arena.intern_let(n_x, nat_c, prop, b0, false);
+        let non_fn_app = arena.intern_app(zero_c, zero_c);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_id,
+            level_params: Box::new([]),
+            ty: id_ty,
+            is_unsafe: false,
+        });
+
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        env.registered.insert(n_nat, DeclId(0));
+        env.registered.insert(n_zero, DeclId(1));
+        env.registered.insert(n_id, DeclId(2));
+
+        let mut tc = TcState::new(&arena);
+        tc.set_decl_context(3, DeclId(3));
+
+        // 1. `infer_type_only` NEVER writes into `tc.scratch.infer_cache` or `MonotonicSessionCache`.
+        let only_results: Vec<(ExprId, ExprId)> = [valid_let, valid_app, id_lam, id_ty]
+            .into_iter()
+            .map(|valid| {
+                let t_only = infer_type_only(&env, &mut tc, valid).unwrap();
+                assert!(
+                    tc.scratch.infer_cache.get(&valid.0).is_none(),
+                    "infer_type_only must not write into tc.scratch.infer_cache"
+                );
+                if let Some(ce) = ClosedExprId::try_from_arena(&arena, valid) {
+                    assert!(
+                        cache.get_infer_type(ce, DeclId(3)).is_none(),
+                        "infer_type_only must not publish into MonotonicSessionCache"
+                    );
+                }
+                (valid, t_only)
+            })
+            .collect();
+        for (valid, t_only) in only_results {
+            let t_full = infer_type(&env, &mut tc, valid).unwrap();
+            assert!(defeq::is_def_eq(&env, &mut tc, t_only, t_full).unwrap());
+        }
+
+        // Reset `tc` cleanly, then call `infer_type_only` on ill-typed closed expressions BEFORE
+        // calling `infer_type`: `infer_type` must STILL strictly reject every single one!
+        tc.reset_for_decl(&env, &[]);
+        tc.set_decl_context(3, DeclId(4));
+        for (bad_expr, expected_err) in [
+            (bad_lam_dom, "TYPE_EXPECTED"),
+            (bad_app_arg, "APP_TYPE_MISMATCH"),
+            (bad_let_val, "LET_TYPE_MISMATCH"),
+        ] {
+            let _ = infer_type_only(&env, &mut tc, bad_expr);
+            assert!(tc.scratch.infer_cache.get(&bad_expr.0).is_none());
+            if let Some(ce) = ClosedExprId::try_from_arena(&arena, bad_expr) {
+                assert!(cache.get_infer_type(ce, DeclId(4)).is_none());
+            }
+            let err = infer_type(&env, &mut tc, bad_expr)
+                .expect_err("full infer_type must still reject bad expression after infer_type_only");
+            assert_eq!(err.code, expected_err, "bad_expr error mismatch: {err:?}");
+        }
+
+        // 3. Hard error inside `infer_type_only` restores `local_ctx.len()`.
+        let ctx_before = tc.local_ctx.len();
+        let bad_lam_nonfn = tc.pool.mk_lam(n_x, nat_c, non_fn_app, BinderInfo::Default);
+        let err_nonfn = infer_type_only(&env, &mut tc, bad_lam_nonfn)
+            .expect_err("non-function application must still fail under infer_type_only");
+        assert_eq!(err_nonfn.code, "FUNCTION_EXPECTED");
+        assert_eq!(tc.local_ctx.len(), ctx_before);
     }
 }

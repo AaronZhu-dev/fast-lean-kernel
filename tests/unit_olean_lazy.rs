@@ -12,8 +12,7 @@ use fast_lean_kernel::{
     parse::{
         olean_lazy::{
             load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks,
-            load_closure_stripped, partition_into_waves, plan_lazy_closure, LazyLoadOptions,
-            LazyWaveStage,
+            partition_into_waves, plan_lazy_closure, LazyLoadOptions, LazyWaveStage,
         },
         olean_loader::{LoadOptions, OleanSearchPath},
         olean_private::load_module_closure_with_private,
@@ -551,10 +550,11 @@ fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
         include_private: true,
     };
 
-    // Baseline check: stripping without verifying WOULD accept the well-typed stub alone,
-    // proving only Phase-C streaming verification catches the bogus proof body!
+    // Baseline check: explicitly stripping with a no-op hook (unverified!) WOULD accept the
+    // well-typed stub alone, proving only Phase-C streaming verification catches the bogus proof body!
     let (stripped_only, _) =
-        load_closure_stripped(&search, &["After2"], &opts, 2).expect("stripped load");
+        load_closure_lazy_with_hook(&search, &["After2"], &opts, 2, |_arena, _ctx| Ok(()))
+            .expect("unverified stripped load");
     let (stripped_outcome, _) = check_arena_with_config(
         &stripped_only,
         CheckConfig {
@@ -2482,7 +2482,8 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
             include_private: true,
         };
         let (mut arena, sum) =
-            load_closure_stripped(&search, &[module.as_str()], &opts, 8).expect("lazy closure load");
+            load_closure_lazy_with_hook(&search, &[module.as_str()], &opts, 8, |_a, _ctx| Ok(()))
+                .expect("lazy closure load");
         let (rss_load, hwm_load) = read_rss_mib();
         let mut check_s = 0.0;
         if verify_stripped {
@@ -2524,3 +2525,637 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
         );
     }
 }
+
+#[test]
+fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness() {
+    use fast_lean_kernel::types::{
+        ConstructorInfo, ExprId, InductiveInfo, RecursorInfo, RecursorRule,
+    };
+
+    fn mk_pi(a: &mut GlobalArena, binders: &[(NameId, ExprId)], ret: ExprId) -> ExprId {
+        let mut cur = ret;
+        for &(name, ty) in binders.iter().rev() {
+            cur = a.intern_forall(name, ty, cur, BinderInfo::Default);
+        }
+        cur
+    }
+
+    fn mk_lam(a: &mut GlobalArena, binders: &[(NameId, ExprId)], body: ExprId) -> ExprId {
+        let mut cur = body;
+        for &(name, ty) in binders.iter().rev() {
+            cur = a.intern_lam(name, ty, cur, BinderInfo::Default);
+        }
+        cur
+    }
+
+    fn mk_app(a: &mut GlobalArena, f: ExprId, args: &[ExprId]) -> ExprId {
+        let mut cur = f;
+        for &arg in args {
+            cur = a.intern_app(cur, arg);
+        }
+        cur
+    }
+
+    struct Ids {
+        nu: NameId,
+        n_box: NameId,
+        n_bmk: NameId,
+        n_brec: NameId,
+        n_myprop: NameId,
+        n_bool: NameId,
+        n_b_true: NameId,
+        n_b_false: NameId,
+        n_nat: NameId,
+        n_zero: NameId,
+        n_succ: NameId,
+        n_eq: NameId,
+        n_refl: NameId,
+    }
+
+    fn build_wave0_arena() -> (GlobalArena, Ids) {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nu1 = a.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lu1 = a.intern_level(LevelNode::Param(nu1));
+        let type_u = a.intern_level(LevelNode::Succ(lu));
+        let sort_u = a.intern_sort(lu);
+        let sort_type_u = a.intern_sort(type_u);
+        let sort_u1 = a.intern_sort(lu1);
+
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let ny = a.intern_name_str(NameId::ANONYMOUS, "y");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // 1. `MyProp : Prop | MyProp.intro : MyProp`
+        let n_myprop = a.intern_name_str(NameId::ANONYMOUS, "MyProp");
+        let n_mp_intro = a.intern_name_str(n_myprop, "intro");
+        let n_mp_rec = a.intern_name_str(n_myprop, "rec");
+        let myprop_c = a.intern_const(n_myprop, &[]);
+        let mp_intro_c = a.intern_const(n_mp_intro, &[]);
+        let mp_mot_ty = a.intern_forall(nx, myprop_c, sort_u, BinderInfo::Default);
+        let mp_m_intro = a.intern_app(b0, mp_intro_c);
+        let mp_m_t = a.intern_app(b2, b0);
+        let mp_rec_ty = mk_pi(
+            &mut a,
+            &[(nx, mp_mot_ty), (nx, mp_m_intro), (nx, myprop_c)],
+            mp_m_t,
+        );
+        let mp_rhs = mk_lam(&mut a, &[(nx, mp_mot_ty), (nx, mp_m_intro)], b0);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_myprop,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_myprop]),
+                ctors: Box::new([n_mp_intro]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_mp_intro,
+                level_params: Box::new([]),
+                ty: myprop_c,
+                indep_ind: n_myprop,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_mp_rec,
+                level_params: Box::new([nu]),
+                ty: mp_rec_ty,
+                all: Box::new([n_myprop]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_mp_intro,
+                    nfields: 0,
+                    rhs: mp_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. `Bool : Type 0 | Bool.true | Bool.false`
+        let n_bool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let n_b_true = a.intern_name_str(n_bool, "true");
+        let n_b_false = a.intern_name_str(n_bool, "false");
+        let n_b_rec = a.intern_name_str(n_bool, "rec");
+        let bool_c = a.intern_const(n_bool, &[]);
+        let b_true_c = a.intern_const(n_b_true, &[]);
+        let b_false_c = a.intern_const(n_b_false, &[]);
+        let b_mot_ty = a.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+        let b_m_true = a.intern_app(b0, b_true_c);
+        let b_m_false = a.intern_app(b1, b_false_c);
+        let b_m_t = a.intern_app(b3, b0);
+        let b_rec_ty = mk_pi(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false), (nx, bool_c)],
+            b_m_t,
+        );
+        let b_rhs_true = mk_lam(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false)],
+            b1,
+        );
+        let b_rhs_false = mk_lam(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false)],
+            b0,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_bool,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_bool]),
+                ctors: Box::new([n_b_true, n_b_false]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_b_true,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: n_bool,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_b_false,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: n_bool,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_b_rec,
+                level_params: Box::new([nu]),
+                ty: b_rec_ty,
+                all: Box::new([n_bool]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_b_true,
+                        nfields: 0,
+                        rhs: b_rhs_true,
+                    },
+                    RecursorRule {
+                        ctor: n_b_false,
+                        nfields: 0,
+                        rhs: b_rhs_false,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. `Nat : Type 0 | Nat.zero | Nat.succ`
+        let n_nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = a.intern_name_str(n_nat, "zero");
+        let n_succ = a.intern_name_str(n_nat, "succ");
+        let n_nrec = a.intern_name_str(n_nat, "rec");
+        let nat_c = a.intern_const(n_nat, &[]);
+        let zero_c = a.intern_const(n_zero, &[]);
+        let succ_c = a.intern_const(n_succ, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let z_ty = a.intern_app(b0, zero_c);
+        let succ_b1 = a.intern_app(succ_c, b1);
+        let m_succ_b1 = a.intern_app(b3, succ_b1);
+        let m_b2_b0 = a.intern_app(b2, b0);
+        let s_ty = mk_pi(&mut a, &[(nx, nat_c), (ny, m_b2_b0)], m_succ_b1);
+        let m_b0 = a.intern_app(b3, b0);
+        let nrec_ty = mk_pi(
+            &mut a,
+            &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty), (nx, nat_c)],
+            m_b0,
+        );
+        let n_zero_rhs = mk_lam(&mut a, &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty)], b1);
+        let nrec_u = a.intern_const(n_nrec, &[lu]);
+        let r_a4 = mk_app(&mut a, nrec_u, &[b3, b2, b1, b0]);
+        let s_app = mk_app(&mut a, b1, &[b0, r_a4]);
+        let n_succ_rhs = mk_lam(
+            &mut a,
+            &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty), (nx, nat_c)],
+            s_app,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_zero,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: n_nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_succ,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: n_nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_nrec,
+                level_params: Box::new([nu]),
+                ty: nrec_ty,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_zero,
+                        nfields: 0,
+                        rhs: n_zero_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_succ,
+                        nfields: 1,
+                        rhs: n_succ_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 4. `PolyBox.{u} (α : Type u) : Type u | PolyBox.mk (val : α) : PolyBox.{u} α`
+        let n_box = a.intern_name_str(NameId::ANONYMOUS, "PolyBox");
+        let n_bmk = a.intern_name_str(n_box, "mk");
+        let n_brec = a.intern_name_str(n_box, "rec");
+        let box_u = a.intern_const(n_box, &[lu]);
+        let bmk_u = a.intern_const(n_bmk, &[lu]);
+        let box_ind_ty = a.intern_forall(nx, sort_type_u, sort_type_u, BinderInfo::Default);
+        let box_b1 = a.intern_app(box_u, b1);
+        let box_mk_ty = mk_pi(&mut a, &[(nx, sort_type_u), (ny, b0)], box_b1);
+        let box_b0 = a.intern_app(box_u, b0);
+        let box_mot_ty = a.intern_forall(nx, box_b0, sort_u1, BinderInfo::Default);
+        let mk_app_val = mk_app(&mut a, bmk_u, &[b2, b0]);
+        let minor_ret = a.intern_app(b1, mk_app_val);
+        let box_minor_ty = a.intern_forall(ny, b1, minor_ret, BinderInfo::Default);
+        let box_b2 = a.intern_app(box_u, b2);
+        let box_rec_ret = a.intern_app(b2, b0);
+        let box_rec_ty = mk_pi(
+            &mut a,
+            &[
+                (nx, sort_type_u),
+                (nx, box_mot_ty),
+                (nx, box_minor_ty),
+                (nx, box_b2),
+            ],
+            box_rec_ret,
+        );
+        let box_rhs_body = a.intern_app(b1, b0);
+        let box_rhs = mk_lam(
+            &mut a,
+            &[
+                (nx, sort_type_u),
+                (nx, box_mot_ty),
+                (nx, box_minor_ty),
+                (ny, b2),
+            ],
+            box_rhs_body,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_box,
+                level_params: Box::new([nu]),
+                ty: box_ind_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([n_box]),
+                ctors: Box::new([n_bmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_bmk,
+                level_params: Box::new([nu]),
+                ty: box_mk_ty,
+                indep_ind: n_box,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_brec,
+                level_params: Box::new([nu1, nu]),
+                ty: box_rec_ty,
+                all: Box::new([n_box]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_bmk,
+                    nfields: 1,
+                    rhs: box_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 5. `Eq.{u} (α : Sort u) (a : α) : α → Prop | Eq.refl (a : α) : Eq.{u} α a a`
+        let n_eq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_refl = a.intern_name_str(n_eq, "refl");
+        let n_eqrec = a.intern_name_str(n_eq, "rec");
+        let eq_u = a.intern_const(n_eq, &[lu]);
+        let refl_u = a.intern_const(n_refl, &[lu]);
+        let eq_ty = mk_pi(&mut a, &[(nx, sort_u), (nx, b0), (nx, b1)], prop);
+        let refl_ret = mk_app(&mut a, eq_u, &[b1, b0, b0]);
+        let refl_ty = mk_pi(&mut a, &[(nx, sort_u), (nx, b0)], refl_ret);
+        let eq_aab = mk_app(&mut a, eq_u, &[b2, b1, b0]);
+        let eq_mot_ty = mk_pi(&mut a, &[(ny, b1), (nx, eq_aab)], sort_u1);
+        let refl_aa = mk_app(&mut a, refl_u, &[b2, b1]);
+        let eq_minor_ty = mk_app(&mut a, b0, &[b1, refl_aa]);
+        let eq_abh = mk_app(&mut a, eq_u, &[b4, b3, b0]);
+        let eq_ret = mk_app(&mut a, b3, &[b1, b0]);
+        let eq_rec_ty = mk_pi(
+            &mut a,
+            &[
+                (nx, sort_u),
+                (nx, b0),
+                (nx, eq_mot_ty),
+                (nx, eq_minor_ty),
+                (ny, b3),
+                (nx, eq_abh),
+            ],
+            eq_ret,
+        );
+        let eq_rhs = mk_lam(
+            &mut a,
+            &[
+                (nx, sort_u),
+                (nx, b0),
+                (nx, eq_mot_ty),
+                (nx, eq_minor_ty),
+            ],
+            b0,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_eq,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([n_eq]),
+                ctors: Box::new([n_refl]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_refl,
+                level_params: Box::new([nu]),
+                ty: refl_ty,
+                indep_ind: n_eq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_eqrec,
+                level_params: Box::new([nu1, nu]),
+                ty: eq_rec_ty,
+                all: Box::new([n_eq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_refl,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        (
+            a,
+            Ids {
+                nu,
+                n_box,
+                n_bmk,
+                n_brec,
+                n_myprop,
+                n_bool,
+                n_b_true,
+                n_b_false,
+                n_nat,
+                n_zero,
+                n_succ,
+                n_eq,
+                n_refl,
+            },
+        )
+    }
+
+    let make_valid_wave1 = |a: &mut GlobalArena, ids: &Ids| {
+        let lu = a.intern_level(LevelNode::Param(ids.nu));
+        let type_u = a.intern_level(LevelNode::Succ(lu));
+        let sort_type_u = a.intern_sort(type_u);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let na = a.intern_name_str(NameId::ANONYMOUS, "α");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+
+        let box_u = a.intern_const(ids.n_box, &[lu]);
+        let bmk_u = a.intern_const(ids.n_bmk, &[lu]);
+        let brec_up1_u = a.intern_const(ids.n_brec, &[type_u, lu]);
+        let eq_up1 = a.intern_const(ids.n_eq, &[type_u]);
+        let refl_up1 = a.intern_const(ids.n_refl, &[type_u]);
+        let eq_0 = a.intern_const(ids.n_eq, &[LevelId::ZERO]);
+        let refl_0 = a.intern_const(ids.n_refl, &[LevelId::ZERO]);
+        let myprop_c = a.intern_const(ids.n_myprop, &[]);
+
+        // `def polyUnbox.{u} (α : Type u) (p : PolyBox.{u} α) : α := PolyBox.rec.{u+1, u} α (fun _ => α) (fun a => a) p`
+        let n_unbox = a.intern_name_str(NameId::ANONYMOUS, "polyUnbox");
+        let box_b0 = a.intern_app(box_u, b0);
+        let box_b1 = a.intern_app(box_u, b1);
+        let unbox_ty = mk_pi(a, &[(na, sort_type_u), (nx, box_b0)], b1);
+        let mot = a.intern_lam(nx, box_b1, b2, BinderInfo::Default);
+        let minor = a.intern_lam(nx, b1, b0, BinderInfo::Default);
+        let unbox_body = mk_app(a, brec_up1_u, &[b1, mot, minor, b0]);
+        let unbox_val = mk_lam(a, &[(na, sort_type_u), (nx, box_b0)], unbox_body);
+        a.push_decl(Decl::Definition {
+            name: n_unbox,
+            level_params: Box::new([ids.nu]),
+            ty: unbox_ty,
+            val: unbox_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_unbox]),
+        });
+
+        // `theorem wave1_poly_eta.{u} (α : Type u) (p : PolyBox.{u} α) :
+        //    Eq.{u+1} (PolyBox.{u} α) (PolyBox.mk.{u} α (polyUnbox.{u} α p)) p := Eq.refl.{u+1} _ p`
+        let n_thm_eta = a.intern_name_str(NameId::ANONYMOUS, "wave1_poly_eta");
+        let unbox_u = a.intern_const(n_unbox, &[lu]);
+        let unbox_app = mk_app(a, unbox_u, &[b1, b0]);
+        let reboxed = mk_app(a, bmk_u, &[b1, unbox_app]);
+        let eq_eta = mk_app(a, eq_up1, &[box_b1, reboxed, b0]);
+        let eta_ty = mk_pi(a, &[(na, sort_type_u), (nx, box_b0)], eq_eta);
+        let refl_eta = mk_app(a, refl_up1, &[box_b1, b0]);
+        let eta_val = mk_lam(a, &[(na, sort_type_u), (nx, box_b0)], refl_eta);
+        a.push_decl(Decl::Theorem {
+            name: n_thm_eta,
+            level_params: Box::new([ids.nu]),
+            ty: eta_ty,
+            val: eta_val,
+            all: Box::new([n_thm_eta]),
+        });
+
+        // `theorem wave1_prop_irr (h1 h2 : MyProp) : Eq.{0} MyProp h1 h2 := Eq.refl.{0} MyProp h1`
+        let n_thm_prop = a.intern_name_str(NameId::ANONYMOUS, "wave1_prop_irr");
+        let eq_prop = mk_app(a, eq_0, &[myprop_c, b1, b0]);
+        let prop_irr_ty = mk_pi(a, &[(nx, myprop_c), (nx, myprop_c)], eq_prop);
+        let refl_prop = mk_app(a, refl_0, &[myprop_c, b1]);
+        let prop_irr_val = mk_lam(a, &[(nx, myprop_c), (nx, myprop_c)], refl_prop);
+        a.push_decl(Decl::Theorem {
+            name: n_thm_prop,
+            level_params: Box::new([]),
+            ty: prop_irr_ty,
+            val: prop_irr_val,
+            all: Box::new([n_thm_prop]),
+        });
+    };
+
+    // Wave 0 + Wave 1 accepted in a single multi-wave `StreamingOleanSession`.
+    let (mut a, ids) = build_wave0_arena();
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    };
+    let mut session = StreamingOleanSession::new(cfg);
+    let out0 = session.verify_wave(&a, 0, &[]);
+    assert!(matches!(out0, KernelOutcome::Accepted), "wave0 failed: {out0:?}");
+
+    let w1_start = a.num_decls();
+    make_valid_wave1(&mut a, &ids);
+    let out1 = session.verify_wave(&a, w1_start, &[]);
+    assert!(matches!(out1, KernelOutcome::Accepted), "wave1 failed: {out1:?}");
+
+    // Negative soundness checks in Wave 2 on fresh streaming sessions seeded with Wave 0+1:
+    // forged `Bool.true = Bool.false`, `Nat.zero = Nat.succ Nat.zero`, and
+    // `PolyBox.mk Bool true = PolyBox.mk Bool false` MUST all be REJECTED.
+    for forge_kind in 0..3 {
+        let (mut fa, fids) = build_wave0_arena();
+        let mut f_sess = StreamingOleanSession::new(cfg);
+        assert!(matches!(f_sess.verify_wave(&fa, 0, &[]), KernelOutcome::Accepted));
+        let f_w1 = fa.num_decls();
+        make_valid_wave1(&mut fa, &fids);
+        assert!(matches!(f_sess.verify_wave(&fa, f_w1, &[]), KernelOutcome::Accepted));
+
+        let f_w2 = fa.num_decls();
+        let l1 = fa.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let eq_1 = fa.intern_const(fids.n_eq, &[l1]);
+        let refl_1 = fa.intern_const(fids.n_refl, &[l1]);
+        let n_forged = fa.intern_name_str(NameId::ANONYMOUS, "forged");
+        let (ty_target, lhs, rhs) = match forge_kind {
+            0 => (
+                fa.intern_const(fids.n_bool, &[]),
+                fa.intern_const(fids.n_b_true, &[]),
+                fa.intern_const(fids.n_b_false, &[]),
+            ),
+            1 => {
+                let nc = fa.intern_const(fids.n_nat, &[]);
+                let zc = fa.intern_const(fids.n_zero, &[]);
+                let sc = fa.intern_const(fids.n_succ, &[]);
+                let one = fa.intern_app(sc, zc);
+                (nc, zc, one)
+            }
+            _ => {
+                let bool_c = fa.intern_const(fids.n_bool, &[]);
+                let box_0 = fa.intern_const(fids.n_box, &[LevelId::ZERO]);
+                let bmk_0 = fa.intern_const(fids.n_bmk, &[LevelId::ZERO]);
+                let bt_c = fa.intern_const(fids.n_b_true, &[]);
+                let bf_c = fa.intern_const(fids.n_b_false, &[]);
+                let box_bool = fa.intern_app(box_0, bool_c);
+                let bt = mk_app(&mut fa, bmk_0, &[bool_c, bt_c]);
+                let bf = mk_app(&mut fa, bmk_0, &[bool_c, bf_c]);
+                (box_bool, bt, bf)
+            }
+        };
+        let forged_ty = mk_app(&mut fa, eq_1, &[ty_target, lhs, rhs]);
+        let forged_val = mk_app(&mut fa, refl_1, &[ty_target, lhs]);
+        fa.push_decl(Decl::Theorem {
+            name: n_forged,
+            level_params: Box::new([]),
+            ty: forged_ty,
+            val: forged_val,
+            all: Box::new([n_forged]),
+        });
+        let out_forged = f_sess.verify_wave(&fa, f_w2, &[]);
+        assert!(
+            matches!(out_forged, KernelOutcome::Rejected(_)),
+            "forged wave2 proof (kind={forge_kind}) MUST be rejected, got {out_forged:?}"
+        );
+    }
+}
+
+

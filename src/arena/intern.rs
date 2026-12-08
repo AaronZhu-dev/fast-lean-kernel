@@ -594,6 +594,7 @@ pub struct ArenaCheckpoint {
     pub cold_strings_len: usize,
     pub decls_len: usize,
     pub inductive_blocks_len: usize,
+    pub extra_theorems_len: usize,
 }
 
 /// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
@@ -614,6 +615,9 @@ pub struct GlobalArena {
     pub decl_meta: Vec<DeclMeta>,
     /// Block grouping spans for atomic `inductive` declarations (parallel to NDJSON inductive lines).
     pub inductive_blocks: Vec<InductiveBlockSpan>,
+    /// Re-exported `Decl::Theorem` copies with identical signature to a primary declaration in
+    /// `decls` but a distinct proof body (`val`) that must still be type-checked and axiom-audited.
+    pub extra_theorems: Vec<Decl>,
     /// Optional export format version from `"meta"."format"."version"`.
     pub format_version: Option<Box<str>>,
 
@@ -623,6 +627,8 @@ pub struct GlobalArena {
     expr_table: InternTable,
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
+    /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
+    mutation_epoch: u64,
 }
 
 impl Default for GlobalArena {
@@ -664,11 +670,13 @@ impl GlobalArena {
             level_has_param,
             decl_meta: Vec::with_capacity(decls_cap),
             inductive_blocks: Vec::new(),
+            extra_theorems: Vec::new(),
             format_version: None,
             name_table: InternTable::with_capacity(names_cap),
             level_table: InternTable::with_capacity(levels_cap),
             expr_table: InternTable::with_capacity(exprs_cap),
             arena_id: alloc_arena_id(),
+            mutation_epoch: 0,
         }
     }
 
@@ -678,10 +686,17 @@ impl GlobalArena {
         self.arena_id
     }
 
+    /// Monotonic mutation epoch (incremented on rollback or staged replacement).
+    #[inline]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
     /// Preserve the logical arena identity when replacing an empty staged arena in place.
     #[inline]
     pub(crate) fn copy_arena_id_from(&mut self, other: &GlobalArena) {
         self.arena_id = other.arena_id;
+        self.mutation_epoch = other.mutation_epoch.wrapping_add(1);
     }
 
     // -------------------------------------------------------------------------
@@ -1917,6 +1932,7 @@ impl GlobalArena {
             cold_strings_len: self.cold_strings.len(),
             decls_len: self.decls.len(),
             inductive_blocks_len: self.inductive_blocks.len(),
+            extra_theorems_len: self.extra_theorems.len(),
         }
     }
 
@@ -1979,6 +1995,12 @@ impl GlobalArena {
             ckpt.inductive_blocks_len,
             self.inductive_blocks.len()
         );
+        assert!(
+            ckpt.extra_theorems_len <= self.extra_theorems.len(),
+            "ArenaCheckpoint extra_theorems_len ({}) out of bounds (<= {})",
+            ckpt.extra_theorems_len,
+            self.extra_theorems.len()
+        );
 
         let old_names_len = self.names.len();
         let names = &self.names;
@@ -2037,6 +2059,8 @@ impl GlobalArena {
         self.decls.truncate(ckpt.decls_len);
         self.decl_meta.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
+        self.extra_theorems.truncate(ckpt.extra_theorems_len);
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 }
 

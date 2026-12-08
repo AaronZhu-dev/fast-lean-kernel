@@ -113,7 +113,7 @@ impl<K: Eq, V> GenMap<K, V> {
         })
     }
 
-    /// Enumerate live `(key, value)` pairs in the current generation.
+    /// Enumerate only live `(key, value)` pairs; stale generations may contain recycled handles.
     pub(crate) fn entries_current(&self) -> impl Iterator<Item = (&K, &V)> {
         let slots = if self.len == 0 { &[][..] } else { &self.slots[..] };
         slots.iter().filter_map(move |slot| match slot {
@@ -774,6 +774,7 @@ impl ScratchArena {
         self.defeq_val_pair_buf.clear();
         self.nbe_levels.clear();
         self.nbe_intern.clear_o1();
+        self.nbe_intern.enabled = true;
         self.clear_caches_o1();
         self.reset_count += 1;
     }

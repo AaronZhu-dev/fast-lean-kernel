@@ -489,7 +489,7 @@ mod tests {
         let value = tc.nbe.alloc_val(NbeVal::LitNatSmall(23));
         let frame = tc.nbe.alloc_env(NbeEnvFrame { val: value, prev: EMPTY_ENV, len: 1 });
         *tc.nbe.get_val_mut(prefix) = NbeVal::Thunk {
-            expr: ExprId(0), env: frame, lsubst: EMPTY_LEVEL_SUBST,
+            expr: ExprId(0), env: frame, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         };
         let cache = GenMap::with_capacity_pow2(16);
         inner.collect(&mut tc, &EvalState::ReturnVal(outer_local), &[], &cache, &cache);
@@ -516,7 +516,7 @@ mod tests {
         let env = tc.nbe.alloc_env(NbeEnvFrame { val: env_value, prev: EMPTY_ENV, len: 1 });
         // A suspended caller's thunk can be forced to reference newer nodes.
         *tc.nbe.get_val_mut(prefix) = NbeVal::Thunk {
-            expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST,
+            expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         };
         let arg = tc.nbe.alloc_val(NbeVal::Sort(LevelId(2)));
         let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
