@@ -2,7 +2,11 @@
 //!
 //! Designed for zero-lock, zero-reallocation reuse across declarations on each worker thread.
 
+use crate::kernel::defeq::DefEqScratch;
+use crate::kernel::infer::InferScratch;
+use crate::kernel::whnf::{ReadbackScratch, WhnfEvalScratch};
 use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
+use num_bigint::BigUint;
 use rustc_hash::FxHasher;
 use std::hash::{Hash, Hasher};
 
@@ -473,12 +477,28 @@ pub struct ScratchArena {
     pub val_buf: Vec<ValId>,
     /// Reusable raw byte bump buffer for scratch encoding/serialization.
     pub bytes: Vec<u8>,
+    /// Externalized `BigUint` pool backing `NbeVal::LitNatBig(u32)` so `NbeVal: Copy`.
+    pub big_nats: Vec<BigUint>,
     /// O(1)-clearable local definitional-equality cache.
     pub defeq_cache: GenMap<(u32, u32), bool>,
     /// O(1)-clearable local WHNF reduction cache.
     pub whnf_cache: GenMap<u32, u32>,
     /// O(1)-clearable local type-inference cache.
     pub infer_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration closed `is_prop` cache.
+    pub(crate) prop_cache: GenMap<u32, bool>,
+    /// Reusable pair buffer for `defeq` iterative congruence frames.
+    pub(crate) defeq_pair_buf: Vec<(ExprId, ExprId)>,
+    /// Pool of reusable `ExprId` vectors for `defeq` binder telescopes.
+    pub(crate) expr_vec_pool: Vec<Vec<ExprId>>,
+    /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
+    pub(crate) whnf_eval_pool: Vec<WhnfEvalScratch>,
+    /// Pool of reusable NbE readback scratch workspaces (re-entrancy safe).
+    pub(crate) rb_pool: Vec<ReadbackScratch>,
+    /// Pool of reusable DefEq scratch workspaces (re-entrancy safe).
+    pub(crate) defeq_pool: Vec<DefEqScratch>,
+    /// Pool of reusable type-inference scratch workspaces (re-entrancy safe).
+    pub(crate) infer_pool: Vec<InferScratch>,
     reset_count: u64,
 }
 
@@ -499,9 +519,17 @@ impl ScratchArena {
             level_buf: Vec::with_capacity(64),
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
+            big_nats: Vec::new(),
             defeq_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
+            prop_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            defeq_pair_buf: Vec::with_capacity(64),
+            expr_vec_pool: Vec::new(),
+            whnf_eval_pool: Vec::new(),
+            rb_pool: Vec::new(),
+            defeq_pool: Vec::new(),
+            infer_pool: Vec::new(),
             reset_count: 0,
         }
     }
@@ -512,9 +540,17 @@ impl ScratchArena {
             level_buf: Vec::with_capacity(64),
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
+            big_nats: Vec::new(),
             defeq_cache: GenMap::with_capacity_pow2(defeq_cap),
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
+            prop_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            defeq_pair_buf: Vec::with_capacity(64),
+            expr_vec_pool: Vec::new(),
+            whnf_eval_pool: Vec::new(),
+            rb_pool: Vec::new(),
+            defeq_pool: Vec::new(),
+            infer_pool: Vec::new(),
             reset_count: 0,
         }
     }
@@ -549,6 +585,7 @@ impl ScratchArena {
         self.defeq_cache.clear_o1();
         self.whnf_cache.clear_o1();
         self.infer_cache.clear_o1();
+        self.prop_cache.clear_o1();
     }
 
     /// Reset all scratch buffers (keeping capacity) and clear all `GenMap` caches in O(1).
@@ -558,6 +595,8 @@ impl ScratchArena {
         self.level_buf.clear();
         self.val_buf.clear();
         self.bytes.clear();
+        self.big_nats.clear();
+        self.defeq_pair_buf.clear();
         self.clear_caches_o1();
         self.reset_count += 1;
     }
@@ -581,9 +620,116 @@ impl ScratchArena {
             self.bytes.clear();
             self.bytes.shrink_to(16_384);
         }
+        if self.big_nats.capacity() > 4_096 {
+            self.big_nats.clear();
+            self.big_nats.shrink_to(1_024);
+        }
+        if self.defeq_pair_buf.capacity() > 65_536 {
+            self.defeq_pair_buf.clear();
+            self.defeq_pair_buf.shrink_to(16_384);
+        }
         self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
         self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
+        self.prop_cache.shrink_to_if_gt(1 << 16, 1 << 8);
+        if self.expr_vec_pool.len() > 4 {
+            self.expr_vec_pool.truncate(4);
+        }
+        for v in &mut self.expr_vec_pool {
+            if v.capacity() > 1_024 {
+                v.clear();
+                v.shrink_to(256);
+            }
+        }
+        if self.whnf_eval_pool.len() > 2 {
+            self.whnf_eval_pool.truncate(2);
+        }
+        for s in &mut self.whnf_eval_pool {
+            s.shrink_if_bloated();
+        }
+        if self.rb_pool.len() > 2 {
+            self.rb_pool.truncate(2);
+        }
+        for s in &mut self.rb_pool {
+            s.shrink_if_bloated();
+        }
+        if self.defeq_pool.len() > 2 {
+            self.defeq_pool.truncate(2);
+        }
+        for s in &mut self.defeq_pool {
+            s.shrink_if_bloated();
+        }
+        if self.infer_pool.len() > 2 {
+            self.infer_pool.truncate(2);
+        }
+        for s in &mut self.infer_pool {
+            s.shrink_if_bloated();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_expr_vec(&mut self) -> Vec<ExprId> {
+        self.expr_vec_pool.pop().unwrap_or_default()
+    }
+
+    #[inline]
+    pub(crate) fn return_expr_vec(&mut self, mut v: Vec<ExprId>) {
+        v.clear();
+        if v.capacity() <= 1_024 && self.expr_vec_pool.len() < 8 {
+            self.expr_vec_pool.push(v);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_whnf_eval_scratch(&mut self) -> WhnfEvalScratch {
+        self.whnf_eval_pool.pop().unwrap_or_else(WhnfEvalScratch::new)
+    }
+
+    #[inline]
+    pub(crate) fn return_whnf_eval_scratch(&mut self, mut ws: WhnfEvalScratch) {
+        ws.clear_o1();
+        if self.whnf_eval_pool.len() < 8 {
+            self.whnf_eval_pool.push(ws);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_rb_scratch(&mut self) -> ReadbackScratch {
+        self.rb_pool.pop().unwrap_or_else(ReadbackScratch::new)
+    }
+
+    #[inline]
+    pub(crate) fn return_rb_scratch(&mut self, mut rs: ReadbackScratch) {
+        rs.clear();
+        if self.rb_pool.len() < 8 {
+            self.rb_pool.push(rs);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_defeq_scratch(&mut self) -> DefEqScratch {
+        self.defeq_pool.pop().unwrap_or_else(DefEqScratch::new)
+    }
+
+    #[inline]
+    pub(crate) fn return_defeq_scratch(&mut self, mut ds: DefEqScratch) {
+        ds.clear_o1();
+        if self.defeq_pool.len() < 8 {
+            self.defeq_pool.push(ds);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn take_infer_scratch(&mut self) -> InferScratch {
+        self.infer_pool.pop().unwrap_or_else(InferScratch::new)
+    }
+
+    #[inline]
+    pub(crate) fn return_infer_scratch(&mut self, mut is: InferScratch) {
+        is.clear();
+        if self.infer_pool.len() < 8 {
+            self.infer_pool.push(is);
+        }
     }
 
     #[inline]
@@ -692,14 +838,20 @@ mod tests {
         scratch.defeq_cache.insert((1, 2), true);
         scratch.whnf_cache.insert(1, 9);
         scratch.infer_cache.insert(1, 5);
+        scratch.prop_cache.insert(7, true);
+        scratch.big_nats.push(BigUint::from(99u64));
+        scratch.defeq_pair_buf.push((ExprId(1), ExprId(2)));
 
         scratch.reset_o1();
         assert_eq!(scratch.reset_count(), 1);
         assert!(scratch.expr_buf.is_empty());
+        assert!(scratch.big_nats.is_empty());
+        assert!(scratch.defeq_pair_buf.is_empty());
         assert!(scratch.defeq_cache.is_empty());
         assert_eq!(scratch.defeq_cache.get(&(1, 2)), None);
         assert_eq!(scratch.whnf_cache.get(&1), None);
         assert_eq!(scratch.infer_cache.get(&1), None);
+        assert_eq!(scratch.prop_cache.get(&7), None);
     }
 
     #[test]
