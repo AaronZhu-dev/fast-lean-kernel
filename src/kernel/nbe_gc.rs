@@ -10,12 +10,6 @@
 use super::*;
 use crate::arena::scratch::TypedBumpMark;
 
-enum Root {
-    Val(ValId),
-    Env(EnvId),
-    Spine(SpineId),
-}
-
 // One bit per suffix slot. Padding bits are permanently marked so sweeping
 // whole words cannot manufacture a free handle beyond the end of an arena.
 struct MarkBits {
@@ -62,7 +56,9 @@ struct MarkWork {
     envs: MarkBits,
     spines: MarkBits,
     bigs: MarkBits,
-    pending: Vec<Root>,
+    // Environment/spine predecessor chains are traced at discovery. Only
+    // value edges branch back into the graph, so the frontier needs no tag.
+    pending: Vec<ValId>,
     #[cfg(test)]
     queued_nodes: usize,
 }
@@ -83,7 +79,7 @@ impl MarkWork {
     fn mark_val(&mut self, id: ValId) {
         if (id.0 as usize) < self.floor.vals { return; }
         if self.vals.claim(id.0 as usize - self.floor.vals) {
-            self.pending.push(Root::Val(id));
+            self.pending.push(id);
             #[cfg(test)] { self.queued_nodes += 1; }
         }
     }
@@ -95,10 +91,11 @@ impl MarkWork {
     }
 
     #[inline]
-    fn mark_env(&mut self, id: EnvId) {
-        if self.claim_env(id) {
-            self.pending.push(Root::Env(id));
-            #[cfg(test)] { self.queued_nodes += 1; }
+    fn mark_env(&mut self, tc: &TcState<'_>, mut id: EnvId) {
+        while self.claim_env(id) {
+            let frame = tc.nbe.get_env(id);
+            self.mark_val(frame.val);
+            id = frame.prev;
         }
     }
 
@@ -109,10 +106,11 @@ impl MarkWork {
     }
 
     #[inline]
-    fn mark_spine(&mut self, id: SpineId) {
-        if self.claim_spine(id) {
-            self.pending.push(Root::Spine(id));
-            #[cfg(test)] { self.queued_nodes += 1; }
+    fn mark_spine(&mut self, tc: &TcState<'_>, mut id: SpineId) {
+        while self.claim_spine(id) {
+            let frame = tc.nbe.get_spine(id);
+            self.mark_val(frame.arg);
+            id = frame.prev;
         }
     }
 
@@ -198,21 +196,21 @@ impl Collector {
         // not followed: each changed prefix value is an independent root.
         for &id in tc.nbe.prefix_writes_since(self.mutation_start) {
             if (id.0 as usize) < self.floor.vals {
-                trace_value(tc.nbe.get_val(id), &mut marks);
+                trace_value(tc, tc.nbe.get_val(id), &mut marks);
             }
         }
         match state {
             EvalState::EvalExpr { expr: _, env, env_len: _, lp: _, la: _, spine, spine_len: _ } => {
-                marks.mark_env(*env);
-                marks.mark_spine(*spine);
+                marks.mark_env(tc, *env);
+                marks.mark_spine(tc, *spine);
             }
             EvalState::ApplySpine { val, spine, spine_len: _ } => {
                 marks.mark_val(*val);
-                marks.mark_spine(*spine);
+                marks.mark_spine(tc, *spine);
             }
             EvalState::ApplyConst { name: _, const_ls: _, spine, spine_len: _ }
             | EvalState::DeltaUnfold { name: _, const_ls: _, spine, spine_len: _ } => {
-                marks.mark_spine(*spine);
+                marks.mark_spine(tc, *spine);
             }
             EvalState::ReturnVal(val) => marks.mark_val(*val),
         }
@@ -221,13 +219,13 @@ impl Collector {
             match frame {
                 WhnfFrame::MemoThunk { thunk_val, spine, spine_len: _, prev_delta: _ } => {
                     marks.mark_val(*thunk_val);
-                    marks.mark_spine(*spine);
+                    marks.mark_spine(tc, *spine);
                 }
                 WhnfFrame::MemoFVar { fvar: _, delta_used: _, spine, spine_len: _ }
                 | WhnfFrame::MemoClosedExpr { expr: _, delta_used: _, spine, spine_len: _ }
                 | WhnfFrame::ReduceProj { struct_name: _, field_idx: _, spine, spine_len: _, prev_delta: _ }
                 | WhnfFrame::StringExpandProj { struct_name: _, field_idx: _, spine, spine_len: _, prev_delta: _ } => {
-                    marks.mark_spine(*spine);
+                    marks.mark_spine(tc, *spine);
                 }
                 WhnfFrame::NatSucc { const_ls: _, trailing: _, prev_delta: _ } => {}
                 WhnfFrame::NatBinOp1 { op: _, name: _, const_ls: _, other_arg,
@@ -251,30 +249,8 @@ impl Collector {
         for &id in &tc.scratch.val_buf { marks.mark_val(id); }
         for &id in fvars.values_current() { marks.mark_val(id); }
         for &id in closed.values_current() { marks.mark_val(id); }
-        while let Some(root) = marks.pending.pop() {
-            match root {
-                Root::Val(id) => {
-                    trace_value(tc.nbe.get_val(id), &mut marks);
-                }
-                Root::Env(id) => {
-                    let mut current = id;
-                    loop {
-                        let frame = tc.nbe.get_env(current);
-                        marks.mark_val(frame.val);
-                        if !marks.claim_env(frame.prev) { break; }
-                        current = frame.prev;
-                    }
-                }
-                Root::Spine(id) => {
-                    let mut current = id;
-                    loop {
-                        let frame = tc.nbe.get_spine(current);
-                        marks.mark_val(frame.arg);
-                        if !marks.claim_spine(frame.prev) { break; }
-                        current = frame.prev;
-                    }
-                }
-            }
+        while let Some(id) = marks.pending.pop() {
+            trace_value(tc, tc.nbe.get_val(id), &mut marks);
         }
         #[cfg(test)]
         let queued_nodes = marks.queued_nodes;
@@ -335,19 +311,19 @@ impl Collector {
     }
 }
 
-fn trace_value(value: &NbeVal, marks: &mut MarkWork) {
+fn trace_value(tc: &TcState<'_>, value: &NbeVal, marks: &mut MarkWork) {
     match value {
         NbeVal::Lam { binder_name: _, binder_info: _, domain_ty: _, body: _, env,
             level_params: _, level_args: _ }
         | NbeVal::Pi { binder_name: _, binder_info: _, domain_ty: _, body: _, env,
             level_params: _, level_args: _ }
-        | NbeVal::Thunk { expr: _, env, level_params: _, level_args: _ } => marks.mark_env(*env),
+        | NbeVal::Thunk { expr: _, env, level_params: _, level_args: _ } => marks.mark_env(tc, *env),
         NbeVal::ConstLazy { name: _, levels: _, spine }
         | NbeVal::NeutralFVar { fvar: _, spine }
-        | NbeVal::NeutralBVar { idx: _, spine } => marks.mark_spine(*spine),
+        | NbeVal::NeutralBVar { idx: _, spine } => marks.mark_spine(tc, *spine),
         NbeVal::NeutralProj { struct_name: _, field_idx: _, struct_val, spine } => {
             marks.mark_val(*struct_val);
-            marks.mark_spine(*spine);
+            marks.mark_spine(tc, *spine);
         }
         NbeVal::LitNatBig(id) => marks.mark_big(*id),
         NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) => {},
@@ -395,7 +371,7 @@ mod tests {
         gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
         let sample = take_samples().pop().unwrap();
         assert_eq!(sample.live_slots, 3);
-        assert_eq!(sample.queued_nodes, 3, "aliases and sentinels must not create extra work");
+        assert_eq!(sample.queued_nodes, 2, "only the two distinct values need queue entries");
         assert!(sample.worklist_capacity < 100, "worklist memory must not scale with 10000 alias roots");
         assert_eq!(tc.nbe.reuse_slots().vals, vec![dead.0]);
         assert!(tc.nbe.reuse_slots().spines.is_empty());
@@ -432,7 +408,7 @@ mod tests {
         gc.collect(&mut tc, &EvalState::ReturnVal(roots[0]), &[], &empty, &empty);
         let sample = take_samples().pop().unwrap();
         assert_eq!(sample.live_slots, 2 * 1024 + 5);
-        assert!(sample.queued_nodes <= 9, "shared chain links are traced directly");
+        assert_eq!(sample.queued_nodes, 5, "environment/spine links never enter the value frontier");
         assert!(sample.worklist_capacity < 100);
         assert!(tc.nbe.reuse_slots().vals.is_empty());
         assert!(tc.nbe.reuse_slots().envs.is_empty());
