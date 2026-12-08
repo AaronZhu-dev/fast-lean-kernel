@@ -137,6 +137,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     tc.nbe.rollback(nbe_mark);
     tc.scratch.level_buf.truncate(level_mark);
     tc.scratch.big_nats.truncate(big_nat_mark);
+    tc.scratch.big_nat_free.retain(|&id| (id as usize) < big_nat_mark);
     res
 }
 
@@ -1137,8 +1138,7 @@ fn alloc_big_nat_val(tc: &mut TcState<'_>, b: BigUint) -> ValId {
     if let Some(small) = b.to_u64() {
         return tc.nbe.alloc_val(NbeVal::LitNatSmall(small));
     }
-    let idx = u32::try_from(tc.scratch.big_nats.len()).expect("ScratchArena::big_nats overflow");
-    tc.scratch.big_nats.push(b);
+    let idx = tc.scratch.alloc_big_nat(b);
     tc.nbe.alloc_val(NbeVal::LitNatBig(idx))
 }
 
@@ -1279,10 +1279,12 @@ fn eval_to_val<'a>(
 ) -> Result<ValId, KernelError> {
     let val_mark = tc.scratch.val_buf.len();
     let previous = tc.nbe.begin_reuse_scope();
+    let previous_big = std::mem::take(&mut tc.scratch.big_nat_free);
     let mut ws = tc.scratch.take_whnf_eval_scratch();
     let res = eval_to_val_inner(env, tc, initial_delta, root_expr, force_root_proj, &mut ws);
     tc.scratch.return_whnf_eval_scratch(ws);
     tc.nbe.end_reuse_scope(previous);
+    tc.scratch.big_nat_free = previous_big;
     tc.scratch.val_buf.truncate(val_mark);
     res
 }

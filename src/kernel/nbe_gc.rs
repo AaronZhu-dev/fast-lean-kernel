@@ -3,7 +3,8 @@
 //! Collection runs only between evaluator states, never while Rust locals hold
 //! unregistered handles. Every node predating the invocation is conservatively
 //! rooted: this protects suspended outer evaluators, readback and their caches.
-//! Universe slices, cold BigUint storage and expression IDs are not reclaimed.
+//! Universe slices and expression IDs are not reclaimed. Cold BigUint slots
+//! follow the same invocation boundary and are traced through values/frames.
 
 use super::*;
 use crate::arena::scratch::TypedBumpMark;
@@ -16,13 +17,15 @@ enum Root {
 
 pub(super) struct Collector {
     floor: TypedBumpMark,
+    big_floor: usize,
     last: u64,
     budget: u64,
 }
 
 impl Collector {
     pub(super) fn new(tc: &TcState<'_>) -> Self {
-        Self { floor: tc.nbe.mark(), last: tc.nbe.allocations(), budget: 65_536 }
+        Self { floor: tc.nbe.mark(), big_floor: tc.scratch.big_nats.len(),
+            last: tc.nbe.allocations(), budget: 65_536 }
     }
 
     #[inline]
@@ -43,6 +46,8 @@ impl Collector {
         let mut vals = vec![false; tc.nbe.vals.len()];
         let mut envs = vec![false; tc.nbe.envs.len()];
         let mut spines = vec![false; tc.nbe.spines.len()];
+        let mut bigs = vec![false; tc.scratch.big_nats.len()];
+        bigs[..self.big_floor].fill(true);
         let mut pending = Vec::new();
         pending.extend((0..self.floor.vals).map(|i| Root::Val(ValId(i as u32))));
         pending.extend((0..self.floor.envs).map(|i| Root::Env(EnvId(i as u32))));
@@ -77,8 +82,11 @@ impl Collector {
                 WhnfFrame::NatBinOp1 { other_arg, .. } => {
                     pending.push(Root::Val(*other_arg));
                 }
-                WhnfFrame::NatBinOp2 { first_val, .. } => {
+                WhnfFrame::NatBinOp2 { first_val, first_nat, .. } => {
                     pending.push(Root::Val(*first_val));
+                    if let NatArg::Big(id) = first_nat {
+                        bigs[*id as usize] = true;
+                    }
                 }
                 WhnfFrame::QuotReduce { .. }
                 | WhnfFrame::RecursorMajor { .. }
@@ -103,8 +111,8 @@ impl Collector {
                             pending.push(Root::Val(*struct_val));
                             pending.push(Root::Spine(*spine));
                         }
-                        NbeVal::Sort(_) | NbeVal::LitNatSmall(_)
-                        | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {},
+                        NbeVal::LitNatBig(id) => bigs[*id as usize] = true,
+                        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) => {},
                     }
                 }
                 Root::Env(id) => {
@@ -142,6 +150,14 @@ impl Collector {
             if !live {
                 *tc.nbe.spines.get_mut(i as u32) = NbeSpine::default();
                 tc.nbe.reuse_slots().spines.push(i as u32);
+            }
+        }
+        tc.scratch.big_nat_free.clear();
+        for (i, live) in bigs.iter().enumerate().skip(self.big_floor) {
+            if !live {
+                // Release the limbs as well as recycling the cold handle.
+                tc.scratch.big_nats[i] = BigUint::default();
+                tc.scratch.big_nat_free.push(i as u32);
             }
         }
         let live = vals.iter().skip(self.floor.vals).filter(|&&x| x).count()
@@ -204,6 +220,41 @@ mod tests {
         assert_eq!(tc.nbe.get_spine(spine).arg, arg);
         tc.nbe.end_reuse_scope(previous);
         assert!(tc.nbe.reuse_slots().vals.is_empty());
+    }
+
+    #[test]
+    fn cold_nat_roots_release_limbs_and_reuse_without_crossing_nested_floors() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let large = BigUint::from(1u64) << 128usize;
+        let prefix = tc.scratch.alloc_big_nat(large.clone());
+        let mut gc = Collector::new(&tc);
+        let value = alloc_big_nat_val(&mut tc, large.clone() + 1u64);
+        let framed = tc.scratch.alloc_big_nat(large.clone() + 2u64);
+        let unused = tc.scratch.alloc_big_nat(large.clone() + 3u64);
+        let first_val = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let frames = [WhnfFrame::NatBinOp2 {
+            op: NativeNatBinOp::Add, name: NameId::ANONYMOUS,
+            const_ls: EMPTY_LEVEL_SLICE, first_nat: NatArg::Big(framed),
+            first_val, arg1_first: true, trailing: EMPTY_VAL_SLICE,
+            prev_delta: DeltaMode::Off,
+        }];
+        gc.collect(&mut tc, &EvalState::ReturnVal(value), &frames,
+            &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
+        assert_eq!(tc.scratch.big_nat_free, vec![unused]);
+        assert_eq!(tc.scratch.big_nats[prefix as usize], large);
+        assert_eq!(tc.scratch.big_nats[framed as usize], large.clone() + 2u64);
+        assert_eq!(tc.scratch.big_nats[unused as usize].bits(), 0);
+        let mark = tc.scratch.big_nats.len();
+        let suspended = std::mem::take(&mut tc.scratch.big_nat_free);
+        let inner = tc.scratch.alloc_big_nat(large.clone());
+        assert_eq!(inner as usize, mark);
+        tc.scratch.big_nats.truncate(mark);
+        tc.scratch.big_nat_free = suspended;
+        assert_eq!(tc.scratch.alloc_big_nat(large.clone() + 4u64), unused);
+        assert_eq!(tc.scratch.big_nats.len(), mark);
+        assert!(matches!(tc.nbe.get_val(value), NbeVal::LitNatBig(id)
+            if tc.scratch.big_nats[*id as usize] == large + 1u64));
     }
 
     #[test]

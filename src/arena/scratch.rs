@@ -530,6 +530,8 @@ pub struct ScratchArena {
     pub bytes: Vec<u8>,
     /// Externalized `BigUint` pool backing `NbeVal::LitNatBig(u32)` so `NbeVal: Copy`.
     pub big_nats: Vec<BigUint>,
+    /// Invocation-local cold slots; suspended together with nested NbE reuse.
+    pub(crate) big_nat_free: Vec<u32>,
     /// O(1)-clearable local definitional-equality cache.
     pub defeq_cache: GenMap<(u32, u32), bool>,
     /// O(1)-clearable local WHNF reduction cache.
@@ -571,6 +573,7 @@ impl ScratchArena {
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
             big_nats: Vec::new(),
+            big_nat_free: Vec::new(),
             defeq_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
@@ -592,6 +595,7 @@ impl ScratchArena {
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
             big_nats: Vec::new(),
+            big_nat_free: Vec::new(),
             defeq_cache: GenMap::with_capacity_pow2(defeq_cap),
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
@@ -603,6 +607,18 @@ impl ScratchArena {
             defeq_pool: Vec::new(),
             infer_pool: Vec::new(),
             reset_count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn alloc_big_nat(&mut self, value: BigUint) -> u32 {
+        if let Some(id) = self.big_nat_free.pop() {
+            self.big_nats[id as usize] = value;
+            id
+        } else {
+            let id = u32::try_from(self.big_nats.len()).expect("ScratchArena::big_nats overflow");
+            self.big_nats.push(value);
+            id
         }
     }
 
@@ -647,6 +663,7 @@ impl ScratchArena {
         self.val_buf.clear();
         self.bytes.clear();
         self.big_nats.clear();
+        self.big_nat_free.clear();
         self.defeq_pair_buf.clear();
         self.clear_caches_o1();
         self.reset_count += 1;
@@ -673,7 +690,11 @@ impl ScratchArena {
         }
         if self.big_nats.capacity() > 4_096 {
             self.big_nats.clear();
+            self.big_nat_free.clear();
             self.big_nats.shrink_to(1_024);
+        }
+        if self.big_nat_free.capacity() > 4_096 {
+            self.big_nat_free.shrink_to(1_024);
         }
         if self.defeq_pair_buf.capacity() > 65_536 {
             self.defeq_pair_buf.clear();
