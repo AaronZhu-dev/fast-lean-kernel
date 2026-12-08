@@ -1904,3 +1904,1123 @@ fn ndjson_check_axioms_of_isolates_target_declaration() {
         Some(vec!["ax2"])
     );
 }
+
+fn build_base_dep_kproof(mod_name: &str, thm_name: &str, ax_name: &str, ill_typed: bool) -> Vec<u8> {
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&[mod_name]);
+    let n_ax = b.name_path(&ax_name.split('.').collect::<Vec<_>>());
+    let n_x = b.name_path(&["x"]);
+    let n_thm = b.name_path(&[mod_name, thm_name]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_prop = b.expr_sort(0);
+    let e_ax = b.expr_const(n_ax, &[]);
+    let e_ty = b.expr_forall(n_x, e_ax, e_ax, 0);
+    let e_val = if ill_typed {
+        e_prop
+    } else {
+        b.expr_lam(n_x, e_ax, e_b0, 0)
+    };
+    b.decl_thm(n_thm, &[], e_ty, e_val, &[n_thm]);
+    b.finish(n_mod, &[n_thm])
+}
+
+fn parse_json(line: &str) -> JsonVal {
+    JsonParser::parse(line).unwrap_or_else(|e| panic!("invalid json `{line}`: {e}"))
+}
+
+fn json_quote_path(p: &Path) -> String {
+    let raw = p.to_str().expect("utf-8 temp path");
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    out
+}
+
+#[test]
+fn serve_kproof_rejects_conflicting_cli_flags() {
+    let conflict_kproof = run_bin(&["--serve-kproof", "--kproof", "a.kproof"], None);
+    assert_eq!(conflict_kproof.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict_kproof.stderr).contains("cannot combine"));
+
+    let conflict_ndjson = run_bin(&["--serve-kproof", "file.ndjson"], None);
+    assert_eq!(conflict_ndjson.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&conflict_ndjson.stderr).contains("cannot combine"));
+}
+
+#[test]
+fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak() {
+    let dir = TempDir::new("daemon-olean-mixed");
+    let lib = dir.path().join("lib");
+    write_olean_axioms(&lib, "Goldbach.Base", &[], &["propext", "Base.HiddenAx"]);
+
+    let valid_propext = dir.write_file(
+        "valid_propext.kproof",
+        &build_base_dep_kproof("TaskValid", "lemma_ok", "propext", false),
+    );
+    let valid_hidden = dir.write_file(
+        "valid_hidden.kproof",
+        &build_base_dep_kproof("TaskHidden", "lemma_hidden", "Base.HiddenAx", false),
+    );
+    let bad_type = dir.write_file(
+        "bad_type.kproof",
+        &build_base_dep_kproof("TaskBad", "lemma_bad", "propext", true),
+    );
+    let pure_kp = dir.write_file("pure.kproof", &build_axiom_free_kproof());
+    let malformed_kp = dir.write_file("malformed.kproof", b"NOT_KPROOF");
+    let missing_kp = dir.path().join("does_not_exist.kproof");
+
+    let q_valid = json_quote_path(&valid_propext);
+    let q_hidden = json_quote_path(&valid_hidden);
+    let q_bad = json_quote_path(&bad_type);
+    let q_pure = json_quote_path(&pure_kp);
+    let q_malformed = json_quote_path(&malformed_kp);
+    let q_missing = json_quote_path(&missing_kp);
+
+    let mut script = String::new();
+    script.push_str("{\"cmd\":\"ping\",\"id\":\"p0\"}\n");
+    // 25 mixed verification requests + protocol error + stats + shutdown.
+    for i in 0..25usize {
+        match i % 7 {
+            0 => script.push_str(&format!(
+                "{{\"id\":\"ok-{i}\",\"kproof\":{q_valid},\"threads\":2}}\n"
+            )),
+            1 => script.push_str(&format!(
+                "{{\"id\":\"bad-{i}\",\"kproof\":{q_bad}}}\n"
+            )),
+            2 => script.push_str(&format!(
+                "{{\"id\":\"disallowed-{i}\",\"kproof\":{q_hidden}}}\n"
+            )),
+            3 => script.push_str(&format!(
+                "{{\"id\":\"override-allow-{i}\",\"kproof\":{q_hidden},\"allowed_axioms\":[\"Base.HiddenAx\"]}}\n"
+            )),
+            4 => script.push_str(&format!(
+                "{{\"id\":\"pure-empty-allow-{i}\",\"kproof\":{q_pure},\"allowed_axioms\":[]}}\n"
+            )),
+            5 => script.push_str(&format!(
+                "{{\"id\":\"missing-root-{i}\",\"kproof\":{q_valid},\"roots\":[\"No.Such.Decl\"]}}\n"
+            )),
+            _ => {
+                if i == 6 {
+                    script.push_str(&format!("{{\"id\":\"malformed-{i}\",\"kproof\":{q_malformed}}}\n"));
+                } else if i == 13 {
+                    script.push_str(&format!("{{\"id\":\"io-{i}\",\"kproof\":{q_missing}}}\n"));
+                } else {
+                    script.push_str("{broken json\n");
+                }
+            }
+        }
+    }
+    script.push_str("{\"cmd\":\"stats\",\"id\":\"st\"}\n");
+    script.push_str("{\"cmd\":\"shutdown\",\"id\":\"bye\"}\n");
+    script.push_str(&format!("{{\"id\":\"ignored-after-shutdown\",\"kproof\":{q_valid}}}\n"));
+
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Goldbach.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--stats",
+        ],
+        Some(script.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!stderr.contains("panicked"), "stderr={stderr}");
+    assert!(stderr.contains("daemon ready"), "stderr={stderr}");
+    assert!(stderr.contains("daemon exit"), "stderr={stderr}");
+
+    let stdout = String::from_utf8(out.stdout).expect("utf-8 daemon stdout");
+    let lines: Vec<&str> = stdout.lines().collect();
+    // 1 ping + 25 mixed + 1 stats + 1 shutdown = 28 lines (request after shutdown not processed).
+    assert_eq!(lines.len(), 28, "stdout=\n{stdout}");
+
+    let ping = parse_json(lines[0]);
+    assert_eq!(ping.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(ping.get("cmd").and_then(JsonVal::as_str), Some("ping"));
+    assert_eq!(ping.get("id").and_then(JsonVal::as_str), Some("p0"));
+
+    for i in 0..25usize {
+        let resp = parse_json(lines[1 + i]);
+        match i % 7 {
+            0 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("accepted"), "i={i}");
+                assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(0.0), "i={i}");
+                assert_eq!(resp.get("decls").and_then(JsonVal::as_f64), Some(1.0), "i={i}");
+                assert_eq!(
+                    resp.get("used_axioms").and_then(JsonVal::as_str_vec),
+                    Some(vec!["propext"]),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+                    Some(vec![]),
+                    "i={i}"
+                );
+            }
+            1 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(1.0), "i={i}");
+            }
+            2 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                assert_eq!(
+                    resp.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+                    Some(vec!["Base.HiddenAx"]),
+                    "i={i}"
+                );
+            }
+            3 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("accepted"), "i={i}");
+                assert_eq!(
+                    resp.get("used_axioms").and_then(JsonVal::as_str_vec),
+                    Some(vec!["Base.HiddenAx"]),
+                    "i={i}"
+                );
+            }
+            4 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
+                assert_eq!(
+                    resp.get("used_axioms").and_then(JsonVal::as_str_vec),
+                    Some(vec![]),
+                    "i={i}"
+                );
+            }
+            5 => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                let err = resp.get("error").and_then(JsonVal::as_str).unwrap_or("");
+                assert!(err.contains("No.Such.Decl"), "i={i} err={err}");
+            }
+            _ => {
+                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                if i == 6 {
+                    assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                } else {
+                    assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("error"), "i={i}");
+                    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(2.0), "i={i}");
+                }
+            }
+        }
+    }
+
+    let stats = parse_json(lines[26]);
+    assert_eq!(stats.get("cmd").and_then(JsonVal::as_str), Some("stats"));
+    assert_eq!(stats.get("requests").and_then(JsonVal::as_f64), Some(27.0));
+    assert_eq!(stats.get("accepted").and_then(JsonVal::as_f64), Some(11.0));
+    assert_eq!(stats.get("rejected").and_then(JsonVal::as_f64), Some(12.0));
+    assert_eq!(stats.get("errors").and_then(JsonVal::as_f64), Some(2.0));
+
+    let bye = parse_json(lines[27]);
+    assert_eq!(bye.get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+    assert_eq!(bye.get("id").and_then(JsonVal::as_str), Some("bye"));
+}
+
+#[test]
+fn serve_kproof_standalone_without_olean_rolls_back_cleanly() {
+    let dir = TempDir::new("daemon-standalone");
+    let kp_prop = dir.write_file("prop.kproof", &build_propext_id_kproof());
+    let kp_pure = dir.write_file("pure.kproof", &build_axiom_free_kproof());
+    let kp_cheat = dir.write_file("cheat.kproof", &build_disallowed_axioms_kproof());
+
+    let input = format!(
+        "{{\"id\":\"1\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"2\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"3\",\"kproof\":{},\"allowed_axioms\":[]}}\n\
+         {{\"id\":\"4\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&kp_prop),
+        json_quote_path(&kp_cheat),
+        json_quote_path(&kp_pure),
+        json_quote_path(&kp_prop),
+    );
+
+    let out = run_bin(&["--serve-kproof"], Some(input.as_bytes()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "stdout=\n{stdout}");
+    assert_eq!(parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(parse_json(lines[1]).get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    // Re-running the exact same self-contained kproof succeeds (no DUP_DECL bleed from request 1).
+    assert_eq!(parse_json(lines[3]).get("ok").and_then(JsonVal::as_bool), Some(true));
+}
+
+#[test]
+fn serve_kproof_reexported_theorem_checks_distinct_proof_body_and_preserves_base() {
+    let dir = TempDir::new("daemon-reexport-thm");
+    let lib = dir.path().join("lib");
+    write_olean_axioms(&lib, "Reexport.Base", &[], &["propext"]);
+
+    // Base axiom `propext` upgraded to theorem with ill-typed body in a malicious kproof
+    // must be rejected AND must not corrupt `propext` for subsequent valid requests.
+    let mut bad_upgrade = KProofBuilder::new();
+    let n_mod = bad_upgrade.name_path(&["BadUpgrade"]);
+    let n_ax = bad_upgrade.name_path(&["propext"]);
+    let e_prop = bad_upgrade.expr_sort(0);
+    // `propext : Prop := Prop` is ill-typed (`Prop : Type 0`, not `Prop`) and has same ty as axiom.
+    bad_upgrade.decl_thm(n_ax, &[], e_prop, e_prop, &[n_ax]);
+    let bad_upgrade_kp = dir.write_file(
+        "bad_upgrade.kproof",
+        &bad_upgrade.finish(n_mod, &[n_ax]),
+    );
+
+    let ok_kp = dir.write_file(
+        "ok_after.kproof",
+        &build_base_dep_kproof("TaskAfter", "thm_ok", "propext", false),
+    );
+
+    let input = format!(
+        "{{\"id\":\"bad\",\"kproof\":{}}}\n\
+         {{\"id\":\"ok\",\"kproof\":{}}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&bad_upgrade_kp),
+        json_quote_path(&ok_kp),
+    );
+
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "Reexport.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "stdout=\n{stdout}");
+
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(r0.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+
+    let r1 = parse_json(lines[1]);
+    assert_eq!(r1.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r1.get("outcome").and_then(JsonVal::as_str), Some("accepted"));
+    assert_eq!(
+        r1.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+}
+
+fn write_olean_bytes(root: &Path, module: &str, bytes: &[u8]) {
+    let mut path = root.to_path_buf();
+    for seg in module.split('.') {
+        path.push(seg);
+    }
+    path.set_extension("olean");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, bytes).unwrap();
+}
+
+impl OleanBuilder {
+    fn expr_bvar(&mut self, idx: u64) -> u64 {
+        self.ctor(0, &[(idx << 1) | 1], &[0; 8])
+    }
+
+    fn expr_sort_prop(&mut self) -> u64 {
+        self.ctor(3, &[1], &[0; 8])
+    }
+
+    fn expr_const0(&mut self, name: u64) -> u64 {
+        self.ctor(4, &[name, 1], &[0; 8])
+    }
+
+    fn expr_lam0(&mut self, binder: u64, ty: u64, body: u64) -> u64 {
+        self.ctor(6, &[binder, ty, body], &[0; 9])
+    }
+
+    fn expr_forall0(&mut self, binder: u64, ty: u64, body: u64) -> u64 {
+        self.ctor(7, &[binder, ty, body], &[0; 9])
+    }
+
+    fn axiom_decl(&mut self, name: u64, ty: u64) -> u64 {
+        let common = self.ctor(0, &[name, 1, ty], &[]);
+        let val = self.ctor(0, &[common], &[0]);
+        self.ctor(0, &[val], &[])
+    }
+
+    fn thm_decl(&mut self, name: u64, ty: u64, body: u64) -> u64 {
+        let common = self.ctor(0, &[name, 1, ty], &[]);
+        let all = self.ctor(1, &[name, 1], &[]);
+        let val = self.ctor(0, &[common, body, all], &[]);
+        self.ctor(2, &[val], &[])
+    }
+
+    fn finish_module(mut self, entries: &[(u64, u64)]) -> Vec<u8> {
+        let empty = self.array(&[]);
+        let names_vec: Vec<u64> = entries.iter().map(|&(n, _)| n).collect();
+        let consts_vec: Vec<u64> = entries.iter().map(|&(_, c)| c).collect();
+        let names = self.array(&names_vec);
+        let constants = self.array(&consts_vec);
+        let root = self.ctor(0, &[empty, names, constants, empty, empty], &[1]);
+        self.0[88..96].copy_from_slice(&root.to_le_bytes());
+        self.0
+    }
+}
+
+#[test]
+fn serve_kproof_transitive_axiom_audit_includes_reexported_theorem_proof_body() {
+    let dir = TempDir::new("daemon-reexport-transitive-axioms");
+    let lib = dir.path().join("lib");
+
+    // Base .olean: `axiom propext : Prop`, `axiom Base.SecretAx : Prop`,
+    // `theorem Base.reexp_thm : propext -> propext := fun x => x` (only uses `propext`).
+    let mut ob = OleanBuilder::new();
+    let n_propext = ob.name(["propext"]);
+    let n_secret = ob.name(["Base", "SecretAx"]);
+    let n_reexp = ob.name(["Base", "reexp_thm"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let e_b0 = ob.expr_bvar(0);
+    let e_propext = ob.expr_const0(n_propext);
+    let e_imp = ob.expr_forall0(n_x, e_propext, e_propext);
+    let e_id = ob.expr_lam0(n_x, e_propext, e_b0);
+    let d_propext = ob.axiom_decl(n_propext, e_prop);
+    let d_secret = ob.axiom_decl(n_secret, e_prop);
+    let d_reexp = ob.thm_decl(n_reexp, e_imp, e_id);
+    let base_bytes = ob.finish_module(&[
+        (n_propext, d_propext),
+        (n_secret, d_secret),
+        (n_reexp, d_reexp),
+    ]);
+    write_olean_bytes(&lib, "ReexpAudit.Base", &base_bytes);
+
+    // .kproof: re-exports `Base.reexp_thm` with a DIFFERENT proof body that references
+    // `Base.SecretAx`, and defines `Upper.uses_reexp` calling `Base.reexp_thm`.
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["ReexpAudit", "Overlay"]);
+    let k_propext = kb.name_path(&["propext"]);
+    let k_secret = kb.name_path(&["Base", "SecretAx"]);
+    let k_reexp = kb.name_path(&["Base", "reexp_thm"]);
+    let k_upper = kb.name_path(&["Upper", "uses_reexp"]);
+    let k_x = kb.name_path(&["x"]);
+    let k_y = kb.name_path(&["y"]);
+    let k_f = kb.name_path(&["f"]);
+
+    let ke_b0 = kb.expr_bvar(0);
+    let ke_propext = kb.expr_const(k_propext, &[]);
+    let ke_secret = kb.expr_const(k_secret, &[]);
+    let ke_imp_p = kb.expr_forall(k_x, ke_propext, ke_propext, 0);
+    let ke_imp_s = kb.expr_forall(k_y, ke_secret, ke_secret, 0);
+    let ke_id_p = kb.expr_lam(k_x, ke_propext, ke_b0, 0);
+    let ke_id_s = kb.expr_lam(k_y, ke_secret, ke_b0, 0);
+    // `(fun (_ : Base.SecretAx -> Base.SecretAx) => fun (x : propext) => x) (fun y => y)`
+    let ke_wrap = kb.expr_lam(k_f, ke_imp_s, ke_id_p, 0);
+    let ke_reexp_val = kb.expr_app(ke_wrap, ke_id_s);
+    let ke_reexp_const = kb.expr_const(k_reexp, &[]);
+    let ke_upper_app = kb.expr_app(ke_reexp_const, ke_b0);
+    let ke_upper_val = kb.expr_lam(k_x, ke_propext, ke_upper_app, 0);
+
+    kb.decl_thm(k_reexp, &[], ke_imp_p, ke_reexp_val, &[k_reexp]);
+    kb.decl_thm(k_upper, &[], ke_imp_p, ke_upper_val, &[k_upper]);
+    let kp_path = dir.write_file("reexp_secret.kproof", &kb.finish(n_mod, &[k_reexp, k_upper]));
+    let q_kp = json_quote_path(&kp_path);
+
+    // One-shot CLI parity check for upper theorem root.
+    let oneshot = run_bin(
+        &[
+            "--olean",
+            "ReexpAudit.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--kproof",
+            kp_path.to_str().unwrap(),
+            "--check-axioms-of",
+            "Upper.uses_reexp",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(oneshot.status.code(), Some(1));
+    let (_root, run_one) = parse_first_run(&oneshot);
+    assert_eq!(
+        run_one.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Base.SecretAx", "propext"])
+    );
+    assert_eq!(
+        run_one.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Base.SecretAx"])
+    );
+
+    // Daemon mode: both direct root (`Base.reexp_thm`) and transitive upper root
+    // (`Upper.uses_reexp`) must report `Base.SecretAx` and enforce `allowed_axioms`.
+    let input = format!(
+        "{{\"id\":\"direct-rej\",\"kproof\":{q_kp},\"roots\":[\"Base.reexp_thm\"],\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"upper-rej\",\"kproof\":{q_kp},\"roots\":[\"Upper.uses_reexp\"],\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"upper-ok\",\"kproof\":{q_kp},\"roots\":[\"Upper.uses_reexp\"],\"allowed_axioms\":[\"propext\",\"Base.SecretAx\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "ReexpAudit.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout=\n{stdout}");
+
+    for (idx, expected_id) in [(0, "direct-rej"), (1, "upper-rej")] {
+        let r = parse_json(lines[idx]);
+        assert_eq!(r.get("id").and_then(JsonVal::as_str), Some(expected_id));
+        assert_eq!(r.get("ok").and_then(JsonVal::as_bool), Some(false));
+        assert_eq!(r.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+        assert_eq!(
+            r.get("used_axioms").and_then(JsonVal::as_str_vec),
+            Some(vec!["Base.SecretAx", "propext"])
+        );
+        assert_eq!(
+            r.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+            Some(vec!["Base.SecretAx"])
+        );
+    }
+
+    let r_ok = parse_json(lines[2]);
+    assert_eq!(r_ok.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        r_ok.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Base.SecretAx", "propext"])
+    );
+    assert_eq!(
+        r_ok.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+}
+
+#[test]
+fn serve_kproof_valid_axiom_upgrade_with_delta_helper_and_cycle_rejection_match_oneshot_cli() {
+    let dir = TempDir::new("daemon-upgrade-parity");
+    let lib = dir.path().join("lib");
+
+    // Base .olean: `axiom propext : Prop`, `axiom Target.lemma : propext -> propext`.
+    let mut ob = OleanBuilder::new();
+    let n_propext = ob.name(["propext"]);
+    let n_target = ob.name(["Target", "lemma"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let e_propext = ob.expr_const0(n_propext);
+    let e_imp = ob.expr_forall0(n_x, e_propext, e_propext);
+    let d_propext = ob.axiom_decl(n_propext, e_prop);
+    let d_target = ob.axiom_decl(n_target, e_imp);
+    write_olean_bytes(
+        &lib,
+        "UpgradeParity.Base",
+        &ob.finish_module(&[(n_propext, d_propext), (n_target, d_target)]),
+    );
+
+    // 1. Valid upgrade: defines new delta helper `Helper.id_p`, upgrades `Target.lemma` using it.
+    let valid_upgrade_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["UpgradeParity", "Valid"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_helper = b.name_path(&["Helper", "id_p"]);
+        let k_target = b.name_path(&["Target", "lemma"]);
+        let k_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let eid = b.expr_lam(k_x, ep, eb0, 0);
+        let ehelper = b.expr_const(k_helper, &[]);
+        let eapp = b.expr_app(ehelper, eb0);
+        let eproof = b.expr_lam(k_x, ep, eapp, 0);
+        b.decl_thm(k_helper, &[], eimp, eid, &[k_helper]);
+        b.decl_thm(k_target, &[], eimp, eproof, &[k_target]);
+        dir.write_file("valid_upgrade.kproof", &b.finish(n_mod, &[k_helper, k_target]))
+    };
+
+    // 2. Indirect 2-cycle upgrade: `Cyc.helper` calls `Target.lemma`, `Target.lemma` calls `Cyc.helper`.
+    let indirect_cycle_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["UpgradeParity", "Cyc2"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_helper = b.name_path(&["Cyc", "helper"]);
+        let k_target = b.name_path(&["Target", "lemma"]);
+        let k_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let etarget = b.expr_const(k_target, &[]);
+        let ehelper = b.expr_const(k_helper, &[]);
+        let eapp_t = b.expr_app(etarget, eb0);
+        let eapp_h = b.expr_app(ehelper, eb0);
+        let ehelper_val = b.expr_lam(k_x, ep, eapp_t, 0);
+        let etarget_val = b.expr_lam(k_x, ep, eapp_h, 0);
+        b.decl_thm(k_helper, &[], eimp, ehelper_val, &[k_helper]);
+        b.decl_thm(k_target, &[], eimp, etarget_val, &[k_target]);
+        dir.write_file("cyc2_upgrade.kproof", &b.finish(n_mod, &[k_helper, k_target]))
+    };
+
+    // 3. Direct self-reference upgrade: `Target.lemma` proves itself using `Target.lemma`.
+    let self_cycle_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["UpgradeParity", "SelfRef"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_target = b.name_path(&["Target", "lemma"]);
+        let k_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let etarget = b.expr_const(k_target, &[]);
+        let eapp = b.expr_app(etarget, eb0);
+        let eproof = b.expr_lam(k_x, ep, eapp, 0);
+        b.decl_thm(k_target, &[], eimp, eproof, &[k_target]);
+        dir.write_file("self_cycle.kproof", &b.finish(n_mod, &[k_target]))
+    };
+
+    // 4. Probe using `Target.lemma` without upgrading it (verifies rollback restored base axiom).
+    let probe_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["UpgradeParity", "Probe"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_target = b.name_path(&["Target", "lemma"]);
+        let k_probe = b.name_path(&["Probe", "uses_target"]);
+        let k_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let etarget = b.expr_const(k_target, &[]);
+        let eapp = b.expr_app(etarget, eb0);
+        let eproof = b.expr_lam(k_x, ep, eapp, 0);
+        b.decl_thm(k_probe, &[], eimp, eproof, &[k_probe]);
+        dir.write_file("probe.kproof", &b.finish(n_mod, &[k_probe]))
+    };
+
+    // One-shot CLI checks: valid upgrade accepts, both cycles reject.
+    let one_valid = run_bin(
+        &[
+            "--olean",
+            "UpgradeParity.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+            "--kproof",
+            valid_upgrade_kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        one_valid.status.code(),
+        Some(0),
+        "oneshot valid upgrade stderr={}",
+        String::from_utf8_lossy(&one_valid.stderr)
+    );
+    let (_, run_valid) = parse_first_run(&one_valid);
+    assert_eq!(
+        run_valid.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+
+    for (label, path) in [("cyc2", &indirect_cycle_kp), ("self", &self_cycle_kp)] {
+        let one_bad = run_bin(
+            &[
+                "--olean",
+                "UpgradeParity.Base",
+                "--lean-path",
+                lib.to_str().unwrap(),
+                "--kproof",
+                path.to_str().unwrap(),
+            ],
+            None,
+        );
+        assert_eq!(one_bad.status.code(), Some(1), "oneshot {label}");
+    }
+
+    // Persistent daemon checks: exact same parity + rollback restores `Target.lemma` as axiom.
+    let input = format!(
+        "{{\"id\":\"valid\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"cyc2\",\"kproof\":{}}}\n\
+         {{\"id\":\"self\",\"kproof\":{}}}\n\
+         {{\"id\":\"probe\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&valid_upgrade_kp),
+        json_quote_path(&indirect_cycle_kp),
+        json_quote_path(&self_cycle_kp),
+        json_quote_path(&probe_kp),
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "UpgradeParity.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 5, "stdout=\n{stdout}");
+
+    let r_valid = parse_json(lines[0]);
+    assert_eq!(r_valid.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        r_valid.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+
+    let r_cyc2 = parse_json(lines[1]);
+    assert_eq!(r_cyc2.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(r_cyc2.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+
+    let r_self = parse_json(lines[2]);
+    assert_eq!(r_self.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(r_self.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+
+    let r_probe = parse_json(lines[3]);
+    assert_eq!(r_probe.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r_probe.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Target.lemma", "propext"])
+    );
+    assert_eq!(
+        r_probe.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Target.lemma"])
+    );
+}
+
+#[test]
+fn serve_kproof_batch_independent_axiom_upgrades_restore_base_exactly() {
+    let dir = TempDir::new("daemon-batch-upgrades");
+    let lib = dir.path().join("lib");
+
+    let ax_count = 6usize;
+    let mut ob = OleanBuilder::new();
+    let n_propext = ob.name(["propext"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let e_propext = ob.expr_const0(n_propext);
+    let e_imp = ob.expr_forall0(n_x, e_propext, e_propext);
+    let mut entries = vec![(n_propext, ob.axiom_decl(n_propext, e_prop))];
+    for i in 0..ax_count {
+        let name = ob.name(["Batch", &format!("ax{i}")]);
+        let decl = ob.axiom_decl(name, e_imp);
+        entries.push((name, decl));
+    }
+    write_olean_bytes(&lib, "BatchUpgrade.Base", &ob.finish_module(&entries));
+
+    // Batch kproof upgrading all 6 independent base axioms in one request.
+    let batch_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["BatchUpgrade", "All"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_x = b.name_path(&["x"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let eid = b.expr_lam(k_x, ep, eb0, 0);
+        let mut extras = Vec::new();
+        for i in 0..ax_count {
+            let ax_name = format!("ax{i}");
+            let k_ax = b.name_path(&["Batch", &ax_name]);
+            b.decl_thm(k_ax, &[], eimp, eid, &[k_ax]);
+            extras.push(k_ax);
+        }
+        dir.write_file("batch_upgrade.kproof", &b.finish(n_mod, &extras))
+    };
+
+    // Probe kproof referencing all 6 base axioms via nested application `ax0 (ax1 (... (ax5 x)))`.
+    let probe_kp = {
+        let mut b = KProofBuilder::new();
+        let n_mod = b.name_path(&["BatchUpgrade", "Probe"]);
+        let k_p = b.name_path(&["propext"]);
+        let k_x = b.name_path(&["x"]);
+        let k_probe = b.name_path(&["BatchUpgrade", "probe_all"]);
+        let eb0 = b.expr_bvar(0);
+        let ep = b.expr_const(k_p, &[]);
+        let eimp = b.expr_forall(k_x, ep, ep, 0);
+        let mut acc = eb0;
+        for i in (0..ax_count).rev() {
+            let ax_name = format!("ax{i}");
+            let k_ax = b.name_path(&["Batch", &ax_name]);
+            let eax = b.expr_const(k_ax, &[]);
+            acc = b.expr_app(eax, acc);
+        }
+        let eproof = b.expr_lam(k_x, ep, acc, 0);
+        b.decl_thm(k_probe, &[], eimp, eproof, &[k_probe]);
+        dir.write_file("probe_all.kproof", &b.finish(n_mod, &[k_probe]))
+    };
+
+    let input = format!(
+        "{{\"id\":\"batch1\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"probe\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"batch2\",\"kproof\":{},\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&batch_kp),
+        json_quote_path(&probe_kp),
+        json_quote_path(&batch_kp),
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "BatchUpgrade.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout=\n{stdout}");
+
+    assert_eq!(parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    let r_probe = parse_json(lines[1]);
+    assert_eq!(r_probe.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r_probe.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![
+            "Batch.ax0",
+            "Batch.ax1",
+            "Batch.ax2",
+            "Batch.ax3",
+            "Batch.ax4",
+            "Batch.ax5",
+        ])
+    );
+    assert_eq!(parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool), Some(true));
+}
+
+#[test]
+fn serve_kproof_rejects_mutual_reexported_theorem_cycle() {
+    let dir = TempDir::new("daemon-mutual-reexport-cycle");
+    let lib = dir.path().join("lib");
+
+    // Base .olean: `axiom propext : Prop`, and two valid theorems `Cyc.t1`, `Cyc.t2 : propext -> propext`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_t1 = ob.name(["Cyc", "t1"]);
+    let n_t2 = ob.name(["Cyc", "t2"]);
+    let n_x = ob.name(["x"]);
+    let e_prop = ob.expr_sort_prop();
+    let e_b0 = ob.expr_bvar(0);
+    let e_p = ob.expr_const0(n_p);
+    let e_imp = ob.expr_forall0(n_x, e_p, e_p);
+    let e_id = ob.expr_lam0(n_x, e_p, e_b0);
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_t1 = ob.thm_decl(n_t1, e_imp, e_id);
+    let d_t2 = ob.thm_decl(n_t2, e_imp, e_id);
+    write_olean_bytes(
+        &lib,
+        "MutualCyc.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_t1, d_t1), (n_t2, d_t2)]),
+    );
+
+    // Malicious .kproof: re-exports BOTH `Cyc.t1` and `Cyc.t2` with mutually cyclic proof bodies
+    // (`t1 := fun x => t2 x`, `t2 := fun x => t1 x`).
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["MutualCyc", "Bad"]);
+    let k_p = kb.name_path(&["propext"]);
+    let k_t1 = kb.name_path(&["Cyc", "t1"]);
+    let k_t2 = kb.name_path(&["Cyc", "t2"]);
+    let k_x = kb.name_path(&["x"]);
+    let eb0 = kb.expr_bvar(0);
+    let ep = kb.expr_const(k_p, &[]);
+    let eimp = kb.expr_forall(k_x, ep, ep, 0);
+    let et1 = kb.expr_const(k_t1, &[]);
+    let et2 = kb.expr_const(k_t2, &[]);
+    let eapp2 = kb.expr_app(et2, eb0);
+    let eapp1 = kb.expr_app(et1, eb0);
+    let eval1 = kb.expr_lam(k_x, ep, eapp2, 0);
+    let eval2 = kb.expr_lam(k_x, ep, eapp1, 0);
+    kb.decl_thm(k_t1, &[], eimp, eval1, &[k_t1]);
+    kb.decl_thm(k_t2, &[], eimp, eval2, &[k_t2]);
+    let bad_kp = dir.write_file("mutual_cyc.kproof", &kb.finish(n_mod, &[k_t1, k_t2]));
+
+    let input = format!(
+        "{{\"id\":\"cyc\",\"kproof\":{}}}\n{{\"cmd\":\"shutdown\"}}\n",
+        json_quote_path(&bad_kp)
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "MutualCyc.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let r0 = parse_json(stdout.lines().next().unwrap());
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(r0.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    let err = r0.get("error").and_then(JsonVal::as_str).unwrap_or("");
+    assert!(err.contains("CYCLIC_DECL"), "err={err}");
+}
+
+#[test]
+fn serve_kproof_resolves_numeric_name_roots_in_base_and_delta() {
+    let dir = TempDir::new("daemon-numeric-roots");
+    let lib = dir.path().join("lib");
+
+    // Base .olean containing `axiom propext : Prop` and numeric-component `axiom BaseNum.7 : Prop`.
+    let mut ob = OleanBuilder::new();
+    let n_p = ob.name(["propext"]);
+    let n_base_num_parent = ob.name(["BaseNum"]);
+    // Name.num (tag 2): parent, nat=7 ((7 << 1) | 1 = 15)
+    let n_base_num = ob.ctor(2, &[n_base_num_parent, (7 << 1) | 1], &[0; 8]);
+    let e_prop = ob.expr_sort_prop();
+    let d_p = ob.axiom_decl(n_p, e_prop);
+    let d_num = ob.axiom_decl(n_base_num, e_prop);
+    write_olean_bytes(
+        &lib,
+        "NumRoots.Base",
+        &ob.finish_module(&[(n_p, d_p), (n_base_num, d_num)]),
+    );
+
+    // .kproof defining a numeric-component theorem `DeltaNum.3 : BaseNum.7 -> BaseNum.7`.
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["NumRoots", "Delta"]);
+    let k_base_parent = kb.name_path(&["BaseNum"]);
+    let k_base_num = {
+        let idx = kb.name_count;
+        kb.name_count += 1;
+        kb.name_buf.push(2);
+        put_var_u64(&mut kb.name_buf, k_base_parent);
+        put_var_u64(&mut kb.name_buf, 7);
+        idx
+    };
+    let k_delta_parent = kb.name_path(&["DeltaNum"]);
+    let k_delta_num = {
+        let idx = kb.name_count;
+        kb.name_count += 1;
+        kb.name_buf.push(2);
+        put_var_u64(&mut kb.name_buf, k_delta_parent);
+        put_var_u64(&mut kb.name_buf, 3);
+        idx
+    };
+    let k_x = kb.name_path(&["x"]);
+    let eb0 = kb.expr_bvar(0);
+    let ebnum = kb.expr_const(k_base_num, &[]);
+    let eimp = kb.expr_forall(k_x, ebnum, ebnum, 0);
+    let eid = kb.expr_lam(k_x, ebnum, eb0, 0);
+    kb.decl_thm(k_delta_num, &[], eimp, eid, &[k_delta_num]);
+    let kp_path = dir.write_file("num_delta.kproof", &kb.finish(n_mod, &[k_delta_num]));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"base-num\",\"kproof\":{q_kp},\"roots\":[\"BaseNum.7\"],\"allowed_axioms\":[\"BaseNum.7\"]}}\n\
+         {{\"id\":\"delta-num\",\"kproof\":{q_kp},\"roots\":[\"DeltaNum.3\"],\"allowed_axioms\":[\"propext\"]}}\n\
+         {{\"id\":\"missing\",\"kproof\":{q_kp},\"roots\":[\"Definitely.Missing\"]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "NumRoots.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 4, "stdout=\n{stdout}");
+
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        r0.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseNum.7"])
+    );
+
+    let r1 = parse_json(lines[1]);
+    assert_eq!(r1.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r1.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseNum.7"])
+    );
+
+    let r2 = parse_json(lines[2]);
+    assert_eq!(r2.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert!(r2
+        .get("error")
+        .and_then(JsonVal::as_str)
+        .unwrap_or("")
+        .contains("Definitely.Missing"));
+}
+
+#[test]
+fn serve_kproof_resolves_colliding_normal_and_numeric_root_names() {
+    let dir = TempDir::new("daemon-colliding-roots");
+    let lib = dir.path().join("lib");
+
+    // Base .olean defines BOTH:
+    //   - `Coll."1"` (normal Str segment `"1"`): clean theorem `∀ (Q : Prop), Q -> Q` (0 axioms)
+    //   - `Coll.1` (numeric Num segment `1`): Axiom `Coll.1 : Prop`
+    // Both format to `"Coll.1"`. Querying `roots: ["Coll.1"]` with `allowed_axioms: []` must
+    // inspect BOTH declarations and catch the numeric axiom `Coll.1`.
+    let mut ob = OleanBuilder::new();
+    let e_prop = ob.expr_sort_prop();
+    let n_q = ob.name(["Q"]);
+    let n_x = ob.name(["x"]);
+    let eb0 = ob.expr_bvar(0);
+    let eb1 = ob.expr_bvar(1);
+    let e_q_to_q = ob.expr_forall0(n_x, eb0, eb1);
+    let e_poly_id_ty = ob.expr_forall0(n_q, e_prop, e_q_to_q);
+    let e_lam_x = ob.expr_lam0(n_x, eb0, eb0);
+    let e_poly_id_val = ob.expr_lam0(n_q, e_prop, e_lam_x);
+
+    let n_str_1 = ob.name(["Coll", "1"]);
+    let n_parent = ob.name(["Coll"]);
+    let n_num_1 = ob.ctor(2, &[n_parent, (1 << 1) | 1], &[0; 8]);
+
+    let d_str_1 = ob.thm_decl(n_str_1, e_poly_id_ty, e_poly_id_val);
+    let d_num_1 = ob.axiom_decl(n_num_1, e_prop);
+    write_olean_bytes(
+        &lib,
+        "CollRoots.Base",
+        &ob.finish_module(&[(n_str_1, d_str_1), (n_num_1, d_num_1)]),
+    );
+
+    // Clean delta .kproof defining a separate theorem `DeltaClean`.
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["CollRoots", "Delta"]);
+    let k_clean = kb.name_path(&["DeltaClean"]);
+    let k_q = kb.name_path(&["Q"]);
+    let k_x = kb.name_path(&["x"]);
+    let k_prop = kb.expr_sort(0);
+    let kb0 = kb.expr_bvar(0);
+    let kb1 = kb.expr_bvar(1);
+    let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+    let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+    let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+    let k_val = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+    kb.decl_thm(k_clean, &[], k_ty, k_val, &[k_clean]);
+    let kp_path = dir.write_file("clean_delta.kproof", &kb.finish(n_mod, &[k_clean]));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"coll\",\"kproof\":{q_kp},\"roots\":[\"Coll.1\"],\"allowed_axioms\":[]}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(
+        &[
+            "--serve-kproof",
+            "--olean",
+            "CollRoots.Base",
+            "--lean-path",
+            lib.to_str().unwrap(),
+        ],
+        Some(input.as_bytes()),
+    );
+    assert_eq!(out.status.code(), Some(0));
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout=\n{stdout}");
+
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        r0.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Coll.1"])
+    );
+}
+
+#[test]
+fn serve_kproof_clamps_extreme_request_threads_without_aborting() {
+    let dir = TempDir::new("daemon-clamp-threads");
+    let mut kb = KProofBuilder::new();
+    let n_mod = kb.name_path(&["Clamp", "Threads"]);
+    let k_q = kb.name_path(&["Q"]);
+    let k_x = kb.name_path(&["x"]);
+    let k_prop = kb.expr_sort(0);
+    let kb0 = kb.expr_bvar(0);
+    let kb1 = kb.expr_bvar(1);
+    let k_q2q = kb.expr_forall(k_x, kb0, kb1, 0);
+    let k_ty = kb.expr_forall(k_q, k_prop, k_q2q, 0);
+    let k_lamx = kb.expr_lam(k_x, kb0, kb0, 0);
+    let k_val = kb.expr_lam(k_q, k_prop, k_lamx, 0);
+    let mut names = Vec::with_capacity(512);
+    for i in 0..512usize {
+        let thm_name = kb.name_path(&["Clamp", &format!("t{i}")]);
+        kb.decl_thm(thm_name, &[], k_ty, k_val, &[thm_name]);
+        names.push(thm_name);
+    }
+    let kp_path = dir.write_file("many_decls.kproof", &kb.finish(n_mod, &names));
+    let q_kp = json_quote_path(&kp_path);
+
+    let input = format!(
+        "{{\"id\":\"huge-threads\",\"kproof\":{q_kp},\"threads\":1000000}}\n\
+         {{\"cmd\":\"shutdown\"}}\n"
+    );
+    let out = run_bin(&["--serve-kproof", "-j", "2"], Some(input.as_bytes()));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "daemon must clamp huge request threads instead of aborting, stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines.len(), 2, "stdout=\n{stdout}");
+    let r0 = parse_json(lines[0]);
+    assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(r0.get("decls").and_then(JsonVal::as_f64), Some(512.0));
+}

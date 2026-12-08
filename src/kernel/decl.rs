@@ -6,10 +6,11 @@ use crate::kernel::expr_pool::ExprStore;
 use crate::kernel::inductive::{self, InductiveBlockRef};
 use crate::kernel::quot;
 use crate::kernel::{
-    defeq, infer, is_compiler_partial, whnf, CheckPolicy, KernelEnv, ParallelEnv, TcState,
+    defeq, infer, is_compiler_partial, whnf, CheckPolicy, KernelEnv, ParallelEnv,
+    ParallelEnvCheckpoint, TcState,
 };
 use crate::sched::{
-    CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, WeightedSchedule,
+    CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, RetainStats, WeightedSchedule,
 };
 use crate::types::{
     expr_flags, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, InductiveInfo,
@@ -189,8 +190,9 @@ fn check_arena_sequential(
         total_decls: arena.decls.len(),
         ..CheckStats::default()
     };
-    let session_cache =
-        (cache_shard_limit > 0).then(|| MonotonicSessionCache::new(arena, cache_shard_limit));
+    let session_cache = (cache_shard_limit > 0).then(|| {
+        MonotonicSessionCache::new_with_policy(arena, cache_shard_limit, CheckPolicy::StrictArena)
+    });
     let mut env = KernelEnv::new(arena);
     env.session_cache = session_cache.as_ref();
     let mut tc = TcState::new(arena);
@@ -879,6 +881,485 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
     Ok(())
 }
 
+/// Topologically reorder ONLY delta declarations in `base_decl_len..arena.decls.len()`,
+/// leaving `0..base_decl_len` completely untouched in O(delta) time.
+pub fn topo_sort_arena_range(
+    arena: &mut GlobalArena,
+    base_decl_len: usize,
+) -> Result<(), KernelError> {
+    topo_sort_arena_range_with_upgrades(arena, base_decl_len, &[])
+}
+
+/// Topologically reorder delta declarations in `base_decl_len..arena.decls.len()`,
+/// additionally respecting transitive delta dependencies flowing through temporarily
+/// upgraded base axioms in `upgraded_base_indices` (and any base declarations referencing them).
+pub fn topo_sort_arena_range_with_upgrades(
+    arena: &mut GlobalArena,
+    base_decl_len: usize,
+    upgraded_base_indices: &[usize],
+) -> Result<(), KernelError> {
+    if base_decl_len == 0 {
+        return topo_sort_olean_arena(arena);
+    }
+    if base_decl_len > arena.decls.len() {
+        return Err(KernelError::new(
+            "INVALID_BASE_DECL",
+            format!(
+                "base_decl_len {base_decl_len} exceeds arena declaration count {}",
+                arena.decls.len()
+            ),
+        ));
+    }
+    validate_inductive_block_spans_range(arena, base_decl_len)?;
+    let delta_len = arena.decls.len() - base_decl_len;
+    if delta_len <= 1 {
+        return Ok(());
+    }
+
+    enum UnitSpan {
+        Single(u32),
+        Block(InductiveBlockSpan),
+    }
+
+    let first_block = arena
+        .inductive_blocks
+        .partition_point(|s| (s.types_start as usize) < base_decl_len);
+
+    let mut units: Vec<UnitSpan> = Vec::with_capacity(delta_len);
+    let mut unit_of_name: FxHashMap<NameId, usize> =
+        FxHashMap::with_capacity_and_hasher(delta_len, Default::default());
+    let mut quot_units: [Option<usize>; 4] = [None; 4];
+
+    let mut block_idx = first_block;
+    let mut decl_idx = base_decl_len;
+    while decl_idx < arena.decls.len() {
+        if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+            if span.types_start as usize == decl_idx {
+                let u_idx = units.len();
+                for d in span.types_start..span.recs_end {
+                    let name = arena.decls[d as usize].name();
+                    unit_of_name.entry(name).or_insert(u_idx);
+                }
+                units.push(UnitSpan::Block(span));
+                decl_idx = span.recs_end as usize;
+                block_idx += 1;
+                continue;
+            }
+        }
+        let u_idx = units.len();
+        let decl = &arena.decls[decl_idx];
+        unit_of_name.entry(decl.name()).or_insert(u_idx);
+        if let Decl::Quot { kind, .. } = decl {
+            let qk = match kind {
+                QuotKind::Type => 0,
+                QuotKind::Ctor => 1,
+                QuotKind::Lift => 2,
+                QuotKind::Ind => 3,
+            };
+            quot_units[qk] = Some(u_idx);
+        }
+        units.push(UnitSpan::Single(decl_idx as u32));
+        decl_idx += 1;
+    }
+
+    let num_units = units.len();
+    if num_units <= 1 {
+        return Ok(());
+    }
+    let min_upgraded_unit = upgraded_base_indices
+        .iter()
+        .copied()
+        .filter(|&idx| idx < base_decl_len)
+        .map(|idx| decl_unit_span(arena, idx).0)
+        .min()
+        .unwrap_or(usize::MAX);
+    let mut base_to_delta_memo: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut base_visiting: FxHashSet<usize> = FxHashSet::default();
+    let wk = WellKnownNames::from_arena(arena);
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_units];
+    let mut in_deg: Vec<usize> = vec![0; num_units];
+    let mut stack: Vec<ExprId> = Vec::new();
+    let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+    let mut deps: FxHashSet<usize> = FxHashSet::default();
+
+    for (u_idx, unit) in units.iter().enumerate() {
+        stack.clear();
+        seen.clear();
+        deps.clear();
+
+        let add_opt = |opt: Option<NameId>, deps: &mut FxHashSet<usize>| {
+            if let Some(n) = opt {
+                if let Some(&dep) = unit_of_name.get(&n) {
+                    if dep != u_idx {
+                        deps.insert(dep);
+                    }
+                }
+            }
+        };
+
+        match *unit {
+            UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
+                Decl::Axiom { ty, is_unsafe, .. } => {
+                    if !*is_unsafe {
+                        stack.push(*ty);
+                    }
+                }
+                decl @ Decl::Definition {
+                    ty, val, safety, ..
+                } => match safety {
+                    DefinitionSafety::Safe => stack.extend([*ty, *val]),
+                    DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                        stack.extend([*ty, *val]);
+                    }
+                    DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+                },
+                Decl::Opaque {
+                    ty, val, is_unsafe, ..
+                } => {
+                    if !*is_unsafe {
+                        stack.extend([*ty, *val]);
+                    }
+                }
+                Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
+                Decl::Quot { ty, kind, .. } => {
+                    stack.push(*ty);
+                    add_opt(wk.eq, &mut deps);
+                    let rank = match kind {
+                        QuotKind::Type => 0,
+                        QuotKind::Ctor => 1,
+                        QuotKind::Lift => 2,
+                        QuotKind::Ind => 3,
+                    };
+                    for prev in quot_units[..rank].iter().flatten() {
+                        if *prev != u_idx {
+                            deps.insert(*prev);
+                        }
+                    }
+                }
+                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+            },
+            UnitSpan::Block(span) => {
+                let mut any_unsafe = false;
+                for d in span.types_start..span.recs_end {
+                    match &arena.decls[d as usize] {
+                        Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
+                        Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
+                        Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
+                        _ => {}
+                    }
+                }
+                if !any_unsafe {
+                    for d in span.types_start..span.recs_end {
+                        match &arena.decls[d as usize] {
+                            Decl::Inductive(i) => stack.push(i.ty),
+                            Decl::Constructor(c) => stack.push(c.ty),
+                            Decl::Recursor(r) => {
+                                stack.push(r.ty);
+                                stack.extend(r.rules.iter().map(|rule| rule.rhs));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut saw_lit_nat = false;
+        let mut saw_lit_str = false;
+        let mut saw_nat_cmp = false;
+
+        while let Some(eid) = stack.pop() {
+            if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
+                continue;
+            }
+            let e = arena.get_expr(eid);
+            match e.tag {
+                ExprTag::Const => {
+                    let cname = NameId(e.a);
+                    if let Some(&dep) = unit_of_name.get(&cname) {
+                        if dep != u_idx {
+                            deps.insert(dep);
+                        }
+                    } else if min_upgraded_unit < base_decl_len {
+                        if let Some(did) = arena.get_decl_id(cname) {
+                            if (did.0 as usize) < base_decl_len {
+                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                                if b_unit >= min_upgraded_unit {
+                                    for req_d in collect_delta_deps_through_base(
+                                        arena,
+                                        base_decl_len,
+                                        min_upgraded_unit,
+                                        &unit_of_name,
+                                        b_unit,
+                                        &mut base_to_delta_memo,
+                                        &mut base_visiting,
+                                    ) {
+                                        if req_d != u_idx {
+                                            deps.insert(req_d);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                        saw_nat_cmp = true;
+                    }
+                }
+                ExprTag::Proj => {
+                    let sname = NameId(e.a);
+                    if let Some(&dep) = unit_of_name.get(&sname) {
+                        if dep != u_idx {
+                            deps.insert(dep);
+                        }
+                    } else if min_upgraded_unit < base_decl_len {
+                        if let Some(did) = arena.get_decl_id(sname) {
+                            if (did.0 as usize) < base_decl_len {
+                                let (b_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                                if b_unit >= min_upgraded_unit {
+                                    for req_d in collect_delta_deps_through_base(
+                                        arena,
+                                        base_decl_len,
+                                        min_upgraded_unit,
+                                        &unit_of_name,
+                                        b_unit,
+                                        &mut base_to_delta_memo,
+                                        &mut base_visiting,
+                                    ) {
+                                        if req_d != u_idx {
+                                            deps.insert(req_d);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    stack.push(ExprId(e.c));
+                }
+                ExprTag::MData => stack.push(ExprId(e.a)),
+                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    stack.extend([ExprId(e.a), ExprId(e.b)]);
+                }
+                ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
+                ExprTag::LitNat => saw_lit_nat = true,
+                ExprTag::LitStr => saw_lit_str = true,
+                ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
+            }
+        }
+
+        if saw_lit_nat {
+            add_opt(wk.nat, &mut deps);
+        }
+        if saw_lit_str {
+            add_opt(wk.string, &mut deps);
+            add_opt(wk.string_of_list, &mut deps);
+            add_opt(wk.string_mk, &mut deps);
+            add_opt(wk.list, &mut deps);
+            add_opt(wk.char_, &mut deps);
+            add_opt(wk.char_of_nat, &mut deps);
+            add_opt(wk.nat, &mut deps);
+        }
+        if saw_nat_cmp {
+            add_opt(wk.bool_, &mut deps);
+        }
+
+        in_deg[u_idx] = deps.len();
+        for &dep in &deps {
+            succs[dep].push(u_idx);
+        }
+    }
+
+    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
+    for (u_idx, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            ready.push(Reverse(u_idx));
+        }
+    }
+
+    let mut emit_order: Vec<usize> = Vec::with_capacity(num_units);
+    let mut emitted = vec![false; num_units];
+    while let Some(Reverse(u_idx)) = ready.pop() {
+        emitted[u_idx] = true;
+        emit_order.push(u_idx);
+        for &v in &succs[u_idx] {
+            in_deg[v] -= 1;
+            if in_deg[v] == 0 {
+                ready.push(Reverse(v));
+            }
+        }
+    }
+    for (u_idx, &was_emitted) in emitted.iter().enumerate() {
+        if !was_emitted {
+            emit_order.push(u_idx);
+        }
+    }
+
+    if emit_order.iter().enumerate().all(|(i, &u)| i == u) {
+        return Ok(());
+    }
+
+    let mut decl_slots: Vec<Option<Decl>> = arena.decls.drain(base_decl_len..).map(Some).collect();
+    let mut meta_slots: Vec<Option<crate::arena::intern::DeclMeta>> =
+        arena.decl_meta.drain(base_decl_len..).map(Some).collect();
+    arena.inductive_blocks.truncate(first_block);
+
+    for slot in &decl_slots {
+        if let Some(decl) = slot {
+            let name = decl.name();
+            if let Some(&existing) = arena.decl_by_name.get(&name) {
+                if (existing.0 as usize) >= base_decl_len {
+                    arena.decl_by_name.remove(&name);
+                }
+            }
+        }
+    }
+
+    for u_idx in emit_order {
+        match units[u_idx] {
+            UnitSpan::Single(old_idx) => {
+                let new_id = DeclId(arena.decls.len() as u32);
+                let rel = old_idx as usize - base_decl_len;
+                let decl = decl_slots[rel].take().expect("single delta decl emitted once");
+                let meta = meta_slots[rel].take().expect("single delta meta emitted once");
+                arena.decl_by_name.entry(decl.name()).or_insert(new_id);
+                arena.decls.push(decl);
+                arena.decl_meta.push(meta);
+            }
+            UnitSpan::Block(span) => {
+                let types_start = arena.decls.len() as u32;
+                let types_len = span.types_end - span.types_start;
+                let ctors_len = span.ctors_end - span.ctors_start;
+                let recs_len = span.recs_end - span.recs_start;
+                for old_idx in span.types_start..span.recs_end {
+                    let new_id = DeclId(arena.decls.len() as u32);
+                    let rel = old_idx as usize - base_decl_len;
+                    let decl = decl_slots[rel].take().expect("block delta decl emitted once");
+                    let meta = meta_slots[rel].take().expect("block delta meta emitted once");
+                    arena.decl_by_name.entry(decl.name()).or_insert(new_id);
+                    arena.decls.push(decl);
+                    arena.decl_meta.push(meta);
+                }
+                let types_end = types_start + types_len;
+                let ctors_end = types_end + ctors_len;
+                let recs_end = ctors_end + recs_len;
+                arena.inductive_blocks.push(InductiveBlockSpan {
+                    types_start,
+                    types_end,
+                    ctors_start: types_end,
+                    ctors_end,
+                    recs_start: ctors_end,
+                    recs_end,
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_inductive_block_spans_range(
+    arena: &GlobalArena,
+    base_decl_len: usize,
+) -> Result<(), KernelError> {
+    if base_decl_len == 0 {
+        return validate_inductive_block_spans(arena);
+    }
+    let first_block = arena
+        .inductive_blocks
+        .partition_point(|s| (s.types_start as usize) < base_decl_len);
+    if let Some(prev) = arena.inductive_blocks[..first_block]
+        .iter()
+        .rev()
+        .find(|s| s.recs_end > s.types_start)
+    {
+        if (prev.recs_end as usize) > base_decl_len {
+            return Err(KernelError::new(
+                "INVALID_BASE_DECL",
+                format!(
+                    "base_decl_len {base_decl_len} splits inductive block {}..{}",
+                    prev.types_start, prev.recs_end
+                ),
+            ));
+        }
+    }
+    let mut block_idx = first_block;
+    let mut decl_idx = base_decl_len;
+    while decl_idx < arena.decls.len() {
+        if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+            if span.types_start as usize == decl_idx {
+                if !(span.types_start <= span.types_end
+                    && span.types_end == span.ctors_start
+                    && span.ctors_start <= span.ctors_end
+                    && span.ctors_end == span.recs_start
+                    && span.recs_start <= span.recs_end
+                    && (span.recs_end as usize) <= arena.decls.len())
+                {
+                    return Err(KernelError::new(
+                        "INVALID_IND_BLOCK_SPAN",
+                        "malformed inductive block slice bounds",
+                    ));
+                }
+                if span.types_start == span.types_end {
+                    return Err(KernelError::new(
+                        "IND_EMPTY_BLOCK",
+                        "inductive block must contain at least one inductive type",
+                    ));
+                }
+                for idx in span.types_start..span.types_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Inductive(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Inductive decl in types slice",
+                        ));
+                    }
+                }
+                for idx in span.ctors_start..span.ctors_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Constructor(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Constructor decl in ctors slice",
+                        ));
+                    }
+                }
+                for idx in span.recs_start..span.recs_end {
+                    if !matches!(arena.decls[idx as usize], Decl::Recursor(_)) {
+                        return Err(KernelError::new(
+                            "INVALID_IND_BLOCK_SPAN",
+                            "expected Recursor decl in recs slice",
+                        ));
+                    }
+                }
+                decl_idx = span.recs_end as usize;
+                block_idx += 1;
+                continue;
+            } else if (span.types_start as usize) < decl_idx {
+                return Err(KernelError::new(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "inductive block span out of order",
+                ));
+            }
+        }
+        if matches!(
+            arena.decls[decl_idx],
+            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+        ) {
+            return Err(KernelError::new(
+                "ORPHAN_IND_DECL",
+                "inductive/constructor/recursor declaration outside inductive block",
+            ));
+        }
+        decl_idx += 1;
+    }
+    if block_idx != arena.inductive_blocks.len() {
+        return Err(KernelError::new(
+            "INVALID_IND_BLOCK_SPAN",
+            "unconsumed inductive block spans",
+        ));
+    }
+    Ok(())
+}
+
 fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError> {
     let mut block_idx = 0usize;
     let mut decl_idx = 0usize;
@@ -960,59 +1441,46 @@ fn validate_inductive_block_spans(arena: &GlobalArena) -> Result<(), KernelError
     Ok(())
 }
 
-fn check_arena_dag_parallel(
+fn check_dag_duplicates(
     arena: &GlobalArena,
-    config: CheckConfig,
-    num_threads: usize,
-    top_k: usize,
-) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
-    let dag_start = Instant::now();
-    let mut stats = CheckStats {
-        total_decls: arena.decls.len(),
-        ..CheckStats::default()
-    };
-
-    if let Err(e) = validate_inductive_block_spans(arena) {
-        stats.dag_time = dag_start.elapsed();
-        return (KernelOutcome::Rejected(e), stats, Vec::new());
-    }
-
-    let dag = DeclDag::from_arena_checked(arena);
-    stats.dag_nodes = dag.stats().nodes;
-    stats.dag_edges = dag.stats().edges;
-
-    if let Some(first_dup) = dag.duplicates().first() {
-        stats.dag_time = dag_start.elapsed();
-        if config.policy == CheckPolicy::StrictArena {
-            let well_known = WellKnownNames::from_arena(arena);
-            for i in 0..(first_dup.repeated.0 as usize) {
-                if let Decl::Axiom { name, .. } = &arena.decls[i] {
-                    if well_known.is_decline_axiom(*name) {
-                        return (
-                            KernelOutcome::Declined(format!(
-                                "unsupported compiler axiom: {}",
-                                quot::name_to_string(arena, *name)
-                            )),
-                            stats,
-                            Vec::new(),
-                        );
-                    }
+    dag: &DeclDag,
+    policy: CheckPolicy,
+) -> Option<KernelOutcome> {
+    let first_dup = dag.duplicates().first()?;
+    if policy == CheckPolicy::StrictArena {
+        let well_known = WellKnownNames::from_arena(arena);
+        for i in 0..(first_dup.repeated.0 as usize) {
+            if let Decl::Axiom { name, .. } = &arena.decls[i] {
+                if well_known.is_decline_axiom(*name) {
+                    return Some(KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        quot::name_to_string(arena, *name)
+                    )));
                 }
             }
         }
-        let dup_name = quot::name_to_string(arena, first_dup.name);
-        let mut e = KernelError::new("DUP_DECL", format!("duplicate declaration: {dup_name}"));
-        prefix_decl_name(&mut e, &dup_name);
-        return (KernelOutcome::Rejected(e), stats, Vec::new());
     }
+    let dup_name = quot::name_to_string(arena, first_dup.name);
+    let mut e = KernelError::new("DUP_DECL", format!("duplicate declaration: {dup_name}"));
+    prefix_decl_name(&mut e, &dup_name);
+    Some(KernelOutcome::Rejected(e))
+}
 
-    let schedule = WeightedSchedule::from_arena(arena, &dag);
+#[allow(clippy::too_many_arguments)]
+fn execute_dag_parallel_into(
+    arena: &GlobalArena,
+    dag: &DeclDag,
+    parallel_env: &mut ParallelEnv,
+    session_cache: Option<&MonotonicSessionCache>,
+    config: CheckConfig,
+    num_threads: usize,
+    top_k: usize,
+    start_decl: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
+    stats: &mut CheckStats,
+) -> (Result<(), KernelOutcome>, Vec<SlowDeclSample>) {
+    let schedule = WeightedSchedule::from_arena(arena, dag);
     stats.ideal_weighted_speedup = schedule.stats().ideal_weighted_speedup;
-
-    let mut parallel_env = ParallelEnv::new(arena);
-    let session_cache = (config.cache_shard_limit > 0)
-        .then(|| MonotonicSessionCache::new(arena, config.cache_shard_limit));
-    stats.dag_time = dag_start.elapsed();
 
     let check_start = Instant::now();
     let worker_count = if dag.nodes().is_empty() {
@@ -1030,8 +1498,7 @@ fn check_arena_dag_parallel(
     let profile_enabled = top_k > 0;
 
     let exec_res = {
-        let env =
-            KernelEnv::new_parallel(arena, &parallel_env, session_cache.as_ref(), config.policy);
+        let env = KernelEnv::new_parallel(arena, parallel_env, session_cache, config.policy);
         ParallelDagExecutor::new(num_threads).execute_weighted_with_worker(
             &schedule,
             |_, node, worker_id| {
@@ -1060,7 +1527,7 @@ fn check_arena_dag_parallel(
                         let span = arena.inductive_blocks[span_idx];
                         check_inductive_span_parallel(
                             &env,
-                            &parallel_env,
+                            parallel_env,
                             tc,
                             &mut state.ind_scratch,
                             span,
@@ -1072,7 +1539,7 @@ fn check_arena_dag_parallel(
                     } else {
                         check_single_decl_parallel(
                             &env,
-                            &parallel_env,
+                            parallel_env,
                             tc,
                             decl_id,
                             cutoff,
@@ -1085,7 +1552,7 @@ fn check_arena_dag_parallel(
                 } else {
                     check_single_decl_parallel(
                         &env,
-                        &parallel_env,
+                        parallel_env,
                         tc,
                         decl_id,
                         cutoff,
@@ -1121,7 +1588,12 @@ fn check_arena_dag_parallel(
     let exec_res = exec_res.and_then(|()| {
         if config.policy == CheckPolicy::OleanLibrary {
             safe_checked.fetch_add(
-                check_compiler_partials(arena, &mut parallel_env)?,
+                check_compiler_partials_from(
+                    arena,
+                    parallel_env,
+                    start_decl,
+                    base_compiler_partials,
+                )?,
                 Ordering::Relaxed,
             );
         }
@@ -1133,15 +1605,1055 @@ fn check_arena_dag_parallel(
     stats.inductive_blocks = inductive_blocks.load(Ordering::Relaxed);
     stats.unsafe_skipped = unsafe_skipped.load(Ordering::Relaxed);
     stats.trust_axioms = trust_axioms.load(Ordering::Relaxed);
-    stats.cache_stats = session_cache
-        .as_ref()
-        .map_or_else(CacheStats::default, MonotonicSessionCache::stats);
+    stats.cache_stats =
+        session_cache.map_or_else(CacheStats::default, MonotonicSessionCache::stats);
+    (exec_res, slow_samples)
+}
+
+fn check_arena_dag_parallel(
+    arena: &GlobalArena,
+    config: CheckConfig,
+    num_threads: usize,
+    top_k: usize,
+) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
+    let dag_start = Instant::now();
+    let mut stats = CheckStats {
+        total_decls: arena.decls.len(),
+        ..CheckStats::default()
+    };
+
+    if let Err(e) = validate_inductive_block_spans(arena) {
+        stats.dag_time = dag_start.elapsed();
+        return (KernelOutcome::Rejected(e), stats, Vec::new());
+    }
+
+    let dag = DeclDag::from_arena_checked(arena);
+    stats.dag_nodes = dag.stats().nodes;
+    stats.dag_edges = dag.stats().edges;
+
+    if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, config.policy) {
+        stats.dag_time = dag_start.elapsed();
+        return (dup_outcome, stats, Vec::new());
+    }
+
+    let mut parallel_env = ParallelEnv::new(arena);
+    let session_cache = (config.cache_shard_limit > 0).then(|| {
+        MonotonicSessionCache::new_with_policy(arena, config.cache_shard_limit, config.policy)
+    });
+    stats.dag_time = dag_start.elapsed();
+
+    let (exec_res, slow_samples) = execute_dag_parallel_into(
+        arena,
+        &dag,
+        &mut parallel_env,
+        session_cache.as_ref(),
+        config,
+        num_threads,
+        top_k,
+        0,
+        &[],
+        &mut stats,
+    );
 
     let outcome = match exec_res {
         Ok(()) => KernelOutcome::Accepted,
         Err(outcome) => outcome,
     };
     (outcome, stats, slow_samples)
+}
+
+/// Persistent incremental verification session for daemon mode (`--serve-kproof`).
+///
+/// Verifies a preloaded base arena once, checkpoints `ParallelEnv` and keeps a
+/// decoupled `MonotonicSessionCache` alive across `&mut GlobalArena` delta overlays
+/// and rollbacks.
+pub struct IncrementalCheckSession {
+    arena_id: u64,
+    policy: CheckPolicy,
+    base_decl_len: usize,
+    base_compiler_partials: Vec<(NameId, DeclId)>,
+    parallel_env: ParallelEnv,
+    base_env_ckpt: ParallelEnvCheckpoint,
+    session_cache: Option<MonotonicSessionCache>,
+}
+
+impl IncrementalCheckSession {
+    /// Verify `arena` (`0..arena.decls.len()`) once and snapshot its verified environment.
+    pub fn new(
+        arena: &GlobalArena,
+        config: CheckConfig,
+    ) -> (Result<Self, KernelOutcome>, CheckStats) {
+        let effective_threads = if config.num_threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            config.num_threads
+        };
+        let dag_start = Instant::now();
+        let mut stats = CheckStats {
+            total_decls: arena.decls.len(),
+            ..CheckStats::default()
+        };
+
+        if let Err(e) = validate_inductive_block_spans(arena) {
+            stats.dag_time = dag_start.elapsed();
+            return (Err(KernelOutcome::Rejected(e)), stats);
+        }
+
+        let dag = DeclDag::from_arena_checked(arena);
+        stats.dag_nodes = dag.stats().nodes;
+        stats.dag_edges = dag.stats().edges;
+
+        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, config.policy) {
+            stats.dag_time = dag_start.elapsed();
+            return (Err(dup_outcome), stats);
+        }
+
+        let mut parallel_env = ParallelEnv::new(arena);
+        let base_decl_len = arena.decls.len();
+        let session_cache = (config.cache_shard_limit > 0).then(|| {
+            MonotonicSessionCache::new_with_policy_and_base_cutoff(
+                arena,
+                config.cache_shard_limit,
+                config.policy,
+                base_decl_len as u32,
+            )
+        });
+        stats.dag_time = dag_start.elapsed();
+
+        let (exec_res, _) = execute_dag_parallel_into(
+            arena,
+            &dag,
+            &mut parallel_env,
+            session_cache.as_ref(),
+            config,
+            effective_threads,
+            0,
+            0,
+            &[],
+            &mut stats,
+        );
+
+        match exec_res {
+            Ok(()) => {
+                let base_compiler_partials = if config.policy == CheckPolicy::OleanLibrary {
+                    arena
+                        .decls
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, decl)| is_compiler_partial(arena, decl))
+                        .map(|(idx, decl)| (decl.name(), DeclId(idx as u32)))
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                let base_env_ckpt = parallel_env.checkpoint();
+                (
+                    Ok(Self {
+                        arena_id: arena.arena_id(),
+                        policy: config.policy,
+                        base_decl_len,
+                        base_compiler_partials,
+                        parallel_env,
+                        base_env_ckpt,
+                        session_cache,
+                    }),
+                    stats,
+                )
+            }
+            Err(outcome) => (Err(outcome), stats),
+        }
+    }
+
+    #[inline]
+    pub fn arena_id(&self) -> u64 {
+        self.arena_id
+    }
+
+    #[inline]
+    pub fn base_decl_len(&self) -> usize {
+        self.base_decl_len
+    }
+
+    #[inline]
+    pub fn policy(&self) -> CheckPolicy {
+        self.policy
+    }
+
+    #[inline]
+    pub fn cache_stats(&self) -> CacheStats {
+        self.session_cache
+            .as_ref()
+            .map_or_else(CacheStats::default, MonotonicSessionCache::stats)
+    }
+
+    /// Incrementally verify ONLY delta declarations in `self.base_decl_len..arena.decls.len()`
+    /// (plus any re-exported theorems with distinct proof bodies and temporarily upgraded base
+    /// axioms), reusing the verified base `ParallelEnv` and `MonotonicSessionCache`.
+    pub fn check_delta(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_base_indices: &[usize],
+    ) -> (KernelOutcome, CheckStats) {
+        let effective_threads = if num_threads == 0 {
+            std::thread::available_parallelism().map_or(1, |n| n.get())
+        } else {
+            num_threads
+        };
+        let dag_start = Instant::now();
+        let delta_decls = arena.decls.len().saturating_sub(self.base_decl_len);
+        let mut stats = CheckStats {
+            total_decls: delta_decls,
+            ..CheckStats::default()
+        };
+
+        if arena.arena_id() != self.arena_id {
+            stats.dag_time = dag_start.elapsed();
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "ARENA_MISMATCH",
+                    format!(
+                        "arena identity {} does not match incremental session arena {}",
+                        arena.arena_id(),
+                        self.arena_id
+                    ),
+                )),
+                stats,
+            );
+        }
+
+        if arena.decls.len() < self.base_decl_len {
+            stats.dag_time = dag_start.elapsed();
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_BASE_DECL",
+                    format!(
+                        "arena decl count {} is below session base {}",
+                        arena.decls.len(),
+                        self.base_decl_len
+                    ),
+                )),
+                stats,
+            );
+        }
+
+        if let Some(&bad_idx) = upgraded_base_indices
+            .iter()
+            .find(|&&idx| idx >= self.base_decl_len)
+        {
+            stats.dag_time = dag_start.elapsed();
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_BASE_DECL",
+                    format!(
+                        "upgraded base decl index {bad_idx} exceeds session base {}",
+                        self.base_decl_len
+                    ),
+                )),
+                stats,
+            );
+        }
+
+        if let Err(e) = validate_inductive_block_spans_range(arena, self.base_decl_len) {
+            stats.dag_time = dag_start.elapsed();
+            return (KernelOutcome::Rejected(e), stats);
+        }
+
+        let dag = match DeclDag::from_arena_range(arena, self.base_decl_len) {
+            Ok(dag) => dag,
+            Err(e) => {
+                stats.dag_time = dag_start.elapsed();
+                return (KernelOutcome::Rejected(e), stats);
+            }
+        };
+        stats.dag_nodes = dag.stats().nodes;
+        stats.dag_edges = dag.stats().edges;
+
+        if let Some(dup_outcome) = check_dag_duplicates(arena, &dag, self.policy) {
+            stats.dag_time = dag_start.elapsed();
+            return (dup_outcome, stats);
+        }
+
+        if !upgraded_base_indices.is_empty() || !extra_theorems.is_empty() {
+            // Pre-validate headers of temporarily upgraded base theorems before delta execution
+            // so no upgraded slot can hold a non-Theorem or ill-scoped expression.
+            for &base_idx in upgraded_base_indices {
+                match &arena.decls[base_idx] {
+                    Decl::Theorem {
+                        name,
+                        level_params,
+                        ty,
+                        val,
+                        ..
+                    } => {
+                        if let Err(err_outcome) = map_kernel_outcome(
+                            arena,
+                            *name,
+                            check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                        ) {
+                            stats.dag_time = dag_start.elapsed();
+                            return (err_outcome, stats);
+                        }
+                    }
+                    other => {
+                        let name = quot::name_to_string(arena, other.name());
+                        let mut err = KernelError::new(
+                            "INVALID_UPGRADED_BASE",
+                            format!("upgraded base declaration {name} must be a Theorem"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        stats.dag_time = dag_start.elapsed();
+                        return (KernelOutcome::Rejected(err), stats);
+                    }
+                }
+            }
+            if let Err(err_outcome) =
+                check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems)
+            {
+                stats.dag_time = dag_start.elapsed();
+                return (err_outcome, stats);
+            }
+        }
+
+        self.parallel_env.extend_for_delta(arena, self.base_decl_len);
+        stats.dag_time = dag_start.elapsed();
+
+        let config = CheckConfig {
+            num_threads: effective_threads,
+            policy: self.policy,
+            cache_shard_limit: 0,
+        };
+        let mut exec_res = if upgraded_base_indices.is_empty() {
+            let (res, _) = execute_dag_parallel_into(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                self.session_cache.as_ref(),
+                config,
+                effective_threads,
+                0,
+                self.base_decl_len,
+                &self.base_compiler_partials,
+                &mut stats,
+            );
+            res
+        } else {
+            // When base axioms are temporarily upgraded to theorems, isolate execution from the
+            // shared base cache and interleave upgraded theorems with delta units in exact
+            // topological order so every upgraded theorem is type-checked AFTER its delta
+            // prerequisites and BEFORE any delta declaration can delta-unfold it.
+            execute_dag_with_upgrades(
+                arena,
+                &dag,
+                &mut self.parallel_env,
+                config,
+                self.base_decl_len,
+                &self.base_compiler_partials,
+                upgraded_base_indices,
+                &mut stats,
+            )
+        };
+
+        if exec_res.is_ok() && !extra_theorems.is_empty() {
+            let env = KernelEnv::new_parallel(arena, &self.parallel_env, None, self.policy);
+            let mut tc = TcState::new(arena);
+            let mut extra_checked = 0usize;
+            let cutoff = arena.decls.len() as u32;
+            tc.set_decl_context(cutoff, DeclId(cutoff));
+
+            for decl in extra_theorems {
+                if let Err(outcome) = check_reexported_theorem(arena, &env, &mut tc, decl) {
+                    exec_res = Err(outcome);
+                    break;
+                }
+                extra_checked += 1;
+            }
+            stats.safe_checked += extra_checked;
+        }
+
+        let outcome = match exec_res {
+            Ok(()) => KernelOutcome::Accepted,
+            Err(outcome) => outcome,
+        };
+        (outcome, stats)
+    }
+
+    /// Roll back delta visibility in `ParallelEnv` and evict delta entries from
+    /// `MonotonicSessionCache` while retaining verified `< base_decl_len` cache entries.
+    pub fn rollback_delta(&mut self, min_upgraded_base_decl: Option<u32>) {
+        let _ = self.rollback_delta_with_stats(min_upgraded_base_decl);
+    }
+
+    /// Like `rollback_delta`, returning session-cache cleanup scan/eviction counters.
+    pub fn rollback_delta_with_stats(
+        &mut self,
+        min_upgraded_base_decl: Option<u32>,
+    ) -> RetainStats {
+        self.parallel_env.rollback(&self.base_env_ckpt);
+        if let Some(cache) = &self.session_cache {
+            let base = self.base_decl_len as u32;
+            let retain_cutoff = min_upgraded_base_decl.map_or(base, |idx| idx.min(base));
+            cache.retain_below_with_stats(retain_cutoff)
+        } else {
+            RetainStats::default()
+        }
+    }
+}
+
+/// Map a declaration index to its atomic unit `(unit_start, unit_end, is_inductive_block)`.
+/// Matches `DeclDag` and `topo_sort_olean_arena`, which treat each `InductiveBlockSpan`
+/// as one indivisible node whose internal references (e.g. `Nat.rec` referencing `Nat.rec`
+/// or `Nat.succ` referencing `Nat`) are legal intra-block recursion, not theorem cycles.
+fn decl_unit_span(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
+    let pos = arena
+        .inductive_blocks
+        .partition_point(|s| (s.types_start as usize) <= decl_idx);
+    if pos > 0 {
+        let span = arena.inductive_blocks[pos - 1];
+        if (span.types_start as usize) <= decl_idx && decl_idx < (span.recs_end as usize) {
+            return (span.types_start as usize, span.recs_end as usize, true);
+        }
+    }
+    (decl_idx, decl_idx + 1, false)
+}
+
+fn collect_decl_unit_deps(
+    arena: &GlobalArena,
+    decl: &Decl,
+    unit_start: usize,
+    is_inductive_block: bool,
+    min_unit_start: usize,
+    seen_units: &mut FxHashSet<usize>,
+    out: &mut Vec<usize>,
+) {
+    let mut stack: Vec<ExprId> = Vec::new();
+    match decl {
+        Decl::Axiom { ty, is_unsafe, .. } => {
+            if !*is_unsafe {
+                stack.push(*ty);
+            }
+        }
+        Decl::Quot { ty, .. } => stack.push(*ty),
+        Decl::Definition {
+            ty, val, safety, ..
+        } => match safety {
+            DefinitionSafety::Safe => stack.extend([*ty, *val]),
+            DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                stack.extend([*ty, *val]);
+            }
+            DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+        },
+        Decl::Opaque {
+            ty, val, is_unsafe, ..
+        } => {
+            if !*is_unsafe {
+                stack.extend([*ty, *val]);
+            }
+        }
+        Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
+        Decl::Inductive(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Constructor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+            }
+        }
+        Decl::Recursor(info) => {
+            if !info.is_unsafe {
+                stack.push(info.ty);
+                stack.extend(info.rules.iter().map(|r| r.rhs));
+            }
+        }
+    }
+
+    let add_name_dep = |cname: NameId, seen_units: &mut FxHashSet<usize>, out: &mut Vec<usize>| {
+        if let Some(did) = arena.get_decl_id(cname) {
+            let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+            if dep_unit >= min_unit_start
+                && !(is_inductive_block && dep_unit == unit_start)
+                && seen_units.insert(dep_unit)
+            {
+                out.push(dep_unit);
+            }
+        }
+    };
+
+    let wk = WellKnownNames::from_arena(arena);
+    if matches!(decl, Decl::Quot { .. }) {
+        if let Some(eq_name) = wk.eq {
+            add_name_dep(eq_name, seen_units, out);
+        }
+    }
+
+    let mut saw_lit_nat = false;
+    let mut saw_lit_str = false;
+    let mut saw_nat_cmp = false;
+    let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+    while let Some(eid) = stack.pop() {
+        if (eid.0 as usize) >= arena.num_exprs() || !seen_exprs.insert(eid) {
+            continue;
+        }
+        let e = arena.get_expr(eid);
+        match e.tag {
+            ExprTag::Const => {
+                let cname = NameId(e.a);
+                add_name_dep(cname, seen_units, out);
+                if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                    saw_nat_cmp = true;
+                }
+            }
+            ExprTag::Proj => {
+                add_name_dep(NameId(e.a), seen_units, out);
+                stack.push(ExprId(e.c));
+            }
+            ExprTag::MData => stack.push(ExprId(e.a)),
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                stack.extend([ExprId(e.a), ExprId(e.b)]);
+            }
+            ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
+            ExprTag::LitNat => saw_lit_nat = true,
+            ExprTag::LitStr => saw_lit_str = true,
+            ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+        }
+    }
+
+    if saw_lit_nat {
+        if let Some(n) = wk.nat {
+            add_name_dep(n, seen_units, out);
+        }
+    }
+    if saw_lit_str {
+        for opt in [
+            wk.string,
+            wk.string_of_list,
+            wk.string_mk,
+            wk.list,
+            wk.char_,
+            wk.char_of_nat,
+            wk.nat,
+        ] {
+            if let Some(n) = opt {
+                add_name_dep(n, seen_units, out);
+            }
+        }
+    }
+    if saw_nat_cmp {
+        if let Some(n) = wk.bool_ {
+            add_name_dep(n, seen_units, out);
+        }
+    }
+}
+
+fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_ind_block: bool) -> bool {
+    if !is_ind_block {
+        return false;
+    }
+    (u_start..u_end).any(|d| match &arena.decls[d] {
+        Decl::Inductive(i) => i.is_unsafe,
+        Decl::Constructor(c) => c.is_unsafe,
+        Decl::Recursor(r) => r.is_unsafe,
+        _ => false,
+    })
+}
+
+fn collect_unit_direct_deps(
+    arena: &GlobalArena,
+    unit_start: usize,
+    min_unit_start: usize,
+) -> Vec<usize> {
+    let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+    if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
+        return Vec::new();
+    }
+    let mut seen_units = FxHashSet::default();
+    let mut deps = Vec::new();
+    for idx in u_start..u_end {
+        collect_decl_unit_deps(
+            arena,
+            &arena.decls[idx],
+            u_start,
+            is_ind_block,
+            min_unit_start,
+            &mut seen_units,
+            &mut deps,
+        );
+    }
+    deps
+}
+
+fn collect_delta_deps_through_base(
+    arena: &GlobalArena,
+    base_decl_len: usize,
+    min_upgraded_unit: usize,
+    unit_of_name: &FxHashMap<NameId, usize>,
+    base_unit: usize,
+    memo: &mut FxHashMap<usize, Vec<usize>>,
+    visiting: &mut FxHashSet<usize>,
+) -> Vec<usize> {
+    if let Some(cached) = memo.get(&base_unit) {
+        return cached.clone();
+    }
+    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+        return Vec::new();
+    }
+    let mut acc: FxHashSet<usize> = FxHashSet::default();
+    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
+        if dep_unit >= base_decl_len {
+            let name = arena.decls[dep_unit].name();
+            if let Some(&delta_u) = unit_of_name.get(&name) {
+                acc.insert(delta_u);
+            }
+        } else if dep_unit >= min_upgraded_unit {
+            for req in collect_delta_deps_through_base(
+                arena,
+                base_decl_len,
+                min_upgraded_unit,
+                unit_of_name,
+                dep_unit,
+                memo,
+                visiting,
+            ) {
+                acc.insert(req);
+            }
+        }
+    }
+    visiting.remove(&base_unit);
+    let mut out: Vec<usize> = acc.into_iter().collect();
+    out.sort_unstable();
+    memo.insert(base_unit, out.clone());
+    out
+}
+
+fn collect_schedule_targets_from_base(
+    arena: &GlobalArena,
+    dag: &DeclDag,
+    base_decl_len: usize,
+    min_upgraded_unit: usize,
+    upgrade_node_of_unit: &FxHashMap<usize, usize>,
+    base_unit: usize,
+    expand_self_if_upgrade: bool,
+    memo: &mut FxHashMap<usize, Vec<usize>>,
+    visiting: &mut FxHashSet<usize>,
+) -> Vec<usize> {
+    if !expand_self_if_upgrade {
+        if let Some(&up_node) = upgrade_node_of_unit.get(&base_unit) {
+            return vec![up_node];
+        }
+        if let Some(cached) = memo.get(&base_unit) {
+            return cached.clone();
+        }
+    }
+    if base_unit < min_upgraded_unit || !visiting.insert(base_unit) {
+        return Vec::new();
+    }
+    let mut acc: FxHashSet<usize> = FxHashSet::default();
+    for dep_unit in collect_unit_direct_deps(arena, base_unit, min_upgraded_unit) {
+        if dep_unit >= base_decl_len {
+            if let Ok(delta_node) = dag
+                .nodes()
+                .binary_search_by_key(&(dep_unit as u32), |n| n.declarations.start)
+            {
+                acc.insert(delta_node);
+            }
+        } else if let Some(&up_node) = upgrade_node_of_unit.get(&dep_unit) {
+            acc.insert(up_node);
+        } else if dep_unit >= min_upgraded_unit {
+            for target in collect_schedule_targets_from_base(
+                arena,
+                dag,
+                base_decl_len,
+                min_upgraded_unit,
+                upgrade_node_of_unit,
+                dep_unit,
+                false,
+                memo,
+                visiting,
+            ) {
+                acc.insert(target);
+            }
+        }
+    }
+    visiting.remove(&base_unit);
+    let mut out: Vec<usize> = acc.into_iter().collect();
+    out.sort_unstable();
+    if !expand_self_if_upgrade {
+        memo.insert(base_unit, out.clone());
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_dag_with_upgrades(
+    arena: &GlobalArena,
+    dag: &DeclDag,
+    parallel_env: &mut ParallelEnv,
+    config: CheckConfig,
+    base_decl_len: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
+    upgraded_base_indices: &[usize],
+    stats: &mut CheckStats,
+) -> Result<(), KernelOutcome> {
+    let check_start = Instant::now();
+    let num_delta = dag.nodes().len();
+    let mut unique_upgrades: Vec<usize> = Vec::with_capacity(upgraded_base_indices.len());
+    let mut upgrade_node_of_unit: FxHashMap<usize, usize> = FxHashMap::default();
+    for &idx in upgraded_base_indices {
+        let (unit_start, _, _) = decl_unit_span(arena, idx);
+        if let std::collections::hash_map::Entry::Vacant(e) =
+            upgrade_node_of_unit.entry(unit_start)
+        {
+            let node_id = num_delta + unique_upgrades.len();
+            e.insert(node_id);
+            unique_upgrades.push(idx);
+        }
+    }
+    let total_nodes = num_delta + unique_upgrades.len();
+    let min_upgraded_unit = upgrade_node_of_unit
+        .keys()
+        .copied()
+        .min()
+        .unwrap_or(usize::MAX);
+
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); total_nodes];
+    let mut in_deg: Vec<usize> = vec![0; total_nodes];
+    let mut memo: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut visiting: FxHashSet<usize> = FxHashSet::default();
+
+    for (j, node) in dag.nodes().iter().enumerate() {
+        let mut preds: FxHashSet<usize> = node.predecessors.iter().copied().collect();
+        let unit_start = node.declarations.start as usize;
+        for dep_unit in collect_unit_direct_deps(arena, unit_start, min_upgraded_unit) {
+            if dep_unit < base_decl_len && dep_unit >= min_upgraded_unit {
+                for target in collect_schedule_targets_from_base(
+                    arena,
+                    dag,
+                    base_decl_len,
+                    min_upgraded_unit,
+                    &upgrade_node_of_unit,
+                    dep_unit,
+                    false,
+                    &mut memo,
+                    &mut visiting,
+                ) {
+                    if target != j {
+                        preds.insert(target);
+                    }
+                }
+            }
+        }
+        in_deg[j] = preds.len();
+        for pred in preds {
+            succs[pred].push(j);
+        }
+    }
+
+    for (u_off, &base_idx) in unique_upgrades.iter().enumerate() {
+        let node_id = num_delta + u_off;
+        let (unit_start, _, _) = decl_unit_span(arena, base_idx);
+        let preds = collect_schedule_targets_from_base(
+            arena,
+            dag,
+            base_decl_len,
+            min_upgraded_unit,
+            &upgrade_node_of_unit,
+            unit_start,
+            true,
+            &mut memo,
+            &mut visiting,
+        );
+        let mut count = 0usize;
+        for pred in preds {
+            if pred != node_id {
+                succs[pred].push(node_id);
+                count += 1;
+            }
+        }
+        in_deg[node_id] = count;
+    }
+
+    // Priority 0: ready upgraded base theorems (verified before any dependent delta unit).
+    // Priority 1: ready delta units in ascending declaration order.
+    let mut ready: BinaryHeap<Reverse<(u8, usize)>> = BinaryHeap::new();
+    for (nid, &deg) in in_deg.iter().enumerate() {
+        if deg == 0 {
+            let prio = if nid >= num_delta { 0 } else { 1 };
+            ready.push(Reverse((prio, nid)));
+        }
+    }
+    let mut order = Vec::with_capacity(total_nodes);
+    let mut emitted = vec![false; total_nodes];
+    while let Some(Reverse((_, nid))) = ready.pop() {
+        emitted[nid] = true;
+        order.push(nid);
+        for &next in &succs[nid] {
+            in_deg[next] -= 1;
+            if in_deg[next] == 0 {
+                let prio = if next >= num_delta { 0 } else { 1 };
+                ready.push(Reverse((prio, next)));
+            }
+        }
+    }
+    for (nid, &was_emitted) in emitted.iter().enumerate() {
+        if !was_emitted {
+            order.push(nid);
+        }
+    }
+
+    let safe_checked = AtomicUsize::new(0);
+    let inductive_blocks = AtomicUsize::new(0);
+    let unsafe_skipped = AtomicUsize::new(0);
+    let trust_axioms = AtomicUsize::new(0);
+    let mut ind_scratch = InductiveScratch::default();
+
+    let mut exec_res: Result<(), KernelOutcome> = {
+        let env = KernelEnv::new_parallel(arena, parallel_env, None, config.policy);
+        let mut tc = TcState::new(arena);
+        let full_cutoff = arena.decls.len() as u32;
+        let mut res = Ok(());
+        for nid in order {
+            if nid >= num_delta {
+                let base_idx = unique_upgrades[nid - num_delta];
+                tc.set_decl_context(full_cutoff, DeclId(full_cutoff));
+                if let Err(outcome) =
+                    check_reexported_theorem(arena, &env, &mut tc, &arena.decls[base_idx])
+                {
+                    res = Err(outcome);
+                    break;
+                }
+                safe_checked.fetch_add(1, Ordering::Relaxed);
+            } else {
+                let node = &dag.nodes()[nid];
+                let cutoff = node.declarations.start;
+                let decl_id = DeclId(cutoff);
+                tc.set_decl_context(cutoff, decl_id);
+                if config.policy == CheckPolicy::OleanLibrary
+                    && is_compiler_partial(arena, arena.get_decl(decl_id))
+                {
+                    continue;
+                }
+                let step = if matches!(arena.decls[cutoff as usize], Decl::Inductive(_)) {
+                    if let Ok(span_idx) = arena
+                        .inductive_blocks
+                        .binary_search_by_key(&cutoff, |s| s.types_start)
+                    {
+                        let span = arena.inductive_blocks[span_idx];
+                        check_inductive_span_parallel(
+                            &env,
+                            parallel_env,
+                            &mut tc,
+                            &mut ind_scratch,
+                            span,
+                            config.policy,
+                            &safe_checked,
+                            &inductive_blocks,
+                            &unsafe_skipped,
+                        )
+                    } else {
+                        check_single_decl_parallel(
+                            &env,
+                            parallel_env,
+                            &mut tc,
+                            decl_id,
+                            cutoff,
+                            config.policy,
+                            &safe_checked,
+                            &unsafe_skipped,
+                            &trust_axioms,
+                        )
+                    }
+                } else {
+                    check_single_decl_parallel(
+                        &env,
+                        parallel_env,
+                        &mut tc,
+                        decl_id,
+                        cutoff,
+                        config.policy,
+                        &safe_checked,
+                        &unsafe_skipped,
+                        &trust_axioms,
+                    )
+                };
+                if let Err(outcome) = step {
+                    res = Err(outcome);
+                    break;
+                }
+            }
+        }
+        res
+    };
+
+    if exec_res.is_ok() && config.policy == CheckPolicy::OleanLibrary {
+        match check_compiler_partials_from(arena, parallel_env, base_decl_len, base_compiler_partials)
+        {
+            Ok(n) => {
+                safe_checked.fetch_add(n, Ordering::Relaxed);
+            }
+            Err(outcome) => {
+                exec_res = Err(outcome);
+            }
+        }
+    }
+
+    stats.check_time = check_start.elapsed();
+    stats.safe_checked = safe_checked.load(Ordering::Relaxed);
+    stats.inductive_blocks = inductive_blocks.load(Ordering::Relaxed);
+    stats.unsafe_skipped = unsafe_skipped.load(Ordering::Relaxed);
+    stats.trust_axioms = trust_axioms.load(Ordering::Relaxed);
+    stats.cache_stats = CacheStats::default();
+    exec_res
+}
+
+/// Verify that temporarily upgraded base axioms and re-exported theorems with distinct proof
+/// bodies introduce neither direct self-references nor transitive dependency cycles across
+/// base/delta units (treating each `InductiveBlockSpan` as one atomic unit, matching full
+/// `topo_sort_olean_arena` semantics so legal intra-block recursion like `Nat.rec` is allowed
+/// while inter-unit cycles through constructors/recursors or mutual re-exports are rejected).
+fn check_reexport_and_upgrade_cycles(
+    arena: &GlobalArena,
+    upgraded_base_indices: &[usize],
+    extra_theorems: &[Decl],
+) -> Result<(), KernelOutcome> {
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    let mut start_units: Vec<usize> =
+        Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
+    let mut start_seen: FxHashSet<usize> = FxHashSet::default();
+    let mut min_unit_start = usize::MAX;
+
+    for &idx in upgraded_base_indices {
+        let (unit_start, _, _) = decl_unit_span(arena, idx);
+        min_unit_start = min_unit_start.min(unit_start);
+        if start_seen.insert(unit_start) {
+            start_units.push(unit_start);
+        }
+    }
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            let idx = did.0 as usize;
+            let (unit_start, _, _) = decl_unit_span(arena, idx);
+            min_unit_start = min_unit_start.min(unit_start);
+            extra_by_idx.entry(idx).or_default().push(extra);
+            if start_seen.insert(unit_start) {
+                start_units.push(unit_start);
+            }
+        }
+    }
+    if start_units.is_empty() {
+        return Ok(());
+    }
+
+    let collect_merged_unit_deps = |unit_start: usize| -> Vec<usize> {
+        let (u_start, u_end, is_ind_block) = decl_unit_span(arena, unit_start);
+        if unit_is_unsafe_block(arena, u_start, u_end, is_ind_block) {
+            return Vec::new();
+        }
+        let mut seen_units = FxHashSet::default();
+        let mut deps = Vec::new();
+        for idx in u_start..u_end {
+            collect_decl_unit_deps(
+                arena,
+                &arena.decls[idx],
+                u_start,
+                is_ind_block,
+                min_unit_start,
+                &mut seen_units,
+                &mut deps,
+            );
+            if let Some(extras) = extra_by_idx.get(&idx) {
+                for extra in extras {
+                    collect_decl_unit_deps(
+                        arena,
+                        extra,
+                        u_start,
+                        is_ind_block,
+                        min_unit_start,
+                        &mut seen_units,
+                        &mut deps,
+                    );
+                }
+            }
+        }
+        deps
+    };
+
+    // Unified 3-color DFS over the merged unit dependency graph (base/upgraded decls + all
+    // extra re-exported proof bodies + delta units with `unit_start >= min_unit_start`).
+    // 1 = Gray (active DFS path), 2 = Black (proven acyclic).
+    let mut color: FxHashMap<usize, u8> = FxHashMap::default();
+    let mut dfs_stack: Vec<(usize, Vec<usize>, usize)> = Vec::new();
+    for &start_unit in &start_units {
+        if color.get(&start_unit).copied().unwrap_or(0) == 2 {
+            continue;
+        }
+        color.insert(start_unit, 1);
+        dfs_stack.push((start_unit, collect_merged_unit_deps(start_unit), 0));
+        while let Some((node, deps, next_pos)) = dfs_stack.last_mut() {
+            if *next_pos < deps.len() {
+                let dep = deps[*next_pos];
+                *next_pos += 1;
+                match color.get(&dep).copied().unwrap_or(0) {
+                    1 => {
+                        let name = quot::name_to_string(arena, arena.decls[start_unit].name());
+                        let mut err = KernelError::new(
+                            "CYCLIC_DECL",
+                            format!("cyclic dependency involving {name}"),
+                        );
+                        prefix_decl_name(&mut err, &name);
+                        return Err(KernelOutcome::Rejected(err));
+                    }
+                    2 => continue,
+                    _ => {
+                        color.insert(dep, 1);
+                        dfs_stack.push((dep, collect_merged_unit_deps(dep), 0));
+                    }
+                }
+            } else {
+                let finished = *node;
+                color.insert(finished, 2);
+                dfs_stack.pop();
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_reexported_theorem<'a>(
+    arena: &'a GlobalArena,
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    decl: &Decl,
+) -> Result<(), KernelOutcome> {
+    let Decl::Theorem {
+        name,
+        level_params,
+        ty,
+        val,
+        ..
+    } = decl
+    else {
+        let name = quot::name_to_string(arena, decl.name());
+        let mut err = KernelError::new(
+            "INVALID_EXTRA_THEOREM",
+            format!("re-exported declaration {name} must be a Theorem"),
+        );
+        prefix_decl_name(&mut err, &name);
+        return Err(KernelOutcome::Rejected(err));
+    };
+    map_kernel_outcome(
+        arena,
+        *name,
+        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+    )?;
+    tc.reset_for_decl(env, level_params);
+    map_kernel_outcome(
+        arena,
+        *name,
+        check_typed_value(env, tc, *name, *ty, *val, true),
+    )
 }
 
 #[inline]
@@ -1160,14 +2672,17 @@ fn map_kernel_outcome(
     }
 }
 
-fn check_compiler_partials(
+fn check_compiler_partials_from(
     arena: &GlobalArena,
     parallel_env: &mut ParallelEnv,
+    start_decl: usize,
+    base_compiler_partials: &[(NameId, DeclId)],
 ) -> Result<usize, KernelOutcome> {
     let partials: Vec<_> = arena
         .decls
         .iter()
         .enumerate()
+        .skip(start_decl)
         .filter(|(_, decl)| is_compiler_partial(arena, decl))
         .collect();
     if partials.is_empty() {
@@ -1196,23 +2711,41 @@ fn check_compiler_partials(
     }
 
     // Recursive implementation signatures are available only after logical checking is complete.
-    // Use a separate type checker without the cache shared by logical declarations.
+    // Expose both verified base compiler partials and current delta compiler partials during
+    // body verification, then restore `first_decl_by_name` afterwards so logical declarations
+    // never observe `_unsafe_rec` implementations.
     drop(tc);
+    let mut saved_prev = Vec::with_capacity(base_compiler_partials.len() + partials.len());
+    for &(name, did) in base_compiler_partials {
+        let prev = parallel_env.insert_compiler_partial(name, did);
+        saved_prev.push((name, prev));
+    }
     for &(idx, decl) in &partials {
-        parallel_env.insert_compiler_partial(decl.name(), DeclId(idx as u32));
+        let prev = parallel_env.insert_compiler_partial(decl.name(), DeclId(idx as u32));
+        saved_prev.push((decl.name(), prev));
     }
-    let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
-    let mut tc = TcState::new(arena);
-    for &(_, decl) in &partials {
-        let Decl::Definition {
-            name, level_params, ty, val, ..
-        } = decl else {
-            unreachable!();
-        };
-        tc.reset_for_decl(&env, level_params);
-        check_typed_value(&env, &mut tc, *name, *ty, *val, false)
-            .map_err(|err| map_error(*name, err))?;
+    let check_res = {
+        let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
+        let mut tc = TcState::new(arena);
+        let mut res = Ok(());
+        for &(_, decl) in &partials {
+            let Decl::Definition {
+                name, level_params, ty, val, ..
+            } = decl else {
+                unreachable!();
+            };
+            tc.reset_for_decl(&env, level_params);
+            if let Err(err) = check_typed_value(&env, &mut tc, *name, *ty, *val, false) {
+                res = Err(map_error(*name, err));
+                break;
+            }
+        }
+        res
+    };
+    for (name, prev) in saved_prev.into_iter().rev() {
+        parallel_env.restore_compiler_partial(name, prev);
     }
+    check_res?;
     Ok(partials.len())
 }
 
@@ -1552,6 +3085,15 @@ fn check_common_header(
             format!("duplicate declaration: {}", quot::name_to_string(arena, name)),
         ));
     }
+    check_header_without_dup(arena, name, level_params, exprs)
+}
+
+fn check_header_without_dup(
+    arena: &GlobalArena,
+    name: NameId,
+    level_params: &[NameId],
+    exprs: &[ExprId],
+) -> Result<(), KernelError> {
     if level_params.len() > 1 {
         if level_params.len() <= 16 {
             for (i, &lp) in level_params.iter().enumerate() {
