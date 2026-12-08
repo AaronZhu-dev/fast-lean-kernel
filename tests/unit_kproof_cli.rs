@@ -1,0 +1,1347 @@
+//! Binary integration tests for `--kproof` and `--allowed-axioms` CLI modes.
+
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
+const KPROOF_MAGIC: &[u8; 5] = b"KPRF\x01";
+
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let p = std::env::temp_dir().join(format!(
+                "flk-kproof-cli-{prefix}-{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+            match fs::create_dir(&p) {
+                Ok(()) => return Self(p),
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("failed to create temp dir {}: {e}", p.display()),
+            }
+        }
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+
+    fn write_file(&self, rel: &str, contents: &[u8]) -> PathBuf {
+        let path = self.0.join(rel);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&path, contents).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn run_bin(args: &[&str], stdin_bytes: Option<&[u8]>) -> Output {
+    let mut cmd = Command::new(BIN);
+    cmd.args(args)
+        .env_remove("IN")
+        .env_remove("LEAN_PATH")
+        .env_remove("LEAN_INIT_LIB");
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn fast-lean-kernel");
+    if let Some(bytes) = stdin_bytes {
+        let mut stdin = child.stdin.take().expect("piped stdin");
+        stdin.write_all(bytes).expect("write stdin");
+    }
+    child.wait_with_output().expect("wait fast-lean-kernel")
+}
+
+// -----------------------------------------------------------------------------
+// Minimal KPRF\x01 wire-format builder (zero serde, zero unsafe)
+// -----------------------------------------------------------------------------
+
+fn put_var_u64(buf: &mut Vec<u8>, mut n: u64) {
+    while n >= 128 {
+        buf.push(((n & 0x7f) as u8) | 0x80);
+        n >>= 7;
+    }
+    buf.push(n as u8);
+}
+
+fn put_str(buf: &mut Vec<u8>, s: &str) {
+    put_var_u64(buf, s.len() as u64);
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn put_nat_list(buf: &mut Vec<u8>, xs: &[u64]) {
+    put_var_u64(buf, xs.len() as u64);
+    for &x in xs {
+        put_var_u64(buf, x);
+    }
+}
+
+struct KProofBuilder {
+    name_buf: Vec<u8>,
+    name_count: u64,
+    level_count: u64,
+    expr_buf: Vec<u8>,
+    expr_count: u64,
+    const_buf: Vec<u8>,
+    const_count: u64,
+}
+
+impl KProofBuilder {
+    fn new() -> Self {
+        Self {
+            name_buf: Vec::new(),
+            name_count: 1,
+            level_count: 1,
+            expr_buf: Vec::new(),
+            expr_count: 0,
+            const_buf: Vec::new(),
+            const_count: 0,
+        }
+    }
+
+    fn name_str(&mut self, parent: u64, s: &str) -> u64 {
+        let idx = self.name_count;
+        self.name_count += 1;
+        self.name_buf.push(1);
+        put_var_u64(&mut self.name_buf, parent);
+        put_str(&mut self.name_buf, s);
+        idx
+    }
+
+    fn name_path(&mut self, segs: &[&str]) -> u64 {
+        let mut cur = 0;
+        for &seg in segs {
+            cur = self.name_str(cur, seg);
+        }
+        cur
+    }
+
+    fn expr_bvar(&mut self, k: u64) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(0);
+        put_var_u64(&mut self.expr_buf, k);
+        idx
+    }
+
+    fn expr_sort(&mut self, u: u64) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(1);
+        put_var_u64(&mut self.expr_buf, u);
+        idx
+    }
+
+    fn expr_const(&mut self, nm: u64, us: &[u64]) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(2);
+        put_var_u64(&mut self.expr_buf, nm);
+        put_nat_list(&mut self.expr_buf, us);
+        idx
+    }
+
+    fn expr_app(&mut self, f: u64, a: u64) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(3);
+        put_var_u64(&mut self.expr_buf, f);
+        put_var_u64(&mut self.expr_buf, a);
+        idx
+    }
+
+    fn expr_lam(&mut self, nm: u64, ty: u64, bd: u64, bi: u8) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(4);
+        put_var_u64(&mut self.expr_buf, nm);
+        put_var_u64(&mut self.expr_buf, ty);
+        put_var_u64(&mut self.expr_buf, bd);
+        self.expr_buf.push(bi);
+        idx
+    }
+
+    fn expr_forall(&mut self, nm: u64, ty: u64, bd: u64, bi: u8) -> u64 {
+        let idx = self.expr_count;
+        self.expr_count += 1;
+        self.expr_buf.push(5);
+        put_var_u64(&mut self.expr_buf, nm);
+        put_var_u64(&mut self.expr_buf, ty);
+        put_var_u64(&mut self.expr_buf, bd);
+        self.expr_buf.push(bi);
+        idx
+    }
+
+    fn push_const_hdr(&mut self, tag: u8, name: u64, lps: &[u64], ty: u64) {
+        self.const_count += 1;
+        self.const_buf.push(tag);
+        put_var_u64(&mut self.const_buf, name);
+        put_nat_list(&mut self.const_buf, lps);
+        put_var_u64(&mut self.const_buf, ty);
+    }
+
+    fn decl_thm(&mut self, name: u64, lps: &[u64], ty: u64, val: u64, all: &[u64]) {
+        self.push_const_hdr(0, name, lps, ty);
+        put_var_u64(&mut self.const_buf, val);
+        put_nat_list(&mut self.const_buf, all);
+    }
+
+    fn decl_defn_abbrev(&mut self, name: u64, lps: &[u64], ty: u64, val: u64) {
+        self.push_const_hdr(1, name, lps, ty);
+        put_var_u64(&mut self.const_buf, val);
+        self.const_buf.push(1); // ReducibilityHints::Abbrev
+        put_var_u64(&mut self.const_buf, 0);
+        self.const_buf.push(1); // DefinitionSafety::Safe
+        put_nat_list(&mut self.const_buf, &[name]);
+    }
+
+    fn decl_axiom(&mut self, name: u64, lps: &[u64], ty: u64, is_unsafe: bool) {
+        self.push_const_hdr(3, name, lps, ty);
+        self.const_buf.push(u8::from(is_unsafe));
+    }
+
+    fn finish(&self, module: u64, extras: &[u64]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(KPROOF_MAGIC);
+        put_var_u64(&mut out, self.name_count);
+        out.extend_from_slice(&self.name_buf);
+        put_var_u64(&mut out, self.level_count);
+        put_var_u64(&mut out, self.expr_count);
+        out.extend_from_slice(&self.expr_buf);
+        put_var_u64(&mut out, module);
+        put_nat_list(&mut out, extras);
+        put_var_u64(&mut out, self.const_count);
+        out.extend_from_slice(&self.const_buf);
+        out
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Minimal synthetic `.olean` (4.36.0) builder for `--olean` + `--kproof` tests
+// -----------------------------------------------------------------------------
+
+const BASE_ADDR: u64 = 0x40000;
+
+struct OleanBuilder(Vec<u8>);
+
+impl OleanBuilder {
+    fn new() -> Self {
+        let mut b = vec![0; 96];
+        b[..6].copy_from_slice(b"olean\x02");
+        b[7..13].copy_from_slice(b"4.36.0");
+        b[40..80].fill(b'a');
+        b[80..88].copy_from_slice(&BASE_ADDR.to_le_bytes());
+        Self(b)
+    }
+
+    fn at(&self) -> u64 {
+        BASE_ADDR + self.0.len() as u64
+    }
+
+    fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
+        let at = self.at();
+        let n = (8 + fields.len() * 8 + scalars.len()).next_multiple_of(8);
+        self.0
+            .extend([0, 0, 0, 0, n as u8, 0, fields.len() as u8, tag]);
+        for &p in fields {
+            self.0.extend(p.to_le_bytes());
+        }
+        self.0.extend(scalars);
+        self.0.resize(self.0.len().next_multiple_of(8), 0);
+        at
+    }
+
+    fn string(&mut self, s: &str) -> u64 {
+        let at = self.at();
+        self.0.extend([0, 0, 0, 0, 1, 0, 0, 249]);
+        let n = s.len() as u64 + 1;
+        for k in [n, n, s.chars().count() as u64] {
+            self.0.extend(k.to_le_bytes());
+        }
+        self.0.extend(s.as_bytes());
+        self.0.push(0);
+        self.0.resize(self.0.len().next_multiple_of(8), 0);
+        at
+    }
+
+    fn name(&mut self, segs: impl IntoIterator<Item = impl AsRef<str>>) -> u64 {
+        let mut p = 1;
+        for seg in segs {
+            let s = self.string(seg.as_ref());
+            p = self.ctor(1, &[p, s], &[0; 8]);
+        }
+        p
+    }
+
+    fn array(&mut self, fields: &[u64]) -> u64 {
+        let p = self.at();
+        let n = fields.len() as u64;
+        self.0.extend([0, 0, 0, 0, 1, 0, 0, 246]);
+        self.0.extend(n.to_le_bytes());
+        self.0.extend(n.to_le_bytes());
+        for &v in fields {
+            self.0.extend(v.to_le_bytes());
+        }
+        p
+    }
+
+    fn build_axiom_module(imports: &[&str], axiom_name: &str) -> Vec<u8> {
+        let mut b = Self::new();
+        let mut items = Vec::new();
+        for imp in imports {
+            let n = b.name(imp.split('.'));
+            items.push(b.ctor(0, &[n], &[0, 1, 0]));
+        }
+        let imports = b.array(&items);
+        let name = b.name(axiom_name.split('.'));
+        let sort = b.ctor(3, &[1], &[0; 8]); // Sort 0 (Prop)
+        let common = b.ctor(0, &[name, 1, sort], &[]);
+        let val = b.ctor(0, &[common], &[0]); // AxiomVal { is_unsafe: false }
+        let wrapper = b.ctor(0, &[val], &[]);
+        let names = b.array(&[name]);
+        let constants = b.array(&[wrapper]);
+        let empty = b.array(&[]);
+        let root = b.ctor(0, &[imports, names, constants, empty, empty], &[1]);
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
+    }
+}
+
+fn write_olean(root: &Path, module: &str, imports: &[&str], axiom_name: &str) {
+    let mut path = root.to_path_buf();
+    for seg in module.split('.') {
+        path.push(seg);
+    }
+    path.set_extension("olean");
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, OleanBuilder::build_axiom_module(imports, axiom_name)).unwrap();
+}
+
+// -----------------------------------------------------------------------------
+// Dependency-free RFC 8259 JSON parser
+// -----------------------------------------------------------------------------
+
+#[derive(Debug, PartialEq)]
+enum JsonVal {
+    Null,
+    Bool(bool),
+    Num(f64),
+    Str(String),
+    Arr(Vec<JsonVal>),
+    Obj(Vec<(String, JsonVal)>),
+}
+
+impl JsonVal {
+    fn get(&self, key: &str) -> Option<&JsonVal> {
+        match self {
+            JsonVal::Obj(entries) => entries.iter().find(|(k, _)| k == key).map(|(_, v)| v),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            JsonVal::Str(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    fn as_bool(&self) -> Option<bool> {
+        match self {
+            JsonVal::Bool(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    fn as_f64(&self) -> Option<f64> {
+        match self {
+            JsonVal::Num(n) => Some(*n),
+            _ => None,
+        }
+    }
+
+    fn as_array(&self) -> Option<&[JsonVal]> {
+        match self {
+            JsonVal::Arr(xs) => Some(xs),
+            _ => None,
+        }
+    }
+
+    fn as_str_vec(&self) -> Option<Vec<&str>> {
+        self.as_array()?
+            .iter()
+            .map(|v| v.as_str())
+            .collect::<Option<Vec<&str>>>()
+    }
+}
+
+struct JsonParser<'a> {
+    src: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn parse(input: &'a str) -> Result<JsonVal, String> {
+        let mut p = Self {
+            src: input.as_bytes(),
+            pos: 0,
+        };
+        p.skip_ws();
+        let val = p.parse_val()?;
+        p.skip_ws();
+        if p.pos != p.src.len() {
+            return Err(format!("trailing bytes at offset {}", p.pos));
+        }
+        Ok(val)
+    }
+
+    fn skip_ws(&mut self) {
+        while self.pos < self.src.len()
+            && matches!(self.src[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.src.get(self.pos).copied()
+    }
+
+    fn expect(&mut self, b: u8) -> Result<(), String> {
+        match self.peek() {
+            Some(c) if c == b => {
+                self.pos += 1;
+                Ok(())
+            }
+            other => Err(format!(
+                "expected {:?}, got {other:?} at {}",
+                b as char, self.pos
+            )),
+        }
+    }
+
+    fn parse_val(&mut self) -> Result<JsonVal, String> {
+        self.skip_ws();
+        match self.peek() {
+            Some(b'n') => {
+                if self.src[self.pos..].starts_with(b"null") {
+                    self.pos += 4;
+                    Ok(JsonVal::Null)
+                } else {
+                    Err("invalid null".into())
+                }
+            }
+            Some(b't') => {
+                if self.src[self.pos..].starts_with(b"true") {
+                    self.pos += 4;
+                    Ok(JsonVal::Bool(true))
+                } else {
+                    Err("invalid true".into())
+                }
+            }
+            Some(b'f') => {
+                if self.src[self.pos..].starts_with(b"false") {
+                    self.pos += 5;
+                    Ok(JsonVal::Bool(false))
+                } else {
+                    Err("invalid false".into())
+                }
+            }
+            Some(b'"') => self.parse_str().map(JsonVal::Str),
+            Some(b'[') => self.parse_arr(),
+            Some(b'{') => self.parse_obj(),
+            Some(b'-' | b'0'..=b'9') => self.parse_num(),
+            other => Err(format!("unexpected byte {other:?} at {}", self.pos)),
+        }
+    }
+
+    fn parse_str(&mut self) -> Result<String, String> {
+        self.expect(b'"')?;
+        let mut out = String::new();
+        while let Some(b) = self.peek() {
+            self.pos += 1;
+            match b {
+                b'"' => return Ok(out),
+                b'\\' => {
+                    let esc = self
+                        .peek()
+                        .ok_or_else(|| "unterminated escape".to_string())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = self
+                                .src
+                                .get(self.pos..self.pos + 4)
+                                .ok_or_else(|| "short unicode escape".to_string())?;
+                            self.pos += 4;
+                            let code = u32::from_str_radix(
+                                std::str::from_utf8(hex).map_err(|e| e.to_string())?,
+                                16,
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let ch = char::from_u32(code)
+                                .ok_or_else(|| format!("unsupported \\u escape {code:#x}"))?;
+                            out.push(ch);
+                        }
+                        other => return Err(format!("invalid escape \\{other}")),
+                    }
+                }
+                c if c < 0x20 => return Err("unescaped control char".into()),
+                _ => {
+                    self.pos -= 1;
+                    let rest =
+                        std::str::from_utf8(&self.src[self.pos..]).map_err(|e| e.to_string())?;
+                    let ch = rest.chars().next().unwrap();
+                    out.push(ch);
+                    self.pos += ch.len_utf8();
+                }
+            }
+        }
+        Err("unterminated string".into())
+    }
+
+    fn parse_num(&mut self) -> Result<JsonVal, String> {
+        let start = self.pos;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while let Some(b'0'..=b'9') = self.peek() {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            self.pos += 1;
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while let Some(b'0'..=b'9') = self.peek() {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.src[start..self.pos]).map_err(|e| e.to_string())?;
+        let n = s
+            .parse::<f64>()
+            .map_err(|e| format!("bad number {s}: {e}"))?;
+        if !n.is_finite() {
+            return Err("non-finite JSON number".into());
+        }
+        Ok(JsonVal::Num(n))
+    }
+
+    fn parse_arr(&mut self) -> Result<JsonVal, String> {
+        self.expect(b'[')?;
+        self.skip_ws();
+        let mut items = Vec::new();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Ok(JsonVal::Arr(items));
+        }
+        loop {
+            items.push(self.parse_val()?);
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b']') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Arr(items));
+                }
+                other => return Err(format!("expected ',' or ']' in array, got {other:?}")),
+            }
+        }
+    }
+
+    fn parse_obj(&mut self) -> Result<JsonVal, String> {
+        self.expect(b'{')?;
+        self.skip_ws();
+        let mut entries = Vec::new();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Ok(JsonVal::Obj(entries));
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_str()?;
+            self.skip_ws();
+            self.expect(b':')?;
+            let val = self.parse_val()?;
+            entries.push((key, val));
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    return Ok(JsonVal::Obj(entries));
+                }
+                other => return Err(format!("expected ',' or '}}' in object, got {other:?}")),
+            }
+        }
+    }
+}
+
+fn parse_first_run(out: &Output) -> (JsonVal, JsonVal) {
+    let stdout = std::str::from_utf8(&out.stdout).expect("utf8 stdout");
+    let root = JsonParser::parse(stdout).expect("valid json stdout");
+    assert_eq!(
+        root.get("kernel").and_then(JsonVal::as_str),
+        Some("fast-lean-kernel")
+    );
+    let runs = root.get("runs").and_then(JsonVal::as_array).expect("runs");
+    assert_eq!(runs.len(), 1);
+    let run_stdout = JsonParser::parse(stdout).unwrap();
+    let run = match run_stdout {
+        JsonVal::Obj(entries) => entries
+            .into_iter()
+            .find(|(k, _)| k == "runs")
+            .and_then(|(_, v)| match v {
+                JsonVal::Arr(mut xs) => Some(xs.remove(0)),
+                _ => None,
+            })
+            .unwrap(),
+        _ => unreachable!(),
+    };
+    (root, run)
+}
+
+// -----------------------------------------------------------------------------
+// Synthetic fixture builders
+// -----------------------------------------------------------------------------
+
+fn build_propext_id_kproof() -> Vec<u8> {
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["Test", "GoldbachProp"]);
+    let n_ax = b.name_path(&["propext"]);
+    let n_x = b.name_path(&["x"]);
+    let n_id = b.name_path(&["Test", "GoldbachProp", "id_prop"]);
+    let n_thm = b.name_path(&["Test", "GoldbachProp", "main_thm"]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_prop = b.expr_sort(0);
+    let e_ax = b.expr_const(n_ax, &[]);
+    let e_imp = b.expr_forall(n_x, e_ax, e_ax, 0);
+    let e_lam = b.expr_lam(n_x, e_ax, e_b0, 0);
+    let e_id = b.expr_const(n_id, &[]);
+    let e_app = b.expr_app(e_id, e_b0);
+    let e_proof = b.expr_lam(n_x, e_ax, e_app, 0);
+
+    b.decl_axiom(n_ax, &[], e_prop, false);
+    b.decl_defn_abbrev(n_id, &[], e_imp, e_lam);
+    b.decl_thm(n_thm, &[], e_imp, e_proof, &[n_thm]);
+    b.finish(n_mod, &[n_ax, n_id, n_thm])
+}
+
+fn build_axiom_free_kproof() -> Vec<u8> {
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["PureMod"]);
+    let n_p = b.name_path(&["P"]);
+    let n_h = b.name_path(&["h"]);
+    let n_id = b.name_path(&["PureMod", "id_poly"]);
+    let n_thm = b.name_path(&["PureMod", "main_thm"]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_b1 = b.expr_bvar(1);
+    let e_prop = b.expr_sort(0);
+    // ∀ (P : Prop), P → P
+    let e_inner_pi = b.expr_forall(n_h, e_b0, e_b1, 0);
+    let e_ty = b.expr_forall(n_p, e_prop, e_inner_pi, 0);
+    // λ (P : Prop) (h : P), h
+    let e_inner_lam = b.expr_lam(n_h, e_b0, e_b0, 0);
+    let e_val = b.expr_lam(n_p, e_prop, e_inner_lam, 0);
+    // λ (P : Prop) (h : P), id_poly P h
+    let e_id = b.expr_const(n_id, &[]);
+    let e_app1 = b.expr_app(e_id, e_b1);
+    let e_app2 = b.expr_app(e_app1, e_b0);
+    let e_thm_inner_lam = b.expr_lam(n_h, e_b0, e_app2, 0);
+    let e_thm_val = b.expr_lam(n_p, e_prop, e_thm_inner_lam, 0);
+
+    b.decl_defn_abbrev(n_id, &[], e_ty, e_val);
+    b.decl_thm(n_thm, &[], e_ty, e_thm_val, &[n_thm]);
+    b.finish(n_mod, &[n_id, n_thm])
+}
+
+fn build_disallowed_axioms_kproof() -> Vec<u8> {
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["Cheating", "Mod"]);
+    let n_propext = b.name_path(&["propext"]);
+    let n_sorry = b.name_path(&["sorryAx"]);
+    let n_evil = b.name_path(&["Evil", "axiom"]);
+    let n_x = b.name_path(&["x"]);
+    let n_thm = b.name_path(&["Cheating", "Mod", "thm"]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_prop = b.expr_sort(0);
+    let e_evil = b.expr_const(n_evil, &[]);
+    let e_ty = b.expr_forall(n_x, e_evil, e_evil, 0);
+    let e_val = b.expr_lam(n_x, e_evil, e_b0, 0);
+
+    b.decl_axiom(n_propext, &[], e_prop, false);
+    b.decl_axiom(n_sorry, &[], e_prop, false);
+    b.decl_axiom(n_evil, &[], e_prop, false);
+    b.decl_thm(n_thm, &[], e_ty, e_val, &[n_thm]);
+    b.finish(n_mod, &[n_thm])
+}
+
+fn build_overlay_pair() -> (Vec<u8>, Vec<u8>) {
+    let mut b1 = KProofBuilder::new();
+    let n_mod1 = b1.name_path(&["BaseMod"]);
+    let n_p = b1.name_path(&["Base", "P"]);
+    let n_x = b1.name_path(&["x"]);
+    let n_id = b1.name_path(&["Base", "id"]);
+    let e_b0 = b1.expr_bvar(0);
+    let e_prop = b1.expr_sort(0);
+    let e_p = b1.expr_const(n_p, &[]);
+    let e_ty = b1.expr_forall(n_x, e_p, e_p, 0);
+    let e_lam = b1.expr_lam(n_x, e_p, e_b0, 0);
+    b1.decl_axiom(n_p, &[], e_prop, false);
+    b1.decl_defn_abbrev(n_id, &[], e_ty, e_lam);
+    let base_bytes = b1.finish(n_mod1, &[n_p, n_id]);
+
+    let mut b2 = KProofBuilder::new();
+    let n_mod2 = b2.name_path(&["LeafMod"]);
+    let n_p2 = b2.name_path(&["Base", "P"]);
+    let n_id2 = b2.name_path(&["Base", "id"]);
+    let n_x2 = b2.name_path(&["x"]);
+    let n_thm2 = b2.name_path(&["Leaf", "thm"]);
+    let e_b0_2 = b2.expr_bvar(0);
+    let e_p2 = b2.expr_const(n_p2, &[]);
+    let e_ty2 = b2.expr_forall(n_x2, e_p2, e_p2, 0);
+    let e_id2 = b2.expr_const(n_id2, &[]);
+    let e_app2 = b2.expr_app(e_id2, e_b0_2);
+    let e_val2 = b2.expr_lam(n_x2, e_p2, e_app2, 0);
+    b2.decl_thm(n_thm2, &[], e_ty2, e_val2, &[n_thm2]);
+    let leaf_bytes = b2.finish(n_mod2, &[n_thm2]);
+
+    (base_bytes, leaf_bytes)
+}
+
+// -----------------------------------------------------------------------------
+// Integration tests
+// -----------------------------------------------------------------------------
+
+#[test]
+fn help_documents_kproof_and_allowed_axioms() {
+    for flag in ["--help", "-h"] {
+        let out = run_bin(&[flag], None);
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("--kproof"), "stdout={stdout}");
+        assert!(stdout.contains("--allowed-axioms"), "stdout={stdout}");
+    }
+}
+
+#[test]
+fn valid_kproof_with_propext_and_id_thm_passes_and_emits_json() {
+    let dir = TempDir::new("valid-kproof");
+    let kp = dir.write_file("propext_id.kproof", &build_propext_id_kproof());
+    let kp_str = kp.to_str().unwrap();
+
+    let out = run_bin(&["--kproof", kp_str, "--stats", "--json"], None);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("mode=kproof"), "stderr={stderr}");
+    assert!(stderr.contains("kproof: files=1"), "stderr={stderr}");
+
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(run.get("mode").and_then(JsonVal::as_str), Some("kproof"));
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("accepted")
+    );
+    assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(0.0));
+    assert_eq!(
+        run.get("policy").and_then(JsonVal::as_str),
+        Some("strict_arena")
+    );
+    assert_eq!(
+        run.get("module").and_then(JsonVal::as_str),
+        Some("Test.GoldbachProp")
+    );
+    assert_eq!(run.get("constants").and_then(JsonVal::as_f64), Some(3.0));
+    assert_eq!(run.get("decls").and_then(JsonVal::as_f64), Some(3.0));
+    assert_eq!(
+        run.get("modules_loaded").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+    assert_eq!(
+        run.get("kproof_files").and_then(JsonVal::as_str_vec),
+        Some(vec![kp_str])
+    );
+    assert_eq!(
+        run.get("kproof_modules").and_then(JsonVal::as_str_vec),
+        Some(vec!["Test.GoldbachProp"])
+    );
+    assert!(
+        run.get("kproof_parse_ms")
+            .and_then(JsonVal::as_f64)
+            .unwrap()
+            >= 0.0
+    );
+    assert!(run.get("elapsed_ms").and_then(JsonVal::as_f64).unwrap() >= 0.0);
+    assert!(run.get("allowed_axioms").is_none());
+    assert!(run.get("disallowed_axioms").is_none());
+}
+
+#[test]
+fn allowed_axioms_whitelist_accepts_permitted_axioms_and_repeatable_flags() {
+    let dir = TempDir::new("allow-ok");
+    let kp = dir.write_file("propext_id.kproof", &build_propext_id_kproof());
+    let kp_flag = format!("--kproof={}", kp.display());
+
+    let out = run_bin(
+        &[
+            &kp_flag,
+            "--allowed-axioms",
+            "propext,Classical.choice,Quot.sound",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("accepted")
+    );
+    assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(0.0));
+    assert_eq!(
+        run.get("allowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext", "Classical.choice", "Quot.sound"])
+    );
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    // Repeatable `--allowed-axioms` + `--allowed-axioms=...` with whitespace trimming and dedup.
+    let rep = run_bin(
+        &[
+            "--kproof",
+            kp.to_str().unwrap(),
+            "--allowed-axioms",
+            "Classical.choice",
+            "--allowed-axioms= propext , Quot.sound , propext ",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(rep.status.code(), Some(0));
+    let (_root2, run2) = parse_first_run(&rep);
+    assert_eq!(
+        run2.get("allowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Classical.choice", "propext", "Quot.sound"])
+    );
+    assert_eq!(
+        run2.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+}
+
+#[test]
+fn disallowed_axiom_sorry_or_evil_is_rejected_with_diagnostic_and_json() {
+    let dir = TempDir::new("disallow");
+    let kp = dir.write_file("cheating.kproof", &build_disallowed_axioms_kproof());
+    let kp_str = kp.to_str().unwrap();
+
+    let out = run_bin(
+        &[
+            "--kproof",
+            kp_str,
+            "--allowed-axioms",
+            "propext,Classical.choice,Quot.sound",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("REJECTED:"), "stderr={stderr}");
+    assert!(stderr.contains("Evil.axiom"), "stderr={stderr}");
+    assert!(stderr.contains("sorryAx"), "stderr={stderr}");
+
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(run.get("mode").and_then(JsonVal::as_str), Some("kproof"));
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(1.0));
+    assert_eq!(
+        run.get("allowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext", "Classical.choice", "Quot.sound"])
+    );
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Evil.axiom", "sorryAx"])
+    );
+    let err = run.get("error").and_then(JsonVal::as_str).unwrap();
+    assert!(err.contains("Evil.axiom"), "err={err}");
+    assert!(err.contains("sorryAx"), "err={err}");
+}
+
+#[test]
+fn empty_allowed_axioms_rejects_axiom_file_and_accepts_axiom_free_file() {
+    let dir = TempDir::new("empty-allow");
+    let with_ax = dir.write_file("with_ax.kproof", &build_propext_id_kproof());
+    let pure = dir.write_file("pure.kproof", &build_axiom_free_kproof());
+
+    for flag_pair in [vec!["--allowed-axioms="], vec!["--allowed-axioms", ""]] {
+        let mut args_rej = vec!["--kproof", with_ax.to_str().unwrap(), "--json"];
+        args_rej.extend(flag_pair.iter().copied());
+        let rej = run_bin(&args_rej, None);
+        assert_eq!(rej.status.code(), Some(1), "args={args_rej:?}");
+        let (_root, run_rej) = parse_first_run(&rej);
+        assert_eq!(
+            run_rej.get("outcome").and_then(JsonVal::as_str),
+            Some("rejected")
+        );
+        assert_eq!(
+            run_rej.get("allowed_axioms").and_then(JsonVal::as_str_vec),
+            Some(vec![])
+        );
+        assert_eq!(
+            run_rej
+                .get("disallowed_axioms")
+                .and_then(JsonVal::as_str_vec),
+            Some(vec!["propext"])
+        );
+
+        let mut args_ok = vec!["--kproof", pure.to_str().unwrap(), "--json"];
+        args_ok.extend(flag_pair.iter().copied());
+        let ok = run_bin(&args_ok, None);
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "args={args_ok:?} stderr={}",
+            String::from_utf8_lossy(&ok.stderr)
+        );
+        let (_root2, run_ok) = parse_first_run(&ok);
+        assert_eq!(
+            run_ok.get("outcome").and_then(JsonVal::as_str),
+            Some("accepted")
+        );
+        assert_eq!(
+            run_ok.get("allowed_axioms").and_then(JsonVal::as_str_vec),
+            Some(vec![])
+        );
+        assert_eq!(
+            run_ok
+                .get("disallowed_axioms")
+                .and_then(JsonVal::as_str_vec),
+            Some(vec![])
+        );
+    }
+}
+
+#[test]
+fn multiple_kproof_overlays_base_plus_incremental_theorem_passes() {
+    let dir = TempDir::new("overlay");
+    let (base_bytes, leaf_bytes) = build_overlay_pair();
+    let base = dir.write_file("base.kproof", &base_bytes);
+    let leaf = dir.write_file("leaf.kproof", &leaf_bytes);
+    let base_s = base.to_str().unwrap();
+    let leaf_s = leaf.to_str().unwrap();
+
+    let out = run_bin(
+        &[
+            "--kproof",
+            base_s,
+            "--kproof",
+            leaf_s,
+            "--allowed-axioms",
+            "Base.P",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(run.get("mode").and_then(JsonVal::as_str), Some("kproof"));
+    assert_eq!(run.get("constants").and_then(JsonVal::as_f64), Some(3.0));
+    assert_eq!(run.get("decls").and_then(JsonVal::as_f64), Some(3.0));
+    assert_eq!(
+        run.get("modules_loaded").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+    assert_eq!(
+        run.get("kproof_files").and_then(JsonVal::as_str_vec),
+        Some(vec![base_s, leaf_s])
+    );
+    assert_eq!(
+        run.get("kproof_modules").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseMod", "LeafMod"])
+    );
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    // Reverse file order also verifies cleanly thanks to `topo_sort_olean_arena`.
+    let rev = run_bin(
+        &[
+            "--kproof",
+            leaf_s,
+            "--kproof",
+            base_s,
+            "--allowed-axioms",
+            "Base.P",
+        ],
+        None,
+    );
+    assert_eq!(rev.status.code(), Some(0));
+}
+
+#[test]
+fn olean_base_plus_kproof_combo_verifies_and_enforces_allowed_axioms() {
+    let dir = TempDir::new("olean-plus-kproof");
+    let lean_root = dir.path().join("lib");
+    write_olean(&lean_root, "BaseOlean", &[], "BaseOlean.ax");
+
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["LeafKProof"]);
+    let n_ax = b.name_path(&["BaseOlean", "ax"]);
+    let n_x = b.name_path(&["x"]);
+    let n_thm = b.name_path(&["LeafKProof", "thm"]);
+    let e_b0 = b.expr_bvar(0);
+    let e_ax = b.expr_const(n_ax, &[]);
+    let e_ty = b.expr_forall(n_x, e_ax, e_ax, 0);
+    let e_val = b.expr_lam(n_x, e_ax, e_b0, 0);
+    b.decl_thm(n_thm, &[], e_ty, e_val, &[n_thm]);
+    let leaf = dir.write_file("leaf.kproof", &b.finish(n_mod, &[n_thm]));
+
+    let lean_root_s = lean_root.to_str().unwrap();
+    let leaf_s = leaf.to_str().unwrap();
+
+    // Default policy when combining `--olean` + `--kproof` is `olean_library`.
+    let ok = run_bin(
+        &[
+            "--olean",
+            "BaseOlean",
+            "--lean-path",
+            lean_root_s,
+            "--kproof",
+            leaf_s,
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let (_root, run) = parse_first_run(&ok);
+    assert_eq!(
+        run.get("mode").and_then(JsonVal::as_str),
+        Some("olean+kproof")
+    );
+    assert_eq!(
+        run.get("policy").and_then(JsonVal::as_str),
+        Some("olean_library")
+    );
+    assert_eq!(
+        run.get("modules").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseOlean"])
+    );
+    assert_eq!(
+        run.get("kproof_modules").and_then(JsonVal::as_str_vec),
+        Some(vec!["LeafKProof"])
+    );
+    assert_eq!(
+        run.get("modules_loaded").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+    assert_eq!(run.get("constants").and_then(JsonVal::as_f64), Some(2.0));
+    assert_eq!(run.get("decls").and_then(JsonVal::as_f64), Some(2.0));
+
+    // `--strict-arena` overrides default policy cleanly.
+    let strict = run_bin(
+        &[
+            "--olean",
+            "BaseOlean",
+            "--lean-path",
+            lean_root_s,
+            "--kproof",
+            leaf_s,
+            "--strict-arena",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(strict.status.code(), Some(0));
+    let (_root_s, run_s) = parse_first_run(&strict);
+    assert_eq!(
+        run_s.get("policy").and_then(JsonVal::as_str),
+        Some("strict_arena")
+    );
+
+    // `--allowed-axioms` audits `BaseOlean.ax` inside the combined arena.
+    let rej = run_bin(
+        &[
+            "--olean",
+            "BaseOlean",
+            "--lean-path",
+            lean_root_s,
+            "--kproof",
+            leaf_s,
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(rej.status.code(), Some(1));
+    let (_root_r, run_r) = parse_first_run(&rej);
+    assert_eq!(
+        run_r.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(
+        run_r.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["BaseOlean.ax"])
+    );
+
+    let pass = run_bin(
+        &[
+            "--olean",
+            "BaseOlean",
+            "--lean-path",
+            lean_root_s,
+            "--kproof",
+            leaf_s,
+            "--allowed-axioms",
+            "BaseOlean.ax",
+        ],
+        None,
+    );
+    assert_eq!(pass.status.code(), Some(0));
+}
+
+#[test]
+fn malformed_magic_truncated_and_missing_kproof_fail_cleanly_without_panic() {
+    let dir = TempDir::new("malformed");
+    let bad_magic = dir.write_file("bad_magic.kproof", b"NOPE\x01\x01\x01\x00");
+    let valid = build_propext_id_kproof();
+    let truncated = dir.write_file("truncated.kproof", &valid[..valid.len() / 2]);
+    let missing = dir.path().join("missing.kproof");
+
+    for path in [&bad_magic, &truncated, &missing] {
+        let p = path.to_str().unwrap();
+        let out = run_bin(&["--kproof", p, "--json"], None);
+        assert_eq!(out.status.code(), Some(1), "path={p}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("REJECTED:"), "path={p} stderr={stderr}");
+        assert!(!stderr.contains("panicked"), "path={p} stderr={stderr}");
+
+        let (_root, run) = parse_first_run(&out);
+        assert_eq!(run.get("mode").and_then(JsonVal::as_str), Some("kproof"));
+        assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(false));
+        assert_eq!(
+            run.get("outcome").and_then(JsonVal::as_str),
+            Some("rejected")
+        );
+        assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(1.0));
+        assert!(!run
+            .get("error")
+            .and_then(JsonVal::as_str)
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[test]
+fn cli_conflict_and_bad_flag_errors_exit_two() {
+    let dir = TempDir::new("conflicts");
+    let kp = dir.write_file("ok.kproof", &build_propext_id_kproof());
+    let ndjson = dir.write_file(
+        "ok.ndjson",
+        br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"P"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+"#,
+    );
+
+    let kp_s = kp.to_str().unwrap();
+    let ndjson_s = ndjson.to_str().unwrap();
+
+    for bad_args in [
+        vec!["--kproof", kp_s, ndjson_s],
+        vec![ndjson_s, "--kproof", kp_s],
+        vec!["--olean", "Init.Core", "--kproof", kp_s, ndjson_s],
+        vec!["--kproof"],
+        vec!["--allowed-axioms"],
+    ] {
+        let out = run_bin(&bad_args, None);
+        assert_eq!(out.status.code(), Some(2), "args={bad_args:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("error:"),
+            "args={bad_args:?} stderr={stderr}"
+        );
+        assert!(
+            !stderr.contains("panicked"),
+            "args={bad_args:?} stderr={stderr}"
+        );
+    }
+}
+
+#[test]
+fn allowed_axioms_works_in_ndjson_and_olean_modes_too() {
+    let dir = TempDir::new("ndjson-olean-audit");
+    let ndjson = dir.write_file(
+        "ax.ndjson",
+        br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"myProp"}}
+{"ie":0,"sort":0}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+"#,
+    );
+    let ndjson_s = ndjson.to_str().unwrap();
+
+    // Without --allowed-axioms, existing NDJSON behavior passes.
+    assert_eq!(run_bin(&[ndjson_s], None).status.code(), Some(0));
+
+    // With --allowed-axioms excluding `myProp`, NDJSON rejects cleanly.
+    let nd_rej = run_bin(&[ndjson_s, "--allowed-axioms", "propext", "--json"], None);
+    assert_eq!(nd_rej.status.code(), Some(1));
+    let (_root, run_nd) = parse_first_run(&nd_rej);
+    assert_eq!(run_nd.get("mode").and_then(JsonVal::as_str), Some("ndjson"));
+    assert_eq!(
+        run_nd
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
+        Some(vec!["myProp"])
+    );
+
+    // Matching whitelist accepts via stdin as well.
+    let nd_ok = run_bin(
+        &["--allowed-axioms", "myProp", "--json"],
+        Some(fs::read(&ndjson).unwrap().as_slice()),
+    );
+    assert_eq!(nd_ok.status.code(), Some(0));
+
+    // Olean mode with `--allowed-axioms`.
+    let lean_root = dir.path().join("lib");
+    write_olean(&lean_root, "ModA", &[], "ModA.ax");
+    let olean_rej = run_bin(
+        &[
+            "--olean",
+            "ModA",
+            "--lean-path",
+            lean_root.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(olean_rej.status.code(), Some(1));
+    let (_root_o, run_o) = parse_first_run(&olean_rej);
+    assert_eq!(run_o.get("mode").and_then(JsonVal::as_str), Some("olean"));
+    assert_eq!(
+        run_o.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["ModA.ax"])
+    );
+}
+
+#[test]
+fn kproof_default_policy_is_strict_arena_unless_allow_unsafe() {
+    let dir = TempDir::new("policy-default");
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["TrustMod"]);
+    let n_trust = b.name_path(&["Lean", "trustCompiler"]);
+    let e_prop = b.expr_sort(0);
+    b.decl_axiom(n_trust, &[], e_prop, false);
+    let kp = dir.write_file("trust.kproof", &b.finish(n_mod, &[n_trust]));
+    let kp_s = kp.to_str().unwrap();
+
+    // Default `--kproof` uses `strict_arena`, declining `Lean.trustCompiler` with exit 2.
+    let strict = run_bin(&["--kproof", kp_s, "--json"], None);
+    assert_eq!(strict.status.code(), Some(2));
+    let (_root1, run1) = parse_first_run(&strict);
+    assert_eq!(
+        run1.get("policy").and_then(JsonVal::as_str),
+        Some("strict_arena")
+    );
+    assert_eq!(
+        run1.get("outcome").and_then(JsonVal::as_str),
+        Some("declined")
+    );
+    assert_eq!(run1.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
+
+    // `--allow-unsafe` switches to `olean_library` and accepts unless disallowed by `--allowed-axioms`.
+    let allow = run_bin(&["--kproof", kp_s, "--allow-unsafe", "--json"], None);
+    assert_eq!(allow.status.code(), Some(0));
+    let (_root2, run2) = parse_first_run(&allow);
+    assert_eq!(
+        run2.get("policy").and_then(JsonVal::as_str),
+        Some("olean_library")
+    );
+
+    let rej = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--allow-unsafe",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(rej.status.code(), Some(1));
+    let (_root3, run3) = parse_first_run(&rej);
+    assert_eq!(
+        run3.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Lean.trustCompiler"])
+    );
+}
