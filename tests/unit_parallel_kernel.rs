@@ -5020,3 +5020,725 @@ fn issue158_ground_nat_div_before_unfold_and_regular_arg_shortcut() {
         );
     }
 }
+
+#[test]
+fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
+    fn build_arena(negative_wrapper: bool) -> GlobalArena {
+        let mut b = Builder::new();
+        let _false_n = b.add_false();
+        let (_nat_n, _nat_zero, _nat_succ, _nat_rec) = b.add_nat();
+        let nat_c = b.cnst(_nat_n, &[]);
+        let type0 = b.type0();
+        let u_1 = b.name(&["u_1"]);
+        let lu_1 = b.l_param(u_1);
+        let sort_u1 = b.sort(lu_1);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+        let b5 = b.bvar(5);
+        let b6 = b.bvar(6);
+        let b7 = b.bvar(7);
+
+        // 1. `Impl (α : Type) (β : α → Type) : Type`
+        //    | leaf : Impl α β
+        //    | node (k : α) (v : β k) (sub : Impl α β) : Impl α β
+        let impl_n = b.name(&["Impl"]);
+        let impl_leaf = b.name(&["Impl", "leaf"]);
+        let impl_node = b.name(&["Impl", "node"]);
+        let impl_rec = b.name(&["Impl", "rec"]);
+        let impl_c = b.cnst(impl_n, &[]);
+        let impl_leaf_c = b.cnst(impl_leaf, &[]);
+        let impl_node_c = b.cnst(impl_node, &[]);
+        let impl_rec_c = b.cnst(impl_rec, &[lu_1]);
+
+        let alpha_to_type = b.pi(&[b0], type0);
+        let impl_ty = b.pi(&[type0, alpha_to_type], type0);
+        let impl_10 = b.app(impl_c, &[b1, b0]);
+        let impl_leaf_ty = b.pi(&[type0, alpha_to_type], impl_10);
+        // under (α, β, k, v, sub): α=#4, β=#3, k=#2, v=#1, sub=#0
+        let impl_32 = b.app(impl_c, &[b3, b2]);
+        let impl_43 = b.app(impl_c, &[b4, b3]);
+        let v_ty = b.app(b1, &[b0]);
+        let impl_node_ty = b.pi(&[type0, alpha_to_type, b1, v_ty, impl_32], impl_43);
+
+        // Impl.rec.{u_1}
+        let impl_mot = b.pi(&[impl_10], sort_u1);
+        let impl_leaf_21 = b.app(impl_leaf_c, &[b2, b1]);
+        let impl_m_leaf = b.app(b0, &[impl_leaf_21]);
+        // under (α=#3, β=#2, mot=#1, leaf=#0):
+        //   k : α=#3
+        //   v : (depth +1: α=#4, β=#3, mot=#2, leaf=#1, k=#0) -> β k = b3 b0
+        //   sub : (depth +2: α=#5, β=#4, ...) -> Impl b5 b4
+        //   sub_ih : (depth +3: α=#6, β=#5, mot=#4, ..., sub=#0) -> b4 b0
+        //   ret : (depth +4: α=#7, β=#6, mot=#5, leaf=#4, k=#3, v=#2, sub=#1, sub_ih=#0) -> b5 (Impl.node b7 b6 b3 b2 b1)
+        let impl_m_node_v_ty = b.app(b3, &[b0]);
+        let impl_54 = b.app(impl_c, &[b5, b4]);
+        let impl_m_node_ih = b.app(b4, &[b0]);
+        let impl_node_args = b.app(impl_node_c, &[b7, b6, b3, b2, b1]);
+        let impl_m_node_ret = b.app(b5, &[impl_node_args]);
+        let impl_m_node = b.pi(&[b3, impl_m_node_v_ty, impl_54, impl_m_node_ih], impl_m_node_ret);
+        // major at depth (α=#4, β=#3, mot=#2, leaf=#1, node=#0)
+        let impl_rec_ret = b.app(b3, &[b0]);
+        let impl_rec_ty = b.pi(
+            &[type0, alpha_to_type, impl_mot, impl_m_leaf, impl_m_node, impl_43],
+            impl_rec_ret,
+        );
+        let impl_rhs_leaf = b.lam(&[type0, alpha_to_type, impl_mot, impl_m_leaf, impl_m_node], b1);
+        let impl_rhs_v_ty = b.app(b4, &[b0]);
+        let impl_65 = b.app(impl_c, &[b6, b5]);
+        let impl_rec_call = b.app(impl_rec_c, &[b7, b6, b5, b4, b3, b0]);
+        let impl_rhs_node_body = b.app(b3, &[b2, b1, b0, impl_rec_call]);
+        let impl_rhs_node = b.lam(
+            &[
+                type0,
+                alpha_to_type,
+                impl_mot,
+                impl_m_leaf,
+                impl_m_node,
+                b4,
+                impl_rhs_v_ty,
+                impl_65,
+            ],
+            impl_rhs_node_body,
+        );
+        b.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: impl_n,
+                level_params: Box::new([]),
+                ty: impl_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([impl_n]),
+                ctors: Box::new([impl_leaf, impl_node]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: impl_leaf,
+                    level_params: Box::new([]),
+                    ty: impl_leaf_ty,
+                    indep_ind: impl_n,
+                    cidx: 0,
+                    num_params: 2,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: impl_node,
+                    level_params: Box::new([]),
+                    ty: impl_node_ty,
+                    indep_ind: impl_n,
+                    cidx: 1,
+                    num_params: 2,
+                    num_fields: 3,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: impl_rec,
+                level_params: Box::new([u_1]),
+                ty: impl_rec_ty,
+                all: Box::new([impl_n]),
+                num_params: 2,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: impl_leaf,
+                        nfields: 0,
+                        rhs: impl_rhs_leaf,
+                    },
+                    RecursorRule {
+                        ctor: impl_node,
+                        nfields: 3,
+                        rhs: impl_rhs_node,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. `Wrap (α : Type) (β : Type) : Type`
+        //    Positive: `mk (inner : Impl α (fun _ : α => β)) : Wrap α β`
+        //    Negative: `mk (inner : Impl α (fun _ : α => (β → Nat))) : Wrap α β`
+        let wrap_n = b.name(&["Wrap"]);
+        let wrap_mk = b.name(&["Wrap", "mk"]);
+        let wrap_rec = b.name(&["Wrap", "rec"]);
+        let wrap_c = b.cnst(wrap_n, &[]);
+        let wrap_mk_c = b.cnst(wrap_mk, &[]);
+
+        let wrap_ty = b.pi(&[type0, type0], type0);
+        // Under (α=#1, β=#0) and inside `fun (_ : α) => ...`: α=#2, β=#1
+        let lam_body_pos = b1;
+        let lam_body_neg = b.pi(&[b1], nat_c);
+        let lam_family_pos = b.lam(&[b1], lam_body_pos);
+        let lam_family_neg = b.lam(&[b1], lam_body_neg);
+        let lam_family = if negative_wrapper {
+            lam_family_neg
+        } else {
+            lam_family_pos
+        };
+        let wrap_inner_ty = b.app(impl_c, &[b1, lam_family]);
+        let wrap_21 = b.app(wrap_c, &[b2, b1]);
+        let wrap_mk_ty = b.pi(&[type0, type0, wrap_inner_ty], wrap_21);
+
+        let wrap_10 = b.app(wrap_c, &[b1, b0]);
+        let wrap_mot = b.pi(&[wrap_10], sort_u1);
+        // under (α=#2, β=#1, mot=#0) -> inner_ty uses α=#2, β=#1
+        let lam_body_at_mot = if negative_wrapper { b.pi(&[b2], nat_c) } else { b2 };
+        let lam_at_mot = b.lam(&[b2], lam_body_at_mot);
+        let wrap_inner_at_mot = b.app(impl_c, &[b2, lam_at_mot]);
+        let wrap_mk_320 = b.app(wrap_mk_c, &[b3, b2, b0]);
+        let wrap_m_mk_ret = b.app(b1, &[wrap_mk_320]);
+        let wrap_m_mk = b.pi(&[wrap_inner_at_mot], wrap_m_mk_ret);
+        let wrap_32 = b.app(wrap_c, &[b3, b2]);
+        let wrap_rec_ret = b.app(b2, &[b0]);
+        let wrap_rec_ty = b.pi(
+            &[type0, type0, wrap_mot, wrap_m_mk, wrap_32],
+            wrap_rec_ret,
+        );
+        let wrap_rhs_lam_body = if negative_wrapper { b.pi(&[b3], nat_c) } else { b3 };
+        let wrap_rhs_lam = b.lam(&[b3], wrap_rhs_lam_body);
+        let wrap_inner_at_rhs = b.app(impl_c, &[b3, wrap_rhs_lam]);
+        let wrap_rhs_body = b.app(b1, &[b0]);
+        let wrap_rhs = b.lam(&[type0, type0, wrap_mot, wrap_m_mk, wrap_inner_at_rhs], wrap_rhs_body);
+
+        b.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: wrap_n,
+                level_params: Box::new([]),
+                ty: wrap_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([wrap_n]),
+                ctors: Box::new([wrap_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: wrap_mk,
+                level_params: Box::new([]),
+                ty: wrap_mk_ty,
+                indep_ind: wrap_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: wrap_rec,
+                level_params: Box::new([u_1]),
+                ty: wrap_rec_ty,
+                all: Box::new([wrap_n]),
+                num_params: 2,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: wrap_mk,
+                    nfields: 1,
+                    rhs: wrap_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. `PrefixNode (α : Type) (β : Type) : Type | node (m : Wrap α (PrefixNode α β)) : PrefixNode α β`
+        let pnode_n = b.name(&["PrefixNode"]);
+        let pnode_mk = b.name(&["PrefixNode", "node"]);
+        let pnode_rec = b.name(&["PrefixNode", "rec"]);
+        let pnode_rec1 = b.name(&["PrefixNode", "rec_1"]);
+        let pnode_rec2 = b.name(&["PrefixNode", "rec_2"]);
+        let pnode_c = b.cnst(pnode_n, &[]);
+        let pnode_mk_c = b.cnst(pnode_mk, &[]);
+        let pnode_rec_c = b.cnst(pnode_rec, &[lu_1]);
+        let pnode_rec1_c = b.cnst(pnode_rec1, &[lu_1]);
+        let pnode_rec2_c = b.cnst(pnode_rec2, &[lu_1]);
+
+        let pnode_ty = b.pi(&[type0, type0], type0);
+        // At depth (α=#1, β=#0):
+        let pnode_10 = b.app(pnode_c, &[b1, b0]);
+        let wrap_pnode_10 = b.app(wrap_c, &[b1, pnode_10]);
+        let pnode_21 = b.app(pnode_c, &[b2, b1]);
+        let pnode_mk_ty = b.pi(&[type0, type0, wrap_pnode_10], pnode_21);
+
+        // Motives at param depth 2 (α=#1, β=#0):
+        //   mot1 : PrefixNode α β → Sort u_1        (depth 2: α=#1, β=#0)
+        //   mot2 : Wrap α (PrefixNode α β) → Sort u_1 (depth 3: α=#2, β=#1)
+        //   mot3 : Impl α (fun _ => PrefixNode α β) → Sort u_1 (depth 4: α=#3, β=#2)
+        let mot1 = b.pi(&[pnode_10], sort_u1);
+        let wrap_pnode_21 = b.app(wrap_c, &[b2, pnode_21]);
+        let mot2 = b.pi(&[wrap_pnode_21], sort_u1);
+        let pnode_43 = b.app(pnode_c, &[b4, b3]);
+        let lam_pnode_43 = b.lam(&[b3], pnode_43);
+        let impl_pnode_32 = b.app(impl_c, &[b3, lam_pnode_43]);
+        let mot3 = b.pi(&[impl_pnode_32], sort_u1);
+
+        // Minors (total motives m=3):
+        // m0 (`PrefixNode.node`), at depth 5 (α=#4, β=#3, mot1=#2, mot2=#1, mot3=#0):
+        //   fields: (m : Wrap α (PrefixNode α β)) [depth 6: α=#5,β=#4,m1=#3,m2=#2,m3=#1,m=#0]
+        //   ih: (m_ih : mot2 m) [depth 7: α=#6,β=#5,m1=#4,m2=#3,m3=#2,m=#1,m_ih=#0]
+        let wrap_pnode_43 = b.app(wrap_c, &[b4, pnode_43]);
+        let m0_ih = b.app(b2, &[b0]);
+        let pnode_mk_651 = b.app(pnode_mk_c, &[b6, b5, b1]);
+        let m0_ret = b.app(b4, &[pnode_mk_651]);
+        let m0 = b.pi(&[wrap_pnode_43, m0_ih], m0_ret);
+
+        // m1 (`Wrap.mk`), at depth 6 (α=#5, β=#4, mot1=#3, mot2=#2, mot3=#1, m0=#0):
+        //   fields: (inner : Impl α (fun _ => PrefixNode α β))
+        //   ih: (inner_ih : mot3 inner)
+        let pnode_65 = b.app(pnode_c, &[b6, b5]);
+        let lam_pnode_65 = b.lam(&[b5], pnode_65);
+        let impl_pnode_54 = b.app(impl_c, &[b5, lam_pnode_65]);
+        let m1_ih = b.app(b2, &[b0]);
+        let pnode_76 = b.app(pnode_c, &[b7, b6]);
+        let wrap_mk_7_pnode = b.app(wrap_mk_c, &[b7, pnode_76, b1]);
+        let m1_ret = b.app(b4, &[wrap_mk_7_pnode]);
+        let m1 = b.pi(&[impl_pnode_54, m1_ih], m1_ret);
+
+        // m2 (`Impl.leaf`), at depth 7 (α=#6, β=#5, mot1=#4, mot2=#3, mot3=#2, m0=#1, m1=#0):
+        let lam_pnode_76 = b.lam(&[b6], pnode_76);
+        let impl_leaf_6 = b.app(impl_leaf_c, &[b6, lam_pnode_76]);
+        let m2 = b.app(b2, &[impl_leaf_6]);
+
+        // m3 (`Impl.node`), at depth 8 (α=#7, β=#6, mot1=#5, mot2=#4, mot3=#3, m0=#2, m1=#1, m2=#0):
+        let b8 = b.bvar(8);
+        let b9 = b.bvar(9);
+        let b10 = b.bvar(10);
+        let b12 = b.bvar(12);
+        let b13 = b.bvar(13);
+        let pnode_98 = b.app(pnode_c, &[b9, b8]);
+        let lam_pnode_98 = b.lam(&[b8], pnode_98);
+        let m3_v_ty = b.app(lam_pnode_98, &[b0]);
+        let pnode_109 = b.app(pnode_c, &[b10, b9]);
+        let lam_pnode_109 = b.lam(&[b9], pnode_109);
+        let m3_sub_ty = b.app(impl_c, &[b9, lam_pnode_109]);
+        let m3_v_ih = b.app(b8, &[b1]); // at depth +3: mot1=#5+3=8, v=#1
+        let m3_sub_ih = b.app(b7, &[b1]); // at depth +4: mot3=#3+4=7, sub=#1
+        let pnode_1312 = b.app(pnode_c, &[b13, b12]);
+        let lam_pnode_1312 = b.lam(&[b12], pnode_1312);
+        let impl_node_m3 = b.app(impl_node_c, &[b12, lam_pnode_1312, b4, b3, b2]);
+        let m3_ret = b.app(b8, &[impl_node_m3]);
+        let m3 = b.pi(&[b7, m3_v_ty, m3_sub_ty, m3_v_ih, m3_sub_ih], m3_ret);
+
+        // Majors at depth 9 (α=#8, β=#7, mot1=#6, mot2=#5, mot3=#4, m0=#3, m1=#2, m2=#1, m3=#0):
+        let pnode_87 = b.app(pnode_c, &[b8, b7]);
+        let wrap_pnode_87 = b.app(wrap_c, &[b8, pnode_87]);
+        let lam_pnode_98_maj = b.lam(&[b8], pnode_98);
+        let impl_pnode_87 = b.app(impl_c, &[b8, lam_pnode_98_maj]);
+
+        let rec0_ret = b.app(b7, &[b0]);
+        let rec1_ret = b.app(b6, &[b0]);
+        let rec2_ret = b.app(b5, &[b0]);
+        let rec0_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, pnode_87], rec0_ret);
+        let rec1_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, wrap_pnode_87], rec1_ret);
+        let rec2_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, impl_pnode_87], rec2_ret);
+
+        // Rules:
+        // rec0 (`PrefixNode.node`): fun α β mot1 mot2 mot3 m0 m1 m2 m3 m => m0 m (PrefixNode.rec_1 ...)
+        //   major binder at depth 9: α=#8, β=#7 -> wrap_pnode_87
+        //   body at depth 10: α=#9, β=#8, mot1=#7, mot2=#6, mot3=#5, m0=#4, m1=#3, m2=#2, m3=#1, m=#0
+        let rec1_call = b.app(pnode_rec1_c, &[b9, b8, b7, b6, b5, b4, b3, b2, b1, b0]);
+        let rhs0_body = b.app(b4, &[b0, rec1_call]);
+        let rhs0 = b.lam(
+            &[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, wrap_pnode_87],
+            rhs0_body,
+        );
+
+        // rec1 (`Wrap.mk`): fun α β mot1 mot2 mot3 m0 m1 m2 m3 inner => m1 inner (PrefixNode.rec_2 ...)
+        //   major binder at depth 9: α=#8, β=#7 -> impl_pnode_87
+        let rec2_call_1 = b.app(pnode_rec2_c, &[b9, b8, b7, b6, b5, b4, b3, b2, b1, b0]);
+        let rhs1_body = b.app(b3, &[b0, rec2_call_1]);
+        let rhs1 = b.lam(
+            &[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, impl_pnode_87],
+            rhs1_body,
+        );
+
+        // rec2 (`Impl.leaf`): fun α β mot1 mot2 mot3 m0 m1 m2 m3 => m2
+        let rhs2_leaf = b.lam(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3], b1);
+
+        // rec2 (`Impl.node`): fun α β mot1 mot2 mot3 m0 m1 m2 m3 k v sub => m3 k v sub (rec v) (rec_2 sub)
+        //   at depth 9 (before k): α=#8, β=#7, mot1=#6, mot2=#5, mot3=#4, m0=#3, m1=#2, m2=#1, m3=#0
+        //   at v (depth 10): α=#9, β=#8, ..., k=#0 -> (fun _ : #9 => PrefixNode #10 #9) #0
+        //   at sub (depth 11): α=#10, β=#9, ..., k=#1, v=#0 -> Impl #10 (fun _ : #10 => PrefixNode #11 #10)
+        //   at body (depth 12): α=#11, β=#10, mot1=#9, mot2=#8, mot3=#7, m0=#6, m1=#5, m2=#4, m3=#3, k=#2, v=#1, sub=#0
+        let b11 = b.bvar(11);
+        let pnode_109_r2 = b.app(pnode_c, &[b10, b9]);
+        let lam_pnode_109_r2 = b.lam(&[b9], pnode_109_r2);
+        let rhs2_v_ty = b.app(lam_pnode_109_r2, &[b0]);
+        let pnode_1110 = b.app(pnode_c, &[b11, b10]);
+        let lam_pnode_1110 = b.lam(&[b10], pnode_1110);
+        let rhs2_sub_ty = b.app(impl_c, &[b10, lam_pnode_1110]);
+        let rec_v_call = b.app(pnode_rec_c, &[b11, b10, b9, b8, b7, b6, b5, b4, b3, b1]);
+        let rec2_sub_call = b.app(pnode_rec2_c, &[b11, b10, b9, b8, b7, b6, b5, b4, b3, b0]);
+        let rhs2_node_body = b.app(b3, &[b2, b1, b0, rec_v_call, rec2_sub_call]);
+        let rhs2_node = b.lam(
+            &[
+                type0,
+                type0,
+                mot1,
+                mot2,
+                mot3,
+                m0,
+                m1,
+                m2,
+                m3,
+                b8,
+                rhs2_v_ty,
+                rhs2_sub_ty,
+            ],
+            rhs2_node_body,
+        );
+
+        b.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: pnode_n,
+                level_params: Box::new([]),
+                ty: pnode_ty,
+                num_params: 2,
+                num_indices: 0,
+                all: Box::new([pnode_n]),
+                ctors: Box::new([pnode_mk]),
+                num_nested: 2,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: pnode_mk,
+                level_params: Box::new([]),
+                ty: pnode_mk_ty,
+                indep_ind: pnode_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![
+                RecursorInfo {
+                    name: pnode_rec,
+                    level_params: Box::new([u_1]),
+                    ty: rec0_ty,
+                    all: Box::new([pnode_n]),
+                    num_params: 2,
+                    num_indices: 0,
+                    num_motives: 3,
+                    num_minors: 4,
+                    rules: Box::new([RecursorRule {
+                        ctor: pnode_mk,
+                        nfields: 1,
+                        rhs: rhs0,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+                RecursorInfo {
+                    name: pnode_rec1,
+                    level_params: Box::new([u_1]),
+                    ty: rec1_ty,
+                    all: Box::new([pnode_n]),
+                    num_params: 2,
+                    num_indices: 0,
+                    num_motives: 3,
+                    num_minors: 4,
+                    rules: Box::new([RecursorRule {
+                        ctor: wrap_mk,
+                        nfields: 1,
+                        rhs: rhs1,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+                RecursorInfo {
+                    name: pnode_rec2,
+                    level_params: Box::new([u_1]),
+                    ty: rec2_ty,
+                    all: Box::new([pnode_n]),
+                    num_params: 2,
+                    num_indices: 0,
+                    num_motives: 3,
+                    num_minors: 4,
+                    rules: Box::new([
+                        RecursorRule {
+                            ctor: impl_leaf,
+                            nfields: 0,
+                            rhs: rhs2_leaf,
+                        },
+                        RecursorRule {
+                            ctor: impl_node,
+                            nfields: 3,
+                            rhs: rhs2_node,
+                        },
+                    ]),
+                    k: false,
+                    is_unsafe: false,
+                },
+            ],
+        );
+        b.finish()
+    }
+
+    let good_arena = build_arena(false);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&good_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "PrefixNode-style nested constant-domain lambda MUST pass on {threads} threads, got {out:?}"
+        );
+    }
+
+    let bad_arena = build_arena(true);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&bad_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "IND_BAD_NESTED"),
+            "negative lambda wrapper MUST reject with IND_BAD_NESTED on {threads} threads, got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue197_lazy_type_annotations_and_lazy_persistent_levels_parallel_parity() {
+    fn build_arena(poisoned_out_param: bool, use_out_param_in_ind: bool) -> GlobalArena {
+        let mut b = Builder::new();
+        let _false_n = b.add_false();
+        let (true_n, true_intro) = b.add_true();
+        let (nat_n, nat_zero, nat_succ, _nat_rec) = b.add_nat();
+        let (box_n, box_mk) = b.add_box_inductive();
+        // `Rose` nests inside `Box.{0}` whose `result_level` (`Succ(u)`) is persisted at `>= base_levels_len`
+        let _rose = b.add_nested_rose(nat_n, box_n, box_mk);
+
+        let true_c = b.cnst(true_n, &[]);
+        let intro_c = b.cnst(true_intro, &[]);
+        let nat_c = b.cnst(nat_n, &[]);
+        let zero_c = b.cnst(nat_zero, &[]);
+        let succ_c = b.cnst(nat_succ, &[]);
+
+        // `outParam` (genuine vs poisoned) placed concurrently alongside independent inductives & theorems.
+        let out_n = b.name(&["outParam"]);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let out_ty = b.pi(&[sort_u], sort_u);
+        let out_val_bad_body = b.pi(&[true_c], b1);
+        let out_val = if poisoned_out_param {
+            b.lam(&[sort_u], out_val_bad_body)
+        } else {
+            b.lam(&[sort_u], b0)
+        };
+        b.arena.push_decl(Decl::Definition {
+            name: out_n,
+            level_params: Box::new([u]),
+            ty: out_ty,
+            val: out_val,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([out_n]),
+        });
+
+        // Fan-out of independent inductives (none touch `outParam` -> lazy check skips `outParam`!)
+        let prop = b.prop();
+        for idx in 0..16usize {
+            let ind_n = b.name(&[&format!("Indep{idx}")]);
+            let ctor_n = b.name(&[&format!("Indep{idx}"), "mk"]);
+            let rec_n = b.name(&[&format!("Indep{idx}"), "rec"]);
+            let ind_c = b.cnst(ind_n, &[]);
+            let ctor_c = b.cnst(ctor_n, &[]);
+            let mot = b.pi(&[ind_c], sort_u);
+            let min = b.app(b0, &[ctor_c]);
+            let rec_ret = b.app(b2, &[b0]);
+            let rec_ty = b.pi(&[mot, min, ind_c], rec_ret);
+            let rhs = b.lam(&[mot, min], b0);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: ind_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([ind_n]),
+                    ctors: Box::new([ctor_n]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: ctor_n,
+                    level_params: Box::new([]),
+                    ty: ind_c,
+                    indep_ind: ind_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: rec_n,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([ind_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: ctor_n,
+                        nfields: 0,
+                        rhs,
+                    }]),
+                    k: true,
+                    is_unsafe: false,
+                }],
+            );
+        }
+
+        // Fan-out of independent theorems after `Box` persisted `result_level`
+        let mut cur_nat = zero_c;
+        for idx in 0..32usize {
+            let thm_n = b.name(&[&format!("thm_{idx}")]);
+            let id_n = b.name(&[&format!("id_{idx}")]);
+            cur_nat = b.app(succ_c, &[cur_nat]);
+            b.arena.push_decl(Decl::Definition {
+                name: id_n,
+                level_params: Box::new([]),
+                ty: nat_c,
+                val: cur_nat,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([id_n]),
+            });
+            b.arena.push_decl(Decl::Theorem {
+                name: thm_n,
+                level_params: Box::new([]),
+                ty: true_c,
+                val: intro_c,
+                all: Box::new([thm_n]),
+            });
+        }
+
+        if use_out_param_in_ind {
+            let ann_n = b.name(&["AnnInd"]);
+            let ann_mk = b.name(&["AnnInd", "mk"]);
+            let ann_rec = b.name(&["AnnInd", "rec"]);
+            let ann_c = b.cnst(ann_n, &[]);
+            let ann_mk_c = b.cnst(ann_mk, &[]);
+            let out_0 = b.cnst(out_n, &[LevelId::ZERO]);
+            let wrapped_true = b.app(out_0, &[true_c]);
+            let mk_ty = b.pi(&[wrapped_true], ann_c);
+            let mot = b.pi(&[ann_c], sort_u);
+            let ann_mk_0 = b.app(ann_mk_c, &[b0]);
+            let min_ret = b.app(b1, &[ann_mk_0]);
+            let min = b.pi(&[true_c], min_ret);
+            let rec_ret = b.app(b2, &[b0]);
+            let rec_ty = b.pi(&[mot, min, ann_c], rec_ret);
+            let rhs_body = b.app(b1, &[b0]);
+            let rhs = b.lam(&[mot, min, true_c], rhs_body);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: ann_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([ann_n]),
+                    ctors: Box::new([ann_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: ann_mk,
+                    level_params: Box::new([]),
+                    ty: mk_ty,
+                    indep_ind: ann_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: ann_rec,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([ann_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: ann_mk,
+                        nfields: 1,
+                        rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+        }
+
+        b.finish()
+    }
+
+    // 1. Genuine `outParam` + `Rose` (reads persisted `Box.result_level`) + unrelated fan-out
+    let good_arena = build_arena(false, true);
+    let mut baseline: Option<(usize, usize, usize, usize, usize)> = None;
+    for threads in [1usize, 4, 8] {
+        let cfg = CheckConfig {
+            num_threads: threads,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 4096,
+        };
+        let (out, stats) = check_arena_with_config(&good_arena, cfg);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "genuine lazy outParam + persisted Rose MUST accept on {threads} threads, got {out:?}"
+        );
+        let summary = (
+            stats.total_decls,
+            stats.safe_checked,
+            stats.inductive_blocks,
+            stats.unsafe_skipped,
+            stats.trust_axioms,
+        );
+        if let Some(exp) = baseline {
+            assert_eq!(summary, exp, "stats mismatch across threads={threads}");
+        } else {
+            baseline = Some(summary);
+        }
+    }
+
+    // 2. Poisoned `outParam` NOT referenced by any inductive -> still Accepted (outParam itself is a valid def!)
+    let unused_poison_arena = build_arena(true, false);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&unused_poison_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "unused poisoned outParam with independent inductives MUST accept on {threads} threads, got {out:?}"
+        );
+    }
+
+    // 3. Poisoned `outParam` actually referenced by `AnnInd` -> MUST Reject across 1/4/8 threads!
+    let used_poison_arena = build_arena(true, true);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&used_poison_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "IND_BAD_RECURSOR"),
+            "used poisoned outParam MUST reject with IND_BAD_RECURSOR on {threads} threads, got {out:?}"
+        );
+    }
+}

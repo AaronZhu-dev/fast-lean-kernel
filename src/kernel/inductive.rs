@@ -22,8 +22,8 @@ use crate::kernel::expr_pool::{ExprPool, ExprStore};
 use crate::kernel::quot::name_to_string;
 use crate::kernel::{defeq, infer, whnf, KernelEnv, TcState};
 use crate::types::{
-    BinderInfo, ColdBinder, ConstructorInfo, Decl, DefinitionSafety, ExprHot, ExprId, ExprTag,
-    FVarId, InductiveInfo, KernelError, LevelId, LevelNode, NameId, RecursorInfo,
+    BinderInfo, ColdBinder, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprHot, ExprId,
+    ExprTag, FVarId, InductiveInfo, KernelError, LevelId, LevelNode, NameId, RecursorInfo,
 };
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -1928,9 +1928,22 @@ pub fn check_arg_positivity<O: InductiveOracle>(
     ctor_name: NameId,
     initial_param_depth: u32,
 ) -> Result<PositivityOutcome, PositivityError> {
+    check_arg_positivity_impl(arena, oracle, arg_ty, ctx, ctor_name, initial_param_depth, false)
+}
+
+fn check_arg_positivity_impl<O: InductiveOracle>(
+    arena: &GlobalArena,
+    oracle: &mut O,
+    arg_ty: ExprId,
+    ctx: &InductiveCheckCtx<'_>,
+    ctor_name: NameId,
+    initial_param_depth: u32,
+    initial_allow_lam: bool,
+) -> Result<PositivityOutcome, PositivityError> {
     let mut cur = arg_ty;
     let mut depth = initial_param_depth;
     let mut under_forall = false;
+    let mut allow_lam = initial_allow_lam;
     let limit = arena.expr_hot.len().saturating_add(100_000);
 
     for _ in 0..limit {
@@ -1964,6 +1977,13 @@ pub fn check_arg_positivity<O: InductiveOracle>(
             cur = body;
             depth = depth.saturating_add(1);
             under_forall = true;
+            allow_lam = false;
+            continue;
+        }
+        if allow_lam && node.tag == ExprTag::Lam {
+            // Type-level lambda parameter passed to a nested inductive (e.g. `fun _ => T` in `Std.TreeMap.Raw`).
+            cur = ExprId(node.b);
+            depth = depth.saturating_add(1);
             continue;
         }
 
@@ -2078,7 +2098,7 @@ pub fn check_arg_positivity<O: InductiveOracle>(
                 match &outer.positive_params {
                     Some(flags) if flags.get(p_idx).copied().unwrap_or(false) => {
                         // Also verify the nested arg itself is strictly positive in `ctx.all_inds`!
-                        check_arg_positivity(arena, oracle, p_arg, ctx, ctor_name, depth)?;
+                        check_arg_positivity_impl(arena, oracle, p_arg, ctx, ctor_name, depth, true)?;
                     }
                     Some(_) => {
                         return Err(PositivityError::NestedInductiveInvalid {
@@ -2977,45 +2997,69 @@ struct VerifiedTypeAnnotations {
     auto_param: Option<NameId>,
 }
 
-impl VerifiedTypeAnnotations {
+/// On-demand, DAG-safe verifier for Lean 4's 4 transparent identity type annotations.
+///
+/// Only triggers `verify_identity_annotation` when `strip` actually encounters `Const(name)`
+/// for one of the 4 annotation names, guaranteeing `name` is already a transitive DAG predecessor
+/// of the inductive block and avoiding cross-thread `OnceLock` races on unrelated declarations.
+struct LazyTypeAnnotations<'a, 'b> {
+    env: &'b KernelEnv<'a>,
+    cutoff: u32,
+    cached: [Option<bool>; 4],
+}
+
+impl<'a, 'b> LazyTypeAnnotations<'a, 'b> {
     #[inline]
-    fn is_empty(&self) -> bool {
-        self.out_param.is_none()
-            && self.semi_out_param.is_none()
-            && self.opt_param.is_none()
-            && self.auto_param.is_none()
+    fn new(env: &'b KernelEnv<'a>, cutoff: u32) -> Self {
+        Self {
+            env,
+            cutoff,
+            cached: [None; 4],
+        }
     }
 
-    fn compute<'a>(env: &KernelEnv<'a>, tc: &mut TcState<'a>) -> Self {
-        let check = |tc: &mut TcState<'a>, path: &[&str], extra_args: usize| -> Option<NameId> {
-            let name = env.arena.lookup_name_path(path)?;
-            if verify_identity_annotation(env, tc, name, extra_args) {
-                Some(name)
-            } else {
-                None
-            }
-        };
-        Self {
-            out_param: check(tc, &["outParam"], 0),
-            semi_out_param: check(tc, &["semiOutParam"], 0),
-            opt_param: check(tc, &["optParam"], 1),
-            auto_param: check(tc, &["autoParam"], 1),
+    fn is_verified(&mut self, kind: crate::kernel::TypeAnnotationKind) -> bool {
+        let idx = kind as usize;
+        if let Some(ok) = self.cached[idx] {
+            return ok;
         }
+        let Some(name) = self.env.type_ann_names.name_of(kind) else {
+            self.cached[idx] = Some(false);
+            return false;
+        };
+        let Some(decl_id) = self.env.get_registered(self.cutoff, name) else {
+            self.cached[idx] = Some(false);
+            return false;
+        };
+        let slot = self.env.type_annotation_slot(kind);
+        if let Some(&(cached_did, ok)) = slot.get() {
+            if cached_did == decl_id {
+                self.cached[idx] = Some(ok);
+                return ok;
+            }
+        }
+        let ok = verify_identity_annotation(self.env, decl_id, kind.extra_args());
+        let _ = slot.set((decl_id, ok));
+        self.cached[idx] = Some(ok);
+        ok
+    }
+
+    #[inline]
+    fn strip(&mut self, pool: &mut ExprPool<'_>, expr: ExprId) -> ExprId {
+        strip_type_annotations_with(pool, expr, self.env.type_ann_names, |kind| {
+            self.is_verified(kind)
+        })
     }
 }
 
-/// Verifies that `name` is registered in `env` as a safe definition whose type is
+/// Verifies that `decl_id` is a safe definition whose type is
 /// `∀ (α : Sort u) [(_ : d_ty)], Sort u` (`level_params.len() == 1`) and whose value
 /// is definitionally equal to `fun (α : Sort u) [(_ : d_ty)] => α`.
 fn verify_identity_annotation<'a>(
     env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    name: NameId,
+    decl_id: DeclId,
     extra_args: usize,
 ) -> bool {
-    let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) else {
-        return false;
-    };
     let Decl::Definition {
         level_params,
         ty,
@@ -3031,89 +3075,85 @@ fn verify_identity_annotation<'a>(
     }
     let u = level_params[0];
 
-    let saved_cutoff = tc.decl_cutoff;
-    let saved_decl_id = tc.current_decl_id;
-    tc.decl_cutoff = decl_id.0;
-    tc.current_decl_id = decl_id;
-    tc.reset_for_decl(env, level_params);
-    let base_mark = tc.local_ctx.len();
+    let mut ann_tc = TcState::new(env.arena);
+    ann_tc.decl_cutoff = decl_id.0;
+    ann_tc.current_decl_id = decl_id;
+    ann_tc.reset_for_decl(env, level_params);
+    let base_mark = ann_tc.local_ctx.len();
 
-    let ok = (|| -> Option<bool> {
-        let u_lvl = tc.pool.levels.mk_param(u);
-        let sort_u = tc.pool.mk_sort(u_lvl);
+    (|| -> Option<bool> {
+        let u_lvl = ann_tc.pool.levels.mk_param(u);
+        let sort_u = ann_tc.pool.mk_sort(u_lvl);
 
-        let ty_w = whnf::whnf(env, tc, *ty).ok()?;
-        let ty_s = tc.pool.strip_mdata(ty_w);
-        let node0 = tc.pool.get_expr(ty_s)?;
+        let ty_w = whnf::whnf(env, &mut ann_tc, *ty).ok()?;
+        let ty_s = ann_tc.pool.strip_mdata(ty_w);
+        let node0 = ann_tc.pool.get_expr(ty_s)?;
         if node0.tag != ExprTag::ForallE {
             return Some(false);
         }
         let dom0 = ExprId(node0.a);
         let body0 = ExprId(node0.b);
-        if !defeq::is_def_eq(env, tc, dom0, sort_u).ok()? {
+        if !defeq::is_def_eq(env, &mut ann_tc, dom0, sort_u).ok()? {
             return Some(false);
         }
 
-        let fv0 = tc.local_ctx.push_local(sort_u, BinderInfo::Default);
-        let fv0_e = tc.pool.mk_fvar(fv0);
-        let body0_inst = tc.pool.instantiate_bvar0(body0, fv0_e);
+        let fv0 = ann_tc.local_ctx.push_local(sort_u, BinderInfo::Default);
+        let fv0_e = ann_tc.pool.mk_fvar(fv0);
+        let body0_inst = ann_tc.pool.instantiate_bvar0(body0, fv0_e);
 
         let expected_val = if extra_args == 0 {
-            if !defeq::is_def_eq(env, tc, body0_inst, sort_u).ok()? {
+            if !defeq::is_def_eq(env, &mut ann_tc, body0_inst, sort_u).ok()? {
                 return Some(false);
             }
-            tc.local_ctx.pop_to(base_mark);
-            let b0 = tc.pool.mk_bvar(0);
-            tc.pool
+            ann_tc.local_ctx.pop_to(base_mark);
+            let b0 = ann_tc.pool.mk_bvar(0);
+            ann_tc
+                .pool
                 .mk_lam(NameId::ANONYMOUS, sort_u, b0, BinderInfo::Default)
         } else if extra_args == 1 {
-            let b0_w = whnf::whnf(env, tc, body0_inst).ok()?;
-            let b0_s = tc.pool.strip_mdata(b0_w);
-            let node1 = tc.pool.get_expr(b0_s)?;
+            let b0_w = whnf::whnf(env, &mut ann_tc, body0_inst).ok()?;
+            let b0_s = ann_tc.pool.strip_mdata(b0_w);
+            let node1 = ann_tc.pool.get_expr(b0_s)?;
             if node1.tag != ExprTag::ForallE {
                 return Some(false);
             }
             let dom1_fvar = ExprId(node1.a);
             let body1 = ExprId(node1.b);
-            let fv1 = tc.local_ctx.push_local(dom1_fvar, BinderInfo::Default);
-            let fv1_e = tc.pool.mk_fvar(fv1);
-            let body1_inst = tc.pool.instantiate_bvar0(body1, fv1_e);
-            if !defeq::is_def_eq(env, tc, body1_inst, sort_u).ok()? {
+            let fv1 = ann_tc.local_ctx.push_local(dom1_fvar, BinderInfo::Default);
+            let fv1_e = ann_tc.pool.mk_fvar(fv1);
+            let body1_inst = ann_tc.pool.instantiate_bvar0(body1, fv1_e);
+            if !defeq::is_def_eq(env, &mut ann_tc, body1_inst, sort_u).ok()? {
                 return Some(false);
             }
-            tc.local_ctx.pop_to(base_mark);
-            let dom1_bvar = abstract_fvars(&mut tc.pool, dom1_fvar, &[fv0]);
-            let b1 = tc.pool.mk_bvar(1);
-            let inner = tc
+            ann_tc.local_ctx.pop_to(base_mark);
+            let dom1_bvar = abstract_fvars(&mut ann_tc.pool, dom1_fvar, &[fv0]);
+            let b1 = ann_tc.pool.mk_bvar(1);
+            let inner = ann_tc
                 .pool
                 .mk_lam(NameId::ANONYMOUS, dom1_bvar, b1, BinderInfo::Default);
-            tc.pool
+            ann_tc
+                .pool
                 .mk_lam(NameId::ANONYMOUS, sort_u, inner, BinderInfo::Default)
         } else {
             return Some(false);
         };
 
-        Some(defeq::is_def_eq(env, tc, *val, expected_val).ok()?)
+        defeq::is_def_eq(env, &mut ann_tc, *val, expected_val).ok()
     })()
-    .unwrap_or(false);
-
-    tc.local_ctx.pop_to(base_mark);
-    tc.decl_cutoff = saved_cutoff;
-    tc.current_decl_id = saved_decl_id;
-    ok
+    .unwrap_or(false)
 }
 
-/// Strips Lean 4's 4 verified transparent identity annotations (`outParam`, `semiOutParam`,
-/// `optParam`, `autoParam`) ONLY at the top level of a binder's domain (stripping transparent
-/// `MData` wrappers and preserving any trailing arguments, without descending into `App` args,
-/// `ForallE`, or `Lam`). Never strips an annotation unless `VerifiedTypeAnnotations` proved it
-/// to be a sound `Sort u -> ... -> Sort u` identity in `env`.
-fn strip_type_annotations(
-    anns: &VerifiedTypeAnnotations,
+fn strip_type_annotations_with(
     pool: &mut ExprPool<'_>,
     expr: ExprId,
+    names: crate::kernel::TypeAnnotationNames,
+    mut is_verified: impl FnMut(crate::kernel::TypeAnnotationKind) -> bool,
 ) -> ExprId {
-    if anns.is_empty() {
+    if names.out_param.is_none()
+        && names.semi_out_param.is_none()
+        && names.opt_param.is_none()
+        && names.auto_param.is_none()
+    {
         return expr;
     }
 
@@ -3139,17 +3179,20 @@ fn strip_type_annotations(
             break;
         }
         let hname = NameId(hnode.a);
-        let drop_n = if (Some(hname) == anns.out_param || Some(hname) == anns.semi_out_param)
-            && !args.is_empty()
-        {
-            1usize
-        } else if (Some(hname) == anns.opt_param || Some(hname) == anns.auto_param)
-            && args.len() >= 2
-        {
-            2usize
+        let (kind, drop_n) = if Some(hname) == names.out_param && !args.is_empty() {
+            (crate::kernel::TypeAnnotationKind::Out, 1usize)
+        } else if Some(hname) == names.semi_out_param && !args.is_empty() {
+            (crate::kernel::TypeAnnotationKind::SemiOut, 1usize)
+        } else if Some(hname) == names.opt_param && args.len() >= 2 {
+            (crate::kernel::TypeAnnotationKind::Opt, 2usize)
+        } else if Some(hname) == names.auto_param && args.len() >= 2 {
+            (crate::kernel::TypeAnnotationKind::Auto, 2usize)
         } else {
             break;
         };
+        if !is_verified(kind) {
+            break;
+        }
         let mut next = args[0];
         for &ra in &args[drop_n..] {
             next = pool.mk_app(next, ra);
@@ -3157,6 +3200,26 @@ fn strip_type_annotations(
         cur = next;
     }
     cur
+}
+
+/// Strips Lean 4's 4 verified transparent identity annotations (`outParam`, `semiOutParam`,
+/// `optParam`, `autoParam`) ONLY at the top level of a binder's domain (stripping transparent
+/// `MData` wrappers and preserving any trailing arguments, without descending into `App` args,
+/// `ForallE`, or `Lam`). Never strips an annotation unless `VerifiedTypeAnnotations` proved it
+/// to be a sound `Sort u -> ... -> Sort u` identity in `env`.
+#[cfg_attr(not(test), allow(dead_code))]
+fn strip_type_annotations(
+    anns: &VerifiedTypeAnnotations,
+    pool: &mut ExprPool<'_>,
+    expr: ExprId,
+) -> ExprId {
+    let names = crate::kernel::TypeAnnotationNames {
+        out_param: anns.out_param,
+        semi_out_param: anns.semi_out_param,
+        opt_param: anns.opt_param,
+        auto_param: anns.auto_param,
+    };
+    strip_type_annotations_with(pool, expr, names, |_| true)
 }
 
 /// Abstract a slice of `FVarId`s `[fv_0, ..., fv_{k-1}]` into `BVar(depth + k - 1 - idx)`
@@ -4038,11 +4101,11 @@ fn is_param_pos_in_field<O: InductiveOracle>(
     block_num_params: u32,
     ext_ind_names: &[NameId],
 ) -> Result<bool, PositivityError> {
-    let mut work = vec![(field_ty, 0u32)];
+    let mut work = vec![(field_ty, 0u32, false)];
     let mut steps = 0usize;
     let limit = arena.expr_hot.len().saturating_add(100_000);
 
-    while let Some((mut cur, mut inner_d)) = work.pop() {
+    while let Some((mut cur, mut inner_d, mut in_nested_param)) = work.pop() {
         loop {
             steps += 1;
             if steps > limit {
@@ -4071,6 +4134,13 @@ fn is_param_pos_in_field<O: InductiveOracle>(
                 }
                 cur = body;
                 inner_d = inner_d.saturating_add(1);
+                in_nested_param = false;
+                continue;
+            }
+            if in_nested_param && node.tag == ExprTag::Lam {
+                // Parameter lambda passed to a nested inductive (e.g. `fun _ => β` in `Std.TreeMap.Raw`).
+                cur = ExprId(node.b);
+                inner_d = inner_d.saturating_add(1);
                 continue;
             }
             let (head, args, hnode) = {
@@ -4084,11 +4154,13 @@ fn is_param_pos_in_field<O: InductiveOracle>(
                 return Ok(false);
             };
             if hnode.tag == ExprTag::BVar && hnode.a == p_bvar {
-                if args.is_empty() {
-                    break;
-                } else {
-                    return Ok(false);
+                let store = OracleStore(arena, oracle);
+                for &arg in &args {
+                    if has_loose_bvar_in(&store, arg, p_bvar) {
+                        return Ok(false);
+                    }
                 }
+                break;
             }
             if hnode.tag != ExprTag::Const {
                 return Ok(false);
@@ -4137,7 +4209,7 @@ fn is_param_pos_in_field<O: InductiveOracle>(
                     if !flags.get(j).copied().unwrap_or(false) {
                         return Ok(false);
                     }
-                    work.push((p_arg, inner_d));
+                    work.push((p_arg, inner_d, true));
                 }
             }
             break;
@@ -4251,9 +4323,9 @@ pub fn check_inductive_block<'a>(
     let num_params = block.types[0].num_params;
     let block_is_unsafe = block.types.iter().any(|t| t.is_unsafe);
 
-    // Verify any present `outParam`/`semiOutParam`/`optParam`/`autoParam` in `env` are genuine
-    // identity definitions before allowing annotation stripping in recursor synthesis.
-    let verified_anns = VerifiedTypeAnnotations::compute(env, tc);
+    // Verify any encountered `outParam`/`semiOutParam`/`optParam`/`autoParam` lazily on demand
+    // so unrelated inductives never read uncompleted DAG siblings or redo annotation checks.
+    let mut verified_anns = LazyTypeAnnotations::new(env, tc.decl_cutoff);
 
     // Reset per-declaration workspace with block's level params.
     tc.reset_for_decl(env, block_lps);
@@ -4294,7 +4366,7 @@ pub fn check_inductive_block<'a>(
                 .unwrap_or(BinderInfo::Default);
             if ind_idx == 0 {
                 let dom_bvar = abstract_fvars(&mut tc.pool, dom, &param_fvars);
-                let dom_bvar = strip_type_annotations(&verified_anns, &mut tc.pool, dom_bvar);
+                let dom_bvar = verified_anns.strip(&mut tc.pool, dom_bvar);
                 let fv = tc.local_ctx.push_local(dom, info);
                 param_fvars.push(fv);
                 param_domains_fvar.push(dom);
@@ -4340,7 +4412,7 @@ pub fn check_inductive_block<'a>(
                 let mut fvs_in_scope = param_fvars.clone();
                 fvs_in_scope.extend_from_slice(&idx_fvars);
                 let dom_bvar = abstract_fvars(&mut tc.pool, dom, &fvs_in_scope);
-                let dom_bvar = strip_type_annotations(&verified_anns, &mut tc.pool, dom_bvar);
+                let dom_bvar = verified_anns.strip(&mut tc.pool, dom_bvar);
                 let fv = tc.local_ctx.push_local(dom, info);
                 idx_fvars.push(fv);
                 idx_domains_bvar.push(dom_bvar);
@@ -4414,13 +4486,64 @@ pub fn check_inductive_block<'a>(
         &ind_index_domains_bvar,
         result_level_0,
         block_is_unsafe,
-        &verified_anns,
+        &mut verified_anns,
     );
 
     // Always clear `tc.temp_inds` and `tc.local_ctx` even on failure!
     tc.temp_inds.clear();
     tc.local_ctx.pop_to(base_ctx_mark);
     res
+}
+
+fn find_matching_nested_entry<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    nested_entries: &[NestedEntry],
+    param_fvars: &[FVarId],
+    outer_ind: NameId,
+    inst_levels: &[LevelId],
+    shifted_params: &[ExprId],
+) -> Result<Option<usize>, KernelError> {
+    let num_params = param_fvars.len() as u32;
+    let mut param_fvars_expr: Option<Vec<ExprId>> = None;
+    for (k, existing) in nested_entries.iter().enumerate() {
+        if existing.outer_ind == outer_ind
+            && tc.pool.levels.is_equiv_slice(&existing.inst_levels, inst_levels)
+            && existing.shifted_params.len() == shifted_params.len()
+        {
+            let mut all_eq = true;
+            for (&a, &b) in existing.shifted_params.iter().zip(shifted_params.iter()) {
+                if expr_strict_alpha_eq_in(&tc.pool, a, b) {
+                    continue;
+                }
+                // Restore synthetic `AUX_IND_NAME_BIT` placeholders back to real environment
+                // constants before calling `is_def_eq` -> `infer_type` (which formats names
+                // against `GlobalArena::names`).
+                let a_restored = restore_nested_rec(&mut tc.pool, a, nested_entries, num_params);
+                let b_restored = restore_nested_rec(&mut tc.pool, b, nested_entries, num_params);
+                if expr_strict_alpha_eq_in(&tc.pool, a_restored, b_restored) {
+                    continue;
+                }
+                let fvs = param_fvars_expr.get_or_insert_with(|| {
+                    param_fvars
+                        .iter()
+                        .rev()
+                        .map(|&fv| tc.pool.mk_fvar(fv))
+                        .collect()
+                });
+                let a_inst = tc.pool.instantiate_bvars(a_restored, fvs);
+                let b_inst = tc.pool.instantiate_bvars(b_restored, fvs);
+                if !defeq::is_def_eq(env, tc, a_inst, b_inst)? {
+                    all_eq = false;
+                    break;
+                }
+            }
+            if all_eq {
+                return Ok(Some(k));
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4446,31 +4569,16 @@ fn find_or_push_nested<'a>(
         .collect();
 
     // Deduplicate in discovery order
-    for (k, existing) in nested_entries.iter().enumerate() {
-        if existing.outer_ind == outer_ind
-            && tc.pool.levels.is_equiv_slice(&existing.inst_levels, inst_levels)
-            && existing.shifted_params.len() == shifted_params.len()
-        {
-            let mut all_eq = true;
-            for (&a, &b) in existing.shifted_params.iter().zip(shifted_params.iter()) {
-                if !expr_strict_alpha_eq_in(&tc.pool, a, b) {
-                    let param_fvars_expr: Vec<ExprId> = param_fvars
-                        .iter()
-                        .rev()
-                        .map(|&fv| tc.pool.mk_fvar(fv))
-                        .collect();
-                    let a_inst = tc.pool.instantiate_bvars(a, &param_fvars_expr);
-                    let b_inst = tc.pool.instantiate_bvars(b, &param_fvars_expr);
-                    if !defeq::is_def_eq(env, tc, a_inst, b_inst)? {
-                        all_eq = false;
-                        break;
-                    }
-                }
-            }
-            if all_eq {
-                return Ok(k);
-            }
-        }
+    if let Some(k) = find_matching_nested_entry(
+        env,
+        tc,
+        nested_entries,
+        param_fvars,
+        outer_ind,
+        inst_levels,
+        &shifted_params,
+    )? {
+        return Ok(k);
     }
 
     let Some(j_decl_id) = env.get_registered(tc.decl_cutoff, outer_ind) else {
@@ -4560,31 +4668,16 @@ fn resolve_rec_target<'a>(
                 .iter()
                 .map(|&q| tc.pool.shift_bvars(q, shift_delta, 0))
                 .collect();
-            for (k, existing) in nested_entries.iter().enumerate() {
-                if existing.outer_ind == *outer_ind
-                    && tc.pool.levels.is_equiv_slice(&existing.inst_levels, inst_levels)
-                    && existing.shifted_params.len() == shifted_params.len()
-                {
-                    let mut all_eq = true;
-                    for (&a, &b) in existing.shifted_params.iter().zip(shifted_params.iter()) {
-                        if !expr_strict_alpha_eq_in(&tc.pool, a, b) {
-                            let param_fvars_expr: Vec<ExprId> = param_fvars
-                                .iter()
-                                .rev()
-                                .map(|&fv| tc.pool.mk_fvar(fv))
-                                .collect();
-                            let a_inst = tc.pool.instantiate_bvars(a, &param_fvars_expr);
-                            let b_inst = tc.pool.instantiate_bvars(b, &param_fvars_expr);
-                            if !defeq::is_def_eq(env, tc, a_inst, b_inst)? {
-                                all_eq = false;
-                                break;
-                            }
-                        }
-                    }
-                    if all_eq {
-                        return Ok(Some(num_block_types + k));
-                    }
-                }
+            if let Some(k) = find_matching_nested_entry(
+                env,
+                tc,
+                nested_entries,
+                param_fvars,
+                *outer_ind,
+                inst_levels,
+                &shifted_params,
+            )? {
+                return Ok(Some(num_block_types + k));
             }
             Err(KernelError::new(
                 "IND_INTERNAL",
@@ -4605,7 +4698,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
     ind_index_domains_bvar: &[Vec<ExprId>],
     result_level_0: LevelId,
     block_is_unsafe: bool,
-    verified_anns: &VerifiedTypeAnnotations,
+    verified_anns: &mut LazyTypeAnnotations<'a, '_>,
 ) -> Result<InductiveBlockSummary, KernelError> {
     let arena = env.arena;
     let block_lps = &block.types[0].level_params;
@@ -4716,11 +4809,8 @@ fn check_inductive_block_stages_3_to_6<'a>(
                 .into());
             }
 
-            let fdom_stripped = strip_type_annotations(
-                verified_anns,
-                &mut tc.pool,
-                analysis.fields[j as usize].field_ty,
-            );
+            let fdom_stripped =
+                verified_anns.strip(&mut tc.pool, analysis.fields[j as usize].field_ty);
             whnf_fields.push(fdom_stripped);
 
             field_elims.push(FieldElimInfo {
@@ -4833,8 +4923,9 @@ fn check_inductive_block_stages_3_to_6<'a>(
             }
             .into());
         };
+        let j_result_level = env.resolve_persisted_level(&mut tc.pool.levels, j_meta.result_level);
         let aux_result_level = tc.pool.levels.instantiate_level_params(
-            j_meta.result_level,
+            j_result_level,
             &j_info.level_params,
             &inst_levels,
         );
@@ -4884,8 +4975,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
                 }
                 .into());
             }
-            let idx_dom_stripped =
-                strip_type_annotations(verified_anns, &mut tc.pool, ExprId(node.a));
+            let idx_dom_stripped = verified_anns.strip(&mut tc.pool, ExprId(node.a));
             aux_index_domains_bvar.push(idx_dom_stripped);
             // Keep BVar telescope as-is by advancing into `node.b` directly (BVars in `node.b` already
             // reference `0..j` for earlier indices and `j..j+N` for outer params!).
@@ -5014,7 +5104,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
             // Strip verified transparent identity annotations (`outParam`/`semiOutParam`/`optParam`/`autoParam`)
             // on `aux_ctor_info` field domains for recursor synthesis.
             for f in &mut analysis.fields {
-                f.field_ty = strip_type_annotations(verified_anns, &mut tc.pool, f.field_ty);
+                f.field_ty = verified_anns.strip(&mut tc.pool, f.field_ty);
             }
 
             aux_ctors.push(aux_ctor_info);
@@ -5208,7 +5298,7 @@ fn check_inductive_block_stages_3_to_6<'a>(
     }
     for (_, (ih_doms, _)) in ih_info_map.iter_mut() {
         for dom in ih_doms.iter_mut() {
-            *dom = strip_type_annotations(verified_anns, &mut tc.pool, *dom);
+            *dom = verified_anns.strip(&mut tc.pool, *dom);
         }
     }
 
@@ -8028,5 +8118,460 @@ mod tests {
         let expected = pool.mk_app(box_c, list_foo);
         assert!(expr_strict_alpha_eq_in(&pool, restored, expected));
         assert!(!has_const_occ_in(&pool, restored, &[aux_0, aux_1]));
+    }
+
+    #[test]
+    fn nested_external_inductive_lambda_and_family_positivity_matrix() {
+        let mut ab = ArenaBuilder::new();
+        let l0 = LevelId::ZERO;
+        let l1 = ab.succ(l0);
+        let sort1 = ab.sort(l1);
+        let nat_n = ab.name(&["Nat"]);
+        let nat_c = ab.cnst(nat_n, &[]);
+        let dmap_n = ab.name(&["DMap"]);
+        let dep_box_n = ab.name(&["DepBox"]);
+        let tree_n = ab.name(&["Tree"]);
+        let tree_mk = ab.name(&["Tree", "mk"]);
+        let impl_n = ab.name(&["Impl"]);
+        let impl_inner = ab.name(&["Impl", "inner"]);
+        let self_app_n = ab.name(&["SelfApp"]);
+        let self_app_mk = ab.name(&["SelfApp", "mk"]);
+        let wrap_n = ab.name(&["Wrap"]);
+        let wrap_mk = ab.name(&["Wrap", "mk"]);
+        let wrap_neg_n = ab.name(&["WrapNeg"]);
+        let wrap_neg_mk = ab.name(&["WrapNeg", "mk"]);
+
+        let b0 = ab.bvar(0);
+        let b1 = ab.bvar(1);
+        let b2 = ab.bvar(2);
+        let b3 = ab.bvar(3);
+        let b4 = ab.bvar(4);
+        let b5 = ab.bvar(5);
+        let type_to_type = ab.forall(sort1, sort1);
+
+        // 1. `Impl (α : Type) (β : α → Type)` with `inner (k : α) (v : β k) (l r : Impl α β) : Impl α β`
+        let impl_c = ab.cnst(impl_n, &[]);
+        let impl_b3 = ab.app(impl_c, b3);
+        let impl_b3_b2 = ab.app(impl_b3, b2);
+        let impl_b4 = ab.app(impl_c, b4);
+        let impl_b4_b3 = ab.app(impl_b4, b3);
+        let impl_b5 = ab.app(impl_c, b5);
+        let impl_b5_b4 = ab.app(impl_b5, b4);
+        let v_ty = ab.app(b1, b0); // β k (depth: α=#2, β=#1, k=#0)
+        let beta_ty = ab.forall(b0, sort1);
+        let t5 = ab.forall(impl_b4_b3, impl_b5_b4);
+        let t4 = ab.forall(impl_b3_b2, t5);
+        let t3 = ab.forall(v_ty, t4);
+        let t2 = ab.forall(b1, t3);
+        let t1 = ab.forall(beta_ty, t2);
+        let impl_inner_ty = ab.forall(sort1, t1);
+        let mut oracle = SyntacticOracle::default();
+        let impl_ctor = ConstructorInfo {
+            name: impl_inner,
+            level_params: Box::new([]),
+            ty: impl_inner_ty,
+            indep_ind: impl_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 4,
+            is_unsafe: false,
+        };
+        let impl_ctx = InductiveCheckCtx {
+            all_inds: &[impl_n],
+            num_indices_by_ind: &FxHashMap::from_iter([(impl_n, 0)]),
+            level_params: &[],
+            num_params: 2,
+            is_unsafe: false,
+        };
+        let impl_analysis =
+            check_ctor_positivity(&ab.arena, &mut oracle, &impl_ctor, &impl_ctx)
+                .expect("Impl.inner positivity");
+        let impl_pos = compute_positive_params_for_block(
+            &ab.arena,
+            &mut oracle,
+            2,
+            &[impl_n],
+            &[ExtCtorRecord {
+                ctor_info: impl_ctor,
+                analysis: impl_analysis,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![None, None, None, None],
+            }],
+        )
+        .expect("compute_positive_params for Impl");
+        assert_eq!(impl_pos.as_ref(), &[true, true]);
+
+        // 2. `SelfApp (F : Type → Type)` with `mk (v : F (F Nat)) : SelfApp F` => `[false]`
+        let self_app_c = ab.cnst(self_app_n, &[]);
+        let f_nat = ab.app(b0, nat_c);
+        let f_f_nat = ab.app(b0, f_nat);
+        let self_app_b1 = ab.app(self_app_c, b1);
+        let self_body = ab.forall(f_f_nat, self_app_b1);
+        let self_app_mk_ty = ab.forall(type_to_type, self_body);
+        let self_ctor = ConstructorInfo {
+            name: self_app_mk,
+            level_params: Box::new([]),
+            ty: self_app_mk_ty,
+            indep_ind: self_app_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let self_ctx = InductiveCheckCtx {
+            all_inds: &[self_app_n],
+            num_indices_by_ind: &FxHashMap::from_iter([(self_app_n, 0)]),
+            level_params: &[],
+            num_params: 1,
+            is_unsafe: false,
+        };
+        let self_analysis =
+            check_ctor_positivity(&ab.arena, &mut oracle, &self_ctor, &self_ctx)
+                .expect("SelfApp.mk syntactic positivity");
+        let self_pos = compute_positive_params_for_block(
+            &ab.arena,
+            &mut oracle,
+            1,
+            &[self_app_n],
+            &[ExtCtorRecord {
+                ctor_info: self_ctor,
+                analysis: self_analysis,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![None],
+            }],
+        )
+        .expect("compute_positive_params for SelfApp");
+        assert_eq!(self_pos.as_ref(), &[false]);
+
+        // 3. `DMap (α : Type) (β : α → Type)` with `positive_params = [true, true]`
+        oracle.externals.insert(
+            dmap_n,
+            ExternalInductiveView {
+                name: dmap_n,
+                level_params: Box::new([]),
+                num_params: 2,
+                num_indices: 0,
+                is_unsafe: false,
+                positive_params: Some(Box::new([true, true])),
+            },
+        );
+        oracle.externals.insert(
+            dep_box_n,
+            ExternalInductiveView {
+                name: dep_box_n,
+                level_params: Box::new([]),
+                num_params: 2,
+                num_indices: 0,
+                is_unsafe: false,
+                positive_params: Some(Box::new([true, true])),
+            },
+        );
+
+        let dmap_c = ab.cnst(dmap_n, &[]);
+        let dmap_b1 = ab.app(dmap_c, b1);
+        // `Wrap (α : Type) (β : Type)` field: `DMap α (fun _ : α => β)` => `[true, true]`
+        let lam_const_beta = ab.lam(b1, b1); // under `(α=#1, β=#0)`: dom=`α(#1)`, body=`β(#1)`
+        let wrap_field = ab.app(dmap_b1, lam_const_beta);
+        let wrap_c = ab.cnst(wrap_n, &[]);
+        let wrap_b2 = ab.app(wrap_c, b2);
+        let wrap_b2_b1 = ab.app(wrap_b2, b1);
+        let wrap_t2 = ab.forall(wrap_field, wrap_b2_b1);
+        let wrap_t1 = ab.forall(sort1, wrap_t2);
+        let wrap_mk_ty = ab.forall(sort1, wrap_t1);
+        let wrap_ctor = ConstructorInfo {
+            name: wrap_mk,
+            level_params: Box::new([]),
+            ty: wrap_mk_ty,
+            indep_ind: wrap_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let wrap_ctx = InductiveCheckCtx {
+            all_inds: &[wrap_n],
+            num_indices_by_ind: &FxHashMap::from_iter([(wrap_n, 0)]),
+            level_params: &[],
+            num_params: 2,
+            is_unsafe: false,
+        };
+        let wrap_analysis = check_ctor_positivity(&ab.arena, &mut oracle, &wrap_ctor, &wrap_ctx)
+            .expect("Wrap.mk positivity");
+        let wrap_pos = compute_positive_params_for_block(
+            &ab.arena,
+            &mut oracle,
+            2,
+            &[wrap_n],
+            &[ExtCtorRecord {
+                ctor_info: wrap_ctor,
+                analysis: wrap_analysis,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![None],
+            }],
+        )
+        .expect("compute_positive_params for Wrap");
+        assert_eq!(wrap_pos.as_ref(), &[true, true]);
+
+        // 4. `WrapNeg (α : Type) (β : Type)` field: `DMap α (fun _ : α => (β → Nat))` => `[true, false]`
+        let b1_to_nat = ab.forall(b1, nat_c);
+        let lam_neg_beta = ab.lam(b1, b1_to_nat);
+        let wrap_neg_field = ab.app(dmap_b1, lam_neg_beta);
+        let wrap_neg_c = ab.cnst(wrap_neg_n, &[]);
+        let wrap_neg_b2 = ab.app(wrap_neg_c, b2);
+        let wrap_neg_b2_b1 = ab.app(wrap_neg_b2, b1);
+        let wrap_neg_t2 = ab.forall(wrap_neg_field, wrap_neg_b2_b1);
+        let wrap_neg_t1 = ab.forall(sort1, wrap_neg_t2);
+        let wrap_neg_mk_ty = ab.forall(sort1, wrap_neg_t1);
+        let wrap_neg_ctor = ConstructorInfo {
+            name: wrap_neg_mk,
+            level_params: Box::new([]),
+            ty: wrap_neg_mk_ty,
+            indep_ind: wrap_neg_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let wrap_neg_ctx = InductiveCheckCtx {
+            all_inds: &[wrap_neg_n],
+            num_indices_by_ind: &FxHashMap::from_iter([(wrap_neg_n, 0)]),
+            level_params: &[],
+            num_params: 2,
+            is_unsafe: false,
+        };
+        let wrap_neg_analysis =
+            check_ctor_positivity(&ab.arena, &mut oracle, &wrap_neg_ctor, &wrap_neg_ctx)
+                .expect("WrapNeg.mk syntactic positivity");
+        let wrap_neg_pos = compute_positive_params_for_block(
+            &ab.arena,
+            &mut oracle,
+            2,
+            &[wrap_neg_n],
+            &[ExtCtorRecord {
+                ctor_info: wrap_neg_ctor,
+                analysis: wrap_neg_analysis,
+                owner_ext_idx: 0,
+                field_rec_targets: vec![None],
+            }],
+        )
+        .expect("compute_positive_params for WrapNeg");
+        assert_eq!(wrap_neg_pos.as_ref(), &[true, false]);
+
+        // 5. `check_arg_positivity` on nested constant-domain lambda vs negative lambda vs bare top-level Lam
+        let tree_c = ab.cnst(tree_n, &[]);
+        let tree_ctx = InductiveCheckCtx {
+            all_inds: &[tree_n],
+            num_indices_by_ind: &FxHashMap::from_iter([(tree_n, 0)]),
+            level_params: &[],
+            num_params: 0,
+            is_unsafe: false,
+        };
+        let lam_tree = ab.lam(nat_c, tree_c);
+        // Bare Lam at constructor field top-level MUST be rejected
+        let bare_err = check_arg_positivity(&ab.arena, &mut oracle, lam_tree, &tree_ctx, tree_mk, 0)
+            .expect_err("bare Lam cannot be a constructor field");
+        assert!(matches!(bare_err, PositivityError::NonPositiveOccurrence { .. }));
+
+        // Nested external `DMap Nat (fun _ : Nat => Tree)` MUST pass
+        let dmap_nat = ab.app(dmap_c, nat_c);
+        let dmap_good = ab.app(dmap_nat, lam_tree);
+        let good_out =
+            check_arg_positivity(&ab.arena, &mut oracle, dmap_good, &tree_ctx, tree_mk, 0)
+                .expect("DMap Nat (fun _ => Tree) must be accepted");
+        assert!(matches!(
+            good_out,
+            PositivityOutcome::NestedRecursive { outer_ind, .. } if outer_ind == dmap_n
+        ));
+
+        // Dependent lambda whose domain mentions `Tree`: `DepBox Tree (fun (_ : Tree) => Nat)` MUST pass
+        let dep_box_c = ab.cnst(dep_box_n, &[]);
+        let lam_dom_tree = ab.lam(tree_c, nat_c);
+        let dep_tree = ab.app(dep_box_c, tree_c);
+        let dep_good = ab.app(dep_tree, lam_dom_tree);
+        let dep_out =
+            check_arg_positivity(&ab.arena, &mut oracle, dep_good, &tree_ctx, tree_mk, 0)
+                .expect("DepBox Tree (fun _ : Tree => Nat) must be accepted");
+        assert!(matches!(
+            dep_out,
+            PositivityOutcome::NestedRecursive { outer_ind, .. } if outer_ind == dep_box_n
+        ));
+
+        // Negative occurrence inside lambda body: `DMap Nat (fun _ => (Tree → Nat))` MUST reject
+        let tree_to_nat = ab.forall(tree_c, nat_c);
+        let lam_neg_tree = ab.lam(nat_c, tree_to_nat);
+        let dmap_bad = ab.app(dmap_nat, lam_neg_tree);
+        let bad_err = check_arg_positivity(&ab.arena, &mut oracle, dmap_bad, &tree_ctx, tree_mk, 0)
+            .expect_err("DMap Nat (fun _ => Tree -> Nat) must reject");
+        assert!(matches!(bad_err, PositivityError::NegativeOccurrence { .. }));
+    }
+
+    #[test]
+    fn find_matching_nested_entry_restores_aux_names_before_defeq() {
+        let mut ab = ArenaBuilder::new();
+        let l0 = LevelId::ZERO;
+        let l1 = ab.succ(l0);
+        let sort1 = ab.sort(l1);
+        let box_n = ab.name(&["Box"]);
+        let box_mk = ab.name(&["Box", "mk"]);
+        let list_n = ab.name(&["List"]);
+        let list_nil = ab.name(&["List", "nil"]);
+        let tree_n = ab.name(&["Tree"]);
+        let tree_mk = ab.name(&["Tree", "mk"]);
+
+        let box_ty = ab.forall(sort1, sort1);
+        let list_ty = ab.forall(sort1, sort1);
+        let box_c = ab.cnst(box_n, &[]);
+        let b0 = ab.bvar(0);
+        let b1 = ab.bvar(1);
+        let box_b1 = ab.app(box_c, b1);
+        let box_mk_body = ab.forall(b0, box_b1);
+        let box_mk_ty = ab.forall(sort1, box_mk_body);
+        ab.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::new([]),
+                ty: box_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([box_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_mk,
+                level_params: Box::new([]),
+                ty: box_mk_ty,
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+        let list_c = ab.cnst(list_n, &[]);
+        let list_b0 = ab.app(list_c, b0);
+        let list_nil_ty = ab.forall(sort1, list_b0);
+        ab.arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: list_n,
+                level_params: Box::new([]),
+                ty: list_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([list_n]),
+                ctors: Box::new([list_nil]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: list_nil,
+                level_params: Box::new([]),
+                ty: list_nil_ty,
+                indep_ind: list_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![],
+        );
+
+        let tree_c = ab.cnst(tree_n, &[]);
+        let box_tree = ab.app(box_c, tree_c);
+        let list_tree = ab.app(list_c, tree_c);
+
+        let mut env = KernelEnv::new(&ab.arena);
+        env.registered.insert(box_n, DeclId(0));
+        env.registered.insert(list_n, DeclId(2));
+        let mut tc = TcState::new(&ab.arena);
+        tc.temp_inds.insert(
+            tree_n,
+            InductiveInfo {
+                name: tree_n,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([tree_n]),
+                ctors: Box::new([tree_mk]),
+                num_nested: 1,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            },
+        );
+
+        let aux_0 = NameId(AUX_IND_NAME_BIT);
+        let aux_0_c = tc.pool.mk_const(aux_0, &[]);
+        let aux_1 = NameId(AUX_IND_NAME_BIT | 1);
+        let mut nested_entries = vec![
+            NestedEntry {
+                aux_ind_name: aux_0,
+                outer_ind: box_n,
+                inst_levels: Box::new([]),
+                shifted_params: Box::new([tree_c]),
+                orig_ctor_names: Box::new([box_mk]),
+                aux_ctor_names: Box::new([NameId(AUX_CTOR_NAME_BIT)]),
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                aux_ctors: vec![],
+                aux_ctor_analyses: vec![],
+            },
+            NestedEntry {
+                aux_ind_name: aux_1,
+                outer_ind: list_n,
+                inst_levels: Box::new([]),
+                shifted_params: Box::new([aux_0_c]),
+                orig_ctor_names: Box::new([list_nil]),
+                aux_ctor_names: Box::new([NameId(AUX_CTOR_NAME_BIT | 1)]),
+                num_indices: 0,
+                index_domains_bvar: vec![],
+                aux_ctors: vec![],
+                aux_ctor_analyses: vec![],
+            },
+        ];
+        let mut aux_ctor_seq = 2;
+
+        // Different param (`List Tree` vs restored `Box Tree`) must NOT panic in `format_name(AUX_0)`!
+        let idx_diff = find_or_push_nested(
+            &env,
+            &mut tc,
+            &mut nested_entries,
+            &mut aux_ctor_seq,
+            &[],
+            0,
+            false,
+            list_n,
+            &[],
+            &[list_tree],
+            0,
+            tree_mk,
+        )
+        .expect("find_or_push_nested with AUX_0 in existing entry must not panic");
+        assert_eq!(idx_diff, 2);
+
+        // Equivalent param (`Box Tree` vs `AUX_0` restored to `Box Tree`) deduplicates cleanly to index 1!
+        let idx_same = find_or_push_nested(
+            &env,
+            &mut tc,
+            &mut nested_entries,
+            &mut aux_ctor_seq,
+            &[],
+            0,
+            false,
+            list_n,
+            &[],
+            &[box_tree],
+            0,
+            tree_mk,
+        )
+        .expect("find_or_push_nested deduplicating against AUX_0 must succeed");
+        assert_eq!(idx_same, 1);
     }
 }

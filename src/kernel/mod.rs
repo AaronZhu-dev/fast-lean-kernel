@@ -55,6 +55,53 @@ struct PersistentLevelTable {
     intern: FxHashMap<LevelNode, LevelId>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum TypeAnnotationKind {
+    Out = 0,
+    SemiOut = 1,
+    Opt = 2,
+    Auto = 3,
+}
+
+impl TypeAnnotationKind {
+    #[inline]
+    pub(crate) fn extra_args(self) -> usize {
+        match self {
+            Self::Out | Self::SemiOut => 0,
+            Self::Opt | Self::Auto => 1,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TypeAnnotationNames {
+    pub out_param: Option<NameId>,
+    pub semi_out_param: Option<NameId>,
+    pub opt_param: Option<NameId>,
+    pub auto_param: Option<NameId>,
+}
+
+impl TypeAnnotationNames {
+    pub(crate) fn from_arena(arena: &GlobalArena) -> Self {
+        Self {
+            out_param: arena.lookup_name_path(&["outParam"]),
+            semi_out_param: arena.lookup_name_path(&["semiOutParam"]),
+            opt_param: arena.lookup_name_path(&["optParam"]),
+            auto_param: arena.lookup_name_path(&["autoParam"]),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn name_of(self, kind: TypeAnnotationKind) -> Option<NameId> {
+        match kind {
+            TypeAnnotationKind::Out => self.out_param,
+            TypeAnnotationKind::SemiOut => self.semi_out_param,
+            TypeAnnotationKind::Opt => self.opt_param,
+            TypeAnnotationKind::Auto => self.auto_param,
+        }
+    }
+}
+
 /// Lock-free / minimal-lock shared environment backing for parallel DAG verification.
 ///
 /// Every visibility check enforces `dep_decl_id.0 < tc.decl_cutoff`, guaranteeing exact
@@ -70,6 +117,8 @@ pub struct ParallelEnv {
     quot_ctor: OnceLock<(NameId, DeclId)>,
     quot_lift: OnceLock<(NameId, DeclId)>,
     quot_ind: OnceLock<(NameId, DeclId)>,
+    type_ann_names: TypeAnnotationNames,
+    verified_type_anns: [OnceLock<(DeclId, bool)>; 4],
     base_levels_len: usize,
     persistent_len: AtomicUsize,
     persistent_levels: RwLock<PersistentLevelTable>,
@@ -186,6 +235,8 @@ impl ParallelEnv {
             quot_ctor: OnceLock::new(),
             quot_lift: OnceLock::new(),
             quot_ind: OnceLock::new(),
+            type_ann_names: TypeAnnotationNames::from_arena(arena),
+            verified_type_anns: std::array::from_fn(|_| OnceLock::new()),
             base_levels_len,
             persistent_len: AtomicUsize::new(base_levels_len),
             persistent_levels: RwLock::new(PersistentLevelTable {
@@ -295,12 +346,11 @@ fn intern_persistent_level_in(
     id
 }
 
-fn persist_level_into(
+fn translate_level_dag(
     base_len: usize,
-    levels: &mut Vec<LevelNode>,
-    intern: &mut FxHashMap<LevelNode, LevelId>,
-    pool: &LevelPool<'_>,
     id: LevelId,
+    mut get_node: impl FnMut(LevelId) -> LevelNode,
+    mut intern_node: impl FnMut(LevelNode) -> LevelId,
 ) -> LevelId {
     if (id.0 as usize) < base_len {
         return id;
@@ -317,12 +367,12 @@ fn persist_level_into(
             memo.insert(cur, cur);
             continue;
         }
-        match pool.get(cur) {
+        match get_node(cur) {
             LevelNode::Zero => {
                 memo.insert(cur, LevelId::ZERO);
             }
             LevelNode::Param(p) => {
-                let res = intern_persistent_level_in(levels, intern, LevelNode::Param(p));
+                let res = intern_node(LevelNode::Param(p));
                 memo.insert(cur, res);
             }
             LevelNode::Succ(a) => {
@@ -333,7 +383,7 @@ fn persist_level_into(
                     }
                 } else {
                     let na = memo[&a];
-                    let res = intern_persistent_level_in(levels, intern, LevelNode::Succ(na));
+                    let res = intern_node(LevelNode::Succ(na));
                     memo.insert(cur, res);
                 }
             }
@@ -349,7 +399,7 @@ fn persist_level_into(
                 } else {
                     let na = memo[&a];
                     let nb = memo[&b];
-                    let res = intern_persistent_level_in(levels, intern, LevelNode::Max(na, nb));
+                    let res = intern_node(LevelNode::Max(na, nb));
                     memo.insert(cur, res);
                 }
             }
@@ -365,7 +415,7 @@ fn persist_level_into(
                 } else {
                     let na = memo[&a];
                     let nb = memo[&b];
-                    let res = intern_persistent_level_in(levels, intern, LevelNode::IMax(na, nb));
+                    let res = intern_node(LevelNode::IMax(na, nb));
                     memo.insert(cur, res);
                 }
             }
@@ -373,6 +423,41 @@ fn persist_level_into(
     }
 
     memo[&id]
+}
+
+fn persist_level_into(
+    base_len: usize,
+    levels: &mut Vec<LevelNode>,
+    intern: &mut FxHashMap<LevelNode, LevelId>,
+    pool: &LevelPool<'_>,
+    id: LevelId,
+) -> LevelId {
+    translate_level_dag(
+        base_len,
+        id,
+        |cur| pool.get(cur),
+        |node| intern_persistent_level_in(levels, intern, node),
+    )
+}
+
+fn import_level_into(
+    base_len: usize,
+    levels: &[LevelNode],
+    pool: &mut LevelPool<'_>,
+    id: LevelId,
+) -> LevelId {
+    translate_level_dag(
+        base_len,
+        id,
+        |cur| levels[cur.0 as usize],
+        |node| match node {
+            LevelNode::Zero => LevelId::ZERO,
+            LevelNode::Param(p) => pool.mk_param(p),
+            LevelNode::Succ(a) => pool.mk_succ(a),
+            LevelNode::Max(a, b) => pool.mk_max_raw(a, b),
+            LevelNode::IMax(a, b) => pool.mk_imax_raw(a, b),
+        },
+    )
 }
 
 /// Local declaration entry (`Lam`/`ForallE` binder or `LetE` binding) in `LocalCtx`.
@@ -807,9 +892,11 @@ pub struct KernelEnv<'a> {
     pub recs: DenseNameMap<RecursorInfo>,
     pub quot_state: QuotEnvState,
     /// Persistent `LevelNode` table (seeded from `arena.levels`) so `InductiveMetadata.result_level`
-    /// remains valid across `TcState::reset_for_decl` scratch clears (sequential mode).
+    /// can be resolved on demand across `TcState::reset_for_decl` scratch clears (sequential mode).
     pub persistent_levels: Vec<LevelNode>,
     persistent_level_intern: FxHashMap<LevelNode, LevelId>,
+    pub(crate) type_ann_names: TypeAnnotationNames,
+    verified_type_anns: [OnceLock<(DeclId, bool)>; 4],
     /// Optional lock-free parallel backing (when `Some`, overrides sequential maps using `tc.decl_cutoff`).
     pub parallel: Option<&'a ParallelEnv>,
     /// Optional cross-thread monotonic positive result cache for closed global expressions.
@@ -843,6 +930,8 @@ impl<'a> KernelEnv<'a> {
             quot_state: QuotEnvState::new(),
             persistent_levels: arena.levels.clone(),
             persistent_level_intern: FxHashMap::default(),
+            type_ann_names: TypeAnnotationNames::from_arena(arena),
+            verified_type_anns: std::array::from_fn(|_| OnceLock::new()),
             parallel: None,
             session_cache: None,
             policy: CheckPolicy::StrictArena,
@@ -866,6 +955,8 @@ impl<'a> KernelEnv<'a> {
             quot_state: QuotEnvState::new(),
             persistent_levels: Vec::new(),
             persistent_level_intern: FxHashMap::default(),
+            type_ann_names: parallel.type_ann_names,
+            verified_type_anns: std::array::from_fn(|_| OnceLock::new()),
             parallel: Some(parallel),
             session_cache,
             policy,
@@ -991,6 +1082,46 @@ impl<'a> KernelEnv<'a> {
         }
     }
 
+    #[inline]
+    pub(crate) fn type_annotation_slot(
+        &self,
+        kind: TypeAnnotationKind,
+    ) -> &OnceLock<(DeclId, bool)> {
+        if let Some(p) = self.parallel {
+            &p.verified_type_anns[kind as usize]
+        } else {
+            &self.verified_type_anns[kind as usize]
+        }
+    }
+
+    /// Resolve a persisted `LevelId` (from `InductiveMetadata.result_level`) into `pool` on demand
+    /// without clearing `pool`'s scratch levels or locking when `id` is already in `arena.levels`.
+    #[inline]
+    pub fn resolve_persisted_level(&self, pool: &mut LevelPool<'_>, id: LevelId) -> LevelId {
+        let base_len = self.arena.levels.len();
+        if (id.0 as usize) < base_len {
+            return id;
+        }
+        self.resolve_persisted_level_slow(base_len, pool, id)
+    }
+
+    fn resolve_persisted_level_slow(
+        &self,
+        base_len: usize,
+        pool: &mut LevelPool<'_>,
+        id: LevelId,
+    ) -> LevelId {
+        if let Some(p) = self.parallel {
+            let table = p
+                .persistent_levels
+                .read()
+                .expect("ParallelEnv persistent_levels read lock");
+            import_level_into(base_len, &table.levels, pool, id)
+        } else {
+            import_level_into(base_len, &self.persistent_levels, pool, id)
+        }
+    }
+
     pub fn sync_levels_into(&self, pool: &mut ExprPool<'a>) {
         if let Some(p) = self.parallel {
             if p.persistent_len.load(Ordering::Acquire) <= p.base_levels_len {
@@ -1064,11 +1195,11 @@ impl<'a> TcState<'a> {
     }
 
     /// Reset all per-declaration scratch state while preserving `local_ctx` FVar monotonicity,
-    /// `decl_cutoff`, `current_decl_id`, and syncing `pool.levels` with persistent levels.
-    pub fn reset_for_decl(&mut self, env: &KernelEnv<'a>, allowed_level_params: &[NameId]) {
+    /// `decl_cutoff`, and `current_decl_id`. Persisted metadata levels are resolved lazily on demand
+    /// via `KernelEnv::resolve_persisted_level` to avoid acquiring `persistent_levels` per decl.
+    pub fn reset_for_decl(&mut self, _env: &KernelEnv<'a>, allowed_level_params: &[NameId]) {
         self.pool.clear_scratch();
         self.pool.shrink_if_bloated();
-        env.sync_levels_into(&mut self.pool);
         self.local_ctx.clear_scope();
         self.local_ctx.shrink_if_bloated();
         self.scratch.reset_o1();

@@ -1844,6 +1844,16 @@ mod tests {
 
         tc.reset_for_decl(&env, &[]);
         assert_eq!(tc.pool.scratch_len(), 0);
+        // `reset_for_decl` skips eager level sync; verify lazy `resolve_persisted_level` works
+        // even after unrelated scratch levels have already been allocated in `tc.pool.levels`.
+        let other_scratch = tc.pool.levels.mk_succ(LevelId::ZERO);
+        let resolved = env.resolve_persisted_level(&mut tc.pool.levels, persisted_lvl);
+        assert_eq!(tc.pool.get_level(resolved), Some(LevelNode::Succ(lu)));
+        assert_eq!(
+            tc.pool.get_level(other_scratch),
+            Some(LevelNode::Succ(LevelId::ZERO))
+        );
+        env.sync_levels_into(&mut tc.pool);
         assert_eq!(tc.pool.get_level(persisted_lvl), Some(LevelNode::Succ(lu)));
         let fv_d = tc.local_ctx.alloc_fvar();
         assert!(fv_d.0 > fv_c.0);
