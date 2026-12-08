@@ -1,5 +1,24 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 07 — Wave-5 (13/13) 全胜合入（日累计 56/56）+ 全量 668 模块 `Init` 首通（20.42s / 1.33 GiB）+ Arena 238 总 CPU 4.68× 提速与 `.olean` 10.22× 超越官方 `leck` @ 2026-12-08 18:30 CST
+- **里程碑**：Wave-5 全部 **13 / 13 路并发任务**（5×独立内核主轨 `#158`/`#169`/`#170`/`#132`/`#133` + 8×Junior Pool `#175`–`#182`）+ 4 项外包 PR（`#188` `src/daemon.rs`、`#189` 离线 HTML 指挥舱、`#190` NDJSON 快路径、`#192` Mathlib 语料画像）+ `fueled-chain` 回归外科修复（`96990a9`）全部完成验收，11 阶段数据飞轮（`scripts/flywheel_run.py`）全绿通关（`budget_check` 0 违规、`98/98 bad` 0 误放行、`140/140 good` 全绿）
+- **历史性三大实盘突破（48 核 Linux，`96990a9`）**：
+  - **突破 #1 — 全量 668 模块 Lean 4.36.0 `Init`（66,150 声明）首次通关**：由原先 **80 GiB OOM 崩溃**降至 **`20.42s` / `1,329.8 MiB` 峰值 RSS PASS**（**58× 内存压缩**）；其中 `Init.Data.Char.Basic` `0.146s / 31.5 MiB`、`Init.Classical` `0.268s / 55.0 MiB`（`Std` 994 模块在 8 GiB 上限下 25.19s 触发 `OOM_OR_ABORT`，留作 Wave-2b 下一目标）
+  - **突破 #2 — Arena 238 总 CPU 4.68× 提速、P90 42.6× 提速、世界榜 45/45 全面反超官方与 `alien`**：
+    - 238 用例总 CPU 和：**`433.68s (Base) -> 308.87s (Wave1) -> 92.68s (Wave2a)`**（**`4.68×` vs Base、`3.33×` vs Wave1**）；`--jobs 10` 墙钟 **`62.67s -> 26.46s` (`2.37×`)**
+    - 分位延迟：`P50 = 2.33ms`、`P90 = 28.71ms`（vs Base `1,222ms` = **`42.6×`**）、`P99 = 12,399ms`（vs Base `44,024ms` = **`3.55×`**）
+    - 单项世界级战绩：`unfold-before-literal` **`41.61s -> 5ms` (`2,934×` vs 官方, 世界 #4)**、`unfold-before-literal-fallback` **`52.55s -> 6ms` (`2,381×` vs 官方 / `3,857×` vs `alien`, 世界 #2)**、`beta-ladder` **`5.52s -> 14ms` (`118×` vs 官方, 世界 #2)**、`app-lam` **`22.31s -> 23ms` (`213×` vs 官方, 世界 #4)**、`fueled-chain` 经自适应 eager/lazy binder 修复回落至 **`89ms`**（`28.62s / 613 MB -> 0.08s / 9.1 MB`，**`358×`**）
+    - 全球 Arena 45 公共用例 PK（`45/45` PASS）：对 **`official`** 胜率 **`86.7%` (39/45)、几何平均 `8.26×`、总耗时 `2.41×`**；对 **`con-ron`** `73.3%`（`5.89×`）；对 **`nanoda`** `55.6%`（`2.63×`）；对世界 #1 **`alien`** **`64.4%` (29/45)、几何平均 `1.93×`、总耗时 `1.76×`**
+  - **突破 #3 — `.olean.private` 8 核首次突破 `10×` 官方 `leanchecker --fresh`**：4 模块（18,290 声明）总耗时 **`0.456s` vs `4.658s`（`10.22×` 加速、`40,119` vs `960` const/s）**，峰值 RSS 仅官方 **`0.22×`**（`94.0` vs `434.8 MiB`）
+- **Wave-5 五轨核心内核交付清单**：
+  - `K-1a` (`#158`, `7bb46de`): `whnf.rs` + `defeq.rs` — `pending_spine_args` 修复 `HSub`/`Nat.sub` 提前展开 `Nat.brecOn`、闭合数值 `try_eval_native_nat_before_unfold` + `def_reaches_rec_ind`、`ProjShortcutArgs` 全参数 cheap-first、`is_ordinary_regular` `DefShortcutArgs`
+  - `K-2` (`#169`, `f5f4405` + `96990a9`): `infer.rs` — 批量 `App` 书脊 `instantiate_bvars` + 二次访问自动缓存共享前缀 + 自适应 eager/lazy binder 打开（兼顾 `app-lam` `1,000×` 与 `fueled-chain` 1.87 亿树 DAG hash-consing 折叠）
+  - `K-3` (`#170`, `f298462`): `level.rs` — `Succ^k(Zero/Param)` 与单层 `Max`/`IMax` 零分配快路径
+  - `K-4` (`#132`, `ee4dab4`): `kernel/mod.rs` + `arena/intern.rs` — `ParallelEnv`/`KernelEnv` 稠密数组索引（`get_rec` `4.41% -> 0.04%`）+ $O(\Delta)$ 无墓碑 `GlobalArena::checkpoint()`/`rollback()`
+  - `K-5` (`#133`, `46eda48`): `kernel/decl.rs` — 单线程启用 `MonotonicSessionCache`、缓存行对齐每 worker 无锁 `TcState`、零克隆 `InductiveScratch` 与 Top-K 慢声明遥测
+- **基线归档 & CI 收紧**：归档 `bench_data/baselines/m4_wave2a_48c_{arena238,profile238,olean_suite,olean_vs_leck,init_matrix}.json` 并更新 `bench_data/history.jsonl` / `docs/BENCHMARK_HISTORY.md`；`.github/workflows/ci.yml` 新增 `scripts/validate_baselines_schema.py --root bench_data --strict`（26/26 全绿）；`docs/CHECKPOINT_LOG.md` & `docs/HANDOFF_ROADMAP.md` 同步更新
+- **下一步入口**：审查并集成收尾外包 PR（`#199` PGO、`#200` `nat_fast.rs`、`#201` 语料画像修正、`#202` `#194`/`#195`/`#196` 审计修复），解锁 `#174`（M6 `--serve-kproof` CLI 接线），随后启动 Wave-2b `#131`（`NbeVal: Copy` 外置 `BigUint` 与零 `.to_vec()`，直攻剩余占总 CPU `82.5%` 的 Top-6 用例 `magma-n36`/`grind-cancel`/`gf3`/`ite-taken-branch-bad`）
+
 ## Checkpoint 06 — Wave-4 (9/9) 零失败合入（日累计 43/43）+ Mathlib.Init 1,372 模块 11.79s 实盘加载 + M4-Wave2→M6 五轨规划 @ 2026-12-08 15:02 CST
 - **里程碑**：Wave-4 全部 **9 / 9 路并发任务**（4×独立 Gemini `pro` `#159`–`#162` + 5×Junior Pool `flash` `#163`–`#167`）全部首轮通过并串行合入 `main`（当日累计 **43 / 43 并发任务 0 失败**），同时归档 4 份 Wave-1 实测火焰图（`bench_data/baselines/m4_wave1_perf_{magma,unfold_fb,app_lam,grind_cancel}.json`）并落地总控规划 `docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`
 - **Wave-4 9 路交付亮点**：

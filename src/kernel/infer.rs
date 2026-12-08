@@ -427,7 +427,7 @@ fn finish_binder_telescope_body(
     } else {
         0
     };
-    bvar_env.truncate(0);
+    bvar_env.clear();
     Ok((inst_body, saved_streak))
 }
 

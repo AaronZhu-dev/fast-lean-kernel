@@ -1,0 +1,106 @@
+{
+  "ours": "fast-lean-kernel",
+  "leck": "leanchecker",
+  "modules": [
+    {
+      "module": "Init.Core",
+      "ours": {
+        "constants": 4487,
+        "wall_s": 0.111729,
+        "peak_rss_mib": 22.5,
+        "ok": true,
+        "const_per_s": 40159.67206365402
+      },
+      "leck": {
+        "constants": 1124,
+        "wall_s": 1.0639845,
+        "peak_rss_mib": 108.2265625,
+        "ok": true,
+        "const_per_s": 1056.4063668220729
+      },
+      "speedup": 9.522903632897458,
+      "mem_ratio": 0.20789720638128925,
+      "failed": []
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "ours": {
+        "constants": 6102,
+        "wall_s": 0.151829,
+        "peak_rss_mib": 30.887,
+        "ok": true,
+        "const_per_s": 40189.95053645878
+      },
+      "leck": {
+        "constants": 731,
+        "wall_s": 1.57578,
+        "peak_rss_mib": 113.76171875,
+        "ok": true,
+        "const_per_s": 463.89724453921235
+      },
+      "speedup": 10.378649665083746,
+      "mem_ratio": 0.2715060948391306,
+      "failed": []
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "ours": {
+        "constants": 5349,
+        "wall_s": 0.124782,
+        "peak_rss_mib": 26.137,
+        "ok": true,
+        "const_per_s": 42866.75962879261
+      },
+      "leck": {
+        "constants": 378,
+        "wall_s": 1.30342,
+        "peak_rss_mib": 111.3359375,
+        "ok": true,
+        "const_per_s": 290.00629114176553
+      },
+      "speedup": 10.44557708643875,
+      "mem_ratio": 0.2347579818960073,
+      "failed": []
+    },
+    {
+      "module": "Init.Prelude",
+      "ours": {
+        "constants": 2352,
+        "wall_s": 0.067549,
+        "peak_rss_mib": 14.434,
+        "ok": true,
+        "const_per_s": 34819.16830745089
+      },
+      "leck": {
+        "constants": 2239,
+        "wall_s": 0.7148194999999999,
+        "peak_rss_mib": 101.5234375,
+        "ok": true,
+        "const_per_s": 3132.2592626530195
+      },
+      "speedup": 10.5822365986173,
+      "mem_ratio": 0.14217406694882648,
+      "failed": []
+    }
+  ],
+  "total": {
+    "ok": true,
+    "ours": {
+      "constants": 18290,
+      "wall_s": 0.455889,
+      "const_per_s": 40119.41503304533,
+      "peak_rss_mib": 93.958
+    },
+    "leck": {
+      "constants": 4472,
+      "wall_s": 4.658004,
+      "const_per_s": 960.0678745660158,
+      "peak_rss_mib": 434.84765625
+    },
+    "speedup": 10.21740818488711,
+    "mem_ratio": 0.21607107374170192
+  },
+  "failed": [],
+  "only_ours": [],
+  "only_leck": []
+}

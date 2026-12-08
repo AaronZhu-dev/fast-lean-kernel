@@ -1,0 +1,71 @@
+{
+  "kernel": "fast-lean-kernel",
+  "modules": [
+    "Init.Prelude",
+    "Init.Core",
+    "Init.Data.Nat.Basic",
+    "Init.Data.List.Basic"
+  ],
+  "threads": [
+    8
+  ],
+  "ok": true,
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "threads": 8,
+      "constants": 2352,
+      "wall_s": 0.067549,
+      "check_s": 0.02421,
+      "load_s": 0.03659,
+      "peak_rss_mib": 14.434,
+      "ok": true,
+      "samples_wall_s": [
+        0.067549
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Core",
+      "threads": 8,
+      "constants": 4487,
+      "wall_s": 0.111729,
+      "check_s": 0.039148,
+      "load_s": 0.055964,
+      "peak_rss_mib": 22.5,
+      "ok": true,
+      "samples_wall_s": [
+        0.111729
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 8,
+      "constants": 5349,
+      "wall_s": 0.124782,
+      "check_s": 0.050123,
+      "load_s": 0.055952,
+      "peak_rss_mib": 26.137,
+      "ok": true,
+      "samples_wall_s": [
+        0.124782
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 8,
+      "constants": 6102,
+      "wall_s": 0.151829,
+      "check_s": 0.067983,
+      "load_s": 0.060132,
+      "peak_rss_mib": 30.887,
+      "ok": true,
+      "samples_wall_s": [
+        0.151829
+      ],
+      "errors": []
+    }
+  ]
+}

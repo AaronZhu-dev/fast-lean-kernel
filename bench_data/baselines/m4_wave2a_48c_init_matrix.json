@@ -1,0 +1,58 @@
+{
+  "bin": "target/release/fast-lean-kernel",
+  "lean_path": "/root/AI4S/workspace/toolchain/lib/lean",
+  "threads": 8,
+  "timeout_s": 90.0,
+  "mem_limit_gib": 8.0,
+  "summary": {
+    "total": 4,
+    "passed": 3,
+    "rejected": 0,
+    "oom_or_abort": 1,
+    "timeouts": 0,
+    "other": 0,
+    "total_wall_s": 46.1001
+  },
+  "results": [
+    {
+      "module": "Init.Data.Char.Basic",
+      "status": "PASS",
+      "rc": 0,
+      "decls": 6321,
+      "modules_loaded": 23,
+      "peak_rss_mib": 31.5,
+      "wall_s": 0.1461,
+      "detail": ""
+    },
+    {
+      "module": "Init.Classical",
+      "status": "PASS",
+      "rc": 0,
+      "decls": 9925,
+      "modules_loaded": 53,
+      "peak_rss_mib": 55.008,
+      "wall_s": 0.2676,
+      "detail": ""
+    },
+    {
+      "module": "Init",
+      "status": "PASS",
+      "rc": 0,
+      "decls": 66150,
+      "modules_loaded": 668,
+      "peak_rss_mib": 1329.844,
+      "wall_s": 20.4233,
+      "detail": ""
+    },
+    {
+      "module": "Std",
+      "status": "OOM_OR_ABORT",
+      "rc": -6,
+      "decls": null,
+      "modules_loaded": null,
+      "peak_rss_mib": null,
+      "wall_s": 25.1949,
+      "detail": "note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace"
+    }
+  ]
+}

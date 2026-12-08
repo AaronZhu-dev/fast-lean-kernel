@@ -5,24 +5,23 @@
 
 ---
 
-## 一、最新检查点快照（Checkpoint 06：Wave-4 9 路收官 / 日累计 43/43 + M4-Wave2→M6 五轨蓝图落地）
+## 一、最新检查点快照（Checkpoint 07：Wave-5 13 路全胜 / 日累计 56/56 + 全量 668 模块 `Init` 首通 + `.olean` 突破 10.22×）
 
-* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建/CI/数据飞轮/Goldbach KProof/传递公理闭包/Mathlib 多根加载`（当日 43/43 并发任务 0 失败、`58/58` 脚本自检绿、`0` 断链）+ `M4 Wave-1 (4b14b12 + a3d5954)` ✅ 双双全绿合入 `origin/main`** → 下一步：**按 `docs/M4_TO_M6_DISPATCH_BLUEPRINT.md` 发车 Wave-5（5 轨零重叠内核并行 `#158`/`#169`/`#170`/`#132`/`#133` + 8 路 Junior `#175`–`#182`），冲刺全量 `Init` (668)、`app-lam` (`22.3s → <0.5s`) 与 M6 `--serve-kproof` 守护进程**
-* **Wave-1 + Wave-4 48 核实盘成绩单**：
-  * Arena 238：`238/238 PASS`（`98/98 bad`, 0 误放行）；`P50`: `4.89ms → 2.15ms`（**`2.28×`**）；`P90`: `1222.0ms → 180.9ms`（**`6.75×`**）；238 用例几何平均 **`1.80×`**；总耗时 `433.7s → 308.9s`（`1.40×`）
-  * 全球 Arena 45 公共用例对官方胜率 **`62.2%`**（几何平均 **`2.87×`**），对 `alien` 胜率 **`51.1%`**
-  * `.olean.private` 8 核 vs 官方 `leanchecker --fresh` 总加速 **`9.92×`**（`0.470s` vs `4.658s`），峰值 RSS 仅官方 **`0.22×`**；10 根 Lake 搜索路径实盘加载+拓扑排序 **`Mathlib.Init`（1,372 模块 / 940.8 MB / 137,219 声明 / 908 万表达式）仅 `11.79s`**，`Batteries.Logic`（1,120 模块）仅 **`2.08s`**
-  * 传递公理闭包审计实测：`Nat.add_comm` (`0.121s`, `used=[]`)、`funext` (`0.106s`, `used=["Quot.sound"]`)，与 Lean `#print axioms` 100% 一致
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | `M4 Wave-1` ✅ | **`M4 Wave-2a`（Wave-5 13/13 并发零失败 + 4 项外包 PR `#188`/`#189`/`#190`/`#192` + `fueled-chain` 回归修复 `96990a9`，11 阶段飞轮全绿、26/26 基线 schema 全绿）✅** → 下一步：**集成收尾外包 PR（`#199` PGO、`#200` `nat_fast.rs`、`#201` 语料画像、`#202` `#194`/`#195`/`#196` 审计修复）+ 解锁 `#174`（M6 `--serve-kproof`）+ 启动 Wave-2b `#131`（`NbeVal: Copy` 外置 `BigUint` 与零 `.to_vec()`，攻坚占总 CPU 82.5% 的 Top-6 慢用例）**
+* **M4-Wave2a (`96990a9`) 48 核实盘成绩单**：
+  * **全量 668 模块 Lean 4.36.0 `Init`（66,150 声明）**：**`20.42s` / `1,329.8 MiB` RSS PASS**（从 `80 GiB OOM` 压缩 **58×**）；`Init.Data.Char.Basic` `0.146s / 31.5 MiB`、`Init.Classical` `0.268s / 55.0 MiB`
+  * **Arena 238**：`238/238 PASS`（`98/98 bad`, 0 误放行）；总 CPU 和 `433.68s → 308.87s →` **`92.68s`**（**`4.68×` vs Base、`3.33×` vs Wave1**）；`--jobs 10` 墙钟 `62.67s →` **`26.46s` (`2.37×`)**；`P50 = 2.33ms`、`P90 = 28.71ms`（**`42.6×` vs Base**）、`P99 = 12.40s`（**`3.55×`**）
+  * **全球 Arena 45 公共用例 PK（45/45 PASS）**：对 **`official`** 胜率 **`86.7%` (39/45)、几何平均 `8.26×`、总耗时 `2.41×`**；对 **`alien`** 胜率 **`64.4%` (29/45)、几何平均 `1.93×`、总耗时 `1.76×`**；对 **`con-ron`** `73.3%`（`5.89×`）；对 **`nanoda`** `55.6%`（`2.63×`）；单项 `beta-ladder` (`14ms`) & `unfold-before-literal-fallback` (`6ms`) 达 **世界 #2**、`app-lam` (`23ms`) & `unfold-before-literal` (`5ms`) 达 **世界 #4**
+  * **`.olean.private` 8 核 vs 官方 `leanchecker --fresh`**：4 模块（18,290 声明）总加速突破 **`10.22×`**（`0.456s` vs `4.658s`，`40,119` vs `960` const/s），峰值 RSS 仅官方 **`0.22×`**（`94.0` vs `434.8 MiB`）
+  * **M6 守护模块 & 离线 HTML 指挥舱**：`src/daemon.rs`（`#183` / PR `#188`，18/18 PASS）与 `GlobalArena::checkpoint/rollback`（`#132`）全部就绪；`scripts/render_html_dashboard.py`（`#186` / PR `#189`）产出纯离线零外链 HTML 指挥舱
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
 * **架构、飞轮、Goldbach 与多波派单权威文档**：`docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`、`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/GOLDBACH_INTEGRATION_GUIDE.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
-* **Wave-2 合入后一键飞轮 + OOM 回归 + 火焰图对比验收命令**：
+* **Wave-2b / M5 一键飞轮 + 全量 `Init`/`Std` 矩阵验收命令**：
   ```bash
-  cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test cli_e2e
-  ./target/release/fast-lean-kernel --olean Init.Data.Char.Basic --lean-path "$LEAN_INIT_LIB" -j 1 --stats
-  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave2_flywheel --label M4-Wave2 --commit $(git rev-parse --short HEAD) --jobs 10 --timeout 120 --baseline-arena bench_data/baselines/m4_wave1_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --history bench_data/history.jsonl --doc docs/BENCHMARK_HISTORY.md
-  python3 scripts/compare_wave_profiles.py --stage Base=bench_data/baselines/m4_infra_48c_profile238.json --stage Wave1=bench_data/baselines/m4_wave1_48c_profile238.json --stage Wave2=/tmp/wave2_flywheel/profile.json
-  python3 scripts/compare_arena_leaderboard.py --ours /tmp/wave2_flywheel/profile.json --ref bench_data/baselines/arena_leaderboard_ref.json
-  python3 scripts/diff_flamegraph_summary.py --base bench_data/baselines/m4_infra_perf_proj.json --cand /tmp/wave2_perf_proj.json
+  cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test unit_kproof_daemon --test cli_e2e
+  python3 scripts/bench_init_matrix.py --bin ./target/release/fast-lean-kernel --lean-path "$LEAN_INIT_LIB" --modules Init.Data.Char.Basic,Init.Classical,Init,Std --threads 8 --timeout 90 --mem-limit-gib 8 --json
+  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave2b_flywheel --label M4-Wave2b-48c --commit $(git rev-parse --short HEAD) --jobs 10 --timeout 120 --baseline-arena bench_data/baselines/m4_wave2a_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --olean-suite-modules Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.List.Basic --lean-path "$LEAN_INIT_LIB" --olean-threads 8 --leck-baseline bench_data/baselines/m4_infra_48c_leck_fresh.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json --dashboard-out /tmp/wave2b_flywheel/dashboard.md --json
+  python3 scripts/render_html_dashboard.py --history bench_data/history.jsonl --profile Base=bench_data/baselines/m3_demo2_48c_profile238.json --profile Wave1=bench_data/baselines/m4_wave1_48c_profile238.json --profile Wave2a=bench_data/baselines/m4_wave2a_48c_profile238.json --profile Wave2b=/tmp/wave2b_flywheel/profile.json --olean-ours /tmp/wave2b_flywheel/olean_suite.json --olean-leck bench_data/baselines/m4_infra_48c_leck_fresh.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json -o /tmp/flk_dashboard_wave2b.html
   ```
 
 ---
