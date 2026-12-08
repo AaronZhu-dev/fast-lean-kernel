@@ -16,7 +16,11 @@ elif mod == "Init.PassFlat":
     print("debug line\\n" + json.dumps({"decls": 55, "modules_loaded": 2, "peak_rss_mib": 18.0, "wall_s": 0.05}))
 elif mod == "Init.Reject": sys.exit(1)
 elif mod == "Init.Declined": sys.exit(2)
-elif mod == "Init.SigAbrt": os.kill(os.getpid(), signal.SIGABRT)
+elif mod == "Init.SigAbrt":
+    try:
+        import resource as _r; _r.setrlimit(_r.RLIMIT_CORE, (0, 0))
+    except Exception: pass
+    os.kill(os.getpid(), signal.SIGABRT)
 elif mod == "Init.AllocErr": print("fatal: memory allocation of 8589934592 bytes failed", file=sys.stderr); sys.exit(101)
 elif mod == "Init.Timeout": time.sleep(2.0)
 """
@@ -136,7 +140,7 @@ def self_test() -> None:
         checker.resolve().write_text(f"#!{sys.executable}\n{STUB_CODE}", encoding="utf-8"); checker.chmod(0o755)
         mods = "Init.PassWrap,Init.PassFlat,Init.Reject,Init.Declined,Init.SigAbrt,Init.AllocErr,Init.Timeout"
         rc, txt = invoke("--bin", str(checker), "--lean-path", str(lean_dir), "--modules", mods,
-                         "--threads", "2", "--timeout", "0.2", "--mem-limit-gib", "2.0", "--json", "-o", str(out), "--strict")
+                         "--threads", "2", "--timeout", "0.8", "--mem-limit-gib", "2.0", "--json", "-o", str(out), "--strict")
         rep = json.loads(out.resolve().read_text(encoding="utf-8"))
         assert rc == 1 and rep == json.loads(txt)
         assert rep["summary"]["total"] == 7 and rep["summary"]["passed"] == 2 and rep["summary"]["rejected"] == 1
