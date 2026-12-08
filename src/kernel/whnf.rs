@@ -3372,8 +3372,11 @@ pub(crate) fn two_consts_levels_equiv(
 }
 
 /// Structure-Eta reduction for a non-constructor recursor major premise,
-/// matching Lean 4 `type_checker.cpp::reduce_recursor`.
+/// matching Lean 4 `type_checker.cpp::reduce_recursor` (`to_ctor_when_structure`).
 ///
+/// Resolves the major premise's structure inductive from `rec.rules[0].ctor` (not `rec.all[0]`),
+/// so auxiliary recursors of nested/mutual inductives (e.g. `Trie.rec_2` for nested `Array`/`Prod`)
+/// also eta-expand structure majors.
 /// Strictly gated on `ind_meta.structure_eta.eligible` (single non-nested, single ctor,
 /// `num_indices == 0`, `!is_rec`, `!level_is_zero(result_level)`) AND runtime
 /// `!is_prop(whnf(infer_type(major)?)?)`.
@@ -3384,10 +3387,14 @@ fn try_structure_eta_recursor<'a>(
     rec_ls: LevelSliceRef,
     major_val: ValId,
 ) -> Result<Option<(NameId, u32)>, KernelError> {
-    if rec.all.len() != 1 || rec.rules.len() != 1 {
+    if rec.rules.len() != 1 {
         return Ok(None);
     }
-    let ind_name = rec.all[0];
+    let rule = &rec.rules[0];
+    let Some(ctor_info) = env.get_ctor(tc.decl_cutoff, rule.ctor) else {
+        return Ok(None);
+    };
+    let ind_name = ctor_info.indep_ind;
     let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ind_name) else {
         return Ok(None);
     };
@@ -3397,7 +3404,6 @@ fn try_structure_eta_recursor<'a>(
     let Some(ctor_name) = ind_meta.structure_eta.ctor_name else {
         return Ok(None);
     };
-    let rule = &rec.rules[0];
     if rule.ctor != ctor_name || rule.nfields != ind_meta.structure_eta.num_fields {
         return Ok(None);
     }
@@ -3428,17 +3434,19 @@ fn try_structure_eta_recursor<'a>(
         return Ok(None);
     }
 
-    let rec_levels = get_level_slice(&tc.scratch.level_buf, rec_ls);
-    let expected_ind_levels: &[LevelId] =
-        if rec_levels.len() == ind_meta.level_params.len() + 1 {
-            &rec_levels[1..]
-        } else if rec_levels.len() == ind_meta.level_params.len() {
-            rec_levels
-        } else {
+    if rec.all.len() == 1 && rec.all[0] == ind_name {
+        let rec_levels = get_level_slice(&tc.scratch.level_buf, rec_ls);
+        let expected_ind_levels: &[LevelId] =
+            if rec_levels.len() == ind_meta.level_params.len() + 1 {
+                &rec_levels[1..]
+            } else if rec_levels.len() == ind_meta.level_params.len() {
+                rec_levels
+            } else {
+                return Ok(None);
+            };
+        if !const_levels_equiv_to_slice(&mut tc.pool, m_head, expected_ind_levels)? {
             return Ok(None);
-        };
-    if !const_levels_equiv_to_slice(&mut tc.pool, m_head, expected_ind_levels)? {
-        return Ok(None);
+        }
     }
 
     let inst_is_prop = infer::is_prop(env, tc, major_ty_whnf)?;
@@ -5747,6 +5755,238 @@ mod tests {
         let got_pr = whnf(&env, &mut tc, pr3).unwrap();
         assert_expr_struct_eq(&tc.pool, got_pr, pr3);
         let _ = prop;
+    }
+
+    #[test]
+    fn whnf_structure_eta_nested_aux_recursor_uses_ctor_indep_ind() {
+        use crate::kernel::inductive::{InductiveMetadata, StructureEtaInfo};
+        use crate::types::{ConstructorInfo, RecursorRule};
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = arena.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let lv = arena.intern_level(LevelNode::Param(nv));
+        let sort_u = arena.intern_sort(lu);
+
+        // Outer recursive inductive (`Outer`, `eligible = false`) whose auxiliary recursor
+        // `Outer.rec_2` eliminates a nested 1-field Type structure `Wrap` (`eligible = true`),
+        // matching Lean 4 `to_ctor_when_structure` (e.g. `ArgReorder._sizeOf_3_eq` / `Trie.rec_2`).
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        let n_outer = arena.intern_name_str(NameId::ANONYMOUS, "Outer");
+        let n_outer_rec2 = arena.intern_name_str(n_outer, "rec_2");
+        let n_outer_rec3 = arena.intern_name_str(n_outer, "rec_3");
+        let n_wrap = arena.intern_name_str(NameId::ANONYMOUS, "Wrap");
+        let n_wrap_mk = arena.intern_name_str(n_wrap, "mk");
+        let n_w_ax = arena.intern_name_str(NameId::ANONYMOUS, "w");
+        let n_pwrap = arena.intern_name_str(NameId::ANONYMOUS, "PWrap");
+        let n_pwrap_mk = arena.intern_name_str(n_pwrap, "mk");
+        let n_pw_ax = arena.intern_name_str(NameId::ANONYMOUS, "pw");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let wrap_c = arena.intern_const(n_wrap, &[]);
+        let wrap_mk_c = arena.intern_const(n_wrap_mk, &[]);
+        let pwrap_c = arena.intern_const(n_pwrap, &[]);
+        let pwrap_mk_c = arena.intern_const(n_pwrap_mk, &[]);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+
+        let w_mk_ty = arena.intern_forall(nx, nat_c, wrap_c, BinderInfo::Default);
+        let w_motive_ty = arena.intern_forall(nx, wrap_c, sort_u, BinderInfo::Default);
+        let w_mk_b0 = arena.intern_app(wrap_mk_c, b0);
+        let w_m_mk = arena.intern_app(b1, w_mk_b0);
+        let w_minor_ty = arena.intern_forall(nx, nat_c, w_m_mk, BinderInfo::Default);
+        let w_m_b0 = arena.intern_app(b1, b0);
+        let w_rec_t2 = arena.intern_forall(nx, wrap_c, w_m_b0, BinderInfo::Default);
+        let w_rec_t1 = arena.intern_forall(nx, w_minor_ty, w_rec_t2, BinderInfo::Default);
+        let w_rec_ty = arena.intern_forall(nx, w_motive_ty, w_rec_t1, BinderInfo::Default);
+        let w_app = arena.intern_app(b1, b0);
+        let w_rhs_n = arena.intern_lam(nx, nat_c, w_app, BinderInfo::Default);
+        let w_rhs_min = arena.intern_lam(nx, w_minor_ty, w_rhs_n, BinderInfo::Default);
+        let w_rhs = arena.intern_lam(nx, w_motive_ty, w_rhs_min, BinderInfo::Default);
+
+        let pw_mk_ty = arena.intern_forall(nx, nat_c, pwrap_c, BinderInfo::Default);
+        let pw_motive_ty = arena.intern_forall(nx, pwrap_c, sort_u, BinderInfo::Default);
+        let pw_mk_b0 = arena.intern_app(pwrap_mk_c, b0);
+        let pw_m_mk = arena.intern_app(b1, pw_mk_b0);
+        let pw_minor_ty = arena.intern_forall(nx, nat_c, pw_m_mk, BinderInfo::Default);
+        let pw_m_b0 = arena.intern_app(b1, b0);
+        let pw_rec_t2 = arena.intern_forall(nx, pwrap_c, pw_m_b0, BinderInfo::Default);
+        let pw_rec_t1 = arena.intern_forall(nx, pw_minor_ty, pw_rec_t2, BinderInfo::Default);
+        let pw_rec_ty = arena.intern_forall(nx, pw_motive_ty, pw_rec_t1, BinderInfo::Default);
+        let pw_rhs_n = arena.intern_lam(nx, nat_c, w_app, BinderInfo::Default);
+        let pw_rhs_min = arena.intern_lam(nx, pw_minor_ty, pw_rhs_n, BinderInfo::Default);
+        let pw_rhs = arena.intern_lam(nx, pw_motive_ty, pw_rhs_min, BinderInfo::Default);
+
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Axiom { name: n_f, level_params: Box::new([]), ty: nat_to_nat, is_unsafe: false },
+            Decl::Axiom { name: n_outer, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Axiom { name: n_wrap, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_wrap_mk,
+                level_params: Box::new([]),
+                ty: w_mk_ty,
+                indep_ind: n_wrap,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            // Note: `all = [n_outer]` (differs from `Wrap`) and `level_params = [u, v]` (2 != Wrap's 0).
+            Decl::Recursor(RecursorInfo {
+                name: n_outer_rec2,
+                level_params: Box::new([nu, nv]),
+                ty: w_rec_ty,
+                all: Box::new([n_outer]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: n_wrap_mk, nfields: 1, rhs: w_rhs }]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_w_ax, level_params: Box::new([]), ty: wrap_c, is_unsafe: false },
+            Decl::Axiom { name: n_pwrap, level_params: Box::new([]), ty: prop, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_pwrap_mk,
+                level_params: Box::new([]),
+                ty: pw_mk_ty,
+                indep_ind: n_pwrap,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_outer_rec3,
+                level_params: Box::new([nu, nv]),
+                ty: pw_rec_ty,
+                all: Box::new([n_outer]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: n_pwrap_mk, nfields: 1, rhs: pw_rhs }]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_pw_ax, level_params: Box::new([]), ty: pwrap_c, is_unsafe: false },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (mut env, mut tc) = setup_env(&arena);
+
+        env.ind_metas.insert(
+            n_outer,
+            InductiveMetadata {
+                name: n_outer,
+                level_params: Box::new([]),
+                all: Box::new([n_outer]),
+                ctors: Box::new([]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 1,
+                result_level: l1,
+                is_rec: true,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: None,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_wrap,
+            InductiveMetadata {
+                name: n_wrap,
+                level_params: Box::new([]),
+                all: Box::new([n_wrap]),
+                ctors: Box::new([n_wrap_mk]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_wrap_mk),
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_pwrap,
+            InductiveMetadata {
+                name: n_pwrap,
+                level_params: Box::new([]),
+                all: Box::new([n_pwrap]),
+                ctors: Box::new([n_pwrap_mk]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: LevelId::ZERO,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: true,
+                can_elim_to_type: false,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: None,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: false,
+                },
+            },
+        );
+
+        let f_c = tc.pool.mk_const(n_f, &[]);
+
+        // Positive: `Outer.rec_2.{1, 1} motive f w` -> `f (Proj(Wrap, 0, w))`
+        let rec2_c = tc.pool.mk_const(n_outer_rec2, &[l1, l1]);
+        let w_motive = tc.pool.mk_lam(nx, wrap_c, nat_c, BinderInfo::Default);
+        let w_ax = tc.pool.mk_const(n_w_ax, &[]);
+        let r1 = tc.pool.mk_app(rec2_c, w_motive);
+        let r2 = tc.pool.mk_app(r1, f_c);
+        let r3 = tc.pool.mk_app(r2, w_ax);
+        let proj_w = tc.pool.mk_proj(n_wrap, 0, w_ax);
+        let expected_w = tc.pool.mk_app(f_c, proj_w);
+        let got_r = whnf_core(&env, &mut tc, r3).unwrap();
+        assert_expr_struct_eq(&tc.pool, got_r, expected_w);
+
+        // Negative (Soundness): `Outer.rec_3.{1, 1} motive f pw` on `PWrap : Prop` MUST stay stuck!
+        let rec3_c = tc.pool.mk_const(n_outer_rec3, &[l1, l1]);
+        let pw_motive = tc.pool.mk_lam(nx, pwrap_c, nat_c, BinderInfo::Default);
+        let pw_ax = tc.pool.mk_const(n_pw_ax, &[]);
+        let p1 = tc.pool.mk_app(rec3_c, pw_motive);
+        let p2 = tc.pool.mk_app(p1, f_c);
+        let p3 = tc.pool.mk_app(p2, pw_ax);
+        let got_p = whnf(&env, &mut tc, p3).unwrap();
+        assert_expr_struct_eq(&tc.pool, got_p, p3);
+        let _ = lv;
     }
 
     #[test]

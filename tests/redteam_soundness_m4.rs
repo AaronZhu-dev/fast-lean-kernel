@@ -1736,8 +1736,8 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
-            "mutual inductive proj must reject",
+            Some("PROJ_OUT_OF_RANGE"),
+            "zero-field mutual inductive proj must reject as out of range",
         );
     }
 
@@ -1832,6 +1832,313 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
             &b.finish(),
             CheckPolicy::StrictArena,
             "recursive single-ctor 0-index non-mutual proj must accept (Lean 4 is_structure_like)",
+        );
+    }
+
+    // 4. Mutual 1-ctor 0-index Type structure (`MutS1 | mk (x : MutS2) : MutS1`, `MutS2 | mk : MutS2`):
+    //    Lean 4 `infer_proj` allows `Expr.proj` (e.g. `Lean.Meta.Grind.Arith.CommRing.EqCnstr.id`),
+    //    while `Prop` mutual structure projecting a non-`Prop` field MUST STILL REJECT.
+    {
+        let b = Builder::new();
+        let type0 = b.type0();
+        let prop = b.prop();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+
+        let s1_n = b.name(&["MutS1"]);
+        let s2_n = b.name(&["MutS2"]);
+        let s1_mk = b.name(&["MutS1", "mk"]);
+        let s2_mk = b.name(&["MutS2", "mk"]);
+        let s1_rec = b.name(&["MutS1", "rec"]);
+        let s2_rec = b.name(&["MutS2", "rec"]);
+        let s1_c = b.cnst(s1_n, &[]);
+        let s2_c = b.cnst(s2_n, &[]);
+        let s1_mk_c = b.cnst(s1_mk, &[]);
+        let s2_mk_c = b.cnst(s2_mk, &[]);
+        let s2_rec_c = b.cnst(s2_rec, &[lu]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let mot_1 = b.pi(&[s1_c], sort_u);
+        let mot_2 = b.pi(&[s2_c], sort_u);
+        // Under [mot_1, mot_2, x: MutS2, ih: mot_2 x]: mot_1 (MutS1.mk x)
+        let min_1_ih = b.app(b1, &[b0]);
+        let min_1_ret = b.app(b3, &[b.app(s1_mk_c, &[b1])]);
+        let min_1 = b.pi(&[s2_c, min_1_ih], min_1_ret);
+        let min_2 = b.app(b1, &[s2_mk_c]);
+        let rec_1_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s1_c], b.app(b4, &[b0]));
+        let rec_2_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b3, &[b0]));
+        let ih_call = b.app(s2_rec_c, &[b4, b3, b2, b1, b0]);
+        let rhs_1 = b.lam(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b2, &[b0, ih_call]));
+        let rhs_2 = b.lam(&[mot_1, mot_2, min_1, min_2], b0);
+
+        b.push_inductive_block(
+            vec![
+                InductiveInfo {
+                    name: s1_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([s1_n, s2_n]),
+                    ctors: Box::new([s1_mk]),
+                    num_nested: 0,
+                    is_rec: true,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                },
+                InductiveInfo {
+                    name: s2_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([s1_n, s2_n]),
+                    ctors: Box::new([s2_mk]),
+                    num_nested: 0,
+                    is_rec: true,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                },
+            ],
+            vec![
+                ConstructorInfo {
+                    name: s1_mk,
+                    level_params: Box::new([]),
+                    ty: b.pi(&[s2_c], s1_c),
+                    indep_ind: s1_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: s2_mk,
+                    level_params: Box::new([]),
+                    ty: s2_c,
+                    indep_ind: s2_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![
+                RecursorInfo {
+                    name: s1_rec,
+                    level_params: Box::new([u]),
+                    ty: rec_1_ty,
+                    all: Box::new([s1_n, s2_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([RecursorRule {
+                        ctor: s1_mk,
+                        nfields: 1,
+                        rhs: rhs_1,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+                RecursorInfo {
+                    name: s2_rec,
+                    level_params: Box::new([u]),
+                    ty: rec_2_ty,
+                    all: Box::new([s1_n, s2_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([RecursorRule {
+                        ctor: s2_mk,
+                        nfields: 0,
+                        rhs: rhs_2,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+            ],
+        );
+
+        let s_ax = b.name(&["mutS"]);
+        b.push_decl(Decl::Axiom {
+            name: s_ax,
+            level_params: Box::new([]),
+            ty: s1_c,
+            is_unsafe: false,
+        });
+        let ok_d = b.name(&["mutStructProjOk"]);
+        b.push_decl(Decl::Definition {
+            name: ok_d,
+            level_params: Box::new([]),
+            ty: s2_c,
+            val: b.proj(s1_n, 0, b.cnst(s_ax, &[])),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([ok_d]),
+        });
+        assert_accepted_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            "mutual single-ctor 0-index Type structure proj must accept (Lean 4 EqCnstr.id parity)",
+        );
+        let _ = prop;
+    }
+
+    // 5. Mutual single-ctor `Prop` structure projecting a non-`Prop` field MUST REJECT!
+    {
+        let b = Builder::new();
+        let prop = b.prop();
+        let type0 = b.type0();
+        let p1_n = b.name(&["MutP1"]);
+        let p2_n = b.name(&["MutP2"]);
+        let p1_mk = b.name(&["MutP1", "mk"]);
+        let p2_mk = b.name(&["MutP2", "mk"]);
+        let p1_rec = b.name(&["MutP1", "rec"]);
+        let p2_rec = b.name(&["MutP2", "rec"]);
+        let p1_c = b.cnst(p1_n, &[]);
+        let p2_c = b.cnst(p2_n, &[]);
+        let p1_mk_c = b.cnst(p1_mk, &[]);
+        let p2_mk_c = b.cnst(p2_mk, &[]);
+        let nat_n = b.name(&["MutNat"]);
+        b.push_decl(Decl::Axiom {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let nat_c = b.cnst(nat_n, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        let mot_1 = b.pi(&[p1_c], prop);
+        let mot_2 = b.pi(&[p2_c], prop);
+        let min_1 = b.pi(&[nat_c], b.app(b2, &[b.app(p1_mk_c, &[b0])]));
+        let min_2 = b.app(b1, &[p2_mk_c]);
+        let rec_1_ty = b.pi(&[mot_1, mot_2, min_1, min_2, p1_c], b.app(b4, &[b0]));
+        let rec_2_ty = b.pi(&[mot_1, mot_2, min_1, min_2, p2_c], b.app(b3, &[b0]));
+        let rhs_1 = b.lam(&[mot_1, mot_2, min_1, min_2, nat_c], b.app(b2, &[b0]));
+        let rhs_2 = b.lam(&[mot_1, mot_2, min_1, min_2], b0);
+
+        b.push_inductive_block(
+            vec![
+                InductiveInfo {
+                    name: p1_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([p1_n, p2_n]),
+                    ctors: Box::new([p1_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                },
+                InductiveInfo {
+                    name: p2_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([p1_n, p2_n]),
+                    ctors: Box::new([p2_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                },
+            ],
+            vec![
+                ConstructorInfo {
+                    name: p1_mk,
+                    level_params: Box::new([]),
+                    ty: b.pi(&[nat_c], p1_c),
+                    indep_ind: p1_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: p2_mk,
+                    level_params: Box::new([]),
+                    ty: p2_c,
+                    indep_ind: p2_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![
+                RecursorInfo {
+                    name: p1_rec,
+                    level_params: Box::new([]),
+                    ty: rec_1_ty,
+                    all: Box::new([p1_n, p2_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([RecursorRule {
+                        ctor: p1_mk,
+                        nfields: 1,
+                        rhs: rhs_1,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+                RecursorInfo {
+                    name: p2_rec,
+                    level_params: Box::new([]),
+                    ty: rec_2_ty,
+                    all: Box::new([p1_n, p2_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([RecursorRule {
+                        ctor: p2_mk,
+                        nfields: 0,
+                        rhs: rhs_2,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                },
+            ],
+        );
+
+        let p_ax = b.name(&["mutP"]);
+        b.push_decl(Decl::Axiom {
+            name: p_ax,
+            level_params: Box::new([]),
+            ty: p1_c,
+            is_unsafe: false,
+        });
+        let bad_d = b.name(&["badMutPropProj"]);
+        b.push_decl(Decl::Definition {
+            name: bad_d,
+            level_params: Box::new([]),
+            ty: nat_c,
+            val: b.proj(p1_n, 0, b.cnst(p_ax, &[])),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([bad_d]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("PROJ_PROP_FORBIDDEN"),
+            "mutual Prop structure projecting non-Prop field MUST reject",
         );
     }
 }

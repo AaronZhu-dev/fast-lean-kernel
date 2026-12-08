@@ -2704,8 +2704,10 @@ pub fn validate_recursor_metadata(
 /// `struct_expr` has inferred type `struct_expr_ty`.
 ///
 /// Implements the exact `lean4/src/kernel/type_checker.cpp::infer_proj` safety barrier:
-/// 1. `struct_name` must be a non-mutual, single-ctor, 0-index inductive type
-///    (`all.len()==1 && ctors.len()==1 && num_indices==0`).
+/// 1. `struct_name` must be a single-ctor, 0-index inductive type
+///    (`ctors.len()==1 && num_indices==0`; Lean 4 allows `Expr.proj` on recursive, nested,
+///    and `mutual structure` types such as `Lean.Meta.Grind.Arith.CommRing.EqCnstr`, while
+///    Structure-Eta remains strictly gated on `all.len()==1 && !is_rec && num_nested==0`).
 /// 2. `field_idx < ctor.num_fields`.
 /// 3. `whnf(struct_expr_ty)` must be `Const(struct_name, inst_levels)` applied to `num_params` args.
 /// 4. `is_prop_struct = oracle.is_prop_type(whnf_struct_ty)? || ind_meta.is_prop`.
@@ -2732,9 +2734,6 @@ pub fn validate_proj_safety<O: ProjOracle>(
 ) -> Result<ProjSafetyCheck, ProjError> {
     if ind_meta.name != struct_name {
         return Err(ProjError::UnknownInductive(struct_name));
-    }
-    if ind_meta.all.len() != 1 {
-        return Err(ProjError::NotStructureMutual(struct_name));
     }
     if ind_meta.ctors.len() != 1 || ctor.name != ind_meta.ctors[0] {
         return Err(ProjError::NotStructureCtorCount {
