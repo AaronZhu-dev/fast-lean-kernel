@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Ingest Lean Kernel Arena HTML leaderboard into compare_arena_leaderboard.py --ref JSON.
-
-Usage: python3 scripts/ingest_arena_leaderboard.py --input HTML_FILE
-       [--checkers alien,nano-lean,gruszka,official] [-o OUT.json] [--json] | --self-test
-"""
+"""Ingest Lean Kernel Arena HTML leaderboard into compare_arena_leaderboard.py --ref JSON."""
 import argparse, contextlib, io, json, math, re, sys, tempfile
 from html.parser import HTMLParser
 from pathlib import Path
@@ -110,6 +106,13 @@ def parse_arena_html(html_text, checkers_raw=None):
         raise ValueError("no timing cases extracted from Arena table")
     return {"checkers": selected, "cases": cases}
 
+def remap_cases(payload, tests_root):
+    by_stem = {p.stem: p.relative_to(tests_root).as_posix()
+               for g in ("bad", "good") if (tests_root / g).is_dir()
+               for p in sorted((tests_root / g).rglob("*.ndjson"))}
+    payload["cases"] = {by_stem.get(k, k): v for k, v in payload["cases"].items()}
+    return payload
+
 def markdown_summary(payload):
     """Format a brief Markdown summary of extracted Arena reference timings."""
     checkers, cases = payload["checkers"], payload["cases"]
@@ -122,7 +125,6 @@ def markdown_summary(payload):
     return "\n".join(lines)
 
 def self_test():
-    """Verify synthetic HTML ingestion, compare_arena_leaderboard.load_ref compatibility, and exit-2 paths."""
     scripts_dir = str(Path(__file__).resolve().parent)
     if scripts_dir not in sys.path:
         sys.path.insert(0, scripts_dir)
@@ -155,8 +157,10 @@ def self_test():
     with tempfile.TemporaryDirectory() as tmp:
         html_p, out_p = Path(tmp, "arena.html"), Path(tmp, "ref.json")
         html_p.resolve().write_text(sample_html, encoding="utf-8")
-        assert run("--input", str(html_p), "-o", str(out_p), "--json") == 0 and run("--input", str(html_p)) == 0
-        assert len(cal.load_ref(json.loads(out_p.resolve().read_text(encoding="utf-8")), "fast-lean-kernel")[1]) == 4
+        Path(tmp, "good").mkdir(); Path(tmp, "good/init-prelude.ndjson").write_text("", encoding="utf-8")
+        assert run("--input", str(html_p), "--tests-root", tmp, "-o", str(out_p), "--json") == 0 and run("--input", str(html_p)) == 0
+        remapped = json.loads(out_p.resolve().read_text(encoding="utf-8"))
+        assert "good/init-prelude.ndjson" in remapped["cases"] and len(cal.load_ref(remapped, "fast-lean-kernel")[1]) == 4
         bad_htmls = ("<table><tr><th>A</th></tr></table>", "<table></table><table><tr><th>Name</th><th>official</th></tr></table>",
                      "<table></table><table><tr><th>Name</th><th>official</th></tr><tr><td>x</td><td>✋</td></tr></table>")
         for idx, body in enumerate(bad_htmls):
@@ -174,16 +178,19 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--input", type=Path, help="Arena leaderboard HTML snapshot")
     parser.add_argument("--checkers", help="comma-separated checker names (default: all in matrix)")
+    parser.add_argument("--tests-root", type=Path, help="optional local Arena tests dir to map short names to relpaths")
     parser.add_argument("-o", "--out", type=Path, help="write --ref JSON to this path")
     parser.add_argument("--json", action="store_true", help="print JSON payload to stdout")
     parser.add_argument("--self-test", action="store_true", help="run built-in regression checks")
     args = parser.parse_args(argv)
     if args.self_test:
         self_test(); return 0
-    if args.input is None or (args.out is not None and (".." in args.out.parts or args.out.is_dir() or not args.out.parent.is_dir())):
-        parser.error("provide --input HTML_FILE and a valid -o path")
+    if args.input is None or (args.out is not None and (".." in args.out.parts or args.out.is_dir() or not args.out.parent.is_dir())) or (args.tests_root is not None and not args.tests_root.resolve().is_dir()):
+        parser.error("provide --input HTML_FILE and valid --tests-root / -o paths")
     try:
         payload = parse_arena_html(args.input.resolve().read_text(encoding="utf-8", errors="replace"), args.checkers)
+        if args.tests_root is not None:
+            payload = remap_cases(payload, args.tests_root.resolve())
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     encoded = json.dumps(payload, indent=2)
