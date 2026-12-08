@@ -863,6 +863,55 @@ impl NdjsonParser {
                         .map(|n| self.arena.intern_const(n, &self.levels_scratch)),
                 )
             }
+            b't' => {
+                c.take(br#"{"thm":{"name":"#)?;
+                let name = c.number()?;
+                c.take(br#","levelParams":["#)?;
+                self.names_scratch.clear();
+                if !c.0.starts_with(b"]") {
+                    loop {
+                        let external = c.number()?;
+                        match self.get_name(external, line) {
+                            Ok(name) => self.names_scratch.push(name),
+                            Err(error) => return Some(Err(error)),
+                        }
+                        if c.take(b",").is_none() {
+                            break;
+                        }
+                    }
+                }
+                c.take(br#"],"type":"#)?;
+                let ty = c.number()?;
+                c.take(br#","value":"#)?;
+                let value = c.number()?;
+                c.take(br#","all":["#)?;
+                let params_end = self.names_scratch.len();
+                if !c.0.starts_with(b"]") {
+                    loop {
+                        let external = c.number()?;
+                        match self.get_name(external, line) {
+                            Ok(name) => self.names_scratch.push(name),
+                            Err(error) => return Some(Err(error)),
+                        }
+                        if c.take(b",").is_none() {
+                            break;
+                        }
+                    }
+                }
+                c.take(b"]}")?;
+                c.end()?;
+                return Some((|| {
+                    let decl = Decl::Theorem {
+                        name: self.get_name(name, line)?,
+                        level_params: self.names_scratch[..params_end].into(),
+                        ty: self.get_expr(ty, line)?,
+                        val: self.get_expr(value, line)?,
+                        all: self.names_scratch[params_end..].into(),
+                    };
+                    self.arena.push_decl(decl);
+                    Ok(c.0)
+                })());
+            }
             b'f' => {
                 c.take(br#"{"forallE":"#)?;
                 let binder = c.binder()?;
