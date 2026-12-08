@@ -2736,12 +2736,22 @@ fn infer_val_type_fast<'a>(
             let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, struct_name) else {
                 return Ok(None);
             };
-            if ind_meta.ctors.len() != 1 || field_idx >= ind_meta.structure_eta.num_fields {
+            if ind_meta.all.len() != 1
+                || ind_meta.num_indices != 0
+                || ind_meta.num_nested != 0
+                || ind_meta.ctors.len() != 1
+                || ind_meta.is_prop
+                || tc.pool.levels.is_zero(ind_meta.result_level)
+                || field_idx >= ind_meta.structure_eta.num_fields
+            {
                 return Ok(None);
             }
             let Some(ctor) = env.get_ctor(tc.decl_cutoff, ind_meta.ctors[0]) else {
                 return Ok(None);
             };
+            if field_idx >= ctor.num_fields || ctor.num_params != ind_meta.num_params {
+                return Ok(None);
+            }
             let Some(struct_ty_v) = infer_val_type_fast(env, tc, struct_val, depth + 1)? else {
                 return Ok(None);
             };
@@ -2756,9 +2766,32 @@ fn infer_val_type_fast<'a>(
                 return Ok(None);
             };
             if ty_name != struct_name
+                || ind_ls.len(&tc.scratch.nbe_levels) != ind_meta.level_params.len()
                 || ind_ls.len(&tc.scratch.nbe_levels) != ctor.level_params.len()
             {
                 return Ok(None);
+            }
+            // Fall back to `validate_proj_safety` whenever a universe-polymorphic structure is
+            // instantiated into `Prop` (`Sort 0`), so Prop-projection rules are never bypassed.
+            if !whnf::level_is_always_nonzero(&tc.pool, ind_meta.result_level) {
+                let ind_lsubst = if ind_meta.level_params.is_empty() {
+                    EMPTY_LEVEL_SUBST
+                } else {
+                    let lp = tc
+                        .scratch
+                        .nbe_levels
+                        .intern_names_as_levels(&ind_meta.level_params);
+                    tc.scratch.nbe_levels.intern_subst(lp, ind_ls)
+                };
+                let inst_l = whnf::subst_level_with_id(
+                    &mut tc.pool,
+                    &tc.scratch.nbe_levels,
+                    ind_meta.result_level,
+                    ind_lsubst,
+                );
+                if tc.pool.levels.is_zero(inst_l) {
+                    return Ok(None);
+                }
             }
             let ctor_lsubst = if !ctor.level_params.is_empty()
                 && tc
@@ -2803,6 +2836,9 @@ fn infer_val_type_fast<'a>(
                     cur_env = whnf::intern_env(tc, sp_node.arg, cur_env, cur_env_len);
                 }
                 cur_ty = tc.pool.strip_mdata(body);
+            }
+            if cur_sp != EMPTY_SPINE {
+                return Ok(None);
             }
             for f in 0..field_idx {
                 let Some(hot) = tc.pool.get_expr(cur_ty) else {
@@ -2936,7 +2972,10 @@ fn val_type_is_prop<'a>(
                                 if let Some(ind_meta) =
                                     env.get_ind_meta(tc.decl_cutoff, NameId(hhot.a))
                                 {
-                                    if app_args == ind_meta.num_params + ind_meta.num_indices {
+                                    let raw_ls_len = hhot.c as usize;
+                                    if raw_ls_len == ind_meta.level_params.len()
+                                        && app_args == ind_meta.num_params + ind_meta.num_indices
+                                    {
                                         if whnf::level_is_always_nonzero(
                                             &tc.pool,
                                             ind_meta.result_level,
@@ -2946,10 +2985,7 @@ fn val_type_is_prop<'a>(
                                         if tc.pool.levels.is_zero(ind_meta.result_level) {
                                             return Ok(true);
                                         }
-                                        let raw_ls_len = hhot.c as usize;
-                                        if raw_ls_len == ind_meta.level_params.len()
-                                            && raw_ls_len <= 16
-                                        {
+                                        if raw_ls_len <= 16 {
                                             if let Some(raw_ls) = tc.pool.get_const_levels(head) {
                                                 let mut raw_arr = [LevelId::ZERO; 16];
                                                 raw_arr[..raw_ls_len].copy_from_slice(raw_ls);
@@ -3104,11 +3140,9 @@ fn check_lam_val_is_prop_fast<'a>(
             for i in (0..peeled).rev() {
                 let (bname, binfo, bdom, bfv) = binders[i];
                 let abs = tc.pool.abstract_fvar(acc, bfv);
-                let mut dom_abs = bdom;
-                for j in (0..i).rev() {
-                    dom_abs = tc.pool.abstract_fvar(dom_abs, binders[j].3);
-                }
-                acc = tc.pool.mk_forall(bname, dom_abs, abs, binfo);
+                // Keep `bdom` unabstracted here; outer iterations call `abstract_fvar(acc, binders[j].3)`
+                // across the enclosing `ForallE`, binding each earlier `FVar` in `bdom` at exact depth `i - 1 - j`.
+                acc = tc.pool.mk_forall(bname, bdom, abs, binfo);
             }
             return Ok(Some(Some(whnf::intern_expr_to_val(env, tc, acc))));
         }
@@ -5817,9 +5851,7 @@ fn try_lit_nat_val_vs_val(
             whnf::intern_val(tc, NbeVal::LitNatSmall(n))
         } else {
             let b = big.unwrap();
-            let idx =
-                u32::try_from(tc.scratch.big_nats.len()).expect("ScratchArena::big_nats overflow");
-            tc.scratch.big_nats.push(b);
+            let idx = tc.scratch.alloc_big_nat(b);
             tc.nbe.alloc_val(NbeVal::LitNatBig(idx))
         };
         Some(DefEqValState::CheckPair {
@@ -8513,5 +8545,666 @@ mod tests {
         }
         assert!(is_def_eq(&env, &mut tc, deep_a, deep_b).unwrap());
         assert!(!is_def_eq(&env, &mut tc, deep_a, deep_diff).unwrap());
+    }
+
+    #[test]
+    fn defeq_val_dependent_prop_lambda_closure_debruijn_soundness() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+
+        let nk = arena.intern_name_str(NameId::ANONYMOUS, "k");
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let ny = arena.intern_name_str(NameId::ANONYMOUS, "y");
+        let nh = arena.intern_name_str(NameId::ANONYMOUS, "h");
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
+        let n_true_intro = arena.intern_name_str(n_true, "intro");
+        let n_p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let n_r = arena.intern_name_str(NameId::ANONYMOUS, "R");
+        let n_mkr = arena.intern_name_str(NameId::ANONYMOUS, "mkR");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let true_c = arena.intern_const(n_true, &[]);
+        let p_c = arena.intern_const(n_p, &[]);
+        let r_c = arena.intern_const(n_r, &[]);
+
+        // P : Nat → Nat → Prop
+        let nat_to_prop = arena.intern_forall(ny, nat_c, prop, BinderInfo::Default);
+        let p_ty = arena.intern_forall(nx, nat_c, nat_to_prop, BinderInfo::Default);
+        // R : Nat → Nat → Nat → Prop
+        let r_ty = arena.intern_forall(nk, nat_c, p_ty, BinderInfo::Default);
+        // mkR : ∀ (a b c : Nat), P a b → R a b c
+        let bv1 = arena.intern_bvar(1);
+        let bv2 = arena.intern_bvar(2);
+        let bv3 = arena.intern_bvar(3);
+        let p_b2_b1 = {
+            let p_b2 = arena.intern_app(p_c, bv2);
+            arena.intern_app(p_b2, bv1)
+        };
+        let r_b3_b2_b1 = {
+            let r1 = arena.intern_app(r_c, bv3);
+            let r2 = arena.intern_app(r1, bv2);
+            arena.intern_app(r2, bv1)
+        };
+        let mkr_ty = {
+            let t3 = arena.intern_forall(nh, p_b2_b1, r_b3_b2_b1, BinderInfo::Default);
+            let t2 = arena.intern_forall(nk, nat_c, t3, BinderInfo::Default);
+            let t1 = arena.intern_forall(ny, nat_c, t2, BinderInfo::Default);
+            arena.intern_forall(nx, nat_c, t1, BinderInfo::Default)
+        };
+
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Inductive(InductiveInfo {
+                    name: n_true,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_true]),
+                    ctors: Box::new([n_true_intro]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_true_intro,
+                    level_params: Box::new([]),
+                    ty: true_c,
+                    indep_ind: n_true,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }),
+                Decl::Axiom {
+                    name: n_p,
+                    level_params: Box::new([]),
+                    ty: p_ty,
+                    is_unsafe: false,
+                },
+                Decl::Axiom {
+                    name: n_r,
+                    level_params: Box::new([]),
+                    ty: r_ty,
+                    is_unsafe: false,
+                },
+                Decl::Axiom {
+                    name: n_mkr,
+                    level_params: Box::new([]),
+                    ty: mkr_ty,
+                    is_unsafe: false,
+                },
+            ],
+        );
+        let (mut env, mut tc) = setup_env(&arena);
+        env.ind_metas.insert(
+            n_true,
+            InductiveMetadata {
+                name: n_true,
+                level_params: Box::new([]),
+                all: Box::new([n_true]),
+                ctors: Box::new([n_true_intro]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: LevelId::ZERO,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: true,
+                can_elim_to_type: true,
+                is_k: true,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: Some(n_true_intro),
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: true,
+                },
+            },
+        );
+
+        let nat_e = tc.pool.mk_const(n_nat, &[]);
+        let p_e = tc.pool.mk_const(n_p, &[]);
+        let ti_e = tc.pool.mk_const(n_true_intro, &[]);
+        let mkr_e = tc.pool.mk_const(n_mkr, &[]);
+        let lit0 = tc.pool.mk_nat_u64(0);
+        let b0 = tc.pool.mk_bvar(0);
+        let b1 = tc.pool.mk_bvar(1);
+        let b2 = tc.pool.mk_bvar(2);
+        let b3 = tc.pool.mk_bvar(3);
+
+        // `f_xk = fun (k x y : Nat) (h : P x k) => True.intro`
+        // `f_yk = fun (k x y : Nat) (h : P y k) => True.intro`
+        // Applying `0` produces a `NbeVal::Lam` closure with `lam_env = [0]` and 3 dependent
+        // binders, hitting `check_lam_val_is_prop_fast`.
+        let p_b1_b2 = {
+            let t = tc.pool.mk_app(p_e, b1);
+            tc.pool.mk_app(t, b2)
+        };
+        let p_b0_b2 = {
+            let t = tc.pool.mk_app(p_e, b0);
+            tc.pool.mk_app(t, b2)
+        };
+        let mk_3lam = |tc: &mut TcState<'_>, h_dom: ExprId, body: ExprId| {
+            let l3 = tc.pool.mk_lam(nh, h_dom, body, BinderInfo::Default);
+            let l2 = tc.pool.mk_lam(ny, nat_e, l3, BinderInfo::Default);
+            tc.pool.mk_lam(nx, nat_e, l2, BinderInfo::Default)
+        };
+        let f_xk = {
+            let inner = mk_3lam(&mut tc, p_b1_b2, ti_e);
+            tc.pool.mk_lam(nk, nat_e, inner, BinderInfo::Default)
+        };
+        let f_yk = {
+            let inner = mk_3lam(&mut tc, p_b0_b2, ti_e);
+            tc.pool.mk_lam(nk, nat_e, inner, BinderInfo::Default)
+        };
+        let app_xk = tc.pool.mk_app(f_xk, lit0);
+        let app_yk = tc.pool.mk_app(f_yk, lit0);
+
+        // Soundness: distinct Prop types `∀ x y, P x 0 → True` vs `∀ x y, P y 0 → True`
+        // MUST NOT be equated by proof irrelevance.
+        assert!(!is_def_eq(&env, &mut tc, app_xk, app_yk).unwrap());
+
+        // Completeness / β-equivalence against directly written open lambdas.
+        let p_b1_0 = {
+            let t = tc.pool.mk_app(p_e, b1);
+            tc.pool.mk_app(t, lit0)
+        };
+        let p_b0_0 = {
+            let t = tc.pool.mk_app(p_e, b0);
+            tc.pool.mk_app(t, lit0)
+        };
+        let open_x0 = mk_3lam(&mut tc, p_b1_0, ti_e);
+        let open_y0 = mk_3lam(&mut tc, p_b0_0, ti_e);
+        assert!(is_def_eq(&env, &mut tc, app_xk, open_x0).unwrap());
+        assert!(is_def_eq(&env, &mut tc, app_yk, open_y0).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, app_xk, open_y0).unwrap());
+
+        // Multi-dependency check: `h : P x y` depends on BOTH `x` and `y`, while body
+        // `mkR x y k h : R x y k` depends on `x`, `y`, `k` (keeping `lam_env = [0]` live).
+        let p_b1_b0 = {
+            let t = tc.pool.mk_app(p_e, b1);
+            tc.pool.mk_app(t, b0)
+        };
+        let p_b0_b0 = {
+            let t = tc.pool.mk_app(p_e, b0);
+            tc.pool.mk_app(t, b0)
+        };
+        let body_xyk = {
+            let t1 = tc.pool.mk_app(mkr_e, b2);
+            let t2 = tc.pool.mk_app(t1, b1);
+            let t3 = tc.pool.mk_app(t2, b3);
+            tc.pool.mk_app(t3, b0)
+        };
+        let body_yyk = {
+            let t1 = tc.pool.mk_app(mkr_e, b1);
+            let t2 = tc.pool.mk_app(t1, b1);
+            let t3 = tc.pool.mk_app(t2, b3);
+            tc.pool.mk_app(t3, b0)
+        };
+        let body_xy0 = {
+            let t1 = tc.pool.mk_app(mkr_e, b2);
+            let t2 = tc.pool.mk_app(t1, b1);
+            let t3 = tc.pool.mk_app(t2, lit0);
+            tc.pool.mk_app(t3, b0)
+        };
+        let g_xy = {
+            let inner = mk_3lam(&mut tc, p_b1_b0, body_xyk);
+            tc.pool.mk_lam(nk, nat_e, inner, BinderInfo::Default)
+        };
+        let g_yy = {
+            let inner = mk_3lam(&mut tc, p_b0_b0, body_yyk);
+            tc.pool.mk_lam(nk, nat_e, inner, BinderInfo::Default)
+        };
+        let app_g_xy = tc.pool.mk_app(g_xy, lit0);
+        let app_g_yy = tc.pool.mk_app(g_yy, lit0);
+        let open_g_xy = mk_3lam(&mut tc, p_b1_b0, body_xy0);
+        assert!(is_def_eq(&env, &mut tc, app_g_xy, open_g_xy).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, app_g_xy, app_g_yy).unwrap());
+    }
+
+    #[test]
+    fn defeq_val_proj_prop_and_indexed_safety_fallback() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let sort_u = arena.intern_sort(lu);
+
+        let np = arena.intern_name_str(NameId::ANONYMOUS, "p");
+        let nw = arena.intern_name_str(NameId::ANONYMOUS, "w");
+        let nh = arena.intern_name_str(NameId::ANONYMOUS, "h");
+        let nn = arena.intern_name_str(NameId::ANONYMOUS, "n");
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_true = arena.intern_name_str(NameId::ANONYMOUS, "True");
+        let n_true_intro = arena.intern_name_str(n_true, "intro");
+        let n_ex = arena.intern_name_str(NameId::ANONYMOUS, "Ex");
+        let n_ex_intro = arena.intern_name_str(n_ex, "intro");
+        let n_poly_ex = arena.intern_name_str(NameId::ANONYMOUS, "PolyEx");
+        let n_poly_ex_mk = arena.intern_name_str(n_poly_ex, "mk");
+        let n_idx = arena.intern_name_str(NameId::ANONYMOUS, "IdxType");
+        let n_idx_mk = arena.intern_name_str(n_idx, "mk");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let true_c = arena.intern_const(n_true, &[]);
+        let ex_c = arena.intern_const(n_ex, &[]);
+        let poly_ex_u = arena.intern_const(n_poly_ex, &[lu]);
+        let idx_c = arena.intern_const(n_idx, &[]);
+
+        let bv0 = arena.intern_bvar(0);
+        let bv1 = arena.intern_bvar(1);
+        let bv2 = arena.intern_bvar(2);
+
+        // Ex : (Nat → Prop) → Prop
+        let nat_to_prop = arena.intern_forall(nw, nat_c, prop, BinderInfo::Default);
+        let ex_ty = arena.intern_forall(np, nat_to_prop, prop, BinderInfo::Default);
+        // Ex.intro : ∀ (p : Nat → Prop) (w : Nat), p w → Ex p
+        let ex_intro_ty = {
+            let p_w = arena.intern_app(bv1, bv0);
+            let ex_p = arena.intern_app(ex_c, bv2);
+            let t2 = arena.intern_forall(nh, p_w, ex_p, BinderInfo::Default);
+            let t1 = arena.intern_forall(nw, nat_c, t2, BinderInfo::Default);
+            arena.intern_forall(np, nat_to_prop, t1, BinderInfo::Default)
+        };
+
+        // PolyEx.{u} : (Nat → Sort u) → Sort u
+        let nat_to_sort_u = arena.intern_forall(nw, nat_c, sort_u, BinderInfo::Default);
+        let poly_ex_ty = arena.intern_forall(np, nat_to_sort_u, sort_u, BinderInfo::Default);
+        // PolyEx.mk.{u} : ∀ (p : Nat → Sort u) (w : Nat), p w → PolyEx.{u} p
+        let poly_ex_mk_ty = {
+            let p_w = arena.intern_app(bv1, bv0);
+            let pex_p = arena.intern_app(poly_ex_u, bv2);
+            let t2 = arena.intern_forall(nh, p_w, pex_p, BinderInfo::Default);
+            let t1 = arena.intern_forall(nw, nat_c, t2, BinderInfo::Default);
+            arena.intern_forall(np, nat_to_sort_u, t1, BinderInfo::Default)
+        };
+
+        // IdxType : Nat → Type
+        let idx_ty = arena.intern_forall(nn, nat_c, sort1, BinderInfo::Default);
+        // IdxType.mk : ∀ (n : Nat), True → IdxType n
+        let idx_mk_ty = {
+            let idx_n = arena.intern_app(idx_c, bv1);
+            let t1 = arena.intern_forall(nh, true_c, idx_n, BinderInfo::Default);
+            arena.intern_forall(nn, nat_c, t1, BinderInfo::Default)
+        };
+
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Inductive(InductiveInfo {
+                    name: n_true,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_true]),
+                    ctors: Box::new([n_true_intro]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_true_intro,
+                    level_params: Box::new([]),
+                    ty: true_c,
+                    indep_ind: n_true,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }),
+                Decl::Inductive(InductiveInfo {
+                    name: n_ex,
+                    level_params: Box::new([]),
+                    ty: ex_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([n_ex]),
+                    ctors: Box::new([n_ex_intro]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_ex_intro,
+                    level_params: Box::new([]),
+                    ty: ex_intro_ty,
+                    indep_ind: n_ex,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }),
+                Decl::Inductive(InductiveInfo {
+                    name: n_poly_ex,
+                    level_params: Box::new([nu]),
+                    ty: poly_ex_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([n_poly_ex]),
+                    ctors: Box::new([n_poly_ex_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_poly_ex_mk,
+                    level_params: Box::new([nu]),
+                    ty: poly_ex_mk_ty,
+                    indep_ind: n_poly_ex,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }),
+                Decl::Inductive(InductiveInfo {
+                    name: n_idx,
+                    level_params: Box::new([]),
+                    ty: idx_ty,
+                    num_params: 0,
+                    num_indices: 1,
+                    all: Box::new([n_idx]),
+                    ctors: Box::new([n_idx_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_idx_mk,
+                    level_params: Box::new([]),
+                    ty: idx_mk_ty,
+                    indep_ind: n_idx,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }),
+            ],
+        );
+        let (mut env, mut tc) = setup_env(&arena);
+        env.ind_metas.insert(
+            n_true,
+            InductiveMetadata {
+                name: n_true,
+                level_params: Box::new([]),
+                all: Box::new([n_true]),
+                ctors: Box::new([n_true_intro]),
+                num_params: 0,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: LevelId::ZERO,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: true,
+                can_elim_to_type: true,
+                is_k: true,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: Some(n_true_intro),
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unit_like: true,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_ex,
+            InductiveMetadata {
+                name: n_ex,
+                level_params: Box::new([]),
+                all: Box::new([n_ex]),
+                ctors: Box::new([n_ex_intro]),
+                num_params: 1,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: LevelId::ZERO,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: true,
+                can_elim_to_type: false,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: Some(n_ex_intro),
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_poly_ex,
+            InductiveMetadata {
+                name: n_poly_ex,
+                level_params: Box::new([nu]),
+                all: Box::new([n_poly_ex]),
+                ctors: Box::new([n_poly_ex_mk]),
+                num_params: 1,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: lu,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: true,
+                    ctor_name: Some(n_poly_ex_mk),
+                    num_params: 1,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+        env.ind_metas.insert(
+            n_idx,
+            InductiveMetadata {
+                name: n_idx,
+                level_params: Box::new([]),
+                all: Box::new([n_idx]),
+                ctors: Box::new([n_idx_mk]),
+                num_params: 0,
+                num_indices: 1,
+                num_nested: 0,
+                result_level: l1,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: false,
+                can_elim_to_type: true,
+                is_k: false,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: Some(n_idx_mk),
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unit_like: false,
+                },
+            },
+        );
+
+        let p_fv = tc.local_ctx.push_local(nat_to_prop, BinderInfo::Default);
+        let p_e = tc.pool.mk_fvar(p_fv);
+
+        // 1. Static Prop structure `Ex`: `Ex.2 e1` depends on non-Prop field `w : Nat`;
+        //    `infer_val_type_fast` must fall back to `validate_proj_safety` and reject it.
+        let ex_p = tc.pool.mk_app(ex_c, p_e);
+        let e1_fv = tc.local_ctx.push_local(ex_p, BinderInfo::Default);
+        let e2_fv = tc.local_ctx.push_local(ex_p, BinderInfo::Default);
+        let e1 = tc.pool.mk_fvar(e1_fv);
+        let e2 = tc.pool.mk_fvar(e2_fv);
+        let ex_proj1 = tc.pool.mk_proj(n_ex, 1, e1);
+        let ex_proj2 = tc.pool.mk_proj(n_ex, 1, e2);
+        let err_ex = is_def_eq(&env, &mut tc, ex_proj1, ex_proj2).unwrap_err();
+        assert_eq!(err_ex.code, "PROJ_PROP_FORBIDDEN");
+
+        // 2. Universe-polymorphic structure `PolyEx.{0}` instantiated into `Prop`:
+        //    must also fall back to `validate_proj_safety` and reject `PolyEx.2`.
+        let pex0_c = tc.pool.mk_const(n_poly_ex, &[LevelId::ZERO]);
+        let pex0_p = tc.pool.mk_app(pex0_c, p_e);
+        let pe1_fv = tc.local_ctx.push_local(pex0_p, BinderInfo::Default);
+        let pe2_fv = tc.local_ctx.push_local(pex0_p, BinderInfo::Default);
+        let pe1 = tc.pool.mk_fvar(pe1_fv);
+        let pe2 = tc.pool.mk_fvar(pe2_fv);
+        let pex0_proj1 = tc.pool.mk_proj(n_poly_ex, 1, pe1);
+        let pex0_proj2 = tc.pool.mk_proj(n_poly_ex, 1, pe2);
+        let err_pex0 = is_def_eq(&env, &mut tc, pex0_proj1, pex0_proj2).unwrap_err();
+        assert_eq!(err_pex0.code, "PROJ_PROP_FORBIDDEN");
+
+        // 3. Same `PolyEx.{1}` instantiated into `Type`: valid non-Prop projection.
+        let nat_to_type = tc.pool.mk_forall(nw, nat_c, sort1, BinderInfo::Default);
+        let q_fv = tc.local_ctx.push_local(nat_to_type, BinderInfo::Default);
+        let q_e = tc.pool.mk_fvar(q_fv);
+        let pex1_c = tc.pool.mk_const(n_poly_ex, &[l1]);
+        let pex1_q = tc.pool.mk_app(pex1_c, q_e);
+        let t1_fv = tc.local_ctx.push_local(pex1_q, BinderInfo::Default);
+        let t2_fv = tc.local_ctx.push_local(pex1_q, BinderInfo::Default);
+        let t1 = tc.pool.mk_fvar(t1_fv);
+        let t2 = tc.pool.mk_fvar(t2_fv);
+        let pex1_proj1 = tc.pool.mk_proj(n_poly_ex, 1, t1);
+        let pex1_proj2 = tc.pool.mk_proj(n_poly_ex, 1, t2);
+        assert!(is_def_eq(&env, &mut tc, pex1_proj1, pex1_proj1).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, pex1_proj1, pex1_proj2).unwrap());
+
+        // 4. Indexed single-ctor inductive `IdxType : Nat → Type`: must reject projection.
+        let lit0 = tc.pool.mk_nat_u64(0);
+        let idx_0 = tc.pool.mk_app(idx_c, lit0);
+        let ix1_fv = tc.local_ctx.push_local(idx_0, BinderInfo::Default);
+        let ix2_fv = tc.local_ctx.push_local(idx_0, BinderInfo::Default);
+        let ix1 = tc.pool.mk_fvar(ix1_fv);
+        let ix2 = tc.pool.mk_fvar(ix2_fv);
+        let idx_proj1 = tc.pool.mk_proj(n_idx, 1, ix1);
+        let idx_proj2 = tc.pool.mk_proj(n_idx, 1, ix2);
+        let err_idx = is_def_eq(&env, &mut tc, idx_proj1, idx_proj2).unwrap_err();
+        assert_eq!(err_idx.code, "PROJ_NOT_STRUCTURE");
+    }
+
+    #[test]
+    fn defeq_val_pi_codomain_level_arity_fallback() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_pp = arena.intern_name_str(NameId::ANONYMOUS, "PolyProp");
+        let n_pp_mk = arena.intern_name_str(n_pp, "mk");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let pp_u = arena.intern_const(n_pp, &[lu]);
+        let bv0 = arena.intern_bvar(0);
+        let pp_ty = arena.intern_forall(nx, nat_c, prop, BinderInfo::Default);
+        let pp_mk_ty = {
+            let ret = arena.intern_app(pp_u, bv0);
+            arena.intern_forall(nx, nat_c, ret, BinderInfo::Default)
+        };
+
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Inductive(InductiveInfo {
+                    name: n_pp,
+                    level_params: Box::new([nu]),
+                    ty: pp_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([n_pp]),
+                    ctors: Box::new([n_pp_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_pp_mk,
+                    level_params: Box::new([nu]),
+                    ty: pp_mk_ty,
+                    indep_ind: n_pp,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unsafe: false,
+                }),
+            ],
+        );
+        let (mut env, mut tc) = setup_env(&arena);
+        env.ind_metas.insert(
+            n_pp,
+            InductiveMetadata {
+                name: n_pp,
+                level_params: Box::new([nu]),
+                all: Box::new([n_pp]),
+                ctors: Box::new([n_pp_mk]),
+                num_params: 1,
+                num_indices: 0,
+                num_nested: 0,
+                result_level: LevelId::ZERO,
+                is_rec: false,
+                is_reflexive: false,
+                is_prop: true,
+                can_elim_to_type: true,
+                is_k: true,
+                is_unsafe: false,
+                structure_eta: StructureEtaInfo {
+                    eligible: false,
+                    ctor_name: Some(n_pp_mk),
+                    num_params: 1,
+                    num_fields: 0,
+                    is_unit_like: true,
+                },
+            },
+        );
+
+        // Malformed Pi type missing the universe argument for `PolyProp.{u}` (`[]` instead of `[u]`).
+        // `val_type_is_prop` must check universe arity before returning `Ok(true)` and fall back
+        // to `infer_type_only`, reporting `CONST_LEVEL_ARITY`.
+        let bad_pp = tc.pool.mk_const(n_pp, &[]);
+        let b0 = tc.pool.mk_bvar(0);
+        let bad_cod = tc.pool.mk_app(bad_pp, b0);
+        let bad_pi = tc.pool.mk_forall(nx, nat_c, bad_cod, BinderInfo::Default);
+        let f1_fv = tc.local_ctx.push_local(bad_pi, BinderInfo::Default);
+        let f2_fv = tc.local_ctx.push_local(bad_pi, BinderInfo::Default);
+        let f1 = tc.pool.mk_fvar(f1_fv);
+        let f2 = tc.pool.mk_fvar(f2_fv);
+        let err = is_def_eq(&env, &mut tc, f1, f2).unwrap_err();
+        assert_eq!(err.code, "CONST_LEVEL_ARITY");
     }
 }

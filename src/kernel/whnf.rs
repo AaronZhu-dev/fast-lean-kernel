@@ -124,16 +124,23 @@ impl NbeLevelStore {
     }
 
     pub(crate) fn shrink_if_bloated(&mut self) {
+        let bloated = self.overflow_buf.capacity() > 16_384
+            || self.overflow_slices.capacity() > 4_096
+            || self.substs.capacity() > 4_096
+            || self.subst_intern.capacity() > (1 << 12);
+        if !bloated {
+            return;
+        }
+        // Clear all 4 coupled tables together before shrinking any buffer so `overflow_slices`,
+        // `substs`, and `subst_intern` never retain dangling indices even on standalone calls.
+        self.clear();
         if self.overflow_buf.capacity() > 16_384 {
-            self.overflow_buf.clear();
             self.overflow_buf.shrink_to(1_024);
         }
         if self.overflow_slices.capacity() > 4_096 {
-            self.overflow_slices.clear();
             self.overflow_slices.shrink_to(256);
         }
         if self.substs.capacity() > 4_096 {
-            self.substs.clear();
             self.substs.shrink_to(256);
         }
         self.subst_intern.shrink_to_if_gt(1 << 12, 64);
@@ -196,7 +203,10 @@ impl NbeLevelStore {
         self.overflow_buf.extend_from_slice(levels);
         let idx = u32::try_from(self.overflow_slices.len())
             .expect("NbeLevelStore::overflow_slices overflow");
-        debug_assert!(idx + 1 < LEVEL_SLICE_INLINE1_BIT);
+        assert!(
+            idx + 1 < LEVEL_SLICE_INLINE1_BIT,
+            "NbeLevelStore::overflow_slices exceeded inline tag boundary"
+        );
         self.overflow_slices.push((start, len));
         LevelSliceId(idx + 1)
     }
@@ -218,7 +228,10 @@ impl NbeLevelStore {
         }
         let idx = u32::try_from(self.overflow_slices.len())
             .expect("NbeLevelStore::overflow_slices overflow");
-        debug_assert!(idx + 1 < LEVEL_SLICE_INLINE1_BIT);
+        assert!(
+            idx + 1 < LEVEL_SLICE_INLINE1_BIT,
+            "NbeLevelStore::overflow_slices exceeded inline tag boundary"
+        );
         self.overflow_slices.push((start, len));
         LevelSliceId(idx + 1)
     }
@@ -488,6 +501,15 @@ impl NbeFastCache {
             self.rec_rules.clear();
             self.expr_used_bvars.clear();
             self.minor_lam_info.clear();
+        }
+    }
+
+    pub(crate) fn shrink_if_bloated(&mut self) {
+        if self.expr_used_bvars.capacity() > 32_768 {
+            self.expr_used_bvars = FxHashMap::default();
+        }
+        if self.minor_lam_info.capacity() > 16_384 {
+            self.minor_lam_info = FxHashMap::default();
         }
     }
 }
@@ -3467,11 +3489,27 @@ pub(crate) fn eval_val_to_whnf<'a>(
 
     let pre_full_vals_len = tc.nbe.vals.len() as u32;
     let val_mark = tc.scratch.val_buf.len();
+    let prev_intern = tc.scratch.nbe_intern.enabled;
+    // When called without an enclosing collector (e.g., from `defeq` type/prop helpers),
+    // open a nested reuse scope with a local `Collector` whose floor protects all outer
+    // handles so heavy sub-reductions still stay memory-bounded without ABA or root loss.
+    let mut local_scope = if collector.is_none() {
+        let prev_reuse = tc.nbe.begin_reuse_scope();
+        let prev_big_free = std::mem::take(&mut tc.scratch.big_nat_free);
+        let local_col = gc::Collector::new(tc);
+        Some((prev_reuse, prev_big_free, local_col))
+    } else {
+        None
+    };
     let mut ws = tc.scratch.take_whnf_eval_scratch();
     let initial_state = EvalState::ApplySpine {
         val,
         spine: EMPTY_SPINE,
         spine_len: 0,
+    };
+    let (eff_collector, eff_defeq_gc) = match (&mut local_scope, collector) {
+        (Some((_, _, lc)), _) => (Some(lc), None),
+        (None, col) => (col, defeq_gc),
     };
     let res = if mode == DeltaMode::Off {
         eval_state_to_val::<true>(
@@ -3480,10 +3518,10 @@ pub(crate) fn eval_val_to_whnf<'a>(
             mode,
             initial_state,
             false,
-            collector,
+            eff_collector,
             pre_full_vals_len,
             &mut ws,
-            defeq_gc,
+            eff_defeq_gc,
         )
     } else {
         eval_state_to_val::<false>(
@@ -3492,14 +3530,18 @@ pub(crate) fn eval_val_to_whnf<'a>(
             mode,
             initial_state,
             false,
-            collector,
+            eff_collector,
             pre_full_vals_len,
             &mut ws,
-            defeq_gc,
+            eff_defeq_gc,
         )
     };
-    tc.scratch.nbe_intern.enabled = true;
+    tc.scratch.nbe_intern.enabled = prev_intern;
     tc.scratch.return_whnf_eval_scratch(ws);
+    if let Some((prev_reuse, prev_big_free, _)) = local_scope {
+        tc.nbe.end_reuse_scope(prev_reuse);
+        tc.scratch.big_nat_free = prev_big_free;
+    }
     tc.scratch.val_buf.truncate(val_mark);
     res
 }
@@ -10832,5 +10874,112 @@ mod tests {
         assert!(defeq::is_def_eq(&env, &mut tc, r2, lit4).unwrap());
         assert!(!defeq::is_def_eq(&env, &mut tc, r2, lit3).unwrap());
         tc.local_ctx.pop_to(0);
+    }
+
+    #[test]
+    fn nbe_level_store_standalone_shrink_if_bloated_and_fast_cache_shrink() {
+        // Bloat ONLY `overflow_buf` (> 16,384) while keeping `overflow_slices` and `substs`
+        // below their individual 4,096 thresholds, then call `shrink_if_bloated` WITHOUT a
+        // preceding `clear()`. All 4 coupled buffers must clear together so no dangling
+        // slice/subst indices remain.
+        let mut store = NbeLevelStore::new();
+        let long_slice: Vec<LevelId> = (0..200u32).map(LevelId).collect();
+        for i in 0..100u32 {
+            let mut slice = long_slice.clone();
+            slice[0] = LevelId(i + 1_000);
+            let s_id = store.intern_levels(&slice);
+            let _ = store.intern_subst(s_id, s_id);
+        }
+        assert!(store.overflow_buf.capacity() > 16_384);
+        assert!(store.overflow_slices.capacity() <= 4_096);
+        assert!(store.substs.capacity() <= 4_096);
+
+        store.shrink_if_bloated();
+        assert!(store.overflow_buf.is_empty());
+        assert!(store.overflow_slices.is_empty());
+        assert!(store.substs.is_empty());
+        assert!(store.subst_intern.is_empty());
+
+        // Subsequent interning and lookups must stay completely consistent.
+        let fresh = [LevelId(1), LevelId(2), LevelId(3)];
+        let fresh_id = store.intern_levels(&fresh);
+        let fresh_sub = store.intern_subst(fresh_id, fresh_id);
+        assert_eq!(store.get_levels(fresh_id).as_slice(), &fresh);
+        assert_eq!(store.get_subst(fresh_sub), (fresh_id, fresh_id));
+
+        // Verify `ScratchArena::shrink_if_bloated` reclaims bloated `NbeFastCache` maps.
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        tc.scratch.nbe_fast_cache.expr_used_bvars.reserve(40_000);
+        tc.scratch.nbe_fast_cache.minor_lam_info.reserve(20_000);
+        assert!(tc.scratch.nbe_fast_cache.expr_used_bvars.capacity() > 32_768);
+        assert!(tc.scratch.nbe_fast_cache.minor_lam_info.capacity() > 16_384);
+        tc.scratch.shrink_if_bloated();
+        assert_eq!(tc.scratch.nbe_fast_cache.expr_used_bvars.capacity(), 0);
+        assert_eq!(tc.scratch.nbe_fast_cache.minor_lam_info.capacity(), 0);
+    }
+
+    #[test]
+    fn eval_val_to_whnf_none_collector_runs_scoped_gc() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_bin_ty = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Axiom {
+                    name: n_add,
+                    level_params: Box::new([]),
+                    ty: nat_bin_ty,
+                    is_unsafe: false,
+                },
+            ],
+        );
+        let (env, mut tc) = setup_env(&arena);
+
+        // Simulate an enclosing `is_def_eq_val` reuse scope holding protected prefix values.
+        let outer_scope = tc.nbe.begin_reuse_scope();
+        let protected_outer = tc.nbe.alloc_val(NbeVal::LitNatSmall(42));
+
+        let add_c = tc.pool.mk_const(n_add, &[]);
+        let lit1 = tc.pool.mk_nat_u64(1);
+        let add1 = tc.pool.mk_app(add_c, lit1);
+        let mut chain = tc.pool.mk_nat_u64(0);
+        for _ in 0..20_000 {
+            chain = tc.pool.mk_app(add1, chain);
+        }
+        let chain_val = intern_expr_to_val(&env, &mut tc, chain);
+
+        let _ = gc::take_samples();
+        let res = eval_val_to_whnf(&env, &mut tc, chain_val, DeltaMode::Full, None, None).unwrap();
+        let samples = gc::take_samples();
+
+        assert!(
+            matches!(*tc.nbe.get_val(res), NbeVal::LitNatSmall(20_000)),
+            "expected LitNatSmall(20_000), got {:?}",
+            tc.nbe.get_val(res)
+        );
+        assert!(
+            !samples.is_empty(),
+            "eval_val_to_whnf(..., None, None) should trigger scoped local NbE GC"
+        );
+        assert!(matches!(
+            *tc.nbe.get_val(protected_outer),
+            NbeVal::LitNatSmall(42)
+        ));
+        tc.nbe.end_reuse_scope(outer_scope);
     }
 }

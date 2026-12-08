@@ -811,6 +811,7 @@ impl ScratchArena {
         }
         self.nbe_levels.shrink_if_bloated();
         self.nbe_intern.shrink_if_bloated();
+        self.nbe_fast_cache.shrink_if_bloated();
         self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
         self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
