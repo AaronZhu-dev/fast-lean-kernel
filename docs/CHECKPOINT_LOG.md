@@ -1,5 +1,17 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 06 — Wave-4 (9/9) 零失败合入（日累计 43/43）+ Mathlib.Init 1,372 模块 11.79s 实盘加载 + M4-Wave2→M6 五轨规划 @ 2026-12-08 15:02 CST
+- **里程碑**：Wave-4 全部 **9 / 9 路并发任务**（4×独立 Gemini `pro` `#159`–`#162` + 5×Junior Pool `flash` `#163`–`#167`）全部首轮通过并串行合入 `main`（当日累计 **43 / 43 并发任务 0 失败**），同时归档 4 份 Wave-1 实测火焰图（`bench_data/baselines/m4_wave1_perf_{magma,unfold_fb,app_lam,grind_cancel}.json`）并落地总控规划 `docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`
+- **Wave-4 9 路交付亮点**：
+  - **`#159`（`19ed696`）**：`src/main.rs` 升级 `--allowed-axioms` 为显式双工作栈 $O(V+E)$ 传递公理闭包并新增 `--check-axioms-of <DECL>`（`tests/unit_kproof_cli.rs` **16/16 PASS**）；实测 Lean 4.36.0 `Init.Data.Nat.Basic` `Nat.add_comm`（`0.121s`, `used=[]`）与 `Init.Core` `funext`（`0.106s`, `used=["Quot.sound"]`）100% 精准对齐 `#print axioms` 与 `CheckLemma.lean`
+  - **`#160`（`dec8bbe`）**：`tests/unit_goldbach_searchpath.rs`（11 常驻 + 1 真实环境多根 Lake 冒烟），实盘 10 根 Lake 搜索路径 **`11.79s` 完整加载+拓扑排序真实 `Mathlib.Init`（1,372 模块 / 940.8 MB / 137,219 声明 / 908 万表达式 / 53,766 `.olean.private` 升级）**，`Batteries.Logic`（1,120 模块 / 747.4 MB）仅 **`2.08s`**
+  - **`#161`（`1f5ac4b`）**：`scripts/flywheel_run.py` 升级至 11 阶段（新增 `--olean-suite-modules`、`--leck-baseline`、`--leaderboard-ref`、`--dashboard-out`）
+  - **`#162`（`403f4e8`）**：`docs/GOLDBACH_INTEGRATION_GUIDE.md` 生产接入指南落地（`0 missing references`）
+  - **5 路 Junior (`flash`，5/5 通过 `check_tier_b_pr.py` ≤200 行)**：`#163` `scripts/bench_goldbach_kproof.py`（实测 2 份真实 `.kproof` 共 3,171 声明 `211.4ms`）、`#164` `scripts/bench_init_matrix.py`（6 GiB 内存上限安全复现 `Init.Data.Char.Basic` `OOM_OR_ABORT`）、`#165` `scripts/diff_microbench.py`（33 维微基准对比）、`#166` `scripts/run_mt_arena_matrix.py`（`--json-out` + `--jobs` 并发）、`#167` `scripts/fuzz_ndjson_ci.py`（实测 30 变异对 `con-ron` oracle `0` 误放行/`0` 崩溃）
+- **Wave-1 火焰图新发现 & M4-Wave2→M6 15 张新单 (`#168`–`#182`)**：
+  - `perf record` 查明 `good/perf/app-lam.ndjson`（`22.31s`）**96% CPU 耗在 `infer.rs` 逐参 `instantiate_bvar0` 重建 `ExprPool::mk_app`/`ScratchInternTable::grow`**；已拆出独立零重叠轨道 Track K-2 (`#169`) 与 K-3 (`#170` `level.rs`)，与 K-1 (`#158`→`#131`→`#168`)、K-4 (`#132`)、K-5 (`#133`) 构成 **5 条 0 冲突内核并行轨道**，并补齐 M5/M6 架构单（`#171`–`#174`）与 Wave-5 Junior 单（`#175`–`#182`）
+- **全仓门禁**：`scripts/run_scripts_selftest.py --strict` 达 **`58 / 58 PASS`**，`scripts/check_repo_docs.py` **0 missing**，`scripts/audit_repo_hygiene.py --strict` **4/4 PASS**
+
 ## Checkpoint 05 — Wave-3 12 路全胜合入（日累计 34/34）、Goldbach CLI/微基准/Arena 包齐发与 Init 80GiB OOM 根因定位 @ 2026-12-08 13:26 CST
 - **里程碑**：Wave-3 全部 **12 / 12 路并发任务**（4 名独立 Gemini `pro` + 8 名 Junior Pool `flash`）零失败零冲突合入 `main`（当日累计 **34 / 34 并发任务**，与家用机 Wave-1 `f450b9f` 及 `#118` 100% 零冲突）
 - **Wave-3 12 路交付清单**：

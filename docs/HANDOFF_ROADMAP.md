@@ -5,16 +5,16 @@
 
 ---
 
-## 一、最新检查点快照（Checkpoint 05：Wave-1 已合入验收 + Wave-3 12 路收官 + Wave-2 全面解锁）
+## 一、最新检查点快照（Checkpoint 06：Wave-4 9 路收官 / 日累计 43/43 + M4-Wave2→M6 五轨蓝图落地）
 
-* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建/CI/数据飞轮/Goldbach KProof/Arena 包`（当日 34/34 并发任务 0 失败）+ `M4 Wave-1 (4b14b12 + a3d5954)` ✅ 双双全绿合入 `origin/main` 并完成 48 核实盘验收** → 下一步：**立即开打已解锁的 M4 Wave-2（`#131`–`#133` + P0 `#158` `Init.Data.Char.Basic` `Vec<NbeVal>` OOM）冲刺 238 Arena `<2–3s` 与全量 `Init` 668 模块，同步并行消化 Wave-4 外围任务（`#159`–`#167`）**
-* **Wave-1 48 核实盘成绩单（`238/238 PASS`, `0` 误放行）**：
-  * `P50`: `4.89ms → 2.15ms`（**`2.28×`**）；`P90`: `1222.0ms → 180.9ms`（**`6.75×`**）；238 用例几何平均 **`1.80×`**；总耗时 `433.7s → 308.9s`（`1.40×`）
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建/CI/数据飞轮/Goldbach KProof/传递公理闭包/Mathlib 多根加载`（当日 43/43 并发任务 0 失败、`58/58` 脚本自检绿、`0` 断链）+ `M4 Wave-1 (4b14b12 + a3d5954)` ✅ 双双全绿合入 `origin/main`** → 下一步：**按 `docs/M4_TO_M6_DISPATCH_BLUEPRINT.md` 发车 Wave-5（5 轨零重叠内核并行 `#158`/`#169`/`#170`/`#132`/`#133` + 8 路 Junior `#175`–`#182`），冲刺全量 `Init` (668)、`app-lam` (`22.3s → <0.5s`) 与 M6 `--serve-kproof` 守护进程**
+* **Wave-1 + Wave-4 48 核实盘成绩单**：
+  * Arena 238：`238/238 PASS`（`98/98 bad`, 0 误放行）；`P50`: `4.89ms → 2.15ms`（**`2.28×`**）；`P90`: `1222.0ms → 180.9ms`（**`6.75×`**）；238 用例几何平均 **`1.80×`**；总耗时 `433.7s → 308.9s`（`1.40×`）
   * 全球 Arena 45 公共用例对官方胜率 **`62.2%`**（几何平均 **`2.87×`**），对 `alien` 胜率 **`51.1%`**
-  * `.olean.private` 8 核 vs 官方 `leanchecker --fresh` 总加速跃升至 **`9.92×`**（`0.470s` vs `4.658s`），峰值 RSS 仅官方 **`0.22×`**
-  * 剩余 Top-5 慢用例（总计 ~197s）直指 Wave-2：`magma-list-deep-n36` (`53.6s`)、`unfold-before-literal-fallback` (`50.3s`)、`unfold-before-literal` (`42.7s`)、`grind-field-kernel-cancel` (`28.0s`)、`app-lam` (`22.3s`)；全量 `Init` 阻断点锁定为 `Init.Data.Char.Basic`（`#158`）
+  * `.olean.private` 8 核 vs 官方 `leanchecker --fresh` 总加速 **`9.92×`**（`0.470s` vs `4.658s`），峰值 RSS 仅官方 **`0.22×`**；10 根 Lake 搜索路径实盘加载+拓扑排序 **`Mathlib.Init`（1,372 模块 / 940.8 MB / 137,219 声明 / 908 万表达式）仅 `11.79s`**，`Batteries.Logic`（1,120 模块）仅 **`2.08s`**
+  * 传递公理闭包审计实测：`Nat.add_comm` (`0.121s`, `used=[]`)、`funext` (`0.106s`, `used=["Quot.sound"]`)，与 Lean `#print axioms` 100% 一致
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
-* **架构、飞轮与 Arena 权威文档**：`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
+* **架构、飞轮、Goldbach 与多波派单权威文档**：`docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`、`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/GOLDBACH_INTEGRATION_GUIDE.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
 * **Wave-2 合入后一键飞轮 + OOM 回归 + 火焰图对比验收命令**：
   ```bash
   cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test cli_e2e
