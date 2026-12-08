@@ -23,15 +23,26 @@ fn alloc_arena_id() -> u64 {
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
 
 const EMPTY_SLOT: u32 = u32::MAX;
+// Reserve the all-ones index so a packed entry can never equal EMPTY_SLOT.
+const PACKED_ID_MASK: u32 = 0x00ff_ffff;
 const MAX_GLOBAL_EXPR_ID: usize = 0x8000_0000;
 const PROP_FLAGS: u8 = expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM;
 
-/// Compact open-addressing hash table storing only 32-bit arena indices (4 bytes/slot).
-/// Keys are never duplicated; equality and rehashing read directly from the arena tables.
-#[derive(Clone, Debug, Default)]
+/// Four bytes per slot: initially a 24-bit index and an 8-bit hash fingerprint.
+/// Growing IDs progressively take fingerprint bits, up to a full 32-bit index.
+/// Fingerprints only reject candidates;
+/// every possible match still uses exact structural equality in the arena.
+#[derive(Clone, Debug)]
 struct InternTable {
     slots: Vec<u32>,
     len: usize,
+    id_mask: u32,
+}
+
+impl Default for InternTable {
+    fn default() -> Self {
+        Self { slots: Vec::new(), len: 0, id_mask: PACKED_ID_MASK }
+    }
 }
 
 impl InternTable {
@@ -45,6 +56,7 @@ impl InternTable {
         Self {
             slots: vec![EMPTY_SLOT; cap],
             len: 0,
+            id_mask: PACKED_ID_MASK,
         }
     }
 
@@ -55,14 +67,16 @@ impl InternTable {
             return None;
         }
         let mask = cap - 1;
+        let fingerprint_mask = !self.id_mask;
+        let fingerprint = ((hash >> 32) as u32) & fingerprint_mask;
         let mut idx = (hash as usize) & mask;
         loop {
             let slot = self.slots[idx];
             if slot == EMPTY_SLOT {
                 return None;
             }
-            if eq(slot) {
-                return Some(slot);
+            if slot & fingerprint_mask == fingerprint && eq(slot & self.id_mask) {
+                return Some(slot & self.id_mask);
             }
             idx = (idx + 1) & mask;
         }
@@ -70,6 +84,9 @@ impl InternTable {
 
     #[inline]
     fn insert_unique(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) {
+        if id >= self.id_mask {
+            self.widen_ids(id);
+        }
         if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
             let new_cap = (self.slots.len() * 2).max(64);
             self.grow(new_cap, rehash_fn);
@@ -78,12 +95,29 @@ impl InternTable {
         let mut idx = (hash as usize) & mask;
         loop {
             if self.slots[idx] == EMPTY_SLOT {
-                self.slots[idx] = id;
+                self.slots[idx] = id | (((hash >> 32) as u32) & !self.id_mask);
                 self.len += 1;
                 return;
             }
             idx = (idx + 1) & mask;
         }
+    }
+
+    #[cold]
+    fn widen_ids(&mut self, id: u32) {
+        // Include an extra index value so an all-ones packed ID can never
+        // collide with EMPTY_SLOT, even if its fingerprint is also all ones.
+        let new_mask = u32::MAX >> id.saturating_add(1).leading_zeros();
+        debug_assert!(new_mask > self.id_mask);
+        if self.len != 0 {
+            // Keep the original ID and the remaining high fingerprint bits.
+            // No arena-node reads or rehashing are needed for this conversion.
+            let keep = self.id_mask | !new_mask;
+            for slot in &mut self.slots {
+                if *slot != EMPTY_SLOT { *slot &= keep; }
+            }
+        }
+        self.id_mask = new_mask;
     }
 
     #[cold]
@@ -93,12 +127,13 @@ impl InternTable {
         let mask = new_cap - 1;
         for &slot in &self.slots {
             if slot != EMPTY_SLOT {
-                let h = rehash_fn(slot);
+                let id = slot & self.id_mask;
+                let h = rehash_fn(id);
                 let mut idx = (h as usize) & mask;
                 while new_slots[idx] != EMPTY_SLOT {
                     idx = (idx + 1) & mask;
                 }
-                new_slots[idx] = slot;
+                new_slots[idx] = id | (((h >> 32) as u32) & !self.id_mask);
             }
         }
         self.slots = new_slots;
@@ -108,6 +143,7 @@ impl InternTable {
     fn clear_slots(&mut self) {
         self.slots.fill(EMPTY_SLOT);
         self.len = 0;
+        self.id_mask = PACKED_ID_MASK;
     }
 
     /// Remove `id` (hashed at `hash`) using backward-shift deletion so open-addressing
@@ -124,7 +160,7 @@ impl InternTable {
             if slot == EMPTY_SLOT {
                 return false;
             }
-            if slot == id {
+            if slot & self.id_mask == id {
                 break;
             }
             pos = (pos + 1) & mask;
@@ -138,7 +174,7 @@ impl InternTable {
                 self.slots[gap] = EMPTY_SLOT;
                 break;
             }
-            let home = (rehash_fn(s) as usize) & mask;
+            let home = (rehash_fn(s & self.id_mask) as usize) & mask;
             if ((gap.wrapping_sub(home)) & mask) < ((cur.wrapping_sub(home)) & mask) {
                 self.slots[gap] = s;
                 gap = cur;
@@ -2007,6 +2043,58 @@ impl GlobalArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn packed_fingerprints_filter_candidates_but_still_check_exact_ids() {
+        // All keys collide in the same probe chain; several have the exact
+        // same full hash. Fingerprints must never be treated as equality.
+        let hash = |id: u32| ((id as u64 % 4) << 56) | 63;
+        let mut table = InternTable::default();
+        for id in 0..32 { table.insert_unique(hash(id), id, hash); }
+        let mut comparisons = 0;
+        assert_eq!(table.find((9u64 << 56) | 63, |_| { comparisons += 1; false }), None);
+        assert_eq!(comparisons, 0, "different fingerprints must not read arena nodes");
+        for id in 0..32 {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
+        }
+        assert!(table.remove(hash(16), 16, hash));
+        table.grow(256, hash);
+        for id in 0..32 {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id != 16).then_some(id));
+        }
+    }
+
+    #[test]
+    fn packed_table_widens_without_truncation_and_recompacts_after_rollback() {
+        let hash = |id: u32| (0xffu64 << 56) | ((id as u64) << 6) | 63;
+        let mut table = InternTable::default();
+        let ids = [0, 1, 2, PACKED_ID_MASK - 1, PACKED_ID_MASK, PACKED_ID_MASK + 1,
+            0x7fff_fffe, 0x7fff_ffff, 0x8000_0012, u32::MAX - 1];
+        for &id in &ids[..4] { table.insert_unique(hash(id), id, hash); }
+        assert_eq!(table.id_mask, PACKED_ID_MASK);
+        assert!(table.slots.contains(&0xffff_fffe)); // Valid, not the empty sentinel.
+        for &id in &ids[4..6] { table.insert_unique(hash(id), id, hash); }
+        assert_eq!(table.id_mask, 0x01ff_ffff); // Seven fingerprint bits remain.
+        for &id in &ids[..6] {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
+        }
+        table.insert_unique(hash(ids[6]), ids[6], hash);
+        assert_eq!(table.id_mask, 0x7fff_ffff); // One fingerprint bit remains.
+        for &id in &ids[7..] { table.insert_unique(hash(id), id, hash); }
+        assert_eq!(table.id_mask, u32::MAX);
+        table.grow(128, hash);
+        for &id in &ids {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
+        }
+        assert!(table.remove(hash(0x8000_0012), 0x8000_0012, hash));
+        assert_eq!(table.find(hash(0x8000_0012), |id| id == 0x8000_0012), None);
+        table.rollback_range(0, 3, u32::MAX as usize, hash);
+        assert_eq!(table.id_mask, PACKED_ID_MASK);
+        assert_eq!(table.len, 3);
+        for &id in &ids {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id < 3).then_some(id));
+        }
+    }
 
     #[test]
     fn expr_hot_is_strictly_16_bytes() {
