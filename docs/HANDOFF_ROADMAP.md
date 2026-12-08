@@ -1,27 +1,36 @@
 # 续跑留档与下次唤醒 Roadmap (HANDOFF_ROADMAP.md)
 
 > **用途**：本文件是 `fast-lean-kernel` 项目的**唯一进度事实源（SSOT）与跨会话唤醒记忆**。
-> 下次新开对话或继续对话时，直接读取本文件即可快速恢复上下文，从已验收的 **Demo 2.0（M3 并行 DAG + `.olean`/`.olean.private` 引擎全绿）** 衔接推进 **M4 单线程性能外科手术（Wave 1 P1–P6 & Wave 2 P7–P9，目标 238 Arena `< 2–3s` + 全量 668 模块 `Init`）**。
+> 下次新开对话或继续对话时，直接读取本文件即可快速恢复上下文，从已验收的 **M4 Wave-2b + M5 Checkpoint 08（`d394fd4`，Arena 238 总 CPU `26.30s` / `19.66×` vs Base、45 题对 `official` `95.6% / 22.70×`、`#172` Gruszka 惰性证明块回收 `-56.5%~-63.2%` RSS）** 衔接推进 **M5/M6 下一波（`#171` Value-Level DefEq、`#172` `--lazy-proofs` CLI 接线、`#174` `--serve-kproof`、CI/发布加固 `#209`–`#211`）**。
 
 ---
 
-## 一、最新检查点快照（Checkpoint 07：Wave-5 13 路全胜 / 日累计 56/56 + 全量 668 模块 `Init` 首通 + `.olean` 突破 10.22×）
+## 一、最新检查点快照（Checkpoint 08：Wave-2b 32 核实盘提速 3.35× + M5 零冲突双 PR `#212`/`#213` 合入）
 
-* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | `M4 Wave-1` ✅ | **`M4 Wave-2a`（Wave-5 13/13 并发零失败 + 4 项外包 PR `#188`/`#189`/`#190`/`#192` + `fueled-chain` 回归修复 `96990a9`，11 阶段飞轮全绿、26/26 基线 schema 全绿）✅** → 下一步：**集成收尾外包 PR（`#199` PGO、`#200` `nat_fast.rs`、`#201` 语料画像、`#202` `#194`/`#195`/`#196` 审计修复）+ 解锁 `#174`（M6 `--serve-kproof`）+ 启动 Wave-2b `#131`（`NbeVal: Copy` 外置 `BigUint` 与零 `.to_vec()`，攻坚占总 CPU 82.5% 的 Top-6 慢用例）**
-* **M4-Wave2a (`96990a9`) 48 核实盘成绩单**：
-  * **全量 668 模块 Lean 4.36.0 `Init`（66,150 声明）**：**`20.42s` / `1,329.8 MiB` RSS PASS**（从 `80 GiB OOM` 压缩 **58×**）；`Init.Data.Char.Basic` `0.146s / 31.5 MiB`、`Init.Classical` `0.268s / 55.0 MiB`
-  * **Arena 238**：`238/238 PASS`（`98/98 bad`, 0 误放行）；总 CPU 和 `433.68s → 308.87s →` **`92.68s`**（**`4.68×` vs Base、`3.33×` vs Wave1**）；`--jobs 10` 墙钟 `62.67s →` **`26.46s` (`2.37×`)**；`P50 = 2.33ms`、`P90 = 28.71ms`（**`42.6×` vs Base**）、`P99 = 12.40s`（**`3.55×`**）
-  * **全球 Arena 45 公共用例 PK（45/45 PASS）**：对 **`official`** 胜率 **`86.7%` (39/45)、几何平均 `8.26×`、总耗时 `2.41×`**；对 **`alien`** 胜率 **`64.4%` (29/45)、几何平均 `1.93×`、总耗时 `1.76×`**；对 **`con-ron`** `73.3%`（`5.89×`）；对 **`nanoda`** `55.6%`（`2.63×`）；单项 `beta-ladder` (`14ms`) & `unfold-before-literal-fallback` (`6ms`) 达 **世界 #2**、`app-lam` (`23ms`) & `unfold-before-literal` (`5ms`) 达 **世界 #4**
-  * **`.olean.private` 8 核 vs 官方 `leanchecker --fresh`**：4 模块（18,290 声明）总加速突破 **`10.22×`**（`0.456s` vs `4.658s`，`40,119` vs `960` const/s），峰值 RSS 仅官方 **`0.22×`**（`94.0` vs `434.8 MiB`）
-  * **M6 守护模块 & 离线 HTML 指挥舱**：`src/daemon.rs`（`#183` / PR `#188`，18/18 PASS）与 `GlobalArena::checkpoint/rollback`（`#132`）全部就绪；`scripts/render_html_dashboard.py`（`#186` / PR `#189`）产出纯离线零外链 HTML 指挥舱
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | `M4 Wave-1` ✅ | `M4 Wave-2a` ✅ | **`M4 Wave-2b` (`239e9ca`: `#131` `NbeVal: Copy` + `#199`–`#205` + Structure-Eta + `#208` `scripts/pgo.sh`) ✅** | **`M5/M6-CP08` (`fc713bb` PR `#212` `#172` `olean_lazy.rs` + `d394fd4` PR `#213` `inductive.rs` `loose_bvar_range` 剪枝 + `8cd89cc` PR `#207` `#174` `--serve-kproof` & `#197` 均已合入 `main`，31/31 基线 schema 全绿) ✅**
+* **下一步重点**：
+  1. `#172` 端到端闭环（**已解锁**）：将 `#207` 合入的 `IncrementalCheckSession::check_delta` 接入 `src/parse/olean_lazy.rs` 并补齐 `src/main.rs` `--lazy-proofs` CLI，实测全量 Mathlib `< 2.5 GB` RSS；
+  2. 零冲突 CI/发布与热点队列：`#209`（`scripts/check_arena_266_parity.py` 防假绿）、`#210`（Arena MT 冒烟接入 CI）、`#211`（Windows PGO 回归测试）、`shared-subterm.ndjson`（`subst_levels`/`HashMap` 热点）；
+  3. M5 核心主轨：`#171`（`status:ready`，Value-Level `is_def_eq_val` 攻坚 `magma-n36`/`grind-cancel`），以及跟进在途 Draft PR `#206`（NbE 内存界限）。
+* **M4-Wave2b (`239e9ca`) → M5-CP08 (`d394fd4`) 32 核 (`SA5.8XLARGE64`) 实盘成绩单**：
+  * **Arena 238 健全性与总吞吐**：`238/238 PASS`（**`98/98 bad`, 0 误放行**）；总 CPU 和 `517.08s (Base) → 308.87s (Wave1) → 92.68s (Wave2a) → 27.69s (Wave2b) →` **`26.30s` (M5-CP08)**（较 Base **`19.66×`**、较 Wave-2a **`3.52×`**）；`--jobs 10` 墙钟 `26.46s →` **`8.59s` (Wave2b) / `8.78s` (CP08)**（**`3.01×–3.08×`** vs Wave-2a）；`P50 = 1.24–1.28 ms`、**`P90 = 11.48 ms`**（**`90.8×`** vs Base）、`P99 = 3.25 s`（**`3.82×`** vs Wave-2a）
+  * **PR `#213` (`d394fd4`) `inductive.rs` 剪枝**：`good/perf/prop-struct-projections.ndjson` 从 **`2.004s` (Rank #11) → `0.029s` (Rank #5，提速 `69.1×`)**
+  * **全球 Arena 45 公共用例 PK（45/45 PASS, `d394fd4`）**：对 **`official`** 胜率 **`95.6%` (43/45)、几何平均 `22.70×`、总耗时 `8.54×`**；对 **`con-ron`** **`97.8%` (44/45)、`16.18×`**；对 **`alien`** **`77.8%` (35/45)、`5.31×`、总耗时 `6.24×`**；对 **`nanoda`** **`77.8%` (35/45)、`7.24×`**；对 **`pestka`** **`71.1%` (32/45)、`1.86×`**
+  * **PR `#212` (`fc713bb`, `#172`) Gruszka 惰性证明块回收（Lean 4.36.0 真库, 24 MiB waves）**：
+    * `Init`（668 模块 / 66,150 声明）：峰值 RSS **`549.5 → 202.4 MiB` (`-63.2%`)**，回收 `5.39M` expr (`81.5%`)，剥离后全量校验 **ACCEPTED PASS**
+    * `Std`（994 模块 / 111,901 声明）：峰值 RSS **`631.3 → 274.4 MiB` (`-56.5%`)**，回收 `7.85M` expr (`77.1%`)，剥离后全量校验 **ACCEPTED PASS**
+    * `Lean`（2,419 模块 / 212,552 声明）：加载峰值 RSS **`849.0 → 364.8 MiB` (`-57.0%`)**，回收 `8.77M` expr (`64.3%`)
+  * **`.olean.private` 8 核 vs 官方 `leanchecker --fresh`（Wave-2a 基线）**：4 模块（18,290 声明）总加速 **`10.22×`**（`0.456s` vs `4.658s`），峰值 RSS 仅官方 **`0.22×`**（`94.0` vs `434.8 MiB`）
+  * **M6 守护模块 & 离线 HTML 指挥舱**：`src/daemon.rs`（`#183` / PR `#188`）、`GlobalArena::checkpoint/rollback`（`#132`）与 `src/parse/olean_lazy.rs`（`#172` / PR `#212`）全部就绪；`scripts/render_html_dashboard.py`（`#186` / PR `#189`）已通过 Checkpoint 08 全基线渲染验证
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
-* **架构、飞轮、Goldbach 与多波派单权威文档**：`docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`、`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/GOLDBACH_INTEGRATION_GUIDE.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
-* **Wave-2b / M5 一键飞轮 + 全量 `Init`/`Std` 矩阵验收命令**：
+* **架构、飞轮、Goldbach 与多波派单权威文档**：`docs/M4_TO_M6_DISPATCH_BLUEPRINT.md`、`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/GOLDBACH_INTEGRATION_GUIDE.md`、`docs/BENCHMARK_HISTORY.md`、`docs/CHECKPOINT_LOG.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
+* **M5 一键飞轮 + 离线 HTML 指挥舱验收命令**：
   ```bash
-  cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test unit_kproof_daemon --test cli_e2e
+  cargo test --release --locked
+  python3 scripts/validate_baselines_schema.py --root bench_data --strict
   python3 scripts/bench_init_matrix.py --bin ./target/release/fast-lean-kernel --lean-path "$LEAN_INIT_LIB" --modules Init.Data.Char.Basic,Init.Classical,Init,Std --threads 8 --timeout 90 --mem-limit-gib 8 --json
-  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave2b_flywheel --label M4-Wave2b-48c --commit $(git rev-parse --short HEAD) --jobs 10 --timeout 120 --baseline-arena bench_data/baselines/m4_wave2a_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --olean-suite-modules Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.List.Basic --lean-path "$LEAN_INIT_LIB" --olean-threads 8 --leck-baseline bench_data/baselines/m4_infra_48c_leck_fresh.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json --dashboard-out /tmp/wave2b_flywheel/dashboard.md --json
-  python3 scripts/render_html_dashboard.py --history bench_data/history.jsonl --profile Base=bench_data/baselines/m3_demo2_48c_profile238.json --profile Wave1=bench_data/baselines/m4_wave1_48c_profile238.json --profile Wave2a=bench_data/baselines/m4_wave2a_48c_profile238.json --profile Wave2b=/tmp/wave2b_flywheel/profile.json --olean-ours /tmp/wave2b_flywheel/olean_suite.json --olean-leck bench_data/baselines/m4_infra_48c_leck_fresh.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json -o /tmp/flk_dashboard_wave2b.html
+  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/m5_flywheel --label M5-Next-32c --commit $(git rev-parse --short HEAD) --jobs 10 --timeout 120 --baseline-arena bench_data/baselines/m5_cp08_32c_arena238.json --budget bench_data/budgets/m4_48c_default.json --olean-suite-modules Init.Prelude,Init.Core,Init.Data.Nat.Basic,Init.Data.List.Basic --lean-path "$LEAN_INIT_LIB" --olean-threads 8 --leck-baseline bench_data/baselines/m4_infra_48c_leck_fresh.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json --dashboard-out /tmp/m5_flywheel/dashboard.md --json
+  python3 scripts/render_html_dashboard.py --history bench_data/history.jsonl --profile Base=bench_data/baselines/m3_demo2_48c_profile238.json --profile Wave1=bench_data/baselines/m4_wave1_48c_profile238.json --profile Wave2a=bench_data/baselines/m4_wave2a_48c_profile238.json --profile Wave2b=bench_data/baselines/m4_wave2b_32c_profile238.json --profile CP08=bench_data/baselines/m5_cp08_32c_profile238.json --olean-ours bench_data/baselines/m4_wave2a_48c_olean_suite.json --olean-leck bench_data/baselines/m4_infra_48c_leck_fresh.json --microbench bench_data/baselines/m4_wave3_48c_microbench.json --leaderboard-ref bench_data/baselines/arena_leaderboard_ref.json -o /tmp/flk_dashboard_cp08.html
   ```
 
 ---
@@ -54,6 +63,9 @@
 | Wave-1 (`main` 基线) | 0 (Declined) | **0** | 0 (Declined) | `89 / 89 ✅` | 前端解析/Arena/Level/Nat/Quot/Inductive 核心就绪 |
 | Wave-2 (`Demo 1.0` ✅) | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | `183 passed, 0 failed, 3 ignored ✅` | Spot VM `--jobs 16 --timeout 60` 总耗时 `33.581s`（post-PR-#77） |
 | **M3 (`Demo 2.0` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **`212 passed, 0 failed, 12 ignored` ✅** | Spot VM `--jobs 16` `33.371s` / `--jobs 1` `222.387s`；`--threads 4/8` 等价全绿；`Init.Prelude`/`Init.Core` `.olean`+`.olean.private` `ACCEPTED` |
+| **M4 Wave-2a (`96990a9` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **CI 全绿 ✅** | 48C `--jobs 10` `26.46s` / CPU 和 `92.68s` / `P90=28.71ms`；668 模块 `Init` 首通 `20.42s / 1.33 GiB`；`.olean` 8T `10.22×` `leck` |
+| **M4 Wave-2b (`239e9ca` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **CI 全绿 ✅** | 32C `--jobs 10` `8.59s` / CPU 和 `27.69s` / `P50=1.24ms` / `P90=12.85ms`（`#131` `NbeVal: Copy` + `#203`/`#205` + Structure-Eta） |
+| **M5 CP08 (`d394fd4` ✅)** | **98 / 98 ✅** | **0 ✅** | **140 / 140 ✅** | **CI 全绿 ✅** | 32C `--jobs 10` `8.78s` / CPU 和 **`26.30s`** / **`P90=11.48ms`**；45 题 vs `official` **`95.6% (22.70×)`** / `alien` **`77.8% (5.31×)`**；PR `#212` `Init`/`Std`/`Lean` RSS **`-56.5%~-63.2%`**；PR `#213` `prop-struct-projections` **`69.1×`** |
 
 ---
 
