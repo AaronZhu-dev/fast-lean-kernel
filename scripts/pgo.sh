@@ -3,6 +3,7 @@
 #
 # Usage:
 #   scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+#   scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,16 +16,20 @@ TESTS_DIR=""
 TESTS_EXPLICIT=0
 OUT_DIR=""
 CARGO_BUILD_ARGS=()
+AB_COMPARE=0
 
 usage() {
   cat <<'EOF'
 Usage: scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+       scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
 
 Options:
   --tests DIR     Directory of NDJSON profiling fixtures (defaults to ~/arena-assets
                   or /root/fast-lean-kernel-assets if present, else synthetic fixtures)
   --out-dir DIR   Directory for raw/merged PGO profiles (default: <target>/pgo)
   --offline       Pass --offline to cargo build invocations
+  --ab-compare    Benchmark default-release, target-cpu=native, and PGO release
+                  on the first selected NDJSON fixture; report measured wall time
   -h, --help      Show this help message
 EOF
 }
@@ -69,6 +74,10 @@ while [[ $# -gt 0 ]]; do
       CARGO_BUILD_ARGS+=(--offline)
       shift
       ;;
+    --ab-compare)
+      AB_COMPARE=1
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -82,15 +91,6 @@ while [[ $# -gt 0 ]]; do
 done
 
 find_llvm_profdata() {
-  if [[ -n "${LLVM_PROFDATA:-}" ]]; then
-    if [[ -x "$LLVM_PROFDATA" ]] || command -v "$LLVM_PROFDATA" >/dev/null 2>&1; then
-      printf '%s\n' "$LLVM_PROFDATA"
-      return 0
-    fi
-    echo "error: LLVM_PROFDATA='$LLVM_PROFDATA' is not executable or in PATH" >&2
-    return 1
-  fi
-
   local sysroot host candidate
   sysroot="$("$RUSTC_BIN" --print sysroot 2>/dev/null || true)"
   host="$("$RUSTC_BIN" -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || true)"
@@ -107,6 +107,18 @@ find_llvm_profdata() {
     done
   fi
 
+  if [[ -n "${LLVM_PROFDATA:-}" ]]; then
+    if [[ -x "$LLVM_PROFDATA" ]]; then
+      printf '%s\n' "$LLVM_PROFDATA"
+      return 0
+    elif command -v "$LLVM_PROFDATA" >/dev/null 2>&1; then
+      command -v "$LLVM_PROFDATA"
+      return 0
+    fi
+    echo "error: LLVM_PROFDATA='$LLVM_PROFDATA' is not executable or in PATH" >&2
+    return 1
+  fi
+
   if [[ -n "$sysroot" && -d "$sysroot/lib/rustlib" ]]; then
     candidate="$(find "$sysroot/lib/rustlib" -maxdepth 3 -type f \( -name 'llvm-profdata' -o -name 'llvm-profdata.exe' \) 2>/dev/null | head -n 1 || true)"
     if [[ -n "$candidate" && -x "$candidate" ]]; then
@@ -120,11 +132,17 @@ find_llvm_profdata() {
     return 0
   fi
 
-  echo "error: llvm-profdata not found in rustup sysroot (${sysroot:-unknown}) or PATH." >&2
-  echo "Install the matching rustup llvm-tools component and retry:" >&2
-  echo "  rustup component add llvm-tools" >&2
-  echo "(or llvm-tools-preview, or set LLVM_PROFDATA=/path/to/llvm-profdata matching rustc's LLVM version)" >&2
+  echo "error: llvm-profdata not found in rustup sysroot (${sysroot:-unknown}), LLVM_PROFDATA, or PATH." >&2
+  echo "Install the matching rustup llvm-tools component and retry: rustup component add llvm-tools" >&2
   return 1
+}
+
+rustc_llvm_version() {
+  "$RUSTC_BIN" -vV 2>/dev/null | sed -n 's/^LLVM version: //p' | head -n 1
+}
+
+profdata_llvm_version() {
+  "$1" --version 2>&1 | sed -nE 's/.*LLVM version ([0-9]+(\.[0-9]+)*).*/\1/p' | head -n 1
 }
 
 if ! command -v "$CARGO_BIN" >/dev/null 2>&1; then
@@ -142,7 +160,23 @@ if ! command -v "$RUSTC_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
-LLVM_PROFDATA_BIN="$(find_llvm_profdata)"
+LLVM_PROFDATA_BIN=""
+LLVM_MATCH=0
+if LLVM_PROFDATA_BIN="$(find_llvm_profdata 2>/dev/null)"; then
+  RUSTC_LLVM_VERSION="$(rustc_llvm_version)"
+  PROFDATA_LLVM_VERSION="$(profdata_llvm_version "$LLVM_PROFDATA_BIN")"
+  if [[ -n "$RUSTC_LLVM_VERSION" && "$RUSTC_LLVM_VERSION" == "$PROFDATA_LLVM_VERSION" ]]; then
+    LLVM_MATCH=1
+  else
+    echo "[pgo] incompatible llvm-profdata: rustc LLVM=${RUSTC_LLVM_VERSION:-unknown}, tool LLVM=${PROFDATA_LLVM_VERSION:-unknown} ($LLVM_PROFDATA_BIN)" >&2
+    echo "[pgo] Install matching tools with: rustup component add llvm-tools" >&2
+  fi
+fi
+
+if [[ "$LLVM_MATCH" -ne 1 && "$AB_COMPARE" -ne 1 ]]; then
+  find_llvm_profdata >&2 || true
+  exit 1
+fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 mkdir -p "$TARGET_DIR"
@@ -221,6 +255,50 @@ fi
 BASE_RUSTFLAGS="${RUSTFLAGS:-}"
 STAGE1_BIN="$TARGET_DIR/release/fast-lean-kernel"
 
+build_variant() {
+  local name="$1" flags="$2" variant_target="$TARGET_DIR/ab-$1"
+  echo "[pgo] building $name..."
+  (cd "$REPO_ROOT" && RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }$flags" \
+    CARGO_TARGET_DIR="$variant_target" "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"})
+}
+
+benchmark_variant() {
+  local name="$1" binary="$2" fixture="$3" start end elapsed rc index
+  local samples=()
+  for index in 1 2 3; do
+    rc=0
+    start="$(date +%s%N)"
+    "$binary" "$fixture" >/dev/null || rc=$?
+    end="$(date +%s%N)"
+    if [[ "$rc" -gt 2 ]]; then
+      echo "error: benchmark run failed ($rc): $binary $fixture" >&2
+      return "$rc"
+    fi
+    samples+=("$(( (end - start) / 1000000 ))")
+  done
+  elapsed="$(printf '%s\n' "${samples[@]}" | sort -n | sed -n '2p')"
+  printf '%-18s %8d ms (median of 3; %s ms)\n' "$name" "$elapsed" "${samples[*]}"
+}
+
+if [[ "$AB_COMPARE" -eq 1 ]]; then
+  fixture="${WORKLOAD_FILES[0]}"
+  build_variant default-release ""
+  build_variant native-release "-Ctarget-cpu=native"
+  if [[ "$LLVM_MATCH" -eq 1 ]]; then
+    echo "[pgo] running three-stage PGO build for A/B comparison..."
+  else
+    echo "[pgo] PGO unavailable; reporting measured default/native results only." >&2
+    echo "[pgo] Install matching tools with: rustup component add llvm-tools" >&2
+  fi
+  echo "[pgo] A/B workload: $fixture"
+  printf '%-18s %8s\n' variant wall
+  benchmark_variant default-release "$TARGET_DIR/ab-default-release/release/fast-lean-kernel" "$fixture"
+  benchmark_variant target-cpu=native "$TARGET_DIR/ab-native-release/release/fast-lean-kernel" "$fixture"
+  if [[ "$LLVM_MATCH" -ne 1 ]]; then
+    exit 0
+  fi
+fi
+
 echo "[pgo] Stage 1/3: building instrumented release binary..."
 (
   cd "$REPO_ROOT"
@@ -277,3 +355,6 @@ echo "[pgo] Stage 3/3: building PGO-optimized release binary..."
 echo "[pgo] Done."
 echo "  profile: $MERGED_PROFDATA"
 echo "  binary:  $STAGE1_BIN"
+if [[ "$AB_COMPARE" -eq 1 ]]; then
+  benchmark_variant pgo-release "$STAGE1_BIN" "${WORKLOAD_FILES[0]}"
+fi
