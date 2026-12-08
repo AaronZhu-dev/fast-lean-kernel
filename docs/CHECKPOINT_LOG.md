@@ -15,6 +15,12 @@
   - `scripts/run_scripts_selftest.py --strict`：**`54 / 54 PASS`**（`0 failed`, `2 skipped`）
   - `scripts/audit_repo_hygiene.py --strict`：**4/4 PASS (0 findings)**
   - `cargo test --offline --release`：全仓单测 + 集成测试（含 160 lib + 39 redteam + 30 kproof_wire + 11 kproof_cli + 10 cli_e2e + microbench smoke）**0 failures**
+- **M4 Wave-1 (`4b14b12` + `a3d5954`) 无冲突合入与全链路飞轮实盘验收**：
+  - Wave-3 全部 13 提交与 Wave-1（7 个内核核心文件）**0 文件重叠（`Overlap = 0`）**，无冲突 rebase 至 `a3d5954` 之上，`cargo test --offline --release`（171 lib + 39 redteam + 30 kproof_wire + 19 parallel_kernel + 11 kproof_cli + 10 cli_e2e 等）**0 failures**
+  - **`scripts/flywheel_run.py`（`--jobs 10 --timeout 120`）六段全绿**：`98/98 bad (0 误放行)` + `140/140 good` = **`238 / 238 PASS`**；`P50` 从 `4.89ms → 2.15ms`（**`2.28×`**）、`P90` 从 `1222.0ms → 180.9ms`（**`6.75×`**）、238 用例几何平均提速 **`1.80×`**、总耗时 `433.7s → 308.9s`（`1.40×`）；其中 `proj-applied-struct` **`5,803×`**（`40.34s → 6.95ms`）、`proj-cheap-struct` **`1,949×`**、`ite-taken-branch` **`47.85×`**；仅 `unfold-before-literal-fallback`（`+19.4%`）与超卖并发时 `magma-list-deep-n36`（单进程 `53.56s PASS`）留待 Wave-2 攻坚
+  - **全球 Arena 45 公共用例 PK（45/45 全绿）**：对官方 Lean 4 胜率升至 **`62.2%` (28/45)**、几何平均加速 **`2.87×`**；对 `con-ron` 胜率 **`57.8%`**（`2.05×`）；对世界第一 `alien` 胜率 **`51.1%` (23/45)**
+  - **`.olean.private` 8 核 vs 官方 `leanchecker --fresh`**：4 模块（18,290 声明）总加速跃升至 **`9.92×`**（`0.470s` vs `4.658s`：`Init.Prelude 10.21×`、`Init.Data.List.Basic 10.05×`、`Init.Data.Nat.Basic 9.89×`、`Init.Core 9.57×`），峰值内存仅官方 **`0.22×`**（`95.5` vs `434.8 MiB`）
+  - **Wave-2 解锁**：已解除 `#131`–`#133` 的 `status:blocked` 标签，并将 `Init.Data.Char.Basic`（Wave-1 下仍在 `5.24s` 触发 `2.68 GiB RawVec<NbeVal>::grow_one` OOM）建单 `#158` 列为 Wave-2 头号 P0 任务
 - **实盘数据基线归档与两大 P0 发现**：
   - 归档 3 份标准 `perf` 火焰图基线（`bench_data/baselines/m4_infra_perf_{proj,magma,init}.json`）与 1 份真实 Goldbach 微基准基线（`bench_data/baselines/m4_wave3_48c_microbench.json`：真实 795 KB `.kproof` 解析 **`p50 = 8.78 ms` / `11.39M exprs/s` / `85.24 MB/s`**、`from_arena_range` Delta DAG **`140.8×`**、`SessionCache` 16T 空桶 **`473.2M ops/s`**）
   - **P0 根因发现 #1（全量 `Init` 668 模块 80 GiB OOM）**：在 `origin/main`（pre-Wave-1）上扫描全部 48 个 `Init.*` 顶层模块并二分沿导入链定位至最小根因模块 **`Init.Data.Char.Basic`**（其全部直接导入 `Init.Data.BitVec.BasicAux` `0.62s`、`Init.Data.UInt.BasicAux` `0.88s`、`Init.Data.Nat.Div.Basic` `0.78s` 均通过，而 `Init.Data.Char.Basic` 在 `7.45s` 内单次 `RawVec<NbeVal>::grow_one` 申请 `5.37 GiB` 触发 OOM；主因 pre-Wave-1 `whnf`/`defeq` 对含自由变量+大字面量 `0x110000`/`2^32` 的原生 `Nat` 算子退化为 `DeltaUnfold` 展开 `Nat.rec`）。已建立 `#158` 作为晚间合入 `f450b9f` 后的头号验收门禁。

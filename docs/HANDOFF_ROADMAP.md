@@ -5,20 +5,24 @@
 
 ---
 
-## 一、最新检查点快照（Checkpoint 05：Wave-3 全胜收官、日累计 34/34 并发闭环与 `Init.Data.Char.Basic` OOM 根因定位）
+## 一、最新检查点快照（Checkpoint 05：Wave-1 已合入验收 + Wave-3 12 路收官 + Wave-2 全面解锁）
 
-* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建、CI、数据飞轮、Goldbach KProof CLI/微基准/红队与 Arena 提交包` ✅ 全绿合入 `origin/main`**（Wave-2 22/22 + Wave-3 12/12 = **当日 34/34 并发任务 0 失败**、`54/54` 脚本自检绿、`0` 文档断链、与家用机 `f450b9f` 及 `#118` 0 冲突）→ 下一步：**晚间合入家用机 Wave 1 (`f450b9f`) → 一键跑飞轮 + 火焰图对比 + 验证 `#158` (`Init.Data.Char.Basic` 5 GiB `Vec<NbeVal>` OOM 消除) → 解锁 Wave 2 (`#131`–`#133`)**
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建/CI/数据飞轮/Goldbach KProof/Arena 包`（当日 34/34 并发任务 0 失败）+ `M4 Wave-1 (4b14b12 + a3d5954)` ✅ 双双全绿合入 `origin/main` 并完成 48 核实盘验收** → 下一步：**立即开打已解锁的 M4 Wave-2（`#131`–`#133` + P0 `#158` `Init.Data.Char.Basic` `Vec<NbeVal>` OOM）冲刺 238 Arena `<2–3s` 与全量 `Init` 668 模块，同步并行消化 Wave-4 外围任务（`#159`–`#167`）**
+* **Wave-1 48 核实盘成绩单（`238/238 PASS`, `0` 误放行）**：
+  * `P50`: `4.89ms → 2.15ms`（**`2.28×`**）；`P90`: `1222.0ms → 180.9ms`（**`6.75×`**）；238 用例几何平均 **`1.80×`**；总耗时 `433.7s → 308.9s`（`1.40×`）
+  * 全球 Arena 45 公共用例对官方胜率 **`62.2%`**（几何平均 **`2.87×`**），对 `alien` 胜率 **`51.1%`**
+  * `.olean.private` 8 核 vs 官方 `leanchecker --fresh` 总加速跃升至 **`9.92×`**（`0.470s` vs `4.658s`），峰值 RSS 仅官方 **`0.22×`**
+  * 剩余 Top-5 慢用例（总计 ~197s）直指 Wave-2：`magma-list-deep-n36` (`53.6s`)、`unfold-before-literal-fallback` (`50.3s`)、`unfold-before-literal` (`42.7s`)、`grind-field-kernel-cancel` (`28.0s`)、`app-lam` (`22.3s`)；全量 `Init` 阻断点锁定为 `Init.Data.Char.Basic`（`#158`）
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
 * **架构、飞轮与 Arena 权威文档**：`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
-* **晚间家用机合入 `f450b9f` 一键飞轮 + OOM 回归 + 火焰图对比验收命令**：
+* **Wave-2 合入后一键飞轮 + OOM 回归 + 火焰图对比验收命令**：
   ```bash
-  git fetch origin && git rebase origin/main
   cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test cli_e2e
   ./target/release/fast-lean-kernel --olean Init.Data.Char.Basic --lean-path "$LEAN_INIT_LIB" -j 1 --stats
-  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave1_flywheel --label M4-Wave1 --commit $(git rev-parse --short HEAD) --jobs 16 --timeout 60 --baseline-arena bench_data/baselines/m3_demo2_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --history bench_data/history.jsonl --doc docs/BENCHMARK_HISTORY.md
-  python3 scripts/compare_wave_profiles.py --stage Base=bench_data/baselines/m4_infra_48c_profile238.json --stage Wave1=/tmp/wave1_flywheel/profile.json
-  python3 scripts/compare_arena_leaderboard.py --ours /tmp/wave1_flywheel/profile.json --ref bench_data/baselines/arena_leaderboard_ref.json
-  python3 scripts/diff_flamegraph_summary.py --base bench_data/baselines/m4_infra_perf_proj.json --cand /tmp/wave1_perf_proj.json
+  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave2_flywheel --label M4-Wave2 --commit $(git rev-parse --short HEAD) --jobs 10 --timeout 120 --baseline-arena bench_data/baselines/m4_wave1_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --history bench_data/history.jsonl --doc docs/BENCHMARK_HISTORY.md
+  python3 scripts/compare_wave_profiles.py --stage Base=bench_data/baselines/m4_infra_48c_profile238.json --stage Wave1=bench_data/baselines/m4_wave1_48c_profile238.json --stage Wave2=/tmp/wave2_flywheel/profile.json
+  python3 scripts/compare_arena_leaderboard.py --ours /tmp/wave2_flywheel/profile.json --ref bench_data/baselines/arena_leaderboard_ref.json
+  python3 scripts/diff_flamegraph_summary.py --base bench_data/baselines/m4_infra_perf_proj.json --cand /tmp/wave2_perf_proj.json
   ```
 
 ---
