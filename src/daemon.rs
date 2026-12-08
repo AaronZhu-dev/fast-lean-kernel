@@ -105,6 +105,7 @@ pub struct DaemonSummary {
 }
 
 enum Request {
+    Invalid(Option<String>, &'static str),
     Ping(Option<String>),
     Stats(Option<String>),
     Shutdown(Option<String>),
@@ -337,11 +338,14 @@ impl<'a> Parser<'a> {
             Some("shutdown") => Ok(Request::Shutdown(request.id)),
             Some("check") | None => {
                 if request.kproof.is_empty() {
-                    return Err("check requires nonempty kproof");
+                    return Ok(Request::Invalid(
+                        request.id,
+                        "check requires nonempty kproof",
+                    ));
                 }
                 Ok(Request::Check(request))
             }
-            _ => Err("unknown command"),
+            _ => Ok(Request::Invalid(request.id, "unknown command")),
         }
     }
 }
@@ -370,6 +374,8 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool>
 /// Serve until shutdown, EOF, or an I/O failure. Every returned backend result
 /// is rolled back before output, including when writing or flushing fails.
 /// The byte limit excludes LF; an optional CR counts towards the limit.
+/// IDs are echoed after successful field parsing, including command validation
+/// errors. Malformed JSON or invalid field schemas do not have a trusted ID.
 pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
     mut reader: R,
     writer: &mut W,
@@ -395,6 +401,10 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
         };
         let mut shutdown = false;
         let response = match request {
+            Ok(Request::Invalid(id, error)) => {
+                summary.errors += 1;
+                CheckResponse::error(error).json(id.as_deref())
+            }
             Ok(Request::Check(request)) => {
                 let response = backend.check_kproof(&request);
                 backend.rollback_after_check();
