@@ -102,6 +102,15 @@ impl<K: Eq, V> GenMap<K, V> {
         self.len == 0
     }
 
+    /// Enumerate only live values; stale generations may contain recycled handles.
+    pub(crate) fn values_current(&self) -> impl Iterator<Item = &V> {
+        let slots = if self.len == 0 { &[][..] } else { &self.slots[..] };
+        slots.iter().filter_map(move |slot| match slot {
+            Some((generation, _, value)) if *generation == self.gen => Some(value),
+            _ => None,
+        })
+    }
+
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.len()
@@ -369,6 +378,20 @@ pub struct TypedBumpArena<V, E, S> {
     pub vals: ScratchPool<V>,
     pub envs: ScratchPool<E>,
     pub spines: ScratchPool<S>,
+    reuse: ReuseSlots,
+    prefix_writes: Vec<ValId>,
+    allocations: u64,
+}
+
+/// Free handles belong to one evaluator invocation only. Nested evaluators
+/// suspend the outer lists so they cannot reuse slots below their rollback mark.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReuseSlots {
+    pub vals: Vec<u32>,
+    pub envs: Vec<u32>,
+    pub spines: Vec<u32>,
+    write_floor: usize,
+    write_start: usize,
 }
 
 impl<V, E, S> Default for TypedBumpArena<V, E, S> {
@@ -387,12 +410,19 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             vals: ScratchPool::with_capacity(vals_cap),
             envs: ScratchPool::with_capacity(envs_cap),
             spines: ScratchPool::with_capacity(spines_cap),
+            reuse: ReuseSlots::default(),
+            prefix_writes: Vec::new(),
+            allocations: 0,
         }
     }
 
     #[inline]
     pub fn alloc_val(&mut self, v: V) -> ValId {
-        ValId(self.vals.alloc(v))
+        self.allocations = self.allocations.wrapping_add(1);
+        ValId(if let Some(id) = self.reuse.vals.pop() {
+            *self.vals.get_mut(id) = v;
+            id
+        } else { self.vals.alloc(v) })
     }
 
     #[inline]
@@ -402,12 +432,21 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn get_val_mut(&mut self, id: ValId) -> &mut V {
+        // Forcing a thunk can create an old-to-new edge. Remember these writes
+        // for all enclosing evaluators; environments and spines are immutable.
+        if (id.0 as usize) < self.reuse.write_floor {
+            self.prefix_writes.push(id);
+        }
         self.vals.get_mut(id.0)
     }
 
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
-        EnvId(self.envs.alloc(e))
+        self.allocations = self.allocations.wrapping_add(1);
+        EnvId(if let Some(id) = self.reuse.envs.pop() {
+            *self.envs.get_mut(id) = e;
+            id
+        } else { self.envs.alloc(e) })
     }
 
     #[inline]
@@ -417,8 +456,45 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn alloc_spine(&mut self, s: S) -> SpineId {
-        SpineId(self.spines.alloc(s))
+        self.allocations = self.allocations.wrapping_add(1);
+        SpineId(if let Some(id) = self.reuse.spines.pop() {
+            *self.spines.get_mut(id) = s;
+            id
+        } else { self.spines.alloc(s) })
     }
+
+    pub(crate) fn allocations(&self) -> u64 { self.allocations }
+
+    pub(crate) fn begin_reuse_scope(&mut self) -> ReuseSlots {
+        let previous = std::mem::take(&mut self.reuse);
+        self.reuse.write_floor = self.vals.len();
+        self.reuse.write_start = self.prefix_writes.len();
+        previous
+    }
+
+    pub(crate) fn end_reuse_scope(&mut self, previous: ReuseSlots) {
+        // Preserve inner writes to an outer prefix, compacting only the child
+        // tail so enclosing collectors' journal marks remain valid.
+        let start = self.reuse.write_start;
+        let mut out = start;
+        for i in start..self.prefix_writes.len() {
+            let id = self.prefix_writes[i];
+            if (id.0 as usize) < previous.write_floor {
+                self.prefix_writes[out] = id;
+                out += 1;
+            }
+        }
+        self.prefix_writes.truncate(out);
+        self.reuse = previous;
+    }
+
+    pub(crate) fn mutation_mark(&self) -> usize { self.prefix_writes.len() }
+
+    pub(crate) fn prefix_writes_since(&self, mark: usize) -> &[ValId] {
+        &self.prefix_writes[mark..]
+    }
+
+    pub(crate) fn reuse_slots(&mut self) -> &mut ReuseSlots { &mut self.reuse }
 
     #[inline]
     pub fn get_spine(&self, id: SpineId) -> &S {
@@ -436,6 +512,10 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.prefix_writes.retain(|id| (id.0 as usize) < mark.vals);
+        self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
+        self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
+        self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
         self.vals.rollback(mark.vals);
         self.envs.rollback(mark.envs);
         self.spines.rollback(mark.spines);
@@ -443,12 +523,30 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn clear(&mut self) {
+        self.reuse.vals.clear();
+        self.prefix_writes.clear();
+        self.reuse.envs.clear();
+        self.reuse.spines.clear();
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
+        // Each backing arena may clear its slots below. No free handle may
+        // survive that clear, even when the caller did not call clear() first.
+        self.reuse.vals.clear();
+        self.reuse.envs.clear();
+        self.reuse.spines.clear();
+        self.prefix_writes.clear();
+        if self.prefix_writes.capacity() > 65_536 {
+            self.prefix_writes.shrink_to(16_384);
+        }
+        for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
+            if free.capacity() > 65_536 {
+                free.shrink_to(16_384);
+            }
+        }
         self.vals.shrink_to_if_gt(65_536, 16_384);
         self.envs.shrink_to_if_gt(65_536, 16_384);
         self.spines.shrink_to_if_gt(65_536, 16_384);
@@ -479,6 +577,12 @@ pub struct ScratchArena {
     pub bytes: Vec<u8>,
     /// Externalized `BigUint` pool backing `NbeVal::LitNatBig(u32)` so `NbeVal: Copy`.
     pub big_nats: Vec<BigUint>,
+    /// Invocation-local cold slots; suspended together with nested NbE reuse.
+    pub(crate) big_nat_free: Vec<u32>,
+    /// Cumulative allocation pressure, rounded to 64-bit limbs. This counts
+    /// used digits, not BigUint's private allocator capacity; never reset by
+    /// rollback so nested evaluators can independently measure their delta.
+    pub(crate) big_nat_allocated_bytes: u64,
     /// O(1)-clearable local definitional-equality cache.
     pub defeq_cache: GenMap<(u32, u32), bool>,
     /// O(1)-clearable local WHNF reduction cache.
@@ -520,6 +624,8 @@ impl ScratchArena {
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
             big_nats: Vec::new(),
+            big_nat_free: Vec::new(),
+            big_nat_allocated_bytes: 0,
             defeq_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
@@ -541,6 +647,8 @@ impl ScratchArena {
             val_buf: Vec::with_capacity(256),
             bytes: Vec::with_capacity(4096),
             big_nats: Vec::new(),
+            big_nat_free: Vec::new(),
+            big_nat_allocated_bytes: 0,
             defeq_cache: GenMap::with_capacity_pow2(defeq_cap),
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
@@ -552,6 +660,20 @@ impl ScratchArena {
             defeq_pool: Vec::new(),
             infer_pool: Vec::new(),
             reset_count: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn alloc_big_nat(&mut self, value: BigUint) -> u32 {
+        let bytes = value.bits().div_ceil(64).saturating_mul(8);
+        self.big_nat_allocated_bytes = self.big_nat_allocated_bytes.wrapping_add(bytes);
+        if let Some(id) = self.big_nat_free.pop() {
+            self.big_nats[id as usize] = value;
+            id
+        } else {
+            let id = u32::try_from(self.big_nats.len()).expect("ScratchArena::big_nats overflow");
+            self.big_nats.push(value);
+            id
         }
     }
 
@@ -596,6 +718,7 @@ impl ScratchArena {
         self.val_buf.clear();
         self.bytes.clear();
         self.big_nats.clear();
+        self.big_nat_free.clear();
         self.defeq_pair_buf.clear();
         self.clear_caches_o1();
         self.reset_count += 1;
@@ -622,7 +745,11 @@ impl ScratchArena {
         }
         if self.big_nats.capacity() > 4_096 {
             self.big_nats.clear();
+            self.big_nat_free.clear();
             self.big_nats.shrink_to(1_024);
+        }
+        if self.big_nat_free.capacity() > 4_096 {
+            self.big_nat_free.shrink_to(1_024);
         }
         if self.defeq_pair_buf.capacity() > 65_536 {
             self.defeq_pair_buf.clear();
@@ -852,6 +979,44 @@ mod tests {
         assert_eq!(scratch.whnf_cache.get(&1), None);
         assert_eq!(scratch.infer_cache.get(&1), None);
         assert_eq!(scratch.prop_cache.get(&7), None);
+    }
+
+    #[test]
+    fn typed_bump_rollback_drops_truncated_prefix_writes() {
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let mark = bump.mark();
+        let val = bump.alloc_val(7);
+        let outer = bump.begin_reuse_scope();
+        *bump.get_val_mut(val) = 9;
+        assert_eq!(bump.prefix_writes, vec![val]);
+        bump.rollback(mark);
+        assert!(bump.prefix_writes.is_empty());
+        bump.end_reuse_scope(outer);
+        assert_eq!(bump.alloc_val(11).0, 0);
+    }
+
+    #[test]
+    fn typed_bump_shrink_discards_free_handles_and_excess_capacity() {
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        for i in 0..70_000 {
+            let v = bump.alloc_val(i);
+            let e = bump.alloc_env(i as u32);
+            let s = bump.alloc_spine(i as u16);
+            // Publish free handles only after all allocations are complete.
+            assert_eq!(v.0, e.0);
+            assert_eq!(v.0, s.0);
+        }
+        bump.reuse.vals.extend(0..70_000);
+        bump.reuse.envs.extend(0..70_000);
+        bump.reuse.spines.extend(0..70_000);
+        bump.shrink_if_bloated(); // Deliberately no preceding clear().
+        assert!(bump.reuse.vals.is_empty() && bump.reuse.envs.is_empty() && bump.reuse.spines.is_empty());
+        assert!(bump.reuse.vals.capacity() <= 65_536);
+        assert!(bump.reuse.envs.capacity() <= 65_536);
+        assert!(bump.reuse.spines.capacity() <= 65_536);
+        assert_eq!(bump.alloc_val(7).0, 0);
+        assert_eq!(bump.alloc_env(8).0, 0);
+        assert_eq!(bump.alloc_spine(9).0, 0);
     }
 
     #[test]

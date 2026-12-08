@@ -546,6 +546,8 @@ fn is_def_eq_loop<'a>(
                                 Some((2, _, _))
                             );
                             let mut all_truly_cheap = !is_ordinary_regular;
+                            let mut differing_args = 0u64;
+                            let mut untracked_difference = false;
                             let mut any_nat_rec_diff = false;
                             let is_abbrev = is_abbrev_def(env, tc.decl_cutoff, cname);
                             let diff_mark = a2_end;
@@ -573,6 +575,11 @@ fn is_def_eq_loop<'a>(
                                     continue;
                                 }
                                 all_quick_eq = false;
+                                if i < 64 {
+                                    differing_args |= 1u64 << i;
+                                } else {
+                                    untracked_difference = true;
+                                }
                                 tc.scratch.expr_buf.push(a1);
                                 tc.scratch.expr_buf.push(a2);
                                 if all_truly_cheap {
@@ -613,7 +620,14 @@ fn is_def_eq_loop<'a>(
                                 || all_truly_cheap
                                 || should_try_args_before_unfold(env, tc.decl_cutoff, cname)
                                 || env.well_known.nat_bin_op(cname).is_some()
-                                || any_nat_rec_diff;
+                                || any_nat_rec_diff
+                                || (!untracked_difference
+                                    && matches!(env.arena.get_decl(did),
+                                        Decl::Definition { hints: ReducibilityHints::Regular(_), .. })
+                                    && differing_args & !elim_wrapper_used_mask(
+                                        env, &tc.pool, tc.decl_cutoff, did,
+                                        &tc.scratch.expr_buf[expr_mark..a1_end],
+                                    ) == 0);
                             let diff_end = tc.scratch.expr_buf.len();
                             if allow_shortcut && diff_end > diff_mark {
                                 let pairs = build_interleaved_pairs_cheap_first_into(
@@ -1697,7 +1711,7 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
 #[inline]
 fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
     let mut cur = pool.strip_mdata(e);
-    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
     for _ in 0..max_steps {
         let hot = pool.get_expr(cur)?;
         match hot.tag {
@@ -1748,7 +1762,7 @@ fn try_eval_native_nat_before_unfold<'a>(
     let mut a0 = ExprId::INVALID;
     let mut a1 = ExprId::INVALID;
     let mut n_args = 0usize;
-    let max_steps = tc.pool.arena.expr_hot.len() + tc.pool.scratch_len() + 4;
+    let max_steps = tc.pool.arena().expr_hot.len() + tc.pool.scratch_len() + 4;
     let head = {
         let mut out = None;
         for _ in 0..max_steps {
@@ -2658,6 +2672,167 @@ fn is_truly_cheap_expr(
     true
 }
 
+/// Bounded abstract interpretation for congruence ordering only. Track possibly
+/// used wrapper parameters and nullary constructors, without evaluating arithmetic.
+/// Known enum cases discard dead branches; unknown cases union all branches.
+/// Thus `false && expensive` unfolds immediately, while symbolic conditions can
+/// still use congruence before expanding costly arithmetic. Unknown syntax/budget
+/// exhaustion returns ALL bits. No result of this analysis establishes equality.
+fn elim_wrapper_used_mask(
+    env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32,
+    did: crate::types::DeclId, args: &[ExprId],
+) -> u64 {
+    #[derive(Clone, Copy)]
+    struct Value { used: u64, ctor: Option<NameId> }
+    const UNKNOWN: Value = Value { used: u64::MAX, ctor: None };
+    const LOCAL: Value = Value { used: 0, ctor: None };
+    fn definition(
+        env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32,
+        did: crate::types::DeclId, actual: &[Value], budget: &mut usize, depth: usize,
+    ) -> Value {
+        if depth == 0 { return UNKNOWN; }
+        let Decl::Definition { val, safety: DefinitionSafety::Safe, .. } =
+            env.arena.get_decl(did) else { return UNKNOWN; };
+        let mut expr = *val;
+        let mut bindings = [LOCAL; 64];
+        let mut len = 0;
+        loop {
+            if *budget == 0 { return UNKNOWN; }
+            *budget -= 1;
+            let hot = env.arena.get_expr(expr);
+            match hot.tag {
+                ExprTag::MData => expr = ExprId(hot.a),
+                ExprTag::Lam if len < bindings.len() => {
+                    bindings[len] = actual.get(len).copied().unwrap_or(UNKNOWN);
+                    len += 1;
+                    expr = ExprId(hot.b);
+                }
+                ExprTag::Lam => return UNKNOWN,
+                _ => break,
+            }
+        }
+        evaluate(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
+    }
+    fn evaluate(
+        env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, mut expr: ExprId,
+        bindings: &[Value], budget: &mut usize, depth: usize,
+    ) -> Value {
+        if depth == 0 || *budget == 0 { return UNKNOWN; }
+        *budget -= 1;
+        let Some(hot) = pool.get_expr(expr) else { return UNKNOWN; };
+        match hot.tag {
+            ExprTag::BVar => bindings.len().checked_sub(hot.a as usize + 1)
+                .map_or(UNKNOWN, |i| bindings[i]),
+            ExprTag::Const => {
+                let name = NameId(hot.a);
+                if env.get_ctor(cutoff, name).is_some_and(|c|
+                    c.num_params == 0 && c.num_fields == 0) {
+                    Value { used: 0, ctor: Some(name) }
+                } else { UNKNOWN }
+            }
+            ExprTag::MData => evaluate(env, pool, cutoff, ExprId(hot.a), bindings, budget, depth - 1),
+            ExprTag::Lam => {
+                // Minor arguments are functions of constructor fields. Those
+                // binders are local, not parameters of the enclosing wrapper.
+                let mut extended = [LOCAL; 64];
+                extended[..bindings.len()].copy_from_slice(bindings);
+                let mut len = bindings.len();
+                loop {
+                    if *budget == 0 || len == extended.len() { return UNKNOWN; }
+                    *budget -= 1;
+                    let Some(h) = pool.get_expr(expr) else { return UNKNOWN; };
+                    match h.tag {
+                        ExprTag::Lam => { len += 1; expr = ExprId(h.b); }
+                        ExprTag::MData => expr = ExprId(h.a),
+                        _ => break,
+                    }
+                }
+                evaluate(env, pool, cutoff, expr, &extended[..len], budget, depth - 1)
+            }
+            ExprTag::App => {
+                let application = expr;
+                let mut args = [ExprId(0); 64];
+                let mut len = 0;
+                loop {
+                    if *budget == 0 { return UNKNOWN; }
+                    *budget -= 1;
+                    let Some(h) = pool.get_expr(expr) else { return UNKNOWN; };
+                    match h.tag {
+                        ExprTag::App if len < args.len() => {
+                            args[len] = ExprId(h.b); len += 1; expr = ExprId(h.a);
+                        }
+                        ExprTag::MData => expr = ExprId(h.a),
+                        ExprTag::App => return UNKNOWN,
+                        _ => break,
+                    }
+                }
+                args[..len].reverse();
+                let Some(head) = pool.get_expr(expr) else { return UNKNOWN; };
+                if head.tag != ExprTag::Const {
+                    return evaluate(env, pool, cutoff, expr, bindings, budget, depth - 1);
+                }
+                let name = NameId(head.a);
+                if let Some(rec) = env.get_rec(cutoff, name) {
+                    let minors = (rec.num_params as usize) + (rec.num_motives as usize);
+                    let end = minors + rec.num_minors as usize;
+                    let major = end + rec.num_indices as usize;
+                    if major >= len || rec.all.len() != 1 || rec.num_motives != 1
+                        || !env.get_ind_meta(cutoff, rec.all[0]).is_some_and(|m| !m.is_rec) {
+                        return UNKNOWN;
+                    }
+                    let scrut = evaluate(env, pool, cutoff, args[major], bindings, budget, depth - 1);
+                    if let Some(ctor) = scrut.ctor.and_then(|n| env.get_ctor(cutoff, n)) {
+                        if ctor.indep_ind == rec.all[0] && ctor.cidx < rec.num_minors {
+                            let mut selected = evaluate(env, pool, cutoff,
+                                args[minors + ctor.cidx as usize], bindings, budget, depth - 1);
+                            selected.used |= scrut.used;
+                            return selected;
+                        }
+                    }
+                    let mut result = Value { used: scrut.used, ctor: None };
+                    for (i, &minor) in args[minors..end].iter().enumerate() {
+                        let branch = evaluate(env, pool, cutoff, minor, bindings, budget, depth - 1);
+                        result.used |= branch.used;
+                        if i == 0 { result.ctor = branch.ctor; }
+                        else if result.ctor != branch.ctor { result.ctor = None; }
+                    }
+                    result
+                } else {
+                    let Some(did) = env.get_registered(cutoff, name) else { return UNKNOWN; };
+                    let expandable = match env.arena.get_decl(did) {
+                        Decl::Definition { hints: ReducibilityHints::Abbrev, .. } => true,
+                        Decl::Definition { hints: ReducibilityHints::Regular(_), .. } =>
+                            matches!(delta_priority(env, pool, cutoff, application), Some((3, _, _))),
+                        _ => false,
+                    };
+                    if !expandable {
+                        return UNKNOWN;
+                    }
+                    let mut actual = [LOCAL; 64];
+                    for (i, &arg) in args[..len].iter().enumerate() {
+                        actual[i] = evaluate(env, pool, cutoff, arg, bindings, budget, depth - 1);
+                    }
+                    definition(env, pool, cutoff, did, &actual[..len], budget, depth - 1)
+                }
+            }
+            _ => UNKNOWN,
+        }
+    }
+    let mut actual = [LOCAL; 64];
+    if args.len() > actual.len() { return u64::MAX; }
+    for (i, &arg) in args.iter().enumerate() {
+        // Give each constructor probe its own small budget. A large dead
+        // argument cannot consume the wrapper analysis' budget or allocate.
+        let ctor = evaluate(env, pool, cutoff, arg, &[], &mut 64, 16).ctor;
+        actual[i] = Value { used: 1u64 << i, ctor };
+    }
+    let tracked = if args.len() == 64 { u64::MAX } else { (1u64 << args.len()) - 1 };
+    if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
+        return tracked;
+    }
+    definition(env, pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used & tracked
+}
+
 /// Reducibility priority for Lazy Delta:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
 /// > `Definition(Opaque)` > `Theorem`.
@@ -2670,7 +2845,7 @@ fn delta_priority(
 ) -> Option<(u8, u32, u8)> {
     let mut cur = pool.strip_mdata(term);
     let mut spine_len = 0usize;
-    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
     let mut head_hot = None;
     for _ in 0..max_steps {
         let hot = pool.get_expr(cur)?;
@@ -4757,6 +4932,9 @@ mod tests {
         let n_nat_wrap = arena.intern_name_str(NameId::ANONYMOUS, "myNatWrap");
         let n_plain_reg = arena.intern_name_str(NameId::ANONYMOUS, "plainReg");
         let n_plain_abbrev = arena.intern_name_str(NameId::ANONYMOUS, "plainAbbrev");
+        let n_lazy_and = arena.intern_name_str(NameId::ANONYMOUS, "lazyAnd");
+        let n_strict_both = arena.intern_name_str(NameId::ANONYMOUS, "strictBoth");
+        let n_nested_strict = arena.intern_name_str(NameId::ANONYMOUS, "nestedStrict");
         let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
 
         let bool_c = arena.intern_const(n_bool, &[]);
@@ -4799,7 +4977,31 @@ mod tests {
         let ite_hop_val = mk_4lam(&mut arena, bool_motive_ty, bool_c, abbrev_cases_c);
         let nat_wrap_val = mk_4lam(&mut arena, nat_motive_ty, nat_c, nrec_1);
 
-        let decls = vec![
+        let false_c = arena.intern_const(n_false, &[]);
+        let motive = arena.intern_lam(nx, bool_c, bool_c, BinderInfo::Default);
+        let mut make_binary = |head, left_branch, right_branch, major| {
+            let e = arena.intern_app(head, motive);
+            let e = arena.intern_app(e, left_branch);
+            let e = arena.intern_app(e, right_branch);
+            arena.intern_app(e, major)
+        };
+        let lazy_body = make_binary(brec_1, false_c, b0, b1);
+        let strict_body = make_binary(brec_1, b0, b0, b1);
+        let nested_branch = make_binary(brec_1, false_c, true_c, b0);
+        let nested_body = make_binary(abbrev_cases_c, nested_branch, nested_branch, b1);
+        let binary_ty_1 = arena.intern_forall(nx, bool_c, bool_c, BinderInfo::Default);
+        let binary_ty = arena.intern_forall(nx, bool_c, binary_ty_1, BinderInfo::Default);
+        let mut binary_defs = Vec::new();
+        for (name, body) in [(n_lazy_and, lazy_body), (n_strict_both, strict_body),
+                             (n_nested_strict, nested_body)] {
+            let inner = arena.intern_lam(nx, bool_c, body, BinderInfo::Default);
+            let val = arena.intern_lam(nx, bool_c, inner, BinderInfo::Default);
+            binary_defs.push(Decl::Definition { name, level_params: Box::new([]),
+                ty: binary_ty, val, hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe, all: Box::new([name]) });
+        }
+
+        let mut decls = vec![
             Decl::Inductive(InductiveInfo {
                 name: n_bool,
                 level_params: Box::new([]),
@@ -4807,7 +5009,7 @@ mod tests {
                 num_params: 0,
                 num_indices: 0,
                 all: Box::new([n_bool]),
-                ctors: Box::new([n_true, n_false]),
+                ctors: Box::new([n_false, n_true]),
                 num_nested: 0,
                 is_rec: false,
                 is_unsafe: false,
@@ -4818,7 +5020,7 @@ mod tests {
                 level_params: Box::new([]),
                 ty: bool_c,
                 indep_ind: n_bool,
-                cidx: 0,
+                cidx: 1,
                 num_params: 0,
                 num_fields: 0,
                 is_unsafe: false,
@@ -4828,7 +5030,7 @@ mod tests {
                 level_params: Box::new([]),
                 ty: bool_c,
                 indep_ind: n_bool,
-                cidx: 1,
+                cidx: 0,
                 num_params: 0,
                 num_fields: 0,
                 is_unsafe: false,
@@ -4947,6 +5149,7 @@ mod tests {
                 all: Box::new([n_plain_abbrev]),
             },
         ];
+        decls.extend(binary_defs);
         let arena = finalize_arena(arena, decls);
         let (mut env, mut tc) = setup_env(&arena);
 
@@ -4956,7 +5159,7 @@ mod tests {
                 name: n_bool,
                 level_params: Box::new([]),
                 all: Box::new([n_bool]),
-                ctors: Box::new([n_true, n_false]),
+                ctors: Box::new([n_false, n_true]),
                 num_params: 0,
                 num_indices: 0,
                 num_nested: 0,
@@ -5034,6 +5237,25 @@ mod tests {
         assert_eq!(p_unsat, Some((2, 0, 1)));
         assert_eq!(p_nat, Some((2, 0, 1)));
         assert_eq!(p_reg, Some((2, 100, 1)));
+        let false_arg = tc.pool.mk_const(n_false, &[]);
+        let true_arg = tc.pool.mk_const(n_true, &[]);
+        let unknown_arg = tc.pool.mk_fvar(FVarId(777));
+        for (name, args, expected) in [
+            (n_lazy_and, [false_arg, unknown_arg], 1),
+            (n_lazy_and, [true_arg, unknown_arg], 3),
+            (n_lazy_and, [unknown_arg, unknown_arg], 3),
+            (n_strict_both, [false_arg, unknown_arg], 3),
+            (n_nested_strict, [false_arg, unknown_arg], 3),
+        ] {
+            let did = env.get_registered(tc.decl_cutoff, name).unwrap();
+            assert_eq!(elim_wrapper_used_mask(&env, &tc.pool, tc.decl_cutoff, did, &args), expected);
+        }
+        let and_c = tc.pool.mk_const(n_lazy_and, &[]);
+        let nested_0 = tc.pool.mk_app(and_c, false_arg);
+        let nested_false = tc.pool.mk_app(nested_0, unknown_arg);
+        let did = env.get_registered(tc.decl_cutoff, n_lazy_and).unwrap();
+        assert_eq!(elim_wrapper_used_mask(&env, &tc.pool, tc.decl_cutoff, did,
+            &[nested_false, unknown_arg]), 1);
         assert!(p_abbrev > p_direct);
         assert!(p_direct > p_reg);
         assert!(p_hop > p_reg);

@@ -264,7 +264,7 @@ fn hash_expr_str(s: &str) -> u64 {
 /// Two-tier thread-local scratch expression pool over an immutable `GlobalArena`.
 #[derive(Debug)]
 pub struct ExprPool<'a> {
-    pub arena: &'a GlobalArena,
+    arena: &'a GlobalArena,
     pub levels: LevelPool<'a>,
     scratch_exprs: Vec<ExprHot>,
     scratch_cold_levels: Vec<LevelId>,
@@ -272,6 +272,13 @@ pub struct ExprPool<'a> {
     scratch_cold_strings: Vec<Box<str>>,
     scratch_cold_binders: Vec<ColdBinder>,
     scratch_table: ScratchInternTable,
+    // Cache only immutable global results, so entries survive scratch resets.
+    // Full child IDs are checked on every hit; direct-map collisions evict only.
+    global_app_cache: [(u64, ExprId); 256],
+    // Reuse allocation capacity, never substitution results. A nested shift
+    // borrows a separate workspace while its caller's memo is still live.
+    depth_workspaces: Vec<DepthWorkspace>,
+    level_workspace: LevelWorkspace,
 }
 
 impl<'a> ExprStore for ExprPool<'a> {
@@ -353,6 +360,22 @@ impl<'a> ExprStore for ExprPool<'a> {
 }
 
 impl<'a> ExprPool<'a> {
+    /// The immutable arena this pool and its level pool are bound to.
+    /// Construct a new pool to use a different arena; numeric IDs and caches
+    /// are meaningful only in the arena that assigned them.
+    ///
+    /// ```compile_fail
+    /// use fast_lean_kernel::{arena::intern::GlobalArena, kernel::expr_pool::ExprPool};
+    /// let a = GlobalArena::new();
+    /// let b = GlobalArena::new();
+    /// let mut pool = ExprPool::new(&a);
+    /// pool.arena = &b;
+    /// ```
+    #[inline]
+    pub fn arena(&self) -> &'a GlobalArena {
+        self.arena
+    }
+
     /// Create a new scratch pool borrowing `arena` and `arena.levels`.
     pub fn new(arena: &'a GlobalArena) -> Self {
         Self::with_levels(arena, LevelPool::from_arena(arena))
@@ -369,6 +392,9 @@ impl<'a> ExprPool<'a> {
             scratch_cold_strings: Vec::new(),
             scratch_cold_binders: Vec::new(),
             scratch_table: ScratchInternTable::default(),
+            global_app_cache: [(0, ExprId::INVALID); 256],
+            depth_workspaces: Vec::new(),
+            level_workspace: LevelWorkspace::default(),
         }
     }
 
@@ -642,12 +668,19 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         if ((fn_id.0 | arg_id.0) & SCRATCH_EXPR_BIT) == 0 {
+            let key = ((fn_id.0 as u64) << 32) | arg_id.0 as u64;
+            let slot = h as usize & (self.global_app_cache.len() - 1);
+            let (cached_key, result) = self.global_app_cache[slot];
+            if result != ExprId::INVALID && cached_key == key {
+                return result;
+            }
             if let Some(id) = self.arena.lookup_app(fn_id, arg_id) {
+                self.global_app_cache[slot] = (key, id);
                 return id;
             }
         }
-        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
             let e = exprs[s as usize];
@@ -1100,8 +1133,8 @@ impl<'a> ExprPool<'a> {
             return expr;
         }
 
-        let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-        let mut stack: Vec<DepthTask> = vec![DepthTask::Enter(expr, 0)];
+        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
+        stack.push(DepthTask::Enter(expr, 0));
 
         while let Some(task) = stack.pop() {
             match task {
@@ -1148,7 +1181,9 @@ impl<'a> ExprPool<'a> {
             }
         }
 
-        memo[&(expr, 0)]
+        let result = memo[&(expr, 0)];
+        self.recycle_depth_workspace(memo, stack);
+        result
     }
 
     /// Lower all loose `BVar(k)` with `k >= 1` by `1` (`shift_bvars(expr, -1, 1)`).
@@ -1174,8 +1209,8 @@ impl<'a> ExprPool<'a> {
 
         let subst_closed = self.get_expr_hot(subst).loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
-        let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-        let mut stack: Vec<DepthTask> = vec![DepthTask::Enter(body, 0)];
+        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
+        stack.push(DepthTask::Enter(body, 0));
 
         while let Some(task) = stack.pop() {
             match task {
@@ -1229,7 +1264,9 @@ impl<'a> ExprPool<'a> {
             }
         }
 
-        memo[&(body, 0)]
+        let result = memo[&(body, 0)];
+        self.recycle_depth_workspace(memo, stack);
+        result
     }
 
     /// Batch substitution for `#0 .. #(args.len() - 1)` (`#i -> args[i]`, `#m -> #(m - args.len())` for `m >= args.len()`).
@@ -1256,8 +1293,8 @@ impl<'a> ExprPool<'a> {
         }
 
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-        let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-        let mut stack: Vec<DepthTask> = vec![DepthTask::Enter(body, 0)];
+        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
+        stack.push(DepthTask::Enter(body, 0));
 
         while let Some(task) = stack.pop() {
             match task {
@@ -1317,7 +1354,9 @@ impl<'a> ExprPool<'a> {
             }
         }
 
-        memo[&(body, 0)]
+        let result = memo[&(body, 0)];
+        self.recycle_depth_workspace(memo, stack);
+        result
     }
 
     /// Abstract free variable `fvar` to `BVar(depth)`.
@@ -1335,8 +1374,8 @@ impl<'a> ExprPool<'a> {
             };
         }
 
-        let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-        let mut stack: Vec<DepthTask> = vec![DepthTask::Enter(expr, 0)];
+        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
+        stack.push(DepthTask::Enter(expr, 0));
 
         while let Some(task) = stack.pop() {
             match task {
@@ -1378,7 +1417,9 @@ impl<'a> ExprPool<'a> {
             }
         }
 
-        memo[&(expr, 0)]
+        let result = memo[&(expr, 0)];
+        self.recycle_depth_workspace(memo, stack);
+        result
     }
 
     /// Substitute universe parameters `params[i] -> args[i]` across `expr`.
@@ -1408,13 +1449,8 @@ impl<'a> ExprPool<'a> {
             _ => {}
         }
 
-        enum LevelTask {
-            Enter(ExprId),
-            Finish { orig: ExprId, hot: ExprHot },
-        }
-
-        let mut memo: FxHashMap<ExprId, ExprId> = FxHashMap::default();
-        let mut stack: Vec<LevelTask> = vec![LevelTask::Enter(expr)];
+        let LevelWorkspace { mut memo, mut stack } = std::mem::take(&mut self.level_workspace);
+        stack.push(LevelTask::Enter(expr));
 
         while let Some(task) = stack.pop() {
             match task {
@@ -1512,7 +1548,23 @@ impl<'a> ExprPool<'a> {
             }
         }
 
-        memo[&expr]
+        let result = memo[&expr];
+        retain_transform_buffers(&mut memo, &mut stack);
+        self.level_workspace = LevelWorkspace { memo, stack };
+        result
+    }
+
+    fn recycle_depth_workspace(
+        &mut self,
+        mut memo: FxHashMap<(ExprId, u32), ExprId>,
+        mut stack: Vec<DepthTask>,
+    ) {
+        // instantiate -> shift is the only nesting. Bound retained memory even
+        // if a large declaration needed unusually deep or wide traversals.
+        if self.depth_workspaces.len() < 2 {
+            retain_transform_buffers(&mut memo, &mut stack);
+            self.depth_workspaces.push(DepthWorkspace { memo, stack });
+        }
     }
 
     fn subst_const_levels(
@@ -1522,27 +1574,77 @@ impl<'a> ExprPool<'a> {
         params: &[NameId],
         args: &[LevelId],
     ) -> ExprId {
-        let old_levels: Vec<LevelId> = self
-            .get_const_levels(orig)
-            .expect("subst_const_levels: invalid Const")
-            .to_vec();
+        let hot = self.get_expr_hot(orig);
+        debug_assert_eq!(hot.tag, ExprTag::Const);
+        let start = hot.b as usize;
+        let len = hot.c as usize;
+        // Borrow the cold level slice independently of the mutable LevelPool.
+        // Most constants have very few universes: avoid both copying the old
+        // list onto the heap and allocating a second Vec for its replacement.
+        let old_levels = if (orig.0 & SCRATCH_EXPR_BIT) == 0 {
+            &self.arena.cold_levels[start..start + len]
+        } else {
+            &self.scratch_cold_levels[start..start + len]
+        };
+        let mut inline = [LevelId::ZERO; 8];
+        let mut heap = Vec::new();
+        let new_levels = if len <= inline.len() {
+            &mut inline[..len]
+        } else {
+            heap.resize(len, LevelId::ZERO);
+            &mut heap[..]
+        };
         let mut changed = false;
-        let mut new_levels = Vec::with_capacity(old_levels.len());
-        for &l in &old_levels {
+        for (&l, out) in old_levels.iter().zip(new_levels.iter_mut()) {
             let nl = self.levels.instantiate_level_params(l, params, args);
             if nl != l {
                 changed = true;
             }
-            new_levels.push(nl);
+            *out = nl;
         }
         if !changed {
             orig
         } else {
-            self.mk_const(name, &new_levels)
+            self.mk_const(name, new_levels)
         }
     }
 }
 
+#[derive(Debug, Default)]
+struct DepthWorkspace {
+    memo: FxHashMap<(ExprId, u32), ExprId>,
+    stack: Vec<DepthTask>,
+}
+
+#[derive(Debug, Default)]
+struct LevelWorkspace {
+    memo: FxHashMap<ExprId, ExprId>,
+    stack: Vec<LevelTask>,
+}
+
+fn retain_transform_buffers<K, T>(memo: &mut FxHashMap<K, ExprId>, stack: &mut Vec<T>)
+where
+    K: Eq + Hash,
+{
+    if memo.capacity() > 4096 {
+        *memo = FxHashMap::default();
+    } else {
+        memo.clear();
+    }
+    if stack.capacity() > 1024 {
+        *stack = Vec::new();
+    } else {
+        stack.clear();
+    }
+}
+
+#[derive(Debug)]
+enum LevelTask {
+    Enter(ExprId),
+    Finish { orig: ExprId, hot: ExprHot },
+}
+
+#[derive(Debug)]
 enum DepthTask {
     Enter(ExprId, u32),
     Finish {
@@ -1662,6 +1764,53 @@ mod tests {
     use crate::types::{Decl, DefinitionSafety, ReducibilityHints};
 
     #[test]
+    fn application_cache_is_bound_to_its_original_arena() {
+        let mut a = GlobalArena::new();
+        let mut b = GlobalArena::new();
+        let af = a.intern_bvar(0);
+        let aa = a.intern_bvar(1);
+        let bf = b.intern_bvar(0);
+        let ba = b.intern_bvar(1);
+        assert_eq!((af, aa), (bf, ba));
+        b.intern_bvar(2);
+        let ax = a.intern_app(af, aa);
+        let bx = b.intern_app(bf, ba);
+        assert_ne!(ax, bx);
+        let mut ap = ExprPool::new(&a);
+        let mut bp = ExprPool::new(&b);
+        for _ in 0..3 {
+            assert!(std::ptr::eq(ap.arena(), &a));
+            assert!(std::ptr::eq(bp.arena(), &b));
+            assert_eq!(ap.mk_app(af, aa), ax);
+            assert_eq!(bp.mk_app(bf, ba), bx);
+            ap.clear_scratch();
+            bp.clear_scratch();
+        }
+    }
+
+    #[test]
+    fn global_app_cache_checks_full_keys_and_survives_scratch_reset() {
+        let mut arena = GlobalArena::new();
+        let f = arena.intern_bvar(0);
+        let apps: Vec<_> = (0..1024).map(|i| {
+            let arg = arena.intern_nat_u64(i);
+            (arg, arena.intern_app(f, arg))
+        }).collect();
+        let mut pool = ExprPool::new(&arena);
+        // More keys than slots guarantees collisions. Repeated mixed-order
+        // queries must return exact global IDs, including after scratch resets.
+        for round in 0..3 {
+            for i in 0..apps.len() {
+                let (arg, expected) = apps[(i * 173 + round) % apps.len()];
+                assert_eq!(pool.mk_app(f, arg), expected);
+                assert_eq!(pool.mk_app(f, arg), expected);
+            }
+            pool.clear_scratch();
+        }
+        assert_eq!(pool.scratch_len(), 0);
+    }
+
+    #[test]
     fn expr_store_dispatch_global_and_scratch() {
         let mut arena = GlobalArena::new();
         let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
@@ -1729,6 +1878,38 @@ mod tests {
     }
 
     #[test]
+    fn transform_workspaces_isolate_nested_shifts_and_reused_scratch_ids() {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let body = arena.intern_lam(NameId::ANONYMOUS, sort_u, b1, BinderInfo::Default);
+        let mut pool = ExprPool::new(&arena);
+        for round in 0..4 {
+            pool.clear_scratch();
+            let fv = pool.mk_fvar(FVarId(round));
+            let arg = pool.mk_app(fv, b0);
+            // The outer substitution must keep its memo while shifting an open
+            // compound argument under the lambda in a second workspace.
+            let result = pool.instantiate_bvar0(body, arg);
+            let shifted = pool.mk_app(fv, b1);
+            assert_eq!(result, pool.mk_lam(NameId::ANONYMOUS, sort_u, shifted, BinderInfo::Default));
+            let batch = pool.instantiate_bvars(body, &[arg, b0]);
+            assert_eq!(batch, result);
+            let level = pool.levels.mk_const(round + 1);
+            let specialized = pool.subst_levels(result, &[u], &[level]);
+            let sort = pool.mk_sort(level);
+            assert_eq!(specialized, pool.mk_lam(NameId::ANONYMOUS, sort, shifted, BinderInfo::Default));
+            let abstracted = pool.abstract_fvar(shifted, FVarId(round));
+            assert_eq!(abstracted, pool.mk_app(b0, b1));
+            assert!(pool.depth_workspaces.iter().all(|w| w.memo.is_empty() && w.stack.is_empty()));
+            assert!(pool.level_workspace.memo.is_empty() && pool.level_workspace.stack.is_empty());
+        }
+    }
+
+    #[test]
     fn instantiate_abstract_shift_subst_levels_and_mdata() {
         let mut arena = GlobalArena::new();
         let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
@@ -1739,6 +1920,8 @@ mod tests {
         let b0 = arena.intern_bvar(0);
         let b1 = arena.intern_bvar(1);
         let b2 = arena.intern_bvar(2);
+        let const8 = arena.intern_const(nx, &[lu; 8]);
+        let const9 = arena.intern_const(nx, &[lu; 9]);
 
         let mut pool = ExprPool::new(&arena);
         let fv1 = FVarId(1);
@@ -1794,6 +1977,19 @@ mod tests {
             pool.get_expr(lam_1).unwrap().flags & expr_flags::HAS_LEVEL_PARAM,
             0
         );
+
+        // Both sides of the inline-buffer boundary, with global and scratch
+        // cold level lists. Unused parameters must leave the original ID alone.
+        for (global, len) in [(const8, 8), (const9, 9)] {
+            assert_eq!(pool.subst_levels(global, &[nx], &[l1]), global);
+            let result = pool.subst_levels(global, &[nu], &[l1]);
+            assert_eq!(pool.get_const_levels(result).unwrap(), vec![l1; len]);
+            let scratch_level = pool.levels.mk_succ(lu);
+            let scratch = pool.mk_const(nx, &vec![scratch_level; len]);
+            let result = pool.subst_levels(scratch, &[nu], &[l1]);
+            let expected_level = pool.levels.mk_succ(l1);
+            assert_eq!(pool.get_const_levels(result).unwrap(), vec![expected_level; len]);
+        }
 
         // `strip_mdata`
         let md1 = pool.mk_mdata(sort_u);

@@ -6,7 +6,7 @@ use super::{
         Metadata, ModuleClosureSummary, OleanSearchPath, PropCheck, ResolveCache,
     },
 };
-use crate::{arena::intern::GlobalArena, types::*};
+use crate::{arena::intern::{DeclMeta, GlobalArena}, types::*};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
@@ -587,9 +587,16 @@ impl RemapBuf {
             self.exprs.push(out);
         }
 
-        // DeclMeta contains only binder arity and argument-use bits. Interning
-        // preserves the expression DAG, so these worker-computed values move intact.
-        dst.decl_meta.extend(std::mem::take(&mut src.decl_meta));
+        // Arity and argument-use bits are invariant under interning, but the
+        // cached body head is a shard-local NameId, just like Const expression
+        // heads. Translate it at every merge, including intermediate ranges.
+        dst.decl_meta.extend(std::mem::take(&mut src.decl_meta).into_iter().map(|DeclMeta {
+            lam_arity, used_args, body_head,
+        }| DeclMeta {
+            lam_arity,
+            used_args,
+            body_head: self.name(body_head),
+        }));
         let src_decls = std::mem::take(&mut src.decls);
         dst.decls.reserve(src_decls.len());
         for mut d in src_decls {
@@ -1271,6 +1278,59 @@ pub fn load_module_closure_parallel(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merging_ranges_relocates_cached_body_heads_at_every_stage() {
+        use crate::types::{BinderInfo, DefinitionSafety, ReducibilityHints};
+
+        let mut src = GlobalArena::new();
+        let target = src.intern_name_str(NameId::ANONYMOUS, "target");
+        let wrapper = src.intern_name_str(NameId::ANONYMOUS, "wrapper");
+        let identity = src.intern_name_str(NameId::ANONYMOUS, "identity");
+        let prop = src.intern_sort(LevelId::ZERO);
+        let b0 = src.intern_bvar(0);
+        let fn_ty = src.intern_forall(NameId::ANONYMOUS, prop, prop, BinderInfo::Default);
+        src.push_decl(Decl::Axiom {
+            name: target, level_params: Box::new([]), ty: fn_ty, is_unsafe: false,
+        });
+        let head = src.intern_const(target, &[]);
+        let app = src.intern_app(head, b0);
+        let body = src.intern_mdata(app);
+        let wrapper_val = src.intern_lam(NameId::ANONYMOUS, prop, body, BinderInfo::Default);
+        let identity_val = src.intern_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
+        for (name, val) in [(wrapper, wrapper_val), (identity, identity_val)] {
+            src.push_decl(Decl::Definition {
+                name, level_params: Box::new([]), ty: fn_ty, val,
+                hints: ReducibilityHints::Regular(1), safety: DefinitionSafety::Safe,
+                all: Box::new([name]),
+            });
+        }
+
+        // Pairwise parallel loading merges already-merged ranges. Force a new
+        // name layout at each level and check against the actual destination
+        // names, not the source numeric IDs or the remapper's own expectations.
+        for stage in 0..3 {
+            let source_head = src.get_decl_meta(src.get_decl_id(
+                src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap()).unwrap()).body_head;
+            let mut dst = GlobalArena::new();
+            for i in 0..src.names.len() + 19 {
+                dst.intern_name_str(NameId::ANONYMOUS, &format!("padding_{stage}_{i}"));
+            }
+            RemapBuf::new().remap_into(&mut dst, src).unwrap();
+            let expected = dst.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
+            assert_ne!(source_head, expected, "test must exercise NameId relocation");
+            let wrapper_id = dst.get_decl_id(dst.lookup_name_str(
+                NameId::ANONYMOUS, "wrapper").unwrap()).unwrap();
+            let meta = dst.get_decl_meta(wrapper_id);
+            assert_eq!(meta.body_head, expected);
+            assert_eq!((meta.lam_arity, meta.used_args), (1, 1));
+            let identity_id = dst.get_decl_id(dst.lookup_name_str(
+                NameId::ANONYMOUS, "identity").unwrap()).unwrap();
+            assert_eq!(dst.get_decl_meta(identity_id).body_head, NameId::ANONYMOUS);
+            src = dst;
+        }
+    }
+
     #[test]
     fn repeated_imports_schedule_one_read_per_logical_module() {
         // Empty v2 metadata; supply the graph separately to count reader invocations.
