@@ -5,7 +5,9 @@ use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
 use crate::kernel::expr_pool::ExprStore;
 use crate::kernel::inductive::{self, InductiveBlockRef};
 use crate::kernel::quot;
-use crate::kernel::{defeq, infer, whnf, CheckPolicy, KernelEnv, ParallelEnv, TcState};
+use crate::kernel::{
+    defeq, infer, is_compiler_partial, whnf, CheckPolicy, KernelEnv, ParallelEnv, TcState,
+};
 use crate::sched::{
     CacheStats, DeclDag, MonotonicSessionCache, ParallelDagExecutor, WeightedSchedule,
 };
@@ -611,12 +613,14 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                         stack.push(*ty);
                     }
                 }
-                Decl::Definition {
+                decl @ Decl::Definition {
                     ty, val, safety, ..
                 } => match safety {
                     DefinitionSafety::Safe => stack.extend([*ty, *val]),
-                    DefinitionSafety::Partial => stack.push(*ty),
-                    DefinitionSafety::Unsafe => {}
+                    DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                        stack.extend([*ty, *val]);
+                    }
+                    DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
                 },
                 Decl::Opaque {
                     ty, val, is_unsafe, ..
@@ -958,7 +962,7 @@ fn check_arena_dag_parallel(
     let schedule = WeightedSchedule::from_arena(arena, &dag);
     stats.ideal_weighted_speedup = schedule.stats().ideal_weighted_speedup;
 
-    let parallel_env = ParallelEnv::new(arena);
+    let mut parallel_env = ParallelEnv::new(arena);
     let session_cache = MonotonicSessionCache::new(arena, config.cache_shard_limit);
     let env = KernelEnv::new_parallel(arena, &parallel_env, Some(&session_cache), config.policy);
     stats.dag_time = dag_start.elapsed();
@@ -993,6 +997,11 @@ fn check_arena_dag_parallel(
             );
         }
 
+        if config.policy == CheckPolicy::OleanLibrary
+            && is_compiler_partial(arena, arena.get_decl(decl_id))
+        {
+            return Ok(());
+        }
         check_single_decl_parallel(
             &env,
             &parallel_env,
@@ -1004,6 +1013,15 @@ fn check_arena_dag_parallel(
             &unsafe_skipped,
             &trust_axioms,
         )
+    })
+    .and_then(|()| {
+        if config.policy == CheckPolicy::OleanLibrary {
+            safe_checked.fetch_add(
+                check_compiler_partials(arena, &mut parallel_env)?,
+                Ordering::Relaxed,
+            );
+        }
+        Ok(())
     });
 
     stats.check_time = check_start.elapsed();
@@ -1018,6 +1036,64 @@ fn check_arena_dag_parallel(
         Err(outcome) => outcome,
     };
     (outcome, stats)
+}
+
+fn check_compiler_partials(
+    arena: &GlobalArena,
+    parallel_env: &mut ParallelEnv,
+) -> Result<usize, KernelOutcome> {
+    let partials: Vec<_> = arena
+        .decls
+        .iter()
+        .enumerate()
+        .filter(|(_, decl)| is_compiler_partial(arena, decl))
+        .collect();
+    if partials.is_empty() {
+        return Ok(0);
+    }
+
+    let map_error = |name, mut err: KernelError| {
+        if err.code == "UNIMPLEMENTED" {
+            return KernelOutcome::Declined(err.detail);
+        }
+        prefix_decl_name(&mut err, &quot::name_to_string(arena, name));
+        KernelOutcome::Rejected(err)
+    };
+    let mut tc = TcState::new(arena);
+    let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
+    for &(_, decl) in &partials {
+        let Decl::Definition {
+            name, level_params, ty, val, ..
+        } = decl else {
+            unreachable!();
+        };
+        check_common_header(arena, &env, u32::MAX, *name, level_params, &[*ty, *val])
+            .map_err(|err| map_error(*name, err))?;
+        tc.reset_for_decl(&env, level_params);
+        infer_and_ensure_sort(&env, &mut tc, *ty).map_err(|err| map_error(*name, err))?;
+    }
+
+    // Recursive implementation signatures are available only after logical checking is complete.
+    // Use a separate type checker without the cache shared by logical declarations.
+    drop(tc);
+    parallel_env.first_decl_by_name.extend(
+        partials
+            .iter()
+            .map(|&(idx, decl)| (decl.name(), DeclId(idx as u32))),
+    );
+    let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
+    let mut tc = TcState::new(arena);
+    for &(_, decl) in &partials {
+        let Decl::Definition {
+            name, level_params, ty, val, ..
+        } = decl else {
+            unreachable!();
+        };
+        tc.reset_for_decl(&env, level_params);
+        check_typed_value(&env, &mut tc, *name, *ty, *val, false)
+            .map_err(|err| map_error(*name, err))?;
+    }
+    Ok(partials.len())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1103,17 +1179,7 @@ fn check_single_decl_parallel<'a>(
                 unsafe_skipped.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
-            (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
-                map_err(
-                    check_common_header(arena, env, cutoff, *name, level_params, &[*ty]),
-                    *name,
-                )?;
-                tc.reset_for_decl(env, level_params);
-                map_err(infer_and_ensure_sort(env, tc, *ty), *name)?;
-                safe_checked.fetch_add(1, Ordering::Relaxed);
-                Ok(())
-            }
-            (_, DefinitionSafety::Safe) => {
+            (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) | (_, DefinitionSafety::Safe) => {
                 map_err(
                     check_common_header(arena, env, cutoff, *name, level_params, &[*ty, *val]),
                     *name,
@@ -1654,6 +1720,111 @@ mod tests {
                 "DefinitionSafety::{safety:?} must be Rejected (exit 1), got {outcome:?}"
             );
         }
+    }
+
+    #[test]
+    fn olean_library_typechecks_partial_definition_values() {
+        let mut arena = GlobalArena::new();
+        let false_n = arena.intern_name_str(NameId::ANONYMOUS, "False");
+        let false_ty = arena.intern_const(false_n, &[]);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(one);
+        arena.push_decl(Decl::Axiom {
+            name: false_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "partialDef");
+        let id = arena.push_decl(Decl::Definition {
+            name,
+            level_params: Box::new([]),
+            ty: type0,
+            val: prop,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Partial,
+            all: Box::new([name]),
+        });
+        let partial_const = arena.intern_const(name, &[]);
+        let config = CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        };
+        assert!(matches!(
+            check_arena_with_config(&arena, config).0,
+            KernelOutcome::Accepted
+        ));
+        let parallel_env = ParallelEnv::new(&arena);
+        let env = KernelEnv::new_parallel(&arena, &parallel_env, None, config.policy);
+        let mut tc = TcState::new(&arena);
+        assert_eq!(whnf::whnf(&env, &mut tc, partial_const).unwrap(), partial_const);
+        assert!(!defeq::is_def_eq(&env, &mut tc, partial_const, prop).unwrap());
+
+        let Decl::Definition { ty, .. } = &mut arena.decls[id.0 as usize] else {
+            unreachable!();
+        };
+        *ty = false_ty;
+        let outcome = check_arena_with_config(&arena, config).0;
+        assert!(
+            matches!(outcome, KernelOutcome::Rejected(ref err) if err.code == "TYPE_MISMATCH"),
+            "{outcome:?}"
+        );
+    }
+
+    #[test]
+    fn olean_library_checks_compiler_recursion_outside_the_logical_environment() {
+        let mut arena = GlobalArena::new();
+        let false_n = arena.intern_name_str(NameId::ANONYMOUS, "False");
+        let false_ty = arena.intern_const(false_n, &[]);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        arena.push_decl(Decl::Axiom {
+            name: false_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let loop_n = arena.intern_name_str(NameId::ANONYMOUS, "loop");
+        let name = arena.intern_name_str(loop_n, "_unsafe_rec");
+        let loop_const = arena.intern_const(name, &[]);
+        let partial = |val| Decl::Definition {
+            name,
+            level_params: Box::new([]),
+            ty: false_ty,
+            val,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: Box::new([name]),
+        };
+        let id = arena.push_decl(partial(prop));
+        let config = CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        };
+        assert!(matches!(
+            check_arena_with_config(&arena, config).0,
+            KernelOutcome::Rejected(err) if err.code == "TYPE_MISMATCH"
+        ));
+        arena.decls[id.0 as usize] = partial(loop_const);
+        assert!(matches!(
+            check_arena_with_config(&arena, config).0,
+            KernelOutcome::Accepted
+        ));
+
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "useLoop");
+        arena.push_decl(Decl::Theorem {
+            name,
+            level_params: Box::new([]),
+            ty: false_ty,
+            val: loop_const,
+            all: Box::new([name]),
+        });
+        assert!(matches!(
+            check_arena_with_config(&arena, config).0,
+            KernelOutcome::Rejected(err) if err.code == "UNKNOWN_CONST"
+        ));
     }
 
     #[test]

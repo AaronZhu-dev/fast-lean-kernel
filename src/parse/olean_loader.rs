@@ -1129,7 +1129,7 @@ fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool
 }
 // Compact only the newly appended suffix. Moving a canonical theorem into the
 // previous slot preserves DeclIds already referenced by earlier modules.
-pub(super) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
+pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: usize) -> Result<()> {
     let end = a.num_decls();
     if (start..end).all(|i| a.get_decl_id(a.decls[i].name()) == Some(DeclId(i as u32))) {
         return Ok(());
