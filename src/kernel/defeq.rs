@@ -541,9 +541,13 @@ fn is_def_eq_loop<'a>(
                             let use_used_mask = tracked > 0 && a1_len >= tracked;
 
                             let mut all_quick_eq = true;
+                            // Delta priority can promote a Regular eliminator
+                            // wrapper to rank 3. It is still a Regular function:
+                            // try positive argument congruence before expanding
+                            // its case split and forcing expensive payloads.
                             let is_ordinary_regular = matches!(
-                                delta_priority(env, &tc.pool, tc.decl_cutoff, cur1),
-                                Some((2, _, _))
+                                env.arena.get_decl(did),
+                                Decl::Definition { hints: ReducibilityHints::Regular(_), .. }
                             );
                             let mut all_truly_cheap = !is_ordinary_regular;
                             let mut any_nat_rec_diff = false;
