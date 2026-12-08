@@ -3,6 +3,7 @@
 #
 # Usage:
 #   scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+#   scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -15,16 +16,25 @@ TESTS_DIR=""
 TESTS_EXPLICIT=0
 OUT_DIR=""
 CARGO_BUILD_ARGS=()
+AB_COMPARE=0
+EXPECTED_OUTCOME="accepted"
 
 usage() {
   cat <<'EOF'
 Usage: scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+       scripts/pgo.sh --ab-compare [--tests DIR] [--out-dir DIR] [--offline]
 
 Options:
   --tests DIR     Directory of NDJSON profiling fixtures (defaults to ~/arena-assets
                   or /root/fast-lean-kernel-assets if present, else synthetic fixtures)
   --out-dir DIR   Directory for raw/merged PGO profiles (default: <target>/pgo)
   --offline       Pass --offline to cargo build invocations
+  --ab-compare    Benchmark default-release, target-cpu=native, and PGO release
+                  on the first selected NDJSON fixture; report measured wall time
+  --expect-outcome accepted|rejected|declined
+                  Expected A/B fixture result (default: accepted). Negative fixtures
+                  require an explicit outcome; all runs must match the baseline's
+                  semantic JSON report. Requires python3 for --ab-compare.
   -h, --help      Show this help message
 EOF
 }
@@ -69,6 +79,17 @@ while [[ $# -gt 0 ]]; do
       CARGO_BUILD_ARGS+=(--offline)
       shift
       ;;
+    --ab-compare)
+      AB_COMPARE=1
+      shift
+      ;;
+    --expect-outcome)
+      case "${2:-}" in
+        accepted|rejected|declined) EXPECTED_OUTCOME="$2" ;;
+        *) echo "error: --expect-outcome requires accepted, rejected, or declined" >&2; exit 2 ;;
+      esac
+      shift 2
+      ;;
     -h|--help)
       usage
       exit 0
@@ -82,49 +103,42 @@ while [[ $# -gt 0 ]]; do
 done
 
 find_llvm_profdata() {
-  if [[ -n "${LLVM_PROFDATA:-}" ]]; then
-    if [[ -x "$LLVM_PROFDATA" ]] || command -v "$LLVM_PROFDATA" >/dev/null 2>&1; then
-      printf '%s\n' "$LLVM_PROFDATA"
-      return 0
-    fi
-    echo "error: LLVM_PROFDATA='$LLVM_PROFDATA' is not executable or in PATH" >&2
-    return 1
-  fi
-
-  local sysroot host candidate
+  local sysroot host candidate version directory
+  local candidates=() path_dirs=()
   sysroot="$("$RUSTC_BIN" --print sysroot 2>/dev/null || true)"
   host="$("$RUSTC_BIN" -vV 2>/dev/null | sed -n 's/^host: //p' | head -n 1 || true)"
-
   if [[ -n "$sysroot" && -n "$host" ]]; then
-    for candidate in \
-      "$sysroot/lib/rustlib/$host/bin/llvm-profdata" \
-      "$sysroot/lib/rustlib/$host/bin/llvm-profdata.exe"
-    do
-      if [[ -x "$candidate" ]]; then
-        printf '%s\n' "$candidate"
-        return 0
-      fi
-    done
+    candidates+=("$sysroot/lib/rustlib/$host/bin/llvm-profdata"
+      "$sysroot/lib/rustlib/$host/bin/llvm-profdata.exe")
   fi
-
-  if [[ -n "$sysroot" && -d "$sysroot/lib/rustlib" ]]; then
-    candidate="$(find "$sysroot/lib/rustlib" -maxdepth 3 -type f \( -name 'llvm-profdata' -o -name 'llvm-profdata.exe' \) 2>/dev/null | head -n 1 || true)"
-    if [[ -n "$candidate" && -x "$candidate" ]]; then
+  if [[ -n "${LLVM_PROFDATA:-}" ]]; then
+    candidate="$(command -v "$LLVM_PROFDATA" 2>/dev/null || true)"
+    candidates+=("${candidate:-$LLVM_PROFDATA}")
+  fi
+  IFS=: read -r -a path_dirs <<< "$PATH"
+  for directory in "${path_dirs[@]}"; do
+    candidates+=("${directory:-.}/llvm-profdata")
+  done
+  for candidate in "${candidates[@]}"; do
+    [[ -x "$candidate" ]] || continue
+    version="$(profdata_llvm_version "$candidate" || true)"
+    if [[ -n "$RUSTC_LLVM_VERSION" && "$version" == "$RUSTC_LLVM_VERSION" ]]; then
       printf '%s\n' "$candidate"
       return 0
     fi
-  fi
-
-  if command -v llvm-profdata >/dev/null 2>&1; then
-    command -v llvm-profdata
-    return 0
-  fi
-
-  echo "error: llvm-profdata not found in rustup sysroot (${sysroot:-unknown}) or PATH." >&2
-  echo "Install the matching rustup llvm-tools component and retry:" >&2
-  echo "  rustup component add llvm-tools" >&2
-  echo "(or llvm-tools-preview, or set LLVM_PROFDATA=/path/to/llvm-profdata matching rustc's LLVM version)" >&2
+    echo "[pgo] skipping incompatible llvm-profdata: $candidate (LLVM=${version:-unknown}; rustc LLVM=${RUSTC_LLVM_VERSION:-unknown})" >&2
+  done
+  echo "[pgo] No matching llvm-profdata in the host sysroot, LLVM_PROFDATA, or PATH." >&2
+  echo "[pgo] Run: rustup component add llvm-tools; or set LLVM_PROFDATA to a tool matching rustc LLVM ${RUSTC_LLVM_VERSION:-unknown}." >&2
   return 1
+}
+
+rustc_llvm_version() {
+  "$RUSTC_BIN" -vV 2>/dev/null | sed -n 's/^LLVM version: //p' | head -n 1
+}
+
+profdata_llvm_version() {
+  "$1" --version 2>&1 | sed -nE 's/.*LLVM version ([0-9]+(\.[0-9]+)*).*/\1/p' | head -n 1
 }
 
 if ! command -v "$CARGO_BIN" >/dev/null 2>&1; then
@@ -142,7 +156,20 @@ if ! command -v "$RUSTC_BIN" >/dev/null 2>&1; then
   exit 1
 fi
 
-LLVM_PROFDATA_BIN="$(find_llvm_profdata)"
+RUSTC_LLVM_VERSION="$(rustc_llvm_version || true)"
+LLVM_PROFDATA_BIN=""
+LLVM_MATCH=0
+if LLVM_PROFDATA_BIN="$(find_llvm_profdata)"; then
+  LLVM_MATCH=1
+fi
+
+if [[ "$LLVM_MATCH" -ne 1 && "$AB_COMPARE" -ne 1 ]]; then
+  exit 1
+fi
+if [[ "$AB_COMPARE" -eq 1 ]] && ! command -v python3 >/dev/null 2>&1; then
+  echo "error: --ab-compare requires python3 to validate benchmark results" >&2
+  exit 1
+fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 mkdir -p "$TARGET_DIR"
@@ -218,8 +245,115 @@ EOF
   WORKLOAD_FILES+=("$SYNTH_FILE")
 fi
 
+probe_profile_compatibility() {
+  local probe_dir
+  probe_dir="$(mktemp -d "$OUT_DIR/compatibility.XXXXXX")"
+  printf 'fn main() { std::hint::black_box(1); }\n' > "$probe_dir/probe.rs"
+  if "$RUSTC_BIN" --crate-name pgo_probe -Cprofile-generate="$probe_dir" \
+      "$probe_dir/probe.rs" -o "$probe_dir/probe" &&
+    LLVM_PROFILE_FILE="$probe_dir/probe.profraw" "$probe_dir/probe" &&
+    "$LLVM_PROFDATA_BIN" merge -o "$probe_dir/probe.profdata" "$probe_dir/probe.profraw"; then
+    rm -rf "$probe_dir"
+    return 0
+  fi
+  echo "[pgo] Raw-profile compatibility probe failed (rustc LLVM=$RUSTC_LLVM_VERSION; tool=$LLVM_PROFDATA_BIN)." >&2
+  echo "[pgo] Run: rustup component add llvm-tools; then set LLVM_PROFDATA to the matching host tool and retry." >&2
+  echo "[pgo] Probe artifacts retained in $probe_dir. Reproduce merge with:" >&2
+  printf '  %q merge -o %q %q\n' "$LLVM_PROFDATA_BIN" "$probe_dir/probe.profdata" "$probe_dir/probe.profraw" >&2
+  return 1
+}
+
+if [[ "$LLVM_MATCH" -eq 1 ]] && ! probe_profile_compatibility; then
+  LLVM_MATCH=0
+  if [[ "$AB_COMPARE" -ne 1 ]]; then
+    exit 1
+  fi
+fi
+
 BASE_RUSTFLAGS="${RUSTFLAGS:-}"
 STAGE1_BIN="$TARGET_DIR/release/fast-lean-kernel"
+
+build_variant() {
+  local name="$1" flags="$2" variant_target="$TARGET_DIR/ab-$1"
+  echo "[pgo] building $name..."
+  (cd "$REPO_ROOT" && RUSTFLAGS="${BASE_RUSTFLAGS:+$BASE_RUSTFLAGS }$flags" \
+    CARGO_TARGET_DIR="$variant_target" "$CARGO_BIN" build --release ${CARGO_BUILD_ARGS[@]+"${CARGO_BUILD_ARGS[@]}"})
+}
+
+BENCHMARK_REFERENCE=""
+validate_benchmark_result() {
+  python3 - "$1" "$2" "$EXPECTED_OUTCOME" <<'PYTHON'
+import json
+import sys
+
+try:
+    with open(sys.argv[1]) as source:
+        report = json.load(source)
+    runs = report["runs"]
+    if report["kernel"] != "fast-lean-kernel" or len(runs) != 1:
+        raise ValueError("expected one fast-lean-kernel run")
+    run = runs[0]
+    expected = sys.argv[3]
+    code = {"accepted": 0, "rejected": 1, "declined": 2}[expected]
+    if (int(sys.argv[2]) != code or run["exit_code"] != code
+            or run["outcome"] != expected or run["ok"] is not (code == 0)):
+        raise ValueError(f"expected {expected} (exit {code}), got exit {sys.argv[2]} / {run.get('outcome')}")
+    for field in ("decls", "constants", "safe_checked", "inductive_blocks",
+                  "unsafe_skipped", "trust_axioms", "dag_nodes", "dag_edges"):
+        if type(run[field]) is not int or run[field] < 0:
+            raise ValueError(f"invalid work counter: {field}")
+    for field in ("wall_s", "elapsed_ms", "peak_rss_mib", "load_s", "dag_s",
+                  "check_s", "ideal_weighted_speedup", "kproof_parse_ms"):
+        run.pop(field, None)
+    print(json.dumps(report, sort_keys=True, separators=(",", ":")))
+except (OSError, ValueError, KeyError, TypeError) as error:
+    print(f"error: invalid benchmark result: {error}", file=sys.stderr)
+    sys.exit(1)
+PYTHON
+}
+
+benchmark_variant() {
+  local name="$1" binary="$2" fixture="$3" start end elapsed rc index signature
+  local report="$OUT_DIR/benchmark-result.json" samples=()
+  for index in 1 2 3; do
+    rc=0
+    start="$(date +%s%N)"
+    "$binary" --json "$fixture" >"$report" || rc=$?
+    end="$(date +%s%N)"
+    if ! signature="$(validate_benchmark_result "$report" "$rc")"; then
+      echo "error: benchmark validation failed: $name sample $index; no timing for this variant" >&2
+      return 1
+    fi
+    if [[ -z "$BENCHMARK_REFERENCE" ]]; then
+      BENCHMARK_REFERENCE="$signature"
+    elif [[ "$signature" != "$BENCHMARK_REFERENCE" ]]; then
+      echo "error: benchmark semantic result differs from default-release: $name sample $index" >&2
+      return 1
+    fi
+    samples+=("$(( (end - start) / 1000000 ))")
+  done
+  elapsed="$(printf '%s\n' "${samples[@]}" | sort -n | sed -n '2p')"
+  printf '%-18s %8d ms (median of 3; %s ms)\n' "$name" "$elapsed" "${samples[*]}"
+}
+
+if [[ "$AB_COMPARE" -eq 1 ]]; then
+  fixture="${WORKLOAD_FILES[0]}"
+  build_variant default-release ""
+  build_variant native-release "-Ctarget-cpu=native"
+  if [[ "$LLVM_MATCH" -eq 1 ]]; then
+    echo "[pgo] running three-stage PGO build for A/B comparison..."
+  else
+    echo "[pgo] PGO unavailable; reporting measured default/native results only." >&2
+    echo "[pgo] Install matching tools with: rustup component add llvm-tools" >&2
+  fi
+  echo "[pgo] A/B workload: $fixture (expected: $EXPECTED_OUTCOME; semantic equivalence required)"
+  printf '%-18s %8s\n' variant wall
+  benchmark_variant default-release "$TARGET_DIR/ab-default-release/release/fast-lean-kernel" "$fixture"
+  benchmark_variant target-cpu=native "$TARGET_DIR/ab-native-release/release/fast-lean-kernel" "$fixture"
+  if [[ "$LLVM_MATCH" -ne 1 ]]; then
+    exit 0
+  fi
+fi
 
 echo "[pgo] Stage 1/3: building instrumented release binary..."
 (
@@ -277,3 +411,6 @@ echo "[pgo] Stage 3/3: building PGO-optimized release binary..."
 echo "[pgo] Done."
 echo "  profile: $MERGED_PROFDATA"
 echo "  binary:  $STAGE1_BIN"
+if [[ "$AB_COMPARE" -eq 1 ]]; then
+  benchmark_variant pgo-release "$STAGE1_BIN" "${WORKLOAD_FILES[0]}"
+fi
