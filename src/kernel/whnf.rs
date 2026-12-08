@@ -1019,10 +1019,54 @@ impl std::fmt::Debug for QuotRedKind {
 }
 
 #[derive(Debug)]
+struct UnfoldBodyCache {
+    generation: u32,
+    // Keep the reusable table out of the workspace value: scratch workspaces
+    // are moved in/out of their pool on every evaluator invocation.
+    entries: Box<[(u32, u32, ExprId); 64]>,
+    #[cfg(test)]
+    hits: usize,
+}
+
+impl UnfoldBodyCache {
+    fn new() -> Self {
+        Self { generation: 1, entries: Box::new([(0, 0, ExprId::INVALID); 64]),
+            #[cfg(test)] hits: 0 }
+    }
+
+    #[inline]
+    fn get(&mut self, declaration: u32) -> Option<ExprId> {
+        let &(generation, key, body) = &self.entries[declaration as usize & 63];
+        if generation == self.generation && key == declaration {
+            #[cfg(test)] { self.hits += 1; }
+            Some(body)
+        } else { None }
+    }
+
+    #[inline]
+    fn insert(&mut self, declaration: u32, body: ExprId) {
+        self.entries[declaration as usize & 63] = (self.generation, declaration, body);
+    }
+
+    #[inline]
+    fn clear_o1(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.entries.fill((0, 0, ExprId::INVALID));
+            self.generation = 1;
+        }
+        #[cfg(test)] { self.hits = 0; }
+    }
+}
+
+#[derive(Debug)]
 pub(crate) struct WhnfEvalScratch {
     stack: Vec<WhnfFrame>,
     closed_memo: GenMap<u64, ValId>,
     fvar_memo: GenMap<u64, ValId>,
+    // Only immutable global syntax, not a reduction result or an NbE handle.
+    // Clear with this invocation so rolled-back theorem ASTs cannot escape.
+    unfold_bodies: UnfoldBodyCache,
     // A count-bounded cache can otherwise pin gigabytes in just a few large
     // literal results. Charge admission conservatively until this invocation
     // ends; small values and all nonliteral memoization keep their old policy.
@@ -1045,6 +1089,7 @@ impl WhnfEvalScratch {
             stack: Vec::with_capacity(64),
             closed_memo: GenMap::with_growable_pow2(1 << 8, 1 << 20),
             fvar_memo: GenMap::with_growable_pow2(1 << 6, 1 << 18),
+            unfold_bodies: UnfoldBodyCache::new(),
             closed_big_budget_left: CLOSED_BIG_MEMO_BUDGET,
         }
     }
@@ -1054,6 +1099,7 @@ impl WhnfEvalScratch {
         self.stack.clear();
         self.closed_memo.clear_o1();
         self.fvar_memo.clear_o1();
+        self.unfold_bodies.clear_o1();
         self.closed_big_budget_left = CLOSED_BIG_MEMO_BUDGET;
     }
 
@@ -1340,6 +1386,7 @@ fn eval_to_val_inner<'a>(
     let stack = &mut ws.stack;
     let fvar_memo = &mut ws.fvar_memo;
     let closed_memo = &mut ws.closed_memo;
+    let unfold_bodies = &mut ws.unfold_bodies;
     let closed_big_budget_left = &mut ws.closed_big_budget_left;
     let mut state = EvalState::EvalExpr {
         expr: root_expr,
@@ -2373,22 +2420,28 @@ fn eval_to_val_inner<'a>(
                             let meta = env.arena.get_decl_meta(decl_id);
                             let tracked = (meta.lam_arity as usize).min(64);
                             if tracked > 0 && (spine_len as usize) >= tracked {
-                                let mut body = tc.pool.strip_mdata(val_expr);
-                                let mut peeled = 0usize;
-                                while peeled < tracked {
-                                    let bhot = tc.pool.get_expr(body).ok_or_else(|| {
-                                        KernelError::new(
-                                            "INVALID_EXPR",
-                                            "invalid ExprId in definition body",
-                                        )
-                                    })?;
-                                    if bhot.tag == ExprTag::Lam {
-                                        body = tc.pool.strip_mdata(ExprId(bhot.b));
-                                        peeled += 1;
-                                    } else {
-                                        break;
+                                let (body, peeled) = if let Some(body) = unfold_bodies.get(decl_id.0) {
+                                    (body, tracked)
+                                } else {
+                                    let mut body = tc.pool.strip_mdata(val_expr);
+                                    let mut peeled = 0usize;
+                                    while peeled < tracked {
+                                        let bhot = tc.pool.get_expr(body).ok_or_else(|| {
+                                            KernelError::new(
+                                                "INVALID_EXPR",
+                                                "invalid ExprId in definition body",
+                                            )
+                                        })?;
+                                        if bhot.tag == ExprTag::Lam {
+                                            body = tc.pool.strip_mdata(ExprId(bhot.b));
+                                            peeled += 1;
+                                        } else {
+                                            break;
+                                        }
                                     }
-                                }
+                                    if peeled == tracked { unfold_bodies.insert(decl_id.0, body); }
+                                    (body, peeled)
+                                };
                                 if peeled == tracked {
                                     let (lp, la) = if !level_params.is_empty()
                                         && tc
@@ -5166,6 +5219,58 @@ pub(crate) fn expand_lit_str<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_unfold_bodies_preserve_arguments_and_expire_between_arenas() {
+        let mut ws = WhnfEvalScratch::new();
+        for choose_second in [false, true] {
+            let mut arena = GlobalArena::new();
+            let prop = arena.intern_sort(LevelId::ZERO);
+            let p = arena.intern_name_str(NameId::ANONYMOUS, "P");
+            let q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+            let select = arena.intern_name_str(NameId::ANONYMOUS, "select");
+            let pc = arena.intern_const(p, &[]);
+            let qc = arena.intern_const(q, &[]);
+            let b0 = arena.intern_bvar(0);
+            let b1 = arena.intern_bvar(1);
+            let body = if choose_second { b0 } else { b1 };
+            let inner = arena.intern_lam(NameId::ANONYMOUS, prop, body, BinderInfo::Default);
+            let value = arena.intern_lam(NameId::ANONYMOUS, prop, inner, BinderInfo::Default);
+            let arrow = arena.intern_forall(NameId::ANONYMOUS, prop, prop, BinderInfo::Default);
+            let ty = arena.intern_forall(NameId::ANONYMOUS, prop, arrow, BinderInfo::Default);
+            for name in [p, q] {
+                arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty: prop, is_unsafe: false });
+            }
+            arena.push_decl(Decl::Definition {
+                name: select, level_params: Box::new([]), ty, val: value,
+                hints: ReducibilityHints::Regular(1), safety: DefinitionSafety::Safe,
+                all: Box::new([select]),
+            });
+            let c = arena.intern_const(select, &[]);
+            let cp = arena.intern_app(c, pc);
+            let pp = arena.intern_app(cp, pc);
+            let cq = arena.intern_app(c, qc);
+            let qq = arena.intern_app(cq, qc);
+            let first = arena.intern_app(c, pp);
+            let root = arena.intern_app(first, qq);
+            assert!(matches!(crate::kernel::decl::check_arena(&arena), crate::types::KernelOutcome::Accepted));
+            let (env, mut tc) = setup_env(&arena);
+            let previous = tc.nbe.begin_reuse_scope();
+            let result = eval_to_val_inner(&env, &mut tc, DeltaMode::Full, root, false, &mut ws).unwrap();
+            assert!(matches!(tc.nbe.get_val(result), NbeVal::ConstLazy { name, spine, .. }
+                if *name == if choose_second { q } else { p } && *spine == EMPTY_SPINE));
+            assert!(ws.unfold_bodies.hits > 0, "different applications must reuse syntax, never results");
+            tc.nbe.end_reuse_scope(previous);
+            ws.clear_o1();
+        }
+        // Wraparound must discard old epoch-1 entries before epoch 1 is reused.
+        ws.unfold_bodies.generation = 1;
+        ws.unfold_bodies.insert(2, ExprId(7));
+        ws.unfold_bodies.generation = u32::MAX;
+        ws.clear_o1();
+        assert_eq!(ws.unfold_bodies.get(2), None);
+    }
+
     fn big_nat_pressure_probe(node_only: bool) {
         let mut arena = GlobalArena::new();
         let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
