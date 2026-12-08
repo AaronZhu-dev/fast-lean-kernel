@@ -1,0 +1,46 @@
+# Canonical lean-kernel-arena checker definition for fast-lean-kernel.
+# Upstream target path in leanprover/lean-kernel-arena: checkers/fast-lean-kernel.yaml
+#
+# Pre-PR checklist:
+#   1. Update `rev` to the exact 40-character commit SHA (`git rev-parse HEAD`) of the release.
+#   2. If submitting a tagged release instead of `main`, update `ref` (and optionally `version`).
+#   3. Keep `threads` equal to `-j` in `run` so `lka.py` reserves the exact CPU slots.
+description: |
+  **fast-lean-kernel** is an independent Lean 4 proof checker written in pure Rust
+  with zero `unsafe` in the typechecking kernel (the sole `unsafe` in the crate is
+  a single read-only `Mmap::map` at the input file loader boundary).
+
+  Key architectural components:
+
+  - **Lazy explicit-stack NbE**: iterative weak-head normalization (`whnf`),
+    bidirectional type inference (`infer_type`), and definitional equality
+    (`is_def_eq`) using heap work stacks with zero OS stack recursion.
+  - **Structural hash-consing**: cache-aligned 16-byte `ExprHot` terms, universe
+    levels, and hierarchical names interned in a shared `GlobalArena`, paired with
+    worker-local expression pools, NbE values/environments/spines, and scratch arenas.
+  - **DAG parallel scheduler**: dependency-aware declaration DAG with
+    expression-weighted work-stealing across four worker threads (`-j 4`) and a
+    sharded monotonic cross-thread session cache (`MonotonicSessionCache`),
+    preserving exact declaration-order visibility.
+
+  It parses raw `lean4export` v3.1.0 NDJSON directly via a zero-copy `mmap`
+  frontend with no `serde`, no external preprocessor, and no subprocesses. Under
+  `--strict-arena`, exit codes conform strictly to the Arena contract: `0` accept,
+  `1` reject (including `unsafe` and `partial` declarations), and `2` decline
+  (`Lean.trustCompiler`, `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release builds
+  compile with `panic = "abort"` so allocation failure or fatal abort exits via
+  `SIGABRT` rather than colliding with exit code `1` (reject).
+language: rust
+url: https://github.com/goldbach-proofs-resources/fast-lean-kernel
+ref: main
+# Update `rev` to the target 40-char release commit SHA before submitting the upstream PR.
+rev: d88854f5fcf53efa684eb5e90d1f965b5e60ff80
+# Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`
+# (mirrors `gruszka`, `nano-lean`, and `con-ron` to avoid oversubscribing CI hosts).
+threads: 4
+# Self-contained Cargo release build pinned to `Cargo.lock` (0 external non-Cargo deps).
+# `Cargo.toml` configures `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`.
+# Deliberately avoids `scripts/pgo.sh`, `rustup`, or external fixture downloads so
+# Arena builds stay POSIX `/bin/sh`-compatible and reproducible in clean containers.
+build: cargo build --release --locked
+run: ./target/release/fast-lean-kernel --strict-arena -j 4 "$IN"
