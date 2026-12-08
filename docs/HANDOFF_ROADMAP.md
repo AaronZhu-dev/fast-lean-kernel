@@ -5,10 +5,23 @@
 
 ---
 
-## 一、最新检查点快照（M3 / Demo 2.0 圆满达成）
+## 一、最新检查点快照（Checkpoint 04：M4 基建与数据飞轮全线打通）
 
-* **当前里程碑**：`M0` ✅ 完成 | `M1 (Wave-1)` ✅ 完成 | `M2 (Wave-2 / Demo 1.0)` ✅ 完成 | **`M3 (Demo 2.0)` ✅ 全绿达成（`origin/main` = `231fe12`，合入 PR #89/#90/#94/#96/#99）** → 下一步直奔 **`M4` 单线程性能外科手术（Wave 1 P1–P6 & Wave 2 P7–P9）**
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建、CI、数据飞轮与 Goldbach KProof 底座` ✅ 全绿合入 `origin/main`**（22/22 并发任务闭环、47/47 脚本自检绿、GitHub Actions CI 连绿、与家用机 `f450b9f` 0 冲突）→ 下一步：**晚间合入家用机 Wave 1 (`f450b9f`) → 一键跑飞轮验速 → 解锁 Wave 2 (`#131`–`#133`) 冲刺 `<2–3s` 与全量 `Init` 668 模块**
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
+* **架构与飞轮权威文档**：`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`
+* **晚间家用机合入 `f450b9f` 一键飞轮验证命令**：
+  ```bash
+  git fetch origin && git rebase origin/main
+  cargo test --release --test redteam_soundness_m4 --test cli_e2e
+  python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave1_flywheel --label M4-Wave1 --commit $(git rev-parse --short HEAD) --jobs 16 --timeout 60 --baseline-arena bench_data/baselines/m3_demo2_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --history bench_data/history.jsonl --doc docs/BENCHMARK_HISTORY.md
+  python3 scripts/compare_wave_profiles.py --stage Base=bench_data/baselines/m4_infra_48c_profile238.json --stage Wave1=/tmp/wave1_flywheel/profile.json
+  python3 scripts/compare_arena_leaderboard.py --ours /tmp/wave1_flywheel/profile.json --ref bench_data/baselines/arena_leaderboard_ref.json
+  ```
+
+---
+
+### 历史快照：M3 / Demo 2.0（`231fe12`）
 * **云端验证节点**：Spot VM (`SA5.8XLARGE64` 32C64G, `ubuntu@124.223.7.92`) 实机全量跑通 238 Arena（`--jobs 16`, `--jobs 1`, `--threads 4`, `--threads 8`）与 Lean 4.36.0 `.olean` + `.olean.private` 验证。
 
 ---

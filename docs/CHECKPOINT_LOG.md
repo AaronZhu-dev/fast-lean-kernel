@@ -1,5 +1,17 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 04 — M4 基建与数据飞轮全线打通 + 22 路并发军团零冲突收官 @ 2026-12-08 12:12 CST
+- **里程碑**：CI 门禁 + 端到端数据飞轮 + Goldbach `KProof (KPRF\x01)` 前端 + `.olean.private` 大闭包扩容 + 单遍融合 DAG/Delta DAG + 无锁 `SessionCache` + 39 项 M4 红队回归套全部合入 `main`（**与家用机 Wave-1 `f450b9f` 及 `#118` 文件 100% 零冲突**）
+- **22 / 22 路并发验收战果**：
+  - **7 路强哈基米**：`#117`（39 项红队套 `tests/redteam_soundness_m4.rs` 0.09s 全绿）、`#125`（零 `serde` Goldbach `KProof` 前端，实测 4.71 MB / 619K 表达式 `109.7 ms`）、`#126`（`olean_loader`/`olean_private` `private import` 发现 + 动态内存预算，`Init` 668 模块 `1.68s` / `Std` 994 模块 `2.57s`）、`#127`（单遍 DAG+权重融合 + 72 线程零丢唤醒 + `from_arena_range` Delta DAG）、`#128`（`SessionCache` 空桶无锁 + 三表独立 TLS + `DetailedCacheStats` + `retain_below`）、`#129`（CLI E2E 10/10 + `--lean-path` 冒号切分 + `scripts/pgo.sh`）、`#130`（`scripts/flywheel_run.py` 飞轮总控）
+  - **15 / 15 路菜逼池**：`#120`–`#122`、`#134`–`#145` 全部通过 `scripts/check_tier_b_pr.py`（≤200 行单文件白名单），全仓 `scripts/run_scripts_selftest.py --strict` 达 **`47 / 47 PASS`**
+- **实机全链路数据飞轮验证（48 核 Linux，`cedc9a1`）**：
+  - **`scripts/flywheel_run.py` 六段全绿**：`hygiene` PASS + `arena` **98/98 bad (0 误放行) + 140/140 good** + `profile` **238/238 PASS**（`p50=4.89ms`）+ `bench_diff` OK + `release_card` + `bench_data/history.jsonl` & `docs/BENCHMARK_HISTORY.md` 自动落盘
+  - **`.olean.private` vs 官方 `leanchecker --fresh` 同口径实测**：4 模块（18,290 声明）总加速 **`7.46×`**（`Init.Prelude 8.38×`、`Init.Core 8.13×`、`Init.Data.List.Basic 7.59×`、`Init.Data.Nat.Basic` 升级后进一步提速 13% 至 `0.175s`），峰值 RSS 降至 **`0.24×`**
+  - **全球 Arena 45 用例 × 10 强内核 PK 榜贯通**：`scripts/ingest_arena_leaderboard.py --tests-root` → `scripts/compare_arena_leaderboard.py` 产出 `bench_data/baselines/arena_leaderboard_ref.json`；本机 8,731 Mathlib + 30 Goldbach `.olean` 审计 0 损坏头
+  - **GitHub Actions CI**：`.github/workflows/{ci,junior-guard}.yml` 上线并连绿 4 轮
+- **外部异步补仓**：已新建 12 张零冲突 Wave-3 `status:ready` Issue（`#146`–`#157`，4 张强哈基米 + 8 张菜逼单）与 3 张 `status:blocked` Wave-2 内核单（`#131`–`#133`，等晚间 `f450b9f` 合入后解锁）
+
 ## Checkpoint 03 — M3 / Demo 2.0 圆满达成 & `origin/main` (`231fe12`) 全绿验收
 - **里程碑**：M3 / Demo 2.0（`.olean` + `.olean.private` 并行 DAG 内核、`--olean` CLI、`topo_sort_olean_arena` 修复与 `shrink_if_bloated()`）；`origin/main` 已快进对齐至 `231fe12`（继承 PR #89、#90、#94、#96、#99）
 - **Arena 238 实机战果（Spot VM）**：

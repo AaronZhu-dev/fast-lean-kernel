@@ -1,0 +1,144 @@
+{
+  "ok": true,
+  "checkers": [
+    {
+      "name": "fast-lean-kernel-4t",
+      "cmd": "/tmp/flk-origin-target/release/fast-lean-kernel --threads 4 {input}",
+      "passed": 4,
+      "total_cases": 4,
+      "total_s": 0.311007,
+      "speedup_vs_first": 1.0,
+      "divergences": 0
+    },
+    {
+      "name": "fast-lean-kernel-1t",
+      "cmd": "/tmp/flk-origin-target/release/fast-lean-kernel --threads 1 {input}",
+      "passed": 4,
+      "total_cases": 4,
+      "total_s": 0.788235,
+      "speedup_vs_first": 0.3946,
+      "divergences": 0
+    },
+    {
+      "name": "con-ron-4t",
+      "cmd": "/root/AI4S/workspace/toolchain/bin/con-ron --jobs=4 {input}",
+      "passed": 3,
+      "total_cases": 4,
+      "total_s": 16.106487,
+      "speedup_vs_first": 0.0193,
+      "divergences": 0
+    },
+    {
+      "name": "con-leche-4t",
+      "cmd": "/root/AI4S/workspace/toolchain/bin/con-leche --verified --jobs=4 {input}",
+      "passed": 3,
+      "total_cases": 4,
+      "total_s": 15.97242,
+      "speedup_vs_first": 0.0195,
+      "divergences": 0
+    }
+  ],
+  "divergences": [],
+  "matrix": [
+    {
+      "case": "/workspace/.root/fast-lean-kernel-assets/good/init-prelude.ndjson",
+      "results": {
+        "fast-lean-kernel-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.076458
+        },
+        "fast-lean-kernel-1t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.204639
+        },
+        "con-ron-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.793358
+        },
+        "con-leche-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.675853
+        }
+      }
+    },
+    {
+      "case": "/workspace/.root/fast-lean-kernel-assets/good/tutorial/103_natLitEq.ndjson",
+      "results": {
+        "fast-lean-kernel-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.002914
+        },
+        "fast-lean-kernel-1t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.002547
+        },
+        "con-ron-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.014611
+        },
+        "con-leche-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.010371
+        }
+      }
+    },
+    {
+      "case": "/workspace/.root/fast-lean-kernel-assets/good/perf/short-circuit-and.ndjson",
+      "results": {
+        "fast-lean-kernel-4t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.227582
+        },
+        "fast-lean-kernel-1t": {
+          "rc": 0,
+          "status": "ACCEPT",
+          "elapsed_s": 0.578489
+        },
+        "con-ron-4t": {
+          "rc": null,
+          "status": "TIMEOUT",
+          "elapsed_s": 15.281569
+        },
+        "con-leche-4t": {
+          "rc": null,
+          "status": "TIMEOUT",
+          "elapsed_s": 15.274921
+        }
+      }
+    },
+    {
+      "case": "/workspace/.root/fast-lean-kernel-assets/bad/bugs/k-rec-conv.ndjson",
+      "results": {
+        "fast-lean-kernel-4t": {
+          "rc": 1,
+          "status": "REJECT",
+          "elapsed_s": 0.004053
+        },
+        "fast-lean-kernel-1t": {
+          "rc": 1,
+          "status": "REJECT",
+          "elapsed_s": 0.00256
+        },
+        "con-ron-4t": {
+          "rc": 1,
+          "status": "REJECT",
+          "elapsed_s": 0.016949
+        },
+        "con-leche-4t": {
+          "rc": 1,
+          "status": "REJECT",
+          "elapsed_s": 0.011275
+        }
+      }
+    }
+  ]
+}

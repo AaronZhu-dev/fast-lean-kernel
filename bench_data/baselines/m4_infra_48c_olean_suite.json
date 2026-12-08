@@ -1,0 +1,197 @@
+{
+  "kernel": "fast-lean-kernel",
+  "modules": [
+    "Init.Prelude",
+    "Init.Core",
+    "Init.Data.Nat.Basic",
+    "Init.Data.List.Basic"
+  ],
+  "threads": [
+    1,
+    4,
+    8
+  ],
+  "ok": true,
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "threads": 1,
+      "constants": 2352,
+      "wall_s": 0.2416535,
+      "check_s": 0.1999525,
+      "load_s": 0.034973000000000004,
+      "peak_rss_mib": 12.602,
+      "ok": true,
+      "samples_wall_s": [
+        0.244056,
+        0.239251
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Prelude",
+      "threads": 4,
+      "constants": 2352,
+      "wall_s": 0.0971535,
+      "check_s": 0.054892,
+      "load_s": 0.035627,
+      "peak_rss_mib": 12.867,
+      "ok": true,
+      "samples_wall_s": [
+        0.097806,
+        0.096501
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Prelude",
+      "threads": 8,
+      "constants": 2352,
+      "wall_s": 0.0896115,
+      "check_s": 0.0368795,
+      "load_s": 0.044359499999999996,
+      "peak_rss_mib": 14.789,
+      "ok": true,
+      "samples_wall_s": [
+        0.080384,
+        0.098839
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Core",
+      "threads": 1,
+      "constants": 4487,
+      "wall_s": 0.4998135,
+      "check_s": 0.39280950000000003,
+      "load_s": 0.0920355,
+      "peak_rss_mib": 16.301,
+      "ok": true,
+      "samples_wall_s": [
+        0.496403,
+        0.503224
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Core",
+      "threads": 4,
+      "constants": 4487,
+      "wall_s": 0.24061349999999998,
+      "check_s": 0.1687475,
+      "load_s": 0.0558785,
+      "peak_rss_mib": 21.121,
+      "ok": true,
+      "samples_wall_s": [
+        0.303585,
+        0.177642
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Core",
+      "threads": 8,
+      "constants": 4487,
+      "wall_s": 0.13707950000000002,
+      "check_s": 0.0592095,
+      "load_s": 0.061204999999999996,
+      "peak_rss_mib": 24.715,
+      "ok": true,
+      "samples_wall_s": [
+        0.140602,
+        0.133557
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 1,
+      "constants": 5349,
+      "wall_s": 0.6549125,
+      "check_s": 0.524031,
+      "load_s": 0.110238,
+      "peak_rss_mib": 17.199,
+      "ok": true,
+      "samples_wall_s": [
+        0.666198,
+        0.643627
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 4,
+      "constants": 5349,
+      "wall_s": 0.21949,
+      "check_s": 0.139993,
+      "load_s": 0.0602765,
+      "peak_rss_mib": 24.254,
+      "ok": true,
+      "samples_wall_s": [
+        0.214552,
+        0.224428
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "threads": 8,
+      "constants": 5349,
+      "wall_s": 0.17459200000000002,
+      "check_s": 0.082034,
+      "load_s": 0.06843350000000001,
+      "peak_rss_mib": 25.688,
+      "ok": true,
+      "samples_wall_s": [
+        0.169945,
+        0.179239
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 1,
+      "constants": 6102,
+      "wall_s": 0.8707465000000001,
+      "check_s": 0.710108,
+      "load_s": 0.1333875,
+      "peak_rss_mib": 18.793,
+      "ok": true,
+      "samples_wall_s": [
+        0.864152,
+        0.877341
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 4,
+      "constants": 6102,
+      "wall_s": 0.2999855,
+      "check_s": 0.1919015,
+      "load_s": 0.081228,
+      "peak_rss_mib": 29.219,
+      "ok": true,
+      "samples_wall_s": [
+        0.28683,
+        0.313141
+      ],
+      "errors": []
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "threads": 8,
+      "constants": 6102,
+      "wall_s": 0.2056915,
+      "check_s": 0.10384550000000001,
+      "load_s": 0.07089200000000001,
+      "peak_rss_mib": 32.203,
+      "ok": true,
+      "samples_wall_s": [
+        0.209051,
+        0.202332
+      ],
+      "errors": []
+    }
+  ]
+}

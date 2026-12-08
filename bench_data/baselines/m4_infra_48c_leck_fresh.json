@@ -1,0 +1,49 @@
+{
+  "kernel": "leanchecker",
+  "runs": [
+    {
+      "module": "Init.Prelude",
+      "constants": 2239,
+      "wall_s": 0.7148194999999999,
+      "peak_rss_mib": 101.5234375,
+      "ok": true,
+      "samples_wall_s": [
+        0.72048,
+        0.709159
+      ]
+    },
+    {
+      "module": "Init.Core",
+      "constants": 1124,
+      "wall_s": 1.0639845,
+      "peak_rss_mib": 108.2265625,
+      "ok": true,
+      "samples_wall_s": [
+        1.036735,
+        1.091234
+      ]
+    },
+    {
+      "module": "Init.Data.Nat.Basic",
+      "constants": 378,
+      "wall_s": 1.30342,
+      "peak_rss_mib": 111.3359375,
+      "ok": true,
+      "samples_wall_s": [
+        1.317255,
+        1.289585
+      ]
+    },
+    {
+      "module": "Init.Data.List.Basic",
+      "constants": 731,
+      "wall_s": 1.57578,
+      "peak_rss_mib": 113.76171875,
+      "ok": true,
+      "samples_wall_s": [
+        1.623071,
+        1.528489
+      ]
+    }
+  ]
+}

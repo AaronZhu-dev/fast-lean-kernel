@@ -1,0 +1,2081 @@
+{
+  "total_tests": 238,
+  "total_wall_s": 58.68254089355469,
+  "status_counts": {
+    "PASS": 238
+  },
+  "latency_s": {
+    "p50": 0.004890017211437225,
+    "p90": 1.2220292650163174,
+    "p99": 44.02390379831195,
+    "max": 58.15039376541972
+  },
+  "top": [
+    {
+      "path": "good/perf/magma-list-deep-n36.ndjson",
+      "bytes": 1279481,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 58.15039376541972,
+      "mib_per_s": 0.020983661313664328
+    },
+    {
+      "path": "good/perf/unfold-before-literal.ndjson",
+      "bytes": 67115,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 44.47415479645133,
+      "mib_per_s": 0.0014391696039766585
+    },
+    {
+      "path": "good/perf/unfold-before-literal-fallback.ndjson",
+      "bytes": 67218,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 44.02390379831195,
+      "mib_per_s": 0.0014561198501131859
+    },
+    {
+      "path": "good/perf/proj-applied-struct.ndjson",
+      "bytes": 113246,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 40.33938678726554,
+      "mib_per_s": 0.0026772792111415013
+    },
+    {
+      "path": "good/perf/grind-field-kernel-cancel.ndjson",
+      "bytes": 2433979,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 31.913467582315207,
+      "mib_per_s": 0.07273491208640924
+    },
+    {
+      "path": "good/perf/app-lam.ndjson",
+      "bytes": 1276862,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 30.05788468569517,
+      "mib_per_s": 0.04051218200243602
+    },
+    {
+      "path": "good/perf/ite-taken-branch.ndjson",
+      "bytes": 4557142,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 29.17256063222885,
+      "mib_per_s": 0.14897661320874472
+    },
+    {
+      "path": "bad/perf/ite-taken-branch-bad.ndjson",
+      "bytes": 4552177,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 25.159192845225334,
+      "mib_per_s": 0.17255300340285507
+    },
+    {
+      "path": "good/perf/gf3-matrix-product.ndjson",
+      "bytes": 800582,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 16.502266369760036,
+      "mib_per_s": 0.046266038522819616
+    },
+    {
+      "path": "bad/perf/proj-applied-struct-arg-bad.ndjson",
+      "bytes": 113465,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 16.473080936819315,
+      "mib_per_s": 0.006568817134211719
+    },
+    {
+      "path": "bad/perf/unfold-before-literal-bad.ndjson",
+      "bytes": 65347,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 11.770185384899378,
+      "mib_per_s": 0.005294713168592287
+    },
+    {
+      "path": "bad/perf/proj-applied-struct-bad.ndjson",
+      "bytes": 110138,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 10.994129739701748,
+      "mib_per_s": 0.009553805926179748
+    },
+    {
+      "path": "good/perf/proj-cheap-struct.ndjson",
+      "bytes": 87921,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 10.958239357918501,
+      "mib_per_s": 0.007651594095922421
+    },
+    {
+      "path": "good/perf/magma-list-deep-n21.ndjson",
+      "bytes": 1224405,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 10.009863518178463,
+      "mib_per_s": 0.11665329894446781
+    },
+    {
+      "path": "good/perf/grind-ring-5.ndjson",
+      "bytes": 10408972,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 9.150722198188305,
+      "mib_per_s": 1.08480719243746
+    },
+    {
+      "path": "good/perf/magma-list-pair-n21.ndjson",
+      "bytes": 609686,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 8.747335966676474,
+      "mib_per_s": 0.06647073823247447
+    },
+    {
+      "path": "good/perf/let-ladder.ndjson",
+      "bytes": 468621,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 6.402098290622234,
+      "mib_per_s": 0.06980708379364431
+    },
+    {
+      "path": "good/perf/beta-ladder.ndjson",
+      "bytes": 461373,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 5.559004168957472,
+      "mib_per_s": 0.07915079158248188
+    },
+    {
+      "path": "good/perf/proj-app-lazy-delta.ndjson",
+      "bytes": 124900,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 4.952346254140139,
+      "mib_per_s": 0.024052018176144677
+    },
+    {
+      "path": "bad/perf/short-circuit-and-bad.ndjson",
+      "bytes": 3975656,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 4.01887834072113,
+      "mib_per_s": 0.9434177142535942
+    }
+  ],
+  "cases": [
+    {
+      "path": "good/perf/magma-list-deep-n36.ndjson",
+      "bytes": 1279481,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 58.15039376541972,
+      "mib_per_s": 0.020983661313664328
+    },
+    {
+      "path": "good/perf/unfold-before-literal.ndjson",
+      "bytes": 67115,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 44.47415479645133,
+      "mib_per_s": 0.0014391696039766585
+    },
+    {
+      "path": "good/perf/unfold-before-literal-fallback.ndjson",
+      "bytes": 67218,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 44.02390379831195,
+      "mib_per_s": 0.0014561198501131859
+    },
+    {
+      "path": "good/perf/proj-applied-struct.ndjson",
+      "bytes": 113246,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 40.33938678726554,
+      "mib_per_s": 0.0026772792111415013
+    },
+    {
+      "path": "good/perf/grind-field-kernel-cancel.ndjson",
+      "bytes": 2433979,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 31.913467582315207,
+      "mib_per_s": 0.07273491208640924
+    },
+    {
+      "path": "good/perf/app-lam.ndjson",
+      "bytes": 1276862,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 30.05788468569517,
+      "mib_per_s": 0.04051218200243602
+    },
+    {
+      "path": "good/perf/ite-taken-branch.ndjson",
+      "bytes": 4557142,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 29.17256063222885,
+      "mib_per_s": 0.14897661320874472
+    },
+    {
+      "path": "bad/perf/ite-taken-branch-bad.ndjson",
+      "bytes": 4552177,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 25.159192845225334,
+      "mib_per_s": 0.17255300340285507
+    },
+    {
+      "path": "good/perf/gf3-matrix-product.ndjson",
+      "bytes": 800582,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 16.502266369760036,
+      "mib_per_s": 0.046266038522819616
+    },
+    {
+      "path": "bad/perf/proj-applied-struct-arg-bad.ndjson",
+      "bytes": 113465,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 16.473080936819315,
+      "mib_per_s": 0.006568817134211719
+    },
+    {
+      "path": "bad/perf/unfold-before-literal-bad.ndjson",
+      "bytes": 65347,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 11.770185384899378,
+      "mib_per_s": 0.005294713168592287
+    },
+    {
+      "path": "bad/perf/proj-applied-struct-bad.ndjson",
+      "bytes": 110138,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 10.994129739701748,
+      "mib_per_s": 0.009553805926179748
+    },
+    {
+      "path": "good/perf/proj-cheap-struct.ndjson",
+      "bytes": 87921,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 10.958239357918501,
+      "mib_per_s": 0.007651594095922421
+    },
+    {
+      "path": "good/perf/magma-list-deep-n21.ndjson",
+      "bytes": 1224405,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 10.009863518178463,
+      "mib_per_s": 0.11665329894446781
+    },
+    {
+      "path": "good/perf/grind-ring-5.ndjson",
+      "bytes": 10408972,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 9.150722198188305,
+      "mib_per_s": 1.08480719243746
+    },
+    {
+      "path": "good/perf/magma-list-pair-n21.ndjson",
+      "bytes": 609686,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 8.747335966676474,
+      "mib_per_s": 0.06647073823247447
+    },
+    {
+      "path": "good/perf/let-ladder.ndjson",
+      "bytes": 468621,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 6.402098290622234,
+      "mib_per_s": 0.06980708379364431
+    },
+    {
+      "path": "good/perf/beta-ladder.ndjson",
+      "bytes": 461373,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 5.559004168957472,
+      "mib_per_s": 0.07915079158248188
+    },
+    {
+      "path": "good/perf/proj-app-lazy-delta.ndjson",
+      "bytes": 124900,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 4.952346254140139,
+      "mib_per_s": 0.024052018176144677
+    },
+    {
+      "path": "bad/perf/short-circuit-and-bad.ndjson",
+      "bytes": 3975656,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 4.01887834072113,
+      "mib_per_s": 0.9434177142535942
+    },
+    {
+      "path": "good/perf/prop-struct-projections.ndjson",
+      "bytes": 415671,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 3.661706756800413,
+      "mib_per_s": 0.10825955848012478
+    },
+    {
+      "path": "good/perf/proj-stuck-struct.ndjson",
+      "bytes": 51334,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 2.5347854904830456,
+      "mib_per_s": 0.019313633260962478
+    },
+    {
+      "path": "good/perf/shared-subterm.ndjson",
+      "bytes": 51310,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 2.339333087205887,
+      "mib_per_s": 0.020917512534844102
+    },
+    {
+      "path": "bad/perf/loop-unfolded-once-bad.ndjson",
+      "bytes": 4309050,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 1.2220292650163174,
+      "mib_per_s": 3.362792062967068
+    },
+    {
+      "path": "good/perf/magma-list-pair-n7.ndjson",
+      "bytes": 610238,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 1.1176485307514668,
+      "mib_per_s": 0.5207077998875215
+    },
+    {
+      "path": "good/perf/loop-unfolded-once.ndjson",
+      "bytes": 4309048,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 1.064616210758686,
+      "mib_per_s": 3.860009235471986
+    },
+    {
+      "path": "good/perf/short-circuit-and.ndjson",
+      "bytes": 3977628,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.8029338419437408,
+      "mib_per_s": 4.724376362858734
+    },
+    {
+      "path": "good/perf/fueled-chain.ndjson",
+      "bytes": 878023,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.4379897005856037,
+      "mib_per_s": 1.9117983441035453
+    },
+    {
+      "path": "good/init-prelude.ndjson",
+      "bytes": 3811816,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.33335941284894943,
+      "mib_per_s": 10.904839875373757
+    },
+    {
+      "path": "good/perf/church-numerals.ndjson",
+      "bytes": 9849,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.04782133549451828,
+      "mib_per_s": 0.19641313328361226
+    },
+    {
+      "path": "good/bugs/str-lit-utf8.ndjson",
+      "bytes": 592894,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.047502920031547546,
+      "mib_per_s": 11.903011010183299
+    },
+    {
+      "path": "bad/bugs/str-lit-utf8-bad.ndjson",
+      "bytes": 592615,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.04688076674938202,
+      "mib_per_s": 12.055299949302553
+    },
+    {
+      "path": "good/tutorial/023_imax2.ndjson",
+      "bytes": 828,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.032985929399728775,
+      "mib_per_s": 0.023938762628615454
+    },
+    {
+      "path": "good/tutorial/112_structEta.ndjson",
+      "bytes": 12836,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.031932298094034195,
+      "mib_per_s": 0.3833536656003358
+    },
+    {
+      "path": "good/tutorial/069_eqRec.ndjson",
+      "bytes": 3369,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.03007427230477333,
+      "mib_per_s": 0.10683313429541258
+    },
+    {
+      "path": "good/perf/let-fold.ndjson",
+      "bytes": 324192,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.02784666419029236,
+      "mib_per_s": 11.102715279345961
+    },
+    {
+      "path": "good/perf/repeated-subproblem.ndjson",
+      "bytes": 11659,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.02460351213812828,
+      "mib_per_s": 0.4519228308770368
+    },
+    {
+      "path": "good/bugs/nat-shift-huge.ndjson",
+      "bytes": 322126,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.024376291781663895,
+      "mib_per_s": 12.60254412764132
+    },
+    {
+      "path": "bad/bugs/proj-of-subst-prop.ndjson",
+      "bytes": 261052,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.02290155366063118,
+      "mib_per_s": 10.87081651034251
+    },
+    {
+      "path": "bad/bugs/rec-of-subst-prop.ndjson",
+      "bytes": 275684,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.020870130509138107,
+      "mib_per_s": 12.597561387027396
+    },
+    {
+      "path": "good/perf/args-before-unfold.ndjson",
+      "bytes": 45602,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.018155086785554886,
+      "mib_per_s": 2.3954419326356646
+    },
+    {
+      "path": "bad/bugs/rec-missing-ih.ndjson",
+      "bytes": 296514,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.017804764211177826,
+      "mib_per_s": 15.882141594290532
+    },
+    {
+      "path": "bad/bugs/proj-of-stuck-prop.ndjson",
+      "bytes": 282277,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01768888533115387,
+      "mib_per_s": 15.218614399522863
+    },
+    {
+      "path": "bad/bugs/nested-unused-param.ndjson",
+      "bytes": 62579,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.017427664250135422,
+      "mib_per_s": 3.4244396833570496
+    },
+    {
+      "path": "bad/bugs/proj-of-imax-prop.ndjson",
+      "bytes": 19774,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01551739126443863,
+      "mib_per_s": 1.2152787547372197
+    },
+    {
+      "path": "bad/bugs/nested-rec-rule-nfields.ndjson",
+      "bytes": 40840,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01488858088850975,
+      "mib_per_s": 2.615968531432662
+    },
+    {
+      "path": "bad/bugs/proj-non-structure.ndjson",
+      "bytes": 5071,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.014251377433538437,
+      "mib_per_s": 0.3393414061938401
+    },
+    {
+      "path": "bad/bugs/nat-log2-not-native-bad.ndjson",
+      "bytes": 50201,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01417214423418045,
+      "mib_per_s": 3.378134145886267
+    },
+    {
+      "path": "good/perf/unroll-versus-evaluate.ndjson",
+      "bytes": 45645,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.014099609106779099,
+      "mib_per_s": 3.0873525530175026
+    },
+    {
+      "path": "bad/bugs/large-elim-param.ndjson",
+      "bytes": 6351,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.013538908213376999,
+      "mib_per_s": 0.4473614480606154
+    },
+    {
+      "path": "bad/bugs/open-term-cache-context.ndjson",
+      "bytes": 1703,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.012292657047510147,
+      "mib_per_s": 0.13212012297770914
+    },
+    {
+      "path": "bad/bugs/large-elim-prop-bool.ndjson",
+      "bytes": 23126,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.012077674269676208,
+      "mib_per_s": 1.8260694690685844
+    },
+    {
+      "path": "bad/bugs/nat-rec-k-lie.ndjson",
+      "bytes": 6413,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.011594455689191818,
+      "mib_per_s": 0.5274860291039316
+    },
+    {
+      "path": "bad/tutorial/054_indNeg.ndjson",
+      "bytes": 996,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01149284839630127,
+      "mib_per_s": 0.08264788557084919
+    },
+    {
+      "path": "bad/tutorial/141_falseFromPartial.ndjson",
+      "bytes": 1370,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.011345122009515762,
+      "mib_per_s": 0.11516260577724087
+    },
+    {
+      "path": "bad/tutorial/132_dup_defs.ndjson",
+      "bytes": 475,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.01120755448937416,
+      "mib_per_s": 0.04041874618789067
+    },
+    {
+      "path": "bad/bugs/unit-rec-rule.ndjson",
+      "bytes": 3107,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.011153578758239746,
+      "mib_per_s": 0.26566057095219264
+    },
+    {
+      "path": "bad/bugs/nested-rec-hijack.ndjson",
+      "bytes": 13098,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.010628629475831985,
+      "mib_per_s": 1.1752433580164179
+    },
+    {
+      "path": "bad/tutorial/009_forallSortBad.ndjson",
+      "bytes": 1273,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.010352607816457748,
+      "mib_per_s": 0.11726778665904763
+    },
+    {
+      "path": "bad/tutorial/138_dup_ctor_rec.ndjson",
+      "bytes": 1548,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.010352041572332382,
+      "mib_per_s": 0.14260837647160432
+    },
+    {
+      "path": "bad/tutorial/137_dup_rec_def2.ndjson",
+      "bytes": 1748,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009931720793247223,
+      "mib_per_s": 0.16784832556021584
+    },
+    {
+      "path": "bad/tutorial/134_dup_ctor_def.ndjson",
+      "bytes": 1707,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009678598493337631,
+      "mib_per_s": 0.16819811868692214
+    },
+    {
+      "path": "bad/bugs/quot-bad-type.ndjson",
+      "bytes": 4163,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009480230510234833,
+      "mib_per_s": 0.41878160820172666
+    },
+    {
+      "path": "bad/bugs/pi-closure-context.ndjson",
+      "bytes": 1543,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009426847100257874,
+      "mib_per_s": 0.15609879470460383
+    },
+    {
+      "path": "bad/tutorial/136_misnamed_rec_user.ndjson",
+      "bytes": 2006,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009367305785417557,
+      "mib_per_s": 0.20422848602733645
+    },
+    {
+      "path": "good/perf/folded-constant-first.ndjson",
+      "bytes": 53202,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.009241972118616104,
+      "mib_per_s": 5.48988682612935
+    },
+    {
+      "path": "bad/other/nat-lit-add-bad.ndjson",
+      "bytes": 25939,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.009007047861814499,
+      "mib_per_s": 2.746444614570783
+    },
+    {
+      "path": "bad/bugs/rec-k-lie.ndjson",
+      "bytes": 5434,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.00871407613158226,
+      "mib_per_s": 0.5947005921338665
+    },
+    {
+      "path": "bad/bugs/rec-rule-wrong-arg.ndjson",
+      "bytes": 21042,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008489325642585754,
+      "mib_per_s": 2.3638173172619705
+    },
+    {
+      "path": "bad/tutorial/139_DupConCon.ndjson",
+      "bytes": 2206,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008485067635774612,
+      "mib_per_s": 0.24794210633303082
+    },
+    {
+      "path": "bad/tutorial/100_ruleKbad.ndjson",
+      "bytes": 6628,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008474331349134445,
+      "mib_per_s": 0.7458940544950767
+    },
+    {
+      "path": "good/other/nat-lit-ble.ndjson",
+      "bytes": 29497,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.008425652980804443,
+      "mib_per_s": 3.338676702579956
+    },
+    {
+      "path": "bad/tutorial/135_dup_rec_def.ndjson",
+      "bytes": 1706,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008149262517690659,
+      "mib_per_s": 0.19964608825119962
+    },
+    {
+      "path": "bad/tutorial/049_inductTooFewParams.ndjson",
+      "bytes": 548,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008138306438922882,
+      "mib_per_s": 0.06421649630826555
+    },
+    {
+      "path": "bad/bugs/level-imax-leq.ndjson",
+      "bytes": 5708,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008129805326461792,
+      "mib_per_s": 0.6695822076241518
+    },
+    {
+      "path": "bad/bugs/rec-rule-proof-irrel.ndjson",
+      "bytes": 25945,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.008004579693078995,
+      "mib_per_s": 3.0911154723781165
+    },
+    {
+      "path": "bad/bugs/level-imax-normalization.ndjson",
+      "bytes": 5897,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007812067866325378,
+      "mib_per_s": 0.7198884520818908
+    },
+    {
+      "path": "bad/tutorial/105_proofIrrelevanceBad.ndjson",
+      "bytes": 4851,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007798377424478531,
+      "mib_per_s": 0.5932354715694044
+    },
+    {
+      "path": "bad/bugs/rec-rule-proof-irrel-nested.ndjson",
+      "bytes": 33225,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0077646151185035706,
+      "mib_per_s": 4.080798427096317
+    },
+    {
+      "path": "bad/bugs/loose-bvar-value.ndjson",
+      "bytes": 2723,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007572099566459656,
+      "mib_per_s": 0.3429504777085732
+    },
+    {
+      "path": "bad/tutorial/096_projIndexData.ndjson",
+      "bytes": 14395,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007487636059522629,
+      "mib_per_s": 1.8334413793000512
+    },
+    {
+      "path": "bad/tutorial/097_projIndexData2.ndjson",
+      "bytes": 14397,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007325068116188049,
+      "mib_per_s": 1.8743920077627716
+    },
+    {
+      "path": "bad/tutorial/048_inductLevelParam.ndjson",
+      "bytes": 515,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.007271941751241684,
+      "mib_per_s": 0.06753935740276745
+    },
+    {
+      "path": "good/perf/folded-constant-last.ndjson",
+      "bytes": 52211,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0072532109916210175,
+      "mib_per_s": 6.864861616656026
+    },
+    {
+      "path": "bad/tutorial/002_badDef.ndjson",
+      "bytes": 365,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0070894695818424225,
+      "mib_per_s": 0.049099741732415866
+    },
+    {
+      "path": "good/other/nat-lit-add.ndjson",
+      "bytes": 26642,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006934154778718948,
+      "mib_per_s": 3.664151140045547
+    },
+    {
+      "path": "good/other/level-index-out-of-order.ndjson",
+      "bytes": 328,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006881088018417358,
+      "mib_per_s": 0.04545867963671169
+    },
+    {
+      "path": "good/perf/shift-cascade.ndjson",
+      "bytes": 262410,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006734929978847504,
+      "mib_per_s": 37.157576716334034
+    },
+    {
+      "path": "bad/perf/refute-cheap-last.ndjson",
+      "bytes": 20975,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006716318428516388,
+      "mib_per_s": 2.978316022315184
+    },
+    {
+      "path": "good/other/nat-lit-sub.ndjson",
+      "bytes": 30739,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006509620696306229,
+      "mib_per_s": 4.503333785430233
+    },
+    {
+      "path": "bad/tutorial/053_inductInIndex.ndjson",
+      "bytes": 1099,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006359580904245377,
+      "mib_per_s": 0.16480458217471708
+    },
+    {
+      "path": "bad/tutorial/014_selfProof.ndjson",
+      "bytes": 459,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006352119147777557,
+      "mib_per_s": 0.06891188610396602
+    },
+    {
+      "path": "bad/tutorial/061_typeWithTooHighTypeField.mk.ndjson",
+      "bytes": 943,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006297558546066284,
+      "mib_per_s": 0.14280373477954295
+    },
+    {
+      "path": "bad/other/inductive-undeclared-universe.ndjson",
+      "bytes": 2611,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006224233657121658,
+      "mib_per_s": 0.40005626030566105
+    },
+    {
+      "path": "bad/perf/refute-cheap-first.ndjson",
+      "bytes": 21171,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006208524107933044,
+      "mib_per_s": 3.252019095301298
+    },
+    {
+      "path": "good/perf/proj-lazy-struct.ndjson",
+      "bytes": 45972,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.006201460957527161,
+      "mib_per_s": 7.069675351356287
+    },
+    {
+      "path": "bad/tutorial/133_dup_ind_def.ndjson",
+      "bytes": 1706,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006193980574607849,
+      "mib_per_s": 0.2626692744983412
+    },
+    {
+      "path": "bad/tutorial/140_falseFromUnsafe.ndjson",
+      "bytes": 1367,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006155122071504593,
+      "mib_per_s": 0.21180291396051332
+    },
+    {
+      "path": "bad/tutorial/047_inductBadNonSort2.ndjson",
+      "bytes": 598,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006129931658506393,
+      "mib_per_s": 0.09303484491862915
+    },
+    {
+      "path": "bad/tutorial/073_BogusRecursor.ndjson",
+      "bytes": 1865,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.006082456558942795,
+      "mib_per_s": 0.2924151751618591
+    },
+    {
+      "path": "bad/bugs/constlevels.ndjson",
+      "bytes": 15670,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005941703915596008,
+      "mib_per_s": 2.5151163286444085
+    },
+    {
+      "path": "bad/tutorial/056_reduceCtorType.mk.ndjson",
+      "bytes": 1549,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005880784243345261,
+      "mib_per_s": 0.2511980468905893
+    },
+    {
+      "path": "bad/tutorial/052_inductWrongCtorResLevel.ndjson",
+      "bytes": 1411,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005841732025146484,
+      "mib_per_s": 0.2303485429760836
+    },
+    {
+      "path": "good/bugs/nat-log2-not-native.ndjson",
+      "bytes": 49933,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005829565227031708,
+      "mib_per_s": 8.168674298436539
+    },
+    {
+      "path": "bad/other/proj-of-prop.ndjson",
+      "bytes": 3967,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0058131031692028046,
+      "mib_per_s": 0.6508100584257163
+    },
+    {
+      "path": "bad/tutorial/057_indNegReducible.ndjson",
+      "bytes": 1918,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005592603236436844,
+      "mib_per_s": 0.3270654579874278
+    },
+    {
+      "path": "bad/bugs/inductive-forged-all.ndjson",
+      "bytes": 1597,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005497761070728302,
+      "mib_per_s": 0.2770251132610649
+    },
+    {
+      "path": "bad/tutorial/116_funEtaBad.ndjson",
+      "bytes": 4979,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005497388541698456,
+      "mib_per_s": 0.8637454648456929
+    },
+    {
+      "path": "bad/tutorial/046_inductBadNonSort.ndjson",
+      "bytes": 1182,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005467340350151062,
+      "mib_per_s": 0.20617758723600257
+    },
+    {
+      "path": "bad/tutorial/113_indexedStructEta.ndjson",
+      "bytes": 8713,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0054644010961055756,
+      "mib_per_s": 1.5206358707397336
+    },
+    {
+      "path": "bad/tutorial/088_projNotStruct.ndjson",
+      "bytes": 3557,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005420047789812088,
+      "mib_per_s": 0.6258652460285112
+    },
+    {
+      "path": "bad/tutorial/093_projProp5.ndjson",
+      "bytes": 8596,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005409792065620422,
+      "mib_per_s": 1.515360354776956
+    },
+    {
+      "path": "bad/tutorial/012_nonPropThm.ndjson",
+      "bytes": 424,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005392547696828842,
+      "mib_per_s": 0.07498457740003633
+    },
+    {
+      "path": "bad/bugs/proj-of-param-prop.ndjson",
+      "bytes": 12179,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005365990102291107,
+      "mib_per_s": 2.164521230583815
+    },
+    {
+      "path": "bad/bugs/rec-type-proof-irrel.ndjson",
+      "bytes": 25543,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.005158629268407822,
+      "mib_per_s": 4.722127099372527
+    },
+    {
+      "path": "good/corner-cases/proof-param-ok.ndjson",
+      "bytes": 2961,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005139179527759552,
+      "mib_per_s": 0.5494709098263332
+    },
+    {
+      "path": "bad/tutorial/117_reflOccLeft.ndjson",
+      "bytes": 3826,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0050805844366550446,
+      "mib_per_s": 0.7181768121489153
+    },
+    {
+      "path": "good/perf/discarded-argument-match.ndjson",
+      "bytes": 29929,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.005051262676715851,
+      "mib_per_s": 5.650571043808788
+    },
+    {
+      "path": "bad/tutorial/010_nonTypeType.ndjson",
+      "bytes": 1094,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0050435662269592285,
+      "mib_per_s": 0.2068615053712611
+    },
+    {
+      "path": "bad/bugs/nat-rec-rules.ndjson",
+      "bytes": 8345,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004890017211437225,
+      "mib_per_s": 1.627481423132067
+    },
+    {
+      "path": "bad/bugs/closure-level-subst.ndjson",
+      "bytes": 4087,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0048448555171489716,
+      "mib_per_s": 0.8044960097068043
+    },
+    {
+      "path": "bad/other/orphan-ctor.ndjson",
+      "bytes": 1400,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004814498126506805,
+      "mib_per_s": 0.2773173875835473
+    },
+    {
+      "path": "bad/tutorial/094_projProp6.ndjson",
+      "bytes": 8390,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004789873957633972,
+      "mib_per_s": 1.6704672368040367
+    },
+    {
+      "path": "bad/tutorial/111_indexedUnitEta.ndjson",
+      "bytes": 7372,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004775788635015488,
+      "mib_per_s": 1.4721101786205988
+    },
+    {
+      "path": "bad/tutorial/050_inductWrongCtorParams.ndjson",
+      "bytes": 1182,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004747185856103897,
+      "mib_per_s": 0.23745500516749024
+    },
+    {
+      "path": "bad/tutorial/118_reflOccInIndex.ndjson",
+      "bytes": 4044,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.00469169020652771,
+      "mib_per_s": 0.8220190945644648
+    },
+    {
+      "path": "bad/bugs/ctor-num-fields.ndjson",
+      "bytes": 42086,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004538029432296753,
+      "mib_per_s": 8.844441817548976
+    },
+    {
+      "path": "bad/other/extra-rec.ndjson",
+      "bytes": 1402,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004505224525928497,
+      "mib_per_s": 0.2967779705332233
+    },
+    {
+      "path": "bad/tutorial/019_tut06_bad01.ndjson",
+      "bytes": 427,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004452556371688843,
+      "mib_per_s": 0.0914573335207459
+    },
+    {
+      "path": "bad/tutorial/125_accRecNoEta.ndjson",
+      "bytes": 12978,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004308272153139114,
+      "mib_per_s": 2.872795598416938
+    },
+    {
+      "path": "bad/bugs/k-rec-conv.ndjson",
+      "bytes": 12861,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004226889461278915,
+      "mib_per_s": 2.901709518466977
+    },
+    {
+      "path": "bad/tutorial/090_projProp2.ndjson",
+      "bytes": 8390,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.004176795482635498,
+      "mib_per_s": 1.9156617909382805
+    },
+    {
+      "path": "bad/tutorial/087_projOutOfRange.ndjson",
+      "bytes": 3875,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0041253529489040375,
+      "mib_per_s": 0.8957992253865166
+    },
+    {
+      "path": "good/tutorial/082_RBTree.id_spec.ndjson",
+      "bytes": 49017,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.003990069031715393,
+      "mib_per_s": 11.715650430034843
+    },
+    {
+      "path": "bad/bugs/eta-ctor-alias.ndjson",
+      "bytes": 7365,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0037151649594306946,
+      "mib_per_s": 1.890578592614727
+    },
+    {
+      "path": "good/other/sparse-name-index.ndjson",
+      "bytes": 292,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0036419183015823364,
+      "mib_per_s": 0.0764632474785704
+    },
+    {
+      "path": "bad/tutorial/011_nonTypeAxiom.ndjson",
+      "bytes": 1043,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0036145485937595367,
+      "mib_per_s": 0.2751885294138866
+    },
+    {
+      "path": "bad/bugs/nested-name-capture.ndjson",
+      "bytes": 26680,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003606680780649185,
+      "mib_per_s": 7.054694415494944
+    },
+    {
+      "path": "bad/tutorial/101_ruleKAcc.ndjson",
+      "bytes": 12750,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003584839403629303,
+      "mib_per_s": 3.391880685608824
+    },
+    {
+      "path": "good/perf/discarded-argument.ndjson",
+      "bytes": 16245,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0033968351781368256,
+      "mib_per_s": 4.560845156613452
+    },
+    {
+      "path": "bad/bugs/inductive-split-all.ndjson",
+      "bytes": 4762,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003356378525495529,
+      "mib_per_s": 1.353064638040514
+    },
+    {
+      "path": "bad/tutorial/092_projProp4.ndjson",
+      "bytes": 8390,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.003221984952688217,
+      "mib_per_s": 2.483353470652507
+    },
+    {
+      "path": "bad/tutorial/051_inductWrongCtorResParams.ndjson",
+      "bytes": 1293,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0031078532338142395,
+      "mib_per_s": 0.39676934473508196
+    },
+    {
+      "path": "good/perf/irrelevance-refutes.ndjson",
+      "bytes": 13389,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0029854848980903625,
+      "mib_per_s": 4.2769418899190175
+    },
+    {
+      "path": "bad/bugs/const-level-arity.ndjson",
+      "bytes": 1283,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.002837713807821274,
+      "mib_per_s": 0.43117954480710685
+    },
+    {
+      "path": "good/tutorial/081_listRecReduction.ndjson",
+      "bytes": 17898,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0026929564774036407,
+      "mib_per_s": 6.338335973218423
+    },
+    {
+      "path": "good/tutorial/044_natDef.ndjson",
+      "bytes": 3392,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0026661306619644165,
+      "mib_per_s": 1.2133176094477451
+    },
+    {
+      "path": "good/tutorial/043_eqType.ndjson",
+      "bytes": 3324,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.00266454741358757,
+      "mib_per_s": 1.1897005140795152
+    },
+    {
+      "path": "good/tutorial/114_funEta.ndjson",
+      "bytes": 5335,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002627510577440262,
+      "mib_per_s": 1.9363775437143866
+    },
+    {
+      "path": "good/tutorial/080_nRecReduction.ndjson",
+      "bytes": 13051,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0026124976575374603,
+      "mib_per_s": 4.7641778615602455
+    },
+    {
+      "path": "good/tutorial/124_accRecReduction.ndjson",
+      "bytes": 13363,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0025661028921604156,
+      "mib_per_s": 4.966266134171853
+    },
+    {
+      "path": "good/tutorial/045_rbTreeDef.ndjson",
+      "bytes": 16090,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0025050826370716095,
+      "mib_per_s": 6.125394637246023
+    },
+    {
+      "path": "good/perf/irrelevance-before-evaluation.ndjson",
+      "bytes": 17877,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0024493224918842316,
+      "mib_per_s": 6.960633322433211
+    },
+    {
+      "path": "good/tutorial/115_funEtaDep.ndjson",
+      "bytes": 5443,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0024300403892993927,
+      "mib_per_s": 2.1361164724080153
+    },
+    {
+      "path": "good/tutorial/109_unitEta2.ndjson",
+      "bytes": 6092,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023956485092639923,
+      "mib_per_s": 2.425140379767897
+    },
+    {
+      "path": "good/tutorial/021_levelComp5.ndjson",
+      "bytes": 424,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002395123243331909,
+      "mib_per_s": 0.1688255129592992
+    },
+    {
+      "path": "bad/bugs/orphan-rec.ndjson",
+      "bytes": 1401,
+      "status": "PASS",
+      "exit_code": 1,
+      "seconds": 0.0023920685052871704,
+      "mib_per_s": 0.5585532832073955
+    },
+    {
+      "path": "good/tutorial/071_rbTreeRef.ndjson",
+      "bytes": 16556,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023723356425762177,
+      "mib_per_s": 6.6554798145155845
+    },
+    {
+      "path": "good/tutorial/004_dependentType.ndjson",
+      "bytes": 460,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002370726317167282,
+      "mib_per_s": 0.18504463478983701
+    },
+    {
+      "path": "good/tutorial/123_accRecType.ndjson",
+      "bytes": 7649,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023691579699516296,
+      "mib_per_s": 3.079007368318432
+    },
+    {
+      "path": "good/tutorial/119_reduceCtorParamRefl.mk.ndjson",
+      "bytes": 4642,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023675262928009033,
+      "mib_per_s": 1.869865686484309
+    },
+    {
+      "path": "good/tutorial/003_arrowType.ndjson",
+      "bytes": 622,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002351384609937668,
+      "mib_per_s": 0.25227069289205395
+    },
+    {
+      "path": "good/tutorial/001_basicDef.ndjson",
+      "bytes": 367,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023321807384490967,
+      "mib_per_s": 0.1500734777330522
+    },
+    {
+      "path": "good/tutorial/130_quotLiftReduction.ndjson",
+      "bytes": 7957,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002315416932106018,
+      "mib_per_s": 3.277330501657174
+    },
+    {
+      "path": "good/tutorial/131_quotIndReduction.ndjson",
+      "bytes": 7817,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023141466081142426,
+      "mib_per_s": 3.2214346771324487
+    },
+    {
+      "path": "good/tutorial/025_levelMaxAssoc.ndjson",
+      "bytes": 623,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0023134052753448486,
+      "mib_per_s": 0.2568244766505636
+    },
+    {
+      "path": "good/tutorial/127_quotIndType.ndjson",
+      "bytes": 6490,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022925101220607758,
+      "mib_per_s": 2.6998119894506094
+    },
+    {
+      "path": "good/tutorial/108_unitEta1.ndjson",
+      "bytes": 6395,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022679120302200317,
+      "mib_per_s": 2.6891463038036227
+    },
+    {
+      "path": "good/tutorial/126_quotMkType.ndjson",
+      "bytes": 6450,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022661052644252777,
+      "mib_per_s": 2.71443671985836
+    },
+    {
+      "path": "good/tutorial/098_projRed.ndjson",
+      "bytes": 10151,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022651590406894684,
+      "mib_per_s": 4.27376083177507
+    },
+    {
+      "path": "good/tutorial/122_rtreeRecReduction.ndjson",
+      "bytes": 10986,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022637397050857544,
+      "mib_per_s": 4.628211457572227
+    },
+    {
+      "path": "good/perf/identical-nesting.ndjson",
+      "bytes": 8949,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022535212337970734,
+      "mib_per_s": 3.78715377939414
+    },
+    {
+      "path": "good/tutorial/022_imax1.ndjson",
+      "bytes": 809,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002247631549835205,
+      "mib_per_s": 0.3432602296533984
+    },
+    {
+      "path": "good/tutorial/079_prodRecEqns.ndjson",
+      "bytes": 10305,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002247098833322525,
+      "mib_per_s": 4.373467550617456
+    },
+    {
+      "path": "good/tutorial/028_inferVar.ndjson",
+      "bytes": 713,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002226259559392929,
+      "mib_per_s": 0.3054314959496793
+    },
+    {
+      "path": "good/tutorial/032_peano3.ndjson",
+      "bytes": 5006,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0022167377173900604,
+      "mib_per_s": 2.1536574175995
+    },
+    {
+      "path": "good/tutorial/008_forallSortWhnf.ndjson",
+      "bytes": 1201,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002206742763519287,
+      "mib_per_s": 0.5190287118818032
+    },
+    {
+      "path": "good/tutorial/041_pprodType.ndjson",
+      "bytes": 3906,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002192120999097824,
+      "mib_per_s": 1.6992911802842416
+    },
+    {
+      "path": "good/tutorial/120_reduceCtorParamRefl2.mk.ndjson",
+      "bytes": 4642,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021867044270038605,
+      "mib_per_s": 2.0244876820519635
+    },
+    {
+      "path": "good/tutorial/070_nRec.ndjson",
+      "bytes": 3394,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002175942063331604,
+      "mib_per_s": 1.4875261085430578
+    },
+    {
+      "path": "good/tutorial/078_boolRecEqns.ndjson",
+      "bytes": 11058,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.00216466560959816,
+      "mib_per_s": 4.871759658425018
+    },
+    {
+      "path": "good/tutorial/104_proofIrrelevance.ndjson",
+      "bytes": 5154,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021434202790260315,
+      "mib_per_s": 2.293174826633297
+    },
+    {
+      "path": "good/tutorial/121_rTreeRec.ndjson",
+      "bytes": 5639,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021343007683753967,
+      "mib_per_s": 2.519686798551984
+    },
+    {
+      "path": "good/tutorial/055_reduceCtorParam.mk.ndjson",
+      "bytes": 4179,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002130698412656784,
+      "mib_per_s": 1.8704688305898192
+    },
+    {
+      "path": "good/tutorial/037_boolType.ndjson",
+      "bytes": 2377,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021244361996650696,
+      "mib_per_s": 1.067051978522605
+    },
+    {
+      "path": "good/tutorial/110_unitEta3.ndjson",
+      "bytes": 6173,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002120479941368103,
+      "mib_per_s": 2.7762731636016107
+    },
+    {
+      "path": "good/tutorial/083_And.right.ndjson",
+      "bytes": 4353,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002115737646818161,
+      "mib_per_s": 1.9621262142589257
+    },
+    {
+      "path": "good/tutorial/013_thmProof.ndjson",
+      "bytes": 1345,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002109140157699585,
+      "mib_per_s": 0.6081587090757513
+    },
+    {
+      "path": "good/tutorial/005_constType.ndjson",
+      "bytes": 897,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021045394241809845,
+      "mib_per_s": 0.4064765202245222
+    },
+    {
+      "path": "good/tutorial/027_levelMaxAbsorb.ndjson",
+      "bytes": 526,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021037012338638306,
+      "mib_per_s": 0.23845243913668657
+    },
+    {
+      "path": "good/tutorial/031_peano2.ndjson",
+      "bytes": 4566,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0021021030843257904,
+      "mib_per_s": 2.071485913883026
+    },
+    {
+      "path": "good/tutorial/040_prodType.ndjson",
+      "bytes": 3919,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002097219228744507,
+      "mib_per_s": 1.782097739125492
+    },
+    {
+      "path": "good/tutorial/106_proofIrrelevanceWhnf.ndjson",
+      "bytes": 5757,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020956620573997498,
+      "mib_per_s": 2.619841791840725
+    },
+    {
+      "path": "good/tutorial/059_typeWithTypeField.ndjson",
+      "bytes": 2116,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020956099033355713,
+      "mib_per_s": 0.9629534820882575
+    },
+    {
+      "path": "good/tutorial/102_aNatLit.ndjson",
+      "bytes": 3101,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002083864063024521,
+      "mib_per_s": 1.4191636141963557
+    },
+    {
+      "path": "good/tutorial/020_levelComp4.ndjson",
+      "bytes": 424,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002083834260702133,
+      "mib_per_s": 0.19404513966480447
+    },
+    {
+      "path": "good/tutorial/099_ruleK.ndjson",
+      "bytes": 6624,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002075791358947754,
+      "mib_per_s": 3.0432435536668008
+    },
+    {
+      "path": "good/tutorial/026_levelMaxIdem.ndjson",
+      "bytes": 447,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002071596682071686,
+      "mib_per_s": 0.20577963998633314
+    },
+    {
+      "path": "good/tutorial/089_projProp1.ndjson",
+      "bytes": 8390,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002069808542728424,
+      "mib_per_s": 3.8657331581505012
+    },
+    {
+      "path": "good/tutorial/128_quotLiftType.ndjson",
+      "bytes": 6496,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002060920000076294,
+      "mib_per_s": 3.005972264399231
+    },
+    {
+      "path": "good/tutorial/075_typeSingletonRecReduction.ndjson",
+      "bytes": 8095,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020506083965301514,
+      "mib_per_s": 3.7647332393506474
+    },
+    {
+      "path": "good/tutorial/103_natLitEq.ndjson",
+      "bytes": 6274,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020501799881458282,
+      "mib_per_s": 2.9184523777076397
+    },
+    {
+      "path": "good/tutorial/042_pUnitType.ndjson",
+      "bytes": 1843,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002035047858953476,
+      "mib_per_s": 0.8636758872297855
+    },
+    {
+      "path": "good/tutorial/036_empty.ndjson",
+      "bytes": 1228,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020336881279945374,
+      "mib_per_s": 0.5758562704015651
+    },
+    {
+      "path": "good/tutorial/039_andType.ndjson",
+      "bytes": 3273,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002033434808254242,
+      "mib_per_s": 1.535026362747002
+    },
+    {
+      "path": "good/tutorial/107_proofIrrelevanceUnderBinder.ndjson",
+      "bytes": 1918,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020328424870967865,
+      "mib_per_s": 0.8997978694746256
+    },
+    {
+      "path": "good/tutorial/038_twoBool.ndjson",
+      "bytes": 4266,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002030886709690094,
+      "mib_per_s": 2.0032504099698807
+    },
+    {
+      "path": "good/tutorial/077_sortElimProp2Rec.ndjson",
+      "bytes": 6794,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020263195037841797,
+      "mib_per_s": 3.197552653253324
+    },
+    {
+      "path": "good/tutorial/024_levelMaxComm.ndjson",
+      "bytes": 524,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020190030336380005,
+      "mib_per_s": 0.24751094152465442
+    },
+    {
+      "path": "good/tutorial/016_levelComp2.ndjson",
+      "bytes": 409,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020179376006126404,
+      "mib_per_s": 0.1932927932418412
+    },
+    {
+      "path": "good/tutorial/072_boolPropRec.ndjson",
+      "bytes": 2313,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002015911042690277,
+      "mib_per_s": 1.09421926222692
+    },
+    {
+      "path": "good/tutorial/064_twoBoolRec.ndjson",
+      "bytes": 4866,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020132288336753845,
+      "mib_per_s": 2.3050430959509423
+    },
+    {
+      "path": "good/tutorial/095_projDataIndexRec.ndjson",
+      "bytes": 6921,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020129382610321045,
+      "mib_per_s": 3.278977836341294
+    },
+    {
+      "path": "good/tutorial/085_PProd.snd.ndjson",
+      "bytes": 4650,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0020118802785873413,
+      "mib_per_s": 2.2041995333851796
+    },
+    {
+      "path": "good/tutorial/029_defEqLambda.ndjson",
+      "bytes": 1391,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002006329596042633,
+      "mib_per_s": 0.6611879607107711
+    },
+    {
+      "path": "good/tutorial/030_peano1.ndjson",
+      "bytes": 3692,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002004086971282959,
+      "mib_per_s": 1.7568926032775183
+    },
+    {
+      "path": "good/tutorial/086_PSigma.snd.ndjson",
+      "bytes": 5177,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.002000708132982254,
+      "mib_per_s": 2.4677122338058433
+    },
+    {
+      "path": "good/tutorial/084_Prod.snd.ndjson",
+      "bytes": 4646,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019940659403800964,
+      "mib_per_s": 2.221978112307997
+    },
+    {
+      "path": "good/tutorial/091_projProp3.ndjson",
+      "bytes": 8390,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019901953637599945,
+      "mib_per_s": 4.02037290426195
+    },
+    {
+      "path": "good/tutorial/034_letTypeDep.ndjson",
+      "bytes": 1238,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019793063402175903,
+      "mib_per_s": 0.5964962470544836
+    },
+    {
+      "path": "good/tutorial/006_betaReduction.ndjson",
+      "bytes": 1363,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019725412130355835,
+      "mib_per_s": 0.6589763928234184
+    },
+    {
+      "path": "good/tutorial/068_punitRec.ndjson",
+      "bytes": 2227,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019677020609378815,
+      "mib_per_s": 1.0793466880979021
+    },
+    {
+      "path": "good/tutorial/066_prodRec.ndjson",
+      "bytes": 4111,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019626133143901825,
+      "mib_per_s": 1.9976197481184812
+    },
+    {
+      "path": "good/tutorial/063_boolRec.ndjson",
+      "bytes": 3092,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019495971500873566,
+      "mib_per_s": 1.5124975876149584
+    },
+    {
+      "path": "good/tutorial/018_levelParams.ndjson",
+      "bytes": 1429,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.001946471631526947,
+      "mib_per_s": 0.7001389468365671
+    },
+    {
+      "path": "good/tutorial/058_predWithTypeField.ndjson",
+      "bytes": 2023,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019373446702957153,
+      "mib_per_s": 0.9958388776506965
+    },
+    {
+      "path": "good/tutorial/060_typeWithTypeFieldPoly.ndjson",
+      "bytes": 2190,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019369199872016907,
+      "mib_per_s": 1.0782824105951094
+    },
+    {
+      "path": "good/tutorial/007_betaReduction2.ndjson",
+      "bytes": 1434,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019350536167621613,
+      "mib_per_s": 0.7067344066749192
+    },
+    {
+      "path": "good/tutorial/017_levelComp3.ndjson",
+      "bytes": 427,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019247271120548248,
+      "mib_per_s": 0.2115722953945013
+    },
+    {
+      "path": "good/tutorial/074_existsRec.ndjson",
+      "bytes": 3665,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019245855510234833,
+      "mib_per_s": 1.8160878157742433
+    },
+    {
+      "path": "good/tutorial/129_quotSoundType.ndjson",
+      "bytes": 7332,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0019130446016788483,
+      "mib_per_s": 3.65508471770825
+    },
+    {
+      "path": "good/tutorial/033_letType.ndjson",
+      "bytes": 489,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.001910816878080368,
+      "mib_per_s": 0.24405621808781297
+    },
+    {
+      "path": "good/tutorial/067_pprodRec.ndjson",
+      "bytes": 4096,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0018831081688404083,
+      "mib_per_s": 2.0743630475595114
+    },
+    {
+      "path": "good/tutorial/015_levelComp1.ndjson",
+      "bytes": 391,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0018781423568725586,
+      "mib_per_s": 0.19854014598540146
+    },
+    {
+      "path": "good/tutorial/035_letRed.ndjson",
+      "bytes": 627,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0018481649458408356,
+      "mib_per_s": 0.32353919369175976
+    },
+    {
+      "path": "good/tutorial/065_andRec.ndjson",
+      "bytes": 3313,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0018392615020275116,
+      "mib_per_s": 1.717821531506533
+    },
+    {
+      "path": "good/tutorial/076_sortElimPropRec.ndjson",
+      "bytes": 5773,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0018366165459156036,
+      "mib_per_s": 2.997665375963717
+    },
+    {
+      "path": "good/tutorial/062_emptyRec.ndjson",
+      "bytes": 1269,
+      "status": "PASS",
+      "exit_code": 0,
+      "seconds": 0.0017817243933677673,
+      "mib_per_s": 0.6792367618832562
+    }
+  ]
+}
