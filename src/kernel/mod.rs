@@ -22,8 +22,8 @@ use crate::kernel::quot::QuotEnvState;
 use crate::kernel::whnf::{NbeEnvFrame, NbeSpine, NbeVal};
 use crate::sched::MonotonicSessionCache;
 use crate::types::{
-    BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, FVarId, InductiveInfo,
-    LevelId, LevelNode, NameId, RecursorInfo,
+    BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, FVarId,
+    InductiveInfo, LevelId, LevelNode, NameId, NameNode, RecursorInfo,
 };
 
 pub use expr_pool::{ExprStore, SCRATCH_EXPR_BIT};
@@ -41,7 +41,8 @@ pub enum CheckPolicy {
     ///   `Safe Inductive`, `Quot`) undergo full kernel verification.
     /// - `Lean.trustCompiler` / `ofReduceBool` / `ofReduceNat` have their types verified and
     ///   are counted in `CheckStats::trust_axioms`.
-    /// - `Partial` definitions have their types verified and remain opaque (never unfolded).
+    /// - `Partial` definitions have their types and bodies verified and remain opaque.
+    ///   Lean's compiler-only recursive implementations are invisible to logical declarations.
     /// - `Unsafe` declarations (`is_unsafe` / `DefinitionSafety::Unsafe`) are skipped during
     ///   body verification (counted in `CheckStats::unsafe_skipped`) and remain invisible to
     ///   safe declarations.
@@ -85,6 +86,49 @@ fn is_decl_unsafe(decl: &Decl) -> bool {
     }
 }
 
+fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> bool {
+    let mut stack = vec![root];
+    let mut seen = rustc_hash::FxHashSet::default();
+    while let Some(id) = stack.pop() {
+        if !seen.insert(id) {
+            continue;
+        }
+        let e = arena.get_expr(id);
+        match e.tag {
+            ExprTag::Const => {
+                if NameId(e.a) == target {
+                    return true;
+                }
+            }
+            ExprTag::Proj => stack.push(ExprId(e.c)),
+            ExprTag::MData => stack.push(ExprId(e.a)),
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                stack.extend([ExprId(e.a), ExprId(e.b)]);
+            }
+            ExprTag::LetE => {
+                stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
+    matches!(
+        decl,
+        Decl::Definition {
+            name,
+            val,
+            safety: DefinitionSafety::Partial,
+            ..
+        } if matches!(
+            arena.names.get(name.0 as usize),
+            Some(NameNode::Str { s, .. }) if s.as_ref() == "_unsafe_rec"
+        ) || expr_mentions_const(arena, *val, *name)
+    )
+}
+
 impl ParallelEnv {
     pub fn new(arena: &GlobalArena) -> Self {
         assert!(
@@ -113,7 +157,7 @@ impl ParallelEnv {
 
         for (idx, decl) in arena.decls.iter().enumerate() {
             let did = DeclId(idx as u32);
-            if !skip_unsafe[idx] {
+            if !skip_unsafe[idx] && !is_compiler_partial(arena, decl) {
                 let name_idx = decl.name().0 as usize;
                 if name_idx >= first_decl_by_name.len() {
                     let new_len = name_idx.checked_add(1).expect("NameId index overflow");
@@ -149,6 +193,16 @@ impl ParallelEnv {
                 intern: FxHashMap::default(),
             }),
         }
+    }
+
+    #[inline]
+    pub(crate) fn insert_compiler_partial(&mut self, name: NameId, did: DeclId) {
+        let name_idx = name.0 as usize;
+        if name_idx >= self.first_decl_by_name.len() {
+            let new_len = name_idx.checked_add(1).expect("NameId index overflow");
+            self.first_decl_by_name.resize(new_len, u32::MAX);
+        }
+        self.first_decl_by_name[name_idx] = did.0;
     }
 
     #[inline]

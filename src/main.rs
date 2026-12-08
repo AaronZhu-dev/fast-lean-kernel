@@ -4,7 +4,7 @@ use fast_lean_kernel::kernel::decl::{
     topo_sort_olean_arena, CheckConfig, CheckStats,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::parse::kproof::load_kproof_file;
+use fast_lean_kernel::parse::kproof::load_kproof_overlay;
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
 use fast_lean_kernel::parse::olean_loader::{LoadOptions, ModuleClosureSummary, OleanSearchPath};
@@ -944,22 +944,14 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
         }
 
-        let base_decl_len = arena.decls.len();
+        let mut kproof_root_names = Vec::new();
         for path in &cli.kproof_files {
-            match load_kproof_file(Path::new(path), &mut arena) {
+            match load_kproof_overlay(Path::new(path), &mut arena, &mut kproof_root_names) {
                 Ok(kp_stats) => {
                     kproof_modules.push(kp_stats.header.module_name);
                     kproof_parse_ms += kp_stats.parse_ms;
                 }
                 Err(err) => {
-                    let kproof_root_names: Vec<NameId> = if mode == RunMode::OleanAndKProof {
-                        arena.decls[base_decl_len..]
-                            .iter()
-                            .map(Decl::name)
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
                     return fail_loaded_arena(
                         &arena,
                         mode,
@@ -971,15 +963,6 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 }
             }
         }
-
-        let kproof_root_names: Vec<NameId> = if mode == RunMode::OleanAndKProof {
-            arena.decls[base_decl_len..]
-                .iter()
-                .map(Decl::name)
-                .collect()
-        } else {
-            Vec::new()
-        };
 
         if let Err(err) = topo_sort_olean_arena(&mut arena) {
             return fail_loaded_arena(

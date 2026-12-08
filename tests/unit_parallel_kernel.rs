@@ -1606,7 +1606,7 @@ fn build_olean_policy_fixture() -> OleanFixture {
         vec![],
     );
 
-    // Partial def `p_nat : Nat := Nat.zero` (kernel must verify `ty : Sort`, ignore body, never unfold)
+    // Partial def `p_nat : Nat := Nat.zero` (kernel verifies the type and body, never unfolds)
     let p_nat = b.name(&["p_nat"]);
     b.arena.push_decl(Decl::Definition {
         name: p_nat,

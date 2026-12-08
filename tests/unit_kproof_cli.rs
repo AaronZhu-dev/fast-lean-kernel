@@ -303,7 +303,10 @@ impl OleanBuilder {
         p
     }
 
-    fn build_axioms_module(imports: &[&str], axiom_names: &[&str]) -> Vec<u8> {
+    fn build_axioms_module<'a>(
+        imports: &[&str],
+        axioms: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Vec<u8> {
         let mut b = Self::new();
         let mut items = Vec::new();
         for imp in imports {
@@ -312,11 +315,17 @@ impl OleanBuilder {
         }
         let imports = b.array(&items);
         let sort = b.ctor(3, &[1], &[0; 8]); // Sort 0 (Prop)
-        let mut names_vec = Vec::with_capacity(axiom_names.len());
-        let mut consts_vec = Vec::with_capacity(axiom_names.len());
-        for ax in axiom_names {
+        let mut names_vec = Vec::new();
+        let mut consts_vec = Vec::new();
+        for (ax, predicate) in axioms {
             let name = b.name(ax.split('.'));
-            let common = b.ctor(0, &[name, 1, sort], &[]);
+            let ty = if let Some(predicate) = predicate {
+                let predicate = b.name(predicate.split('.'));
+                b.ctor(4, &[predicate, 1], &[0; 8])
+            } else {
+                sort
+            };
+            let common = b.ctor(0, &[name, 1, ty], &[]);
             let val = b.ctor(0, &[common], &[0]); // AxiomVal { is_unsafe: false }
             let wrapper = b.ctor(0, &[val], &[]);
             names_vec.push(name);
@@ -344,7 +353,7 @@ fn write_olean_axioms(root: &Path, module: &str, imports: &[&str], axiom_names: 
     fs::create_dir_all(path.parent().unwrap()).unwrap();
     fs::write(
         path,
-        OleanBuilder::build_axioms_module(imports, axiom_names),
+        OleanBuilder::build_axioms_module(imports, axiom_names.iter().map(|&name| (name, None))),
     )
     .unwrap();
 }
@@ -1051,6 +1060,77 @@ fn multiple_kproof_overlays_base_plus_incremental_theorem_passes() {
         None,
     );
     assert_eq!(rev.status.code(), Some(0));
+}
+
+#[test]
+fn kproof_theorem_reexports_reconcile_and_keep_axiom_roots() {
+    let dir = TempDir::new("theorem-reexports");
+    let mut base = KProofBuilder::new();
+    let base_mod = base.name_path(&["Base"]);
+    let p = base.name_path(&["P"]);
+    let witness = base.name_path(&["witness"]);
+    let prop = base.expr_sort(0);
+    let p_ty = base.expr_const(p, &[]);
+    base.decl_axiom(p, &[], prop, false);
+    base.decl_axiom(witness, &[], p_ty, false);
+    let base_path = dir.write_file("base.kproof", &base.finish(base_mod, &[]));
+
+    let mut leaf = KProofBuilder::new();
+    let leaf_mod = leaf.name_path(&["Leaf"]);
+    let shared = leaf.name_path(&["shared"]);
+    let p = leaf.name_path(&["P"]);
+    let witness = leaf.name_path(&["witness"]);
+    let ty = leaf.expr_const(p, &[]);
+    let val = leaf.expr_const(witness, &[]);
+    leaf.decl_thm(shared, &[], ty, val, &[shared]);
+    let leaf_path = dir.write_file("leaf.kproof", &leaf.finish(leaf_mod, &[]));
+    let leaf_path = leaf_path.to_str().unwrap();
+    let multi = run_bin(
+        &[
+            "--kproof",
+            base_path.to_str().unwrap(),
+            "--kproof",
+            leaf_path,
+            "--kproof",
+            leaf_path,
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(multi.status.code(), Some(0), "{multi:?}");
+    let (_, run) = parse_first_run(&multi);
+    assert_eq!(run.get("decls").and_then(JsonVal::as_f64), Some(3.0));
+
+    dir.write_file(
+        "Base.olean",
+        &OleanBuilder::build_axioms_module(
+            &[],
+            [("P", None), ("witness", Some("P")), ("shared", Some("P"))],
+        ),
+    );
+    let combo = run_bin(
+        &[
+            "--olean",
+            "Base",
+            "--lean-path",
+            dir.path().to_str().unwrap(),
+            "--kproof",
+            leaf_path,
+            "--kproof",
+            leaf_path,
+            "--allowed-axioms",
+            "P",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(combo.status.code(), Some(1), "{combo:?}");
+    let (_, run) = parse_first_run(&combo);
+    assert_eq!(run.get("checked_axiom_roots").and_then(JsonVal::as_f64), Some(1.0));
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["witness"])
+    );
 }
 
 #[test]

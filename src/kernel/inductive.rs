@@ -2684,8 +2684,8 @@ pub fn validate_recursor_metadata(
 /// `struct_expr` has inferred type `struct_expr_ty`.
 ///
 /// Implements the exact `lean4/src/kernel/type_checker.cpp::infer_proj` safety barrier:
-/// 1. `struct_name` must be a single non-mutual, single-ctor, 0-index, non-recursive,
-///    non-nested inductive type (`all.len()==1 && ctors.len()==1 && num_indices==0 && !is_rec && num_nested==0`).
+/// 1. `struct_name` must be a non-mutual, single-ctor, 0-index inductive type
+///    (`all.len()==1 && ctors.len()==1 && num_indices==0`).
 /// 2. `field_idx < ctor.num_fields`.
 /// 3. `whnf(struct_expr_ty)` must be `Const(struct_name, inst_levels)` applied to `num_params` args.
 /// 4. `is_prop_struct = oracle.is_prop_type(whnf_struct_ty)? || ind_meta.is_prop`.
@@ -2726,13 +2726,6 @@ pub fn validate_proj_safety<O: ProjOracle>(
         return Err(ProjError::NotStructureHasIndices {
             ind: struct_name,
             num_indices: ind_meta.num_indices,
-        });
-    }
-    if ind_meta.is_rec || ind_meta.num_nested > 0 {
-        return Err(ProjError::NotStructureRecursiveOrNested {
-            ind: struct_name,
-            is_rec: ind_meta.is_rec,
-            num_nested: ind_meta.num_nested,
         });
     }
     if field_idx >= ctor.num_fields {
@@ -6421,7 +6414,7 @@ mod tests {
     }
 
     #[test]
-    fn proj_safety_blocks_non_structure_and_nested_and_runtime_subst_prop() {
+    fn proj_safety_allows_nested_and_blocks_runtime_subst_prop() {
         let mut ab = ArenaBuilder::new();
         let e_n = ab.name(&["E"]);
         let e_mk = ab.name(&["E", "mk"]);
@@ -6472,9 +6465,10 @@ mod tests {
             inst_fields: ctor_ty,
             step_map: FxHashMap::default(),
         };
-        let err = validate_proj_safety(&ab.arena, &mut oracle, e_n, 0, x_expr, e_c, &nested_meta, &ctor)
-            .expect_err("proj on recursive/nested inductive must be rejected");
-        assert!(matches!(err, ProjError::NotStructureRecursiveOrNested { .. }));
+        let projection =
+            validate_proj_safety(&ab.arena, &mut oracle, e_n, 0, x_expr, e_c, &nested_meta, &ctor)
+                .expect("proj on recursive/nested inductive must be accepted");
+        assert_eq!(projection.field_type, bool_ty);
 
         // Case 2: Runtime-Prop instantiation (e.g. `Owner.{u} : Sort u` instantiated at `u = 0` or `PR14806Subst.Owner witness`)
         // Even if `ind_meta.is_prop == false` (polymorphic `Sort u`), `oracle.is_prop_type(whnf_struct_ty) == true` MUST block!
@@ -6488,6 +6482,62 @@ mod tests {
         let err = validate_proj_safety(&ab.arena, &mut oracle, e_n, 0, x_expr, e_c, &poly_meta, &ctor)
             .expect_err("proj of non-Prop field from runtime Prop instantiation must be rejected");
         assert_eq!(err, ProjError::PropProjNonPropField { ind: e_n, field_idx: 0 });
+    }
+
+    #[test]
+    fn recursive_single_constructor_projection_typechecks_without_eta() {
+        let mut arena = GlobalArena::new();
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "Recursive");
+        let mk = arena.intern_name_str(name, "mk");
+        let x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(one);
+        let rec_ty = arena.intern_const(name, &[]);
+        let ctor_ty = arena.intern_forall(x, rec_ty, rec_ty, BinderInfo::Default);
+        let ind = InductiveInfo {
+            name,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([name]),
+            ctors: Box::new([mk]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        };
+        let ctor = ConstructorInfo {
+            name: mk,
+            level_params: Box::new([]),
+            ty: ctor_ty,
+            indep_ind: name,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        };
+        let meta = build_and_verify_inductive_metadata(&arena, &ind, one, 0, 0, true, false, &[], &[1])
+            .unwrap();
+        assert!(!meta.structure_eta.eligible);
+        let ind_id = arena.push_decl(Decl::Inductive(ind));
+        let ctor_id = arena.push_decl(Decl::Constructor(ctor.clone()));
+        let mk_const = arena.intern_const(mk, &[]);
+        let var = arena.intern_bvar(0);
+        let proj = arena.intern_proj(name, 0, var);
+        let rebuilt = arena.intern_app(mk_const, proj);
+        let project_fn = arena.intern_lam(x, rec_ty, proj, BinderInfo::Default);
+        let rebuild_fn = arena.intern_lam(x, rec_ty, rebuilt, BinderInfo::Default);
+        let id_fn = arena.intern_lam(x, rec_ty, var, BinderInfo::Default);
+        let mut env = KernelEnv::new(&arena);
+        env.registered.insert(name, ind_id);
+        env.registered.insert(mk, ctor_id);
+        env.ind_metas.insert(name, meta);
+        env.ctors.insert(mk, ctor);
+        let mut tc = TcState::new(&arena);
+        let inferred = infer::infer_type(&env, &mut tc, project_fn).unwrap();
+        assert!(defeq::is_def_eq(&env, &mut tc, inferred, ctor_ty).unwrap());
+        assert!(!defeq::is_def_eq(&env, &mut tc, rebuild_fn, id_fn).unwrap());
     }
 
     struct CountingPoolProjOracle<'a, 'p> {

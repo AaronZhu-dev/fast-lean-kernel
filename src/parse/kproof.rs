@@ -5,6 +5,7 @@
 //! declarations encoded with LEB128 varints.
 
 use crate::arena::intern::GlobalArena;
+use crate::parse::olean_loader::merge_reexports;
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelError,
     LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
@@ -310,6 +311,22 @@ pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofSt
     let bytes = std::fs::read(path)
         .map_err(|e| KernelError::new("kproof_io", format!("{}: {e}", path.display())))?;
     load_kproof_bytes(&bytes, arena)
+}
+
+/// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
+pub fn load_kproof_overlay(
+    path: &Path,
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+) -> Result<KProofStats, KernelError> {
+    let before = arena.num_decls();
+    let first_block = arena.inductive_blocks.len();
+    let stats = load_kproof_file(path, arena)?;
+    root_names.extend(arena.decls[before..].iter().map(Decl::name));
+    if before > 0 {
+        merge_reexports(arena, before, first_block)?;
+    }
+    Ok(stats)
 }
 
 /// Load a `"KPRF\x01"` binary bundle from in-memory `bytes` into `arena`.

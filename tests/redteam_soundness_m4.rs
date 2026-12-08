@@ -1816,7 +1816,7 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
             ty: rb_c,
             is_unsafe: false,
         });
-        let d = b.name(&["badRecProj"]);
+        let d = b.name(&["recProjAllowed"]);
         b.push_decl(Decl::Definition {
             name: d,
             level_params: Box::new([]),
@@ -1826,18 +1826,20 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
             safety: DefinitionSafety::Safe,
             all: Box::new([d]),
         });
-        assert_rejected_all_threads(
+        // Lean 4 `infer_proj` allows `Expr.proj` on recursive single-ctor 0-index non-mutual
+        // structures (`is_structure_like`), while Structure-Eta remains strictly disabled (`!is_rec`).
+        assert_accepted_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
-            "recursive single-ctor proj must reject",
+            "recursive single-ctor 0-index non-mutual proj must accept (Lean 4 is_structure_like)",
         );
     }
 }
 
 #[test]
 fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
-    // 1. Nested single-ctor inductive (`NestedWrap | mk (child : Box.{0} NestedWrap)`)
+    // 1. Nested single-ctor 0-index non-mutual inductive (`NestedWrap | mk (child : Box.{0} NestedWrap)`)
+    // matches Lean 4's `Lean.Doc.Part.content` (#195): `Expr.proj` is accepted.
     {
         let b = Builder::new();
         let (box_n, box_mk) = b.add_box_inductive();
@@ -1956,7 +1958,7 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
             ty: nw_c,
             is_unsafe: false,
         });
-        let d = b.name(&["badNestedProj"]);
+        let d = b.name(&["nestedProjAllowed"]);
         b.push_decl(Decl::Definition {
             name: d,
             level_params: Box::new([]),
@@ -1966,11 +1968,10 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
             safety: DefinitionSafety::Safe,
             all: Box::new([d]),
         });
-        assert_rejected_all_threads(
+        assert_accepted_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
-            "nested single-ctor inductive proj must reject",
+            "nested single-ctor 0-index non-mutual proj must accept (#195)",
         );
     }
 
