@@ -695,3 +695,85 @@ fn hash_eq_ord_and_bitwise_identities_across_demotion_edges() {
         assert_eq!(hash_of(v), hash_of(&two64));
     }
 }
+
+#[test]
+fn differential_bitwise_register_and_fallback_boundaries() {
+    let mut rng = SplitMix64::new(0x0185_B17B_15E0_0128);
+    let mut values = boundary_values();
+    for bits in [65usize, 96, 127, 128, 129, 192, 512, 1024] {
+        let high = BigUint::one() << (bits - 1);
+        values.push(high.clone());
+        values.push((&high << 1usize) - 1u8);
+        for _ in 0..32 {
+            values.push(rng.next_biguint_bits(bits) | &high);
+        }
+    }
+    let masks = [0, 1, 2, u32::MAX as u64, 1u64 << 32, 1u64 << 63, u64::MAX];
+    for value in &values {
+        let natural = NatVal::from_biguint(value.clone());
+        for mask in masks.into_iter().chain([rng.next_u64()]) {
+            let small = NatVal::from_u64(mask);
+            let reference = BigUint::from(mask);
+            assert_canonical_eq(&natural.lor(&small), &(value | &reference), "mixed lor");
+            assert_canonical_eq(
+                &small.lor(&natural),
+                &(value | &reference),
+                "reverse lor",
+            );
+            assert_canonical_eq(&natural.xor(&small), &(value ^ &reference), "mixed xor");
+            assert_canonical_eq(
+                &small.xor(&natural),
+                &(value ^ &reference),
+                "reverse xor",
+            );
+            assert_eq!(natural.xor(&small).xor(&small), natural);
+        }
+        for other in &values {
+            let rhs = NatVal::from_biguint(other.clone());
+            assert_canonical_eq(&natural.lor(&rhs), &(value | other), "boundary lor");
+        }
+    }
+}
+
+#[test]
+#[ignore = "microbenchmark: run with --release -- --ignored --nocapture"]
+fn bench_nat_bitwise_register_paths() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let mut rng = SplitMix64::new(0x0185_B17B_15E0_0128);
+    for bits in [64usize, 65, 96, 128, 129, 512] {
+        let operands: Vec<_> = (0..256)
+            .map(|_| {
+                let left = rng.next_biguint_bits(bits) | (BigUint::one() << (bits - 1));
+                let right = rng.next_biguint_bits(bits) | (BigUint::one() << (bits - 1));
+                (
+                    NatVal::from_biguint(left),
+                    NatVal::from_biguint(right),
+                    NatVal::from_u64(rng.next_u64()),
+                )
+            })
+            .collect();
+        for operation in ["mixed_lor", "mixed_xor", "same_width_lor"] {
+            let mut samples = Vec::new();
+            for _ in 0..7 {
+                let start = Instant::now();
+                for index in 0..1_000_000 {
+                    let (left, right, small) = black_box(&operands[index & 255]);
+                    let result = match operation {
+                        "mixed_lor" => left.lor(small),
+                        "mixed_xor" => left.xor(small),
+                        _ => left.lor(right),
+                    };
+                    black_box(result);
+                }
+                samples.push(start.elapsed().as_secs_f64() * 1e3);
+            }
+            samples.sort_by(f64::total_cmp);
+            println!(
+                "bits={bits:4} {operation:14} median_ns/op={:.3} min={:.3} max={:.3}",
+                samples[3], samples[0], samples[6]
+            );
+        }
+    }
+}
