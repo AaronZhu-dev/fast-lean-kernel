@@ -71,6 +71,101 @@ fn numerical_names_use_the_full_u64_range() {
     }
 }
 
+#[test]
+fn compact_theorem_matches_general_parser() {
+    let prefix = concat!(
+        "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+        "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"t\"}}\n",
+        "{\"ie\":0,\"sort\":0}\n",
+    );
+    for (params, all) in [("", ""), ("1", "2"), ("1,2", "2,1")] {
+        let compact = format!(
+            "{prefix}{{\"thm\":{{\"name\":2,\"levelParams\":[{params}],\"type\":0,\"value\":0,\"all\":[{all}]}}}}"
+        );
+        let reordered = format!(
+            "{prefix}{{\"thm\":{{\"all\":[{all}],\"value\":0,\"type\":0,\"levelParams\":[{params}],\"name\":2}}}}"
+        );
+        let expected = parse_ndjson(reordered.as_bytes()).unwrap();
+        for suffix in ["", "\n", "\r\n", " \n"] {
+            let bytes = format!("{compact}{suffix}{}", &compact[prefix.len()..]);
+            let actual = parse_ndjson(bytes.as_bytes());
+            if suffix.is_empty() {
+                assert!(actual.is_err());
+            } else {
+                let actual = actual.unwrap();
+                assert_eq!(actual.decls.len(), 2);
+                for decl in &actual.decls {
+                    assert_eq!(format!("{decl:?}"), format!("{:?}", expected.decls[0]));
+                }
+            }
+        }
+        let actual = parse_ndjson(compact.as_bytes()).unwrap();
+        assert_eq!(
+            format!("{:?}", actual.decls),
+            format!("{:?}", expected.decls)
+        );
+    }
+}
+
+#[test]
+fn compact_theorem_rejects_malformed_and_undefined_fields() {
+    let prefix = b"{\"ie\":0,\"sort\":0}\n";
+    let valid = r#"{"thm":{"name":0,"levelParams":[],"type":0,"value":0,"all":[]}}"#;
+    let mut invalid = vec![
+        valid.replace("\"name\":0", "\"name\":1"),
+        valid.replace("\"type\":0", "\"type\":1"),
+        valid.replace("\"value\":0", "\"value\":1"),
+        valid.replace("\"levelParams\":[]", "\"levelParams\":[1]"),
+        valid.replace("\"all\":[]", "\"all\":[1]"),
+        valid.replace("\"all\":[]", "\"all\":[0,]"),
+        valid.replace("\"levelParams\":[]", "\"levelParams\":[0,]"),
+        valid.replace("\"all\":[]", "\"all\":[],\"all\":[]"),
+        valid.replace("\"value\":0,", ""),
+        format!("{valid}x"),
+        valid[..valid.len() - 1].to_owned(),
+    ];
+    for number in ["00", "-1", "1.0", "1e0", "18446744073709551616"] {
+        for field in ["name", "type", "value"] {
+            invalid
+                .push(valid.replace(&format!("\"{field}\":0"), &format!("\"{field}\":{number}")));
+        }
+        for field in ["levelParams", "all"] {
+            invalid.push(valid.replace(
+                &format!("\"{field}\":[]"),
+                &format!("\"{field}\":[{number}]"),
+            ));
+        }
+    }
+    for row in invalid {
+        let bytes = [prefix.as_slice(), row.as_bytes()].concat();
+        assert_eq!(
+            parse_ndjson(&bytes).unwrap_err().code,
+            "PARSE_ERROR",
+            "{row}"
+        );
+    }
+}
+
+#[test]
+fn sparse_ids_stay_unique_when_dense_maps_grow() {
+    for (payload, id_field, kind) in [
+        (r#""str":{"pre":0,"str":"x"}"#, "in", "name"),
+        (r#""succ":0"#, "il", "level"),
+        (r#""bvar":0"#, "ie", "expr"),
+    ] {
+        let mut input = format!("{{\"{id_field}\":100000,{payload}}}\n");
+        for external in 1..13_000 {
+            use std::fmt::Write;
+            writeln!(input, "{{\"{id_field}\":{external},{payload}}}").unwrap();
+        }
+        input.push_str(&format!("{{\"{id_field}\":100000,{payload}}}"));
+        assert!(parse_ndjson(input.as_bytes())
+            .unwrap_err()
+            .detail
+            .contains(&format!("duplicate {kind}")));
+    }
+}
+
 // Compile the actual pre-optimization parser against the same arena and types.
 // This keeps the oracle independently reproducible without maintaining a second
 // parser or shipping old parser code in the library.
