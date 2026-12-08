@@ -1288,7 +1288,7 @@ impl NatVal {
     }
 
     /// `Nat.lor a b` (bitwise OR).
-    #[inline]
+    #[inline(always)]
     pub fn lor(&self, rhs: &Self) -> Self {
         match (self, rhs) {
             (Self::Small(a), Self::Small(b)) => Self::Small(*a | *b),
@@ -1296,6 +1296,9 @@ impl NatVal {
                 Self::Big(b.clone())
             }
             (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => {
+                if let Some(value) = big_to_u128(b) {
+                    return Self::Big(BigUint::from(value | (*a as u128)));
+                }
                 Self::Big(b | &BigUint::from(*a))
             }
             (Self::Big(a), Self::Big(b)) => Self::Big(a | b),
@@ -1303,7 +1306,7 @@ impl NatVal {
     }
 
     /// `Nat.xor a b` (bitwise XOR).
-    #[inline]
+    #[inline(always)]
     pub fn xor(&self, rhs: &Self) -> Self {
         match (self, rhs) {
             (Self::Small(a), Self::Small(b)) => Self::Small(*a ^ *b),
@@ -1312,6 +1315,9 @@ impl NatVal {
             }
             // Big has at least one bit at position >= 64; XOR with Small leaves all bits >= 64 intact.
             (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => {
+                if let Some(value) = big_to_u128(b) {
+                    return Self::Big(BigUint::from(value ^ (*a as u128)));
+                }
                 Self::Big(b ^ &BigUint::from(*a))
             }
             (Self::Big(a), Self::Big(b)) => {
