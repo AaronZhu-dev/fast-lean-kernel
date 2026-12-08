@@ -5,7 +5,8 @@
 
 use fast_lean_kernel::{
     kernel::{
-        decl::{check_arena_with_config, check_olean_closure_streaming, topo_sort_olean_arena, CheckConfig},
+        decl::{check_arena_with_config, check_olean_closure_streaming,
+            check_olean_closure_streaming_with_audit, topo_sort_olean_arena, CheckConfig},
         CheckPolicy,
     },
     parse::{
@@ -302,6 +303,63 @@ fn checked_stream_accepts_independent_axiom_upgrade_and_drops_old_expr_caches() 
     write_mod(dir.path(), "B", &OleanBuilder::proof_refs(&["A"], &[], &[("bad", "P", "k")]));
     let (outcome, _, _) = checked_stream(dir.path(), "B");
     assert!(matches!(outcome, KernelOutcome::Rejected(_)), "stale proof ExprId must not hide mismatched type: {outcome:?}");
+}
+
+#[test]
+fn streaming_cli_audits_elided_proofs_upgrades_and_alternate_exports() {
+    let dir = TempDir::new("cli-audit");
+    let write_wave = |name: &str, bytes: Vec<u8>| {
+        // A valid unreferenced string forces one file per 1 MiB CLI wave, so
+        // these audits really cross reclamation boundaries, not just modules.
+        let mut padded = OleanBuilder(bytes);
+        padded.string(&"x".repeat(1024 * 1024));
+        write_mod(dir.path(), name, &padded.0);
+    };
+    write_wave("A", OleanBuilder::proof_refs(&[],
+        &[("P", None), ("h", Some("P")), ("a", Some("P"))], &[("z", "P", "a")]));
+    write_wave("B", OleanBuilder::proof_refs(&["A"], &[],
+        &[("b", "P", "z"), ("a", "P", "h")]));
+    let run = |module: &str, target: &str, allowed: &str| {
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_fast-lean-kernel"))
+            .args(["--olean", module, "--stream-olean", "1", "--threads", "2",
+                "--json", "--check-axioms-of", target, "--allowed-axioms", allowed, "--lean-path"])
+            .arg(dir.path()).env_remove("LEAN_PATH").env_remove("LEAN_INIT_LIB")
+            .output().unwrap();
+        let json = String::from_utf8(out.stdout).unwrap();
+        (out.status.code().unwrap(), json)
+    };
+    let (code, json) = run("B", "b", "P,h");
+    assert_eq!(code, 0, "{json}");
+    assert!(json.contains("\"used_axioms\": [\"P\",\"h\"]")
+        || json.contains("\"used_axioms\": [\"P\", \"h\"]"), "{json}");
+    assert!(json.contains("\"streaming\": true"), "{json}");
+    assert!(json.contains("\"proof_waves\": 2"), "{json}");
+    // h appears only in an elided proof, while a and z are verified theorems,
+    // even though all three have Axiom-shaped declarations after reclamation.
+    let (code, json) = run("B", "b", "P,a,z");
+    assert_eq!(code, 1, "{json}");
+    assert!(json.contains("DISALLOWED_AXIOM") && json.contains("\"h\""), "{json}");
+    let (code, json) = run("B", "missing", "P,h");
+    assert_eq!(code, 1, "{json}");
+    assert!(json.contains("UNKNOWN_DECL"), "{json}");
+    write_wave("C", OleanBuilder::proof_refs(&["B"],
+        &[("hidden", Some("P"))], &[("z", "P", "hidden")]));
+    let (code, json) = run("C", "b", "P,h");
+    assert_eq!(code, 1, "alternate proof axiom must not disappear: {json}");
+    assert!(json.contains("DISALLOWED_AXIOM") && json.contains("hidden"), "{json}");
+}
+
+#[test]
+fn streaming_audit_callback_never_runs_after_failed_proof() {
+    let dir = TempDir::new("audit-failed-proof");
+    write_mod(dir.path(), "Bad", &OleanBuilder::proof_refs(&[], &[("P", None)],
+        &[("bad", "P", "P")]));
+    let (outcome, _, _) = check_olean_closure_streaming_with_audit(
+        &OleanSearchPath::new(vec![dir.path().to_path_buf()]), &["Bad"],
+        &LazyLoadOptions::default(), CheckConfig {
+            num_threads: 1, policy: CheckPolicy::OleanLibrary, ..CheckConfig::default()
+        }, |_, _| panic!("an audit cannot override failed kernel verification"));
+    assert!(matches!(outcome, KernelOutcome::Rejected(_)), "{outcome:?}");
 }
 
 #[test]

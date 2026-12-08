@@ -19,6 +19,14 @@ cargo build --release
 python3 scripts/run_arena_bench.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets
 ```
 
+大型 `.olean` 闭包可用逐波核验降低峰值内存：每波先完整核验证明，再释放证明专用表达式，后续只检查新增声明。公理审计保留紧凑的证明引用关系，支持 `--allowed-axioms` 和 `--check-axioms-of`。
+
+```bash
+LEAN_PATH=/path/to/lib/lean ./target/release/fast-lean-kernel --olean Init --stream-olean 8 -j 4 --stats --json
+```
+
+`8` 是每波输入文件的目标预算（MiB），不是进程内存上限；单个模块可以超过该预算，签名和可展开定义仍常驻。JSON 额外报告证明波数、释放的表达式数和保留节点数。此模式适用于独立 `.olean` 验证，暂不与 `--kproof` 或 `--serve-kproof` 组合。
+
 ## 随时喊停一键留档与备份
 ```bash
 bash scripts/checkpoint_backup.sh "checkpoint reason"

@@ -4,13 +4,15 @@ use fast_lean_kernel::daemon::{
 };
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, check_file_with_config, check_ndjson_bytes_with_config,
+    check_olean_closure_streaming, check_olean_closure_streaming_with_audit,
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-    IncrementalCheckSession,
+    IncrementalCheckSession, StreamingProofDependencies,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::parse::kproof::{load_kproof_overlay, load_kproof_overlay_daemon};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
+use fast_lean_kernel::parse::olean_lazy::{LazyClosureSummary, LazyLoadOptions};
 use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
 };
@@ -33,6 +35,7 @@ struct CliArgs {
     allowed_axioms: Option<Vec<String>>,
     check_axioms_of: Vec<String>,
     threads: Option<usize>,
+    stream_olean_bytes: Option<u64>,
     policy: Option<CheckPolicy>,
     serve_kproof: bool,
     public_only: bool,
@@ -74,6 +77,7 @@ fn print_usage() {
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
          \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
+         \x20 --stream-olean <MiB>     Verify/reclaim proof waves with this input budget (requires --olean)\n\
          \x20 --strict-arena           Enforce strict Arena policy (reject unsafe/partial, decline trustCompiler)\n\
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
          \x20 --allowed-axioms <List>  Comma-separated axiom whitelist (repeatable; empty string forbids all axioms)\n\
@@ -87,6 +91,12 @@ fn print_usage() {
 fn parse_threads_value(val: &str) -> Result<usize, String> {
     val.parse::<usize>()
         .map_err(|_| format!("invalid thread count: {val:?}"))
+}
+
+fn parse_wave_budget(val: &str) -> Result<u64, String> {
+    val.parse::<u64>().ok().filter(|&mib| mib > 0)
+        .and_then(|mib| mib.checked_mul(1024 * 1024))
+        .ok_or_else(|| format!("invalid --stream-olean MiB budget: {val:?}"))
 }
 
 fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
@@ -119,6 +129,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         allowed_axioms: None,
         check_axioms_of: Vec::new(),
         threads: None,
+        stream_olean_bytes: None,
         policy: None,
         serve_kproof: false,
         public_only: false,
@@ -174,6 +185,10 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                     .ok_or_else(|| "--olean requires a module name".to_string())?;
                 cli.olean_modules.push(val);
             }
+            "--stream-olean" => {
+                let val = it.next().ok_or_else(|| "--stream-olean requires a MiB budget".to_string())?;
+                cli.stream_olean_bytes = Some(parse_wave_budget(&val)?);
+            }
             "--kproof" => {
                 let val = it
                     .next()
@@ -208,6 +223,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             s if s.starts_with("--olean=") => {
                 cli.olean_modules.push(s["--olean=".len()..].to_string());
+            }
+            s if s.starts_with("--stream-olean=") => {
+                cli.stream_olean_bytes = Some(parse_wave_budget(&s["--stream-olean=".len()..])?);
             }
             s if s.starts_with("--kproof=") => {
                 cli.kproof_files.push(s["--kproof=".len()..].to_string());
@@ -249,6 +267,10 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         );
     }
 
+    if cli.stream_olean_bytes.is_some()
+        && (cli.olean_modules.is_empty() || cli.serve_kproof || !cli.kproof_files.is_empty()) {
+        return Err("--stream-olean requires --olean and cannot combine with --kproof or --serve-kproof".to_string());
+    }
     Ok(cli)
 }
 
@@ -374,6 +396,7 @@ struct RunReport<'a> {
     threads: usize,
     policy: CheckPolicy,
     load_summary: Option<&'a ModuleClosureSummary>,
+    lazy_summary: Option<&'a LazyClosureSummary>,
     stats: &'a CheckStats,
     total_wall: Duration,
     rss_mib: f64,
@@ -426,6 +449,11 @@ fn print_stats_stderr(r: &RunReport<'_>) {
             load.discovery_time.as_secs_f64(),
             load.loading_time.as_secs_f64(),
         );
+    }
+    if let Some(lazy) = r.lazy_summary {
+        eprintln!("  stream: modules={} waves={} stripped={} peak_exprs={} retained_exprs={} reclaimed_exprs={}",
+            lazy.modules, lazy.waves, lazy.theorems_verified_and_stripped,
+            lazy.peak_expr_nodes, lazy.retained_expr_nodes, lazy.total_exprs_reclaimed);
     }
     if !r.kproof_files.is_empty() {
         eprintln!(
@@ -481,19 +509,28 @@ fn format_json_report(r: &RunReport<'_>) -> String {
     let elapsed_ms = json_non_neg_f64(r.total_wall.as_secs_f64() * 1000.0);
     let rss_mib = json_non_neg_f64(r.rss_mib);
     let kproof_parse_ms = json_non_neg_f64(r.kproof_parse_ms);
-    let load_s = json_non_neg_f64(
-        r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64()) + kproof_parse_ms / 1000.0,
-    );
+    let load_time = r.lazy_summary.map_or_else(
+        || r.load_summary.map_or(Duration::ZERO, |l| l.elapsed),
+        |lazy| lazy.elapsed.saturating_sub(r.stats.dag_time + r.stats.check_time));
+    let load_s = json_non_neg_f64(load_time.as_secs_f64() + kproof_parse_ms / 1000.0);
     let dag_s = json_non_neg_f64(r.stats.dag_time.as_secs_f64());
     let check_s = json_non_neg_f64(r.stats.check_time.as_secs_f64());
     let ideal_speedup = json_non_neg_f64(r.stats.ideal_weighted_speedup);
-    let modules_loaded = if r.kproof_files.is_empty() {
+    let modules_loaded = if let Some(lazy) = r.lazy_summary {
+        lazy.modules
+    } else if r.kproof_files.is_empty() {
         r.load_summary.map_or(1, |l| l.modules)
     } else {
         r.load_summary.map_or(0, |l| l.modules) + r.kproof_modules.len()
     };
     let policy_str = policy_name(r.policy);
     let mut extra_fields = String::new();
+    if let Some(lazy) = r.lazy_summary {
+        extra_fields.push_str(&format!(
+            ", \"streaming\": true, \"proof_waves\": {}, \"theorems_verified_and_stripped\": {}, \"peak_expr_nodes\": {}, \"retained_expr_nodes\": {}, \"total_exprs_reclaimed\": {}",
+            lazy.waves, lazy.theorems_verified_and_stripped, lazy.peak_expr_nodes,
+            lazy.retained_expr_nodes, lazy.total_exprs_reclaimed));
+    }
     if !r.modules.is_empty() {
         append_json_str_array_field(&mut extra_fields, "modules", r.modules);
     }
@@ -672,6 +709,7 @@ fn collect_transitive_axioms(
     arena: &GlobalArena,
     name_to_decls: &FxHashMap<NameId, Vec<usize>>,
     roots: &[usize],
+    proof_dependencies: Option<&StreamingProofDependencies>,
 ) -> Vec<String> {
     let mut visited_decl = vec![false; arena.decls.len()];
     let mut visited_expr = vec![false; arena.expr_hot.len()];
@@ -685,11 +723,19 @@ fn collect_transitive_axioms(
     }
 
     while let Some(decl_idx) = decl_stack.pop() {
+        let stripped_proof = proof_dependencies.and_then(|deps| deps.get(decl_idx));
+        if let Some(references) = stripped_proof {
+            for &name in references {
+                enqueue_decls_by_name(name, name_to_decls, &mut visited_decl, &mut decl_stack);
+            }
+        }
         match &arena.decls[decl_idx] {
             Decl::Axiom { name, ty, .. } => {
-                let formatted = arena.format_name(*name);
-                if seen_axiom_names.insert(formatted.clone()) {
-                    used_axioms.push(formatted);
+                if stripped_proof.is_none() {
+                    let formatted = arena.format_name(*name);
+                    if seen_axiom_names.insert(formatted.clone()) {
+                        used_axioms.push(formatted);
+                    }
                 }
                 push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
             }
@@ -794,6 +840,19 @@ fn audit_axioms(
     check_axioms_of: &[String],
     outcome: &mut KernelOutcome,
 ) -> Option<AxiomAuditReport> {
+    audit_axioms_with_proof_dependencies(arena, mode, kproof_root_names,
+        allowed, check_axioms_of, outcome, None)
+}
+
+fn audit_axioms_with_proof_dependencies(
+    arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    outcome: &mut KernelOutcome,
+    proof_dependencies: Option<&StreamingProofDependencies>,
+) -> Option<AxiomAuditReport> {
     if allowed.is_none() && check_axioms_of.is_empty() {
         return None;
     }
@@ -816,7 +875,7 @@ fn audit_axioms(
     roots.dedup();
     let checked_axiom_roots = roots.len();
 
-    let used_axioms = collect_transitive_axioms(arena, &name_to_decls, &roots);
+    let used_axioms = collect_transitive_axioms(arena, &name_to_decls, &roots, proof_dependencies);
     let disallowed_axioms = allowed.map(|allowed_list| {
         let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
         used_axioms
@@ -909,7 +968,49 @@ fn fail_loaded_arena(
     (outcome, stats, audit)
 }
 
+fn run_streaming_olean_mode(cli: &CliArgs) -> ! {
+    let wall_start = Instant::now();
+    let req_threads = cli.threads.unwrap_or(0);
+    let policy = cli.policy.unwrap_or(CheckPolicy::OleanLibrary);
+    let search = build_search_path(&cli.lean_paths);
+    let options = LazyLoadOptions {
+        wave_budget_bytes: cli.stream_olean_bytes.expect("streaming mode"),
+        include_private: !cli.public_only,
+        ..LazyLoadOptions::default()
+    };
+    let config = CheckConfig { num_threads: req_threads, policy, ..CheckConfig::default() };
+    let mut audit_report = empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of);
+    let (outcome, stats, summary) = if audit_report.is_some() {
+        check_olean_closure_streaming_with_audit(&search, &cli.olean_modules, &options, config,
+            |arena, dependencies| {
+                let mut outcome = KernelOutcome::Accepted;
+                audit_report = audit_axioms_with_proof_dependencies(arena, RunMode::Olean, &[],
+                    cli.allowed_axioms.as_deref(), &cli.check_axioms_of,
+                    &mut outcome, Some(dependencies));
+                outcome
+            })
+    } else {
+        check_olean_closure_streaming(&search, &cli.olean_modules, &options, config)
+    };
+    let label = build_run_label(RunMode::Olean, &cli.olean_modules, &[], &[]);
+    let report = RunReport {
+        mode: RunMode::Olean, label: &label, modules: &cli.olean_modules,
+        kproof_files: &[], kproof_modules: &[], kproof_parse_ms: 0.0,
+        threads: effective_thread_count(req_threads), policy,
+        load_summary: None, lazy_summary: summary.as_ref(), stats: &stats,
+        total_wall: wall_start.elapsed(), rss_mib: peak_rss_mib(), outcome: &outcome,
+        allowed_axioms: cli.allowed_axioms.as_deref(),
+        used_axioms: audit_report.as_ref().map(|a| a.used_axioms.as_slice()),
+        disallowed_axioms: audit_report.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
+        checked_axiom_roots: audit_report.as_ref().map(|a| a.checked_axiom_roots),
+    };
+    finish_run(cli, &report)
+}
+
 fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
+    if cli.stream_olean_bytes.is_some() {
+        run_streaming_olean_mode(cli);
+    }
     let mode = match (cli.olean_modules.is_empty(), cli.kproof_files.is_empty()) {
         (false, true) => RunMode::Olean,
         (true, false) => RunMode::KProof,
@@ -1024,6 +1125,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         threads: eff_threads,
         policy,
         load_summary: load_summary.as_ref(),
+        lazy_summary: None,
         stats: &stats,
         total_wall: wall_start.elapsed(),
         rss_mib: peak_rss_mib(),
@@ -1810,6 +1912,7 @@ fn main() {
         threads: eff_threads,
         policy,
         load_summary: None,
+        lazy_summary: None,
         stats: &stats,
         total_wall: wall_start.elapsed(),
         rss_mib: peak_rss_mib(),
@@ -1841,6 +1944,23 @@ fn exit_for_outcome(outcome: &KernelOutcome) -> ! {
 mod tests {
     use super::*;
     use fast_lean_kernel::types::KernelError;
+
+    #[test]
+    fn streaming_budget_and_mode_conflicts_are_checked() {
+        let cli = parse_args_from(["--olean=Init", "--stream-olean=8"].into_iter()
+            .map(str::to_string)).unwrap();
+        assert_eq!(cli.stream_olean_bytes, Some(8 * 1024 * 1024));
+        for val in ["0", "-1", "NaN", "18446744073709551615"] {
+            assert!(parse_wave_budget(val).is_err());
+        }
+        for args in [
+            vec!["--stream-olean", "8"],
+            vec!["--olean=Init", "--stream-olean=8", "--kproof=x"],
+            vec!["--olean=Init", "--stream-olean=8", "--serve-kproof"],
+        ] {
+            assert!(parse_args_from(args.into_iter().map(str::to_string)).is_err());
+        }
+    }
 
     #[test]
     fn push_split_paths_handles_colon_semicolon_and_empty_segments() {
@@ -1980,6 +2100,7 @@ mod tests {
             threads: 4,
             policy: CheckPolicy::OleanLibrary,
             load_summary: None,
+            lazy_summary: None,
             stats: &stats,
             total_wall: Duration::from_millis(25),
             rss_mib: f64::NEG_INFINITY,
@@ -2019,6 +2140,7 @@ mod tests {
             threads: 1,
             policy: CheckPolicy::StrictArena,
             load_summary: None,
+            lazy_summary: None,
             stats: &stats,
             total_wall: Duration::ZERO,
             rss_mib: -1.0,

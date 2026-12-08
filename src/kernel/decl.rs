@@ -157,8 +157,8 @@ pub fn check_arena_parallel(arena: &GlobalArena, num_threads: usize) -> KernelOu
 /// proof-only expressions are reclaimed; the accepted prefix is reused.
 ///
 /// This returns verification results, not an unchecked proof-stripped arena.
-/// `summary.elapsed` includes decoding, checking and reclamation. Axiom audits
-/// and kproof overlays use the existing eager/session APIs. The combined
+/// `summary.elapsed` includes decoding, checking and reclamation. Kproof overlays
+/// use the existing eager/session APIs. The combined
 /// `ideal_weighted_speedup` is not estimated across waves (reported as zero).
 pub fn check_olean_closure_streaming(
     search: &crate::parse::olean_loader::OleanSearchPath,
@@ -166,11 +166,56 @@ pub fn check_olean_closure_streaming(
     options: &crate::parse::olean_lazy::LazyLoadOptions,
     config: CheckConfig,
 ) -> (KernelOutcome, CheckStats, Option<crate::parse::olean_lazy::LazyClosureSummary>) {
+    check_olean_closure_streaming_impl(search, entries, options, config, false,
+        |_, _| KernelOutcome::Accepted)
+}
+
+/// Direct constant/projection references of verified theorem proofs, including
+/// alternate exports. Keys are stable declaration indices in the final arena.
+/// An entry (even an empty one) identifies a checked theorem whose proof was
+/// stripped: its `Decl::Axiom` placeholder is NOT a genuine axiom for auditing.
+/// Names, rather than reclaimed expression IDs, preserve exact audit edges.
+#[derive(Debug, Default)]
+pub struct StreamingProofDependencies {
+    references: FxHashMap<usize, Vec<NameId>>,
+}
+
+impl StreamingProofDependencies {
+    pub fn get(&self, declaration_index: usize) -> Option<&[NameId]> {
+        self.references.get(&declaration_index).map(Vec::as_slice)
+    }
+}
+
+/// As `check_olean_closure_streaming`, with a final audit over the verified
+/// persistent signatures and compact proof references. Called only after ALL
+/// waves and alternate proofs pass. Its outcome can enforce an axiom policy;
+/// a failed kernel check never reaches this callback. No proof AST is retained.
+pub fn check_olean_closure_streaming_with_audit<F>(
+    search: &crate::parse::olean_loader::OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &crate::parse::olean_lazy::LazyLoadOptions,
+    config: CheckConfig,
+    audit: F,
+) -> (KernelOutcome, CheckStats, Option<crate::parse::olean_lazy::LazyClosureSummary>)
+where F: FnOnce(&GlobalArena, &StreamingProofDependencies) -> KernelOutcome {
+    check_olean_closure_streaming_impl(search, entries, options, config, true, audit)
+}
+
+fn check_olean_closure_streaming_impl<F>(
+    search: &crate::parse::olean_loader::OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &crate::parse::olean_lazy::LazyLoadOptions,
+    config: CheckConfig,
+    retain_audit_references: bool,
+    audit: F,
+) -> (KernelOutcome, CheckStats, Option<crate::parse::olean_lazy::LazyClosureSummary>)
+where F: FnOnce(&GlobalArena, &StreamingProofDependencies) -> KernelOutcome {
     use crate::parse::olean_lazy::load_closure_lazy_with_mut_hook;
     let mut session: Option<IncrementalCheckSession> = None;
     // Retain compact dependency edges, not proof expressions. Without this,
     // a later axiom upgrade could hide a cycle through an earlier elided proof.
     let mut proof_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut audit_references = StreamingProofDependencies::default();
     let mut stats = CheckStats::default();
     let mut check_failure = None;
     let loaded = load_closure_lazy_with_mut_hook(
@@ -207,10 +252,16 @@ pub fn check_olean_closure_streaming(
             for name in wave.materialized_theorem_names {
                 let idx = arena.get_decl_id(*name).expect("materialized name").0 as usize;
                 remember_streaming_proof_edges(arena, idx, &arena.decls[idx], &mut proof_edges);
+                if retain_audit_references {
+                    remember_streaming_audit_references(arena, idx, &arena.decls[idx], &mut audit_references);
+                }
             }
             for extra in wave.extra_theorems {
                 let idx = arena.get_decl_id(extra.name()).expect("re-export name").0 as usize;
                 remember_streaming_proof_edges(arena, idx, extra, &mut proof_edges);
+                if retain_audit_references {
+                    remember_streaming_audit_references(arena, idx, extra, &mut audit_references);
+                }
             }
             let (outcome, checked) = verifier.check_delta_with_proof_edges(
                 arena, config.num_threads, wave.extra_theorems, &upgraded, Some(&proof_edges));
@@ -246,9 +297,34 @@ pub fn check_olean_closure_streaming(
             Ok(())
         });
     match loaded {
-        Ok((_arena, summary)) => (KernelOutcome::Accepted, stats, Some(summary)),
+        Ok((arena, summary)) => (audit(&arena, &audit_references), stats, Some(summary)),
         Err(err) => (check_failure.unwrap_or(KernelOutcome::Rejected(err)), stats, None),
     }
+}
+
+fn remember_streaming_audit_references(
+    arena: &GlobalArena, index: usize, proof: &Decl,
+    remembered: &mut StreamingProofDependencies,
+) {
+    let Decl::Theorem { ty, val, .. } = proof else { return; };
+    let mut stack = vec![*ty, *val];
+    let mut seen = FxHashSet::default();
+    let refs = remembered.references.entry(index).or_default();
+    while let Some(expr) = stack.pop() {
+        if !seen.insert(expr) { continue; }
+        let hot = arena.get_expr(expr);
+        match hot.tag {
+            ExprTag::Const => refs.push(NameId(hot.a)),
+            ExprTag::Proj => { refs.push(NameId(hot.a)); stack.push(ExprId(hot.c)); }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE =>
+                stack.extend([ExprId(hot.a), ExprId(hot.b)]),
+            ExprTag::LetE => stack.extend([ExprId(hot.a), ExprId(hot.b), ExprId(hot.c)]),
+            ExprTag::MData => stack.push(ExprId(hot.a)),
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+        }
+    }
+    refs.sort_unstable();
+    refs.dedup();
 }
 
 fn remember_streaming_proof_edges(
