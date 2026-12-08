@@ -50,7 +50,8 @@ pub enum NbeVal {
         body: ExprId,
         env: EnvId,
         level_params: LevelSliceRef,
-        level_args: LevelSliceRef,
+        // Parameter and argument arities agree; share their length word.
+        level_args: u32,
     },
     Pi {
         binder_name: NameId,
@@ -59,7 +60,7 @@ pub enum NbeVal {
         body: ExprId,
         env: EnvId,
         level_params: LevelSliceRef,
-        level_args: LevelSliceRef,
+        level_args: u32,
     },
     ConstLazy {
         name: NameId,
@@ -107,7 +108,7 @@ pub struct NbeSpine {
     pub prev: SpineId,
 }
 
-const _: () = assert!(std::mem::size_of::<NbeVal>() <= 40);
+const _: () = assert!(std::mem::size_of::<NbeVal>() <= 32);
 const _: () = assert!(std::mem::size_of::<NbeEnvFrame>() == 12);
 const _: () = assert!(std::mem::size_of::<NbeSpine>() == 8);
 
@@ -1012,6 +1013,14 @@ pub(crate) struct WhnfEvalScratch {
 
 const CLOSED_BIG_MEMO_BUDGET: u64 = 4 * 1024 * 1024;
 
+#[inline]
+fn closure_level_args_start(params: LevelSliceRef, args: LevelSliceRef) -> Result<u32, KernelError> {
+    if params.len != args.len {
+        return Err(KernelError::new("CONST_LEVEL_ARITY", "closure universe parameter/argument arity mismatch"));
+    }
+    Ok(args.start)
+}
+
 impl WhnfEvalScratch {
     pub(crate) fn new() -> Self {
         Self {
@@ -1627,7 +1636,7 @@ fn eval_to_val_inner<'a>(
                                 body: ExprId(hot.b),
                                 env: env_id,
                                 level_params: lp,
-                                level_args: la,
+                                level_args: closure_level_args_start(lp, la)?,
                             });
                             state = EvalState::ReturnVal(val);
                         } else {
@@ -1681,7 +1690,7 @@ fn eval_to_val_inner<'a>(
                             body: ExprId(hot.b),
                             env: env_id,
                             level_params: lp,
-                            level_args: la,
+                            level_args: closure_level_args_start(lp, la)?,
                         });
                         state = EvalState::ReturnVal(val);
                     }
@@ -1832,9 +1841,10 @@ fn eval_to_val_inner<'a>(
                         body,
                         env: c_env,
                         level_params,
-                        level_args,
+                        level_args: level_args_start,
                         ..
                     } => {
+                        let level_args = LevelSliceRef { start: level_args_start, len: level_params.len };
                         if spine_len == 0 {
                             state = EvalState::ReturnVal(val);
                         } else {
@@ -4436,8 +4446,9 @@ fn readback_val_inner<'a>(
                         body,
                         env: c_env,
                         level_params,
-                        level_args,
+                        level_args: level_args_start,
                     } => {
+                        let level_args = LevelSliceRef { start: level_args_start, len: level_params.len };
                         let needed = if c_env == EMPTY_ENV {
                             0
                         } else {
@@ -4484,8 +4495,9 @@ fn readback_val_inner<'a>(
                         body,
                         env: c_env,
                         level_params,
-                        level_args,
+                        level_args: level_args_start,
                     } => {
+                        let level_args = LevelSliceRef { start: level_args_start, len: level_params.len };
                         let needed = if c_env == EMPTY_ENV {
                             0
                         } else {
@@ -5122,6 +5134,84 @@ mod tests {
     }
     use crate::arena::intern::GlobalArena;
     use crate::types::{LevelNode, QuotKind, ReducibilityHints};
+
+    #[test]
+    fn compact_closure_levels_preserve_distinct_universes_and_delayed_application() {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = arena.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let lv = arena.intern_level(LevelNode::Param(v));
+        let su = arena.intern_sort(lu);
+        let sv = arena.intern_sort(lv);
+        let a = arena.intern_name_str(NameId::ANONYMOUS, "alpha");
+        let b = arena.intern_name_str(NameId::ANONYMOUS, "beta");
+        let body = arena.intern_bvar(1);
+        let inner = arena.intern_lam(b, sv, body, BinderInfo::InstImplicit);
+        let value = arena.intern_lam(a, su, inner, BinderInfo::Implicit);
+        let inner_ty = arena.intern_forall(b, sv, su, BinderInfo::InstImplicit);
+        let ty = arena.intern_forall(a, su, inner_ty, BinderInfo::Implicit);
+        let function = arena.intern_name_str(NameId::ANONYMOUS, "polyClosure");
+        arena.push_decl(Decl::Definition {
+            name: function, level_params: Box::new([u, v]), ty, val: value,
+            hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([function]),
+        });
+        let pi_value = arena.intern_forall(a, su, sv, BinderInfo::Implicit);
+        let su_level = arena.intern_level(LevelNode::Succ(lu));
+        let sv_level = arena.intern_level(LevelNode::Succ(lv));
+        let pi_level = arena.intern_level(LevelNode::Max(su_level, sv_level));
+        let pi_ty = arena.intern_sort(pi_level);
+        let pi_name = arena.intern_name_str(NameId::ANONYMOUS, "polyPiClosure");
+        arena.push_decl(Decl::Definition {
+            name: pi_name, level_params: Box::new([u, v]), ty: pi_ty, val: pi_value,
+            hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([pi_name]),
+        });
+        let outcome = crate::kernel::decl::check_arena(&arena);
+        assert!(matches!(outcome, crate::types::KernelOutcome::Accepted), "{outcome:?}");
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let sort_one = arena.intern_sort(one);
+        let lam_root = arena.intern_const(function, &[one, LevelId::ZERO]);
+        let pi_root = arena.intern_const(pi_name, &[LevelId::ZERO, one]);
+        let concrete = arena.intern_const(function, &[one, one]);
+        let concrete_inner_ty = arena.intern_forall(b, sort_one, sort_one, BinderInfo::InstImplicit);
+        let concrete_ty = arena.intern_forall(a, sort_one, concrete_inner_ty, BinderInfo::Implicit);
+        let f = arena.intern_bvar(0);
+        let applied = arena.intern_app(f, prop);
+        let applied = arena.intern_app(applied, prop);
+        let delayed = arena.intern_let(a, concrete_ty, concrete, applied, false);
+        let bad = arena.intern_const(function, &[one]);
+        let (env, mut tc) = setup_env(&arena);
+        tc.scratch.level_buf.extend([LevelId::ZERO, one, LevelId::ZERO]);
+        for root in [lam_root, pi_root] {
+            let value = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+            match *tc.nbe.get_val(value) {
+                NbeVal::Lam { level_params, level_args: level_args_start, .. }
+                | NbeVal::Pi { level_params, level_args: level_args_start, .. } => {
+                    assert_eq!(level_params.len, 2);
+                    assert_ne!(level_params.start, level_args_start);
+                }
+                other => panic!("expected closure, got {other:?}"),
+            }
+            let reduced = readback_val(&env, &mut tc, value).unwrap();
+            assert_eq!(tc.pool.get_binder(reduced).unwrap().info, BinderInfo::Implicit);
+            let hot = tc.pool.get_expr(reduced).unwrap();
+            if root == lam_root {
+                assert_expr_struct_eq(&tc.pool, ExprId(hot.a), sort_one);
+                let inner = tc.pool.get_expr(ExprId(hot.b)).unwrap();
+                assert_expr_struct_eq(&tc.pool, ExprId(inner.a), prop);
+                assert_eq!(tc.pool.get_binder(ExprId(hot.b)).unwrap().info, BinderInfo::InstImplicit);
+            } else {
+                assert_expr_struct_eq(&tc.pool, ExprId(hot.a), prop);
+                assert_expr_struct_eq(&tc.pool, ExprId(hot.b), sort_one);
+            }
+        }
+        let inferred = infer::infer_type(&env, &mut tc, delayed).unwrap();
+        assert_expr_struct_eq(&tc.pool, inferred, sort_one);
+        let reduced = whnf(&env, &mut tc, delayed).unwrap();
+        assert_expr_struct_eq(&tc.pool, reduced, prop);
+        assert_eq!(whnf(&env, &mut tc, bad).unwrap_err().code, "CONST_LEVEL_ARITY");
+    }
 
     #[test]
     fn open_application_descent_preserves_capture_metadata_and_universe_instantiation() {
@@ -6587,7 +6677,7 @@ mod tests {
         assert_copy::<WhnfFrame>();
         assert_copy::<RbTask>();
         assert!(
-            std::mem::size_of::<NbeVal>() <= 40,
+            std::mem::size_of::<NbeVal>() <= 32,
             "NbeVal grew to {} bytes",
             std::mem::size_of::<NbeVal>()
         );
