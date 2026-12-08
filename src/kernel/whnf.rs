@@ -21,6 +21,9 @@ const EMPTY_SPINE: SpineId = SpineId(u32::MAX);
 const EMPTY_LEVEL_SLICE: LevelSliceRef = LevelSliceRef { start: 0, len: 0 };
 const EMPTY_VAL_SLICE: ValSliceRef = ValSliceRef { start: 0, len: 0 };
 
+#[path = "nbe_gc.rs"]
+mod gc;
+
 /// Reference to a slice of `LevelId`s stored in `ScratchArena::level_buf`.
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug, Default)]
 pub struct LevelSliceRef {
@@ -1085,6 +1088,17 @@ fn concat_spines(
     if first == EMPTY_SPINE {
         return (second, second_len);
     }
+    if second == EMPTY_SPINE {
+        // Appending no arguments preserves this immutable chain. Rebuilding it
+        // needlessly retains duplicate nodes until the evaluator is rolled back.
+        let mut len = 0;
+        let mut cur = first;
+        while cur != EMPTY_SPINE {
+            len += 1;
+            cur = tc.nbe.get_spine(cur).prev;
+        }
+        return (first, len);
+    }
     let n1 = *tc.nbe.get_spine(first);
     if n1.prev == EMPTY_SPINE {
         let sp = tc.nbe.alloc_spine(NbeSpine {
@@ -1264,9 +1278,11 @@ fn eval_to_val<'a>(
     force_root_proj: bool,
 ) -> Result<ValId, KernelError> {
     let val_mark = tc.scratch.val_buf.len();
+    let previous = tc.nbe.begin_reuse_scope();
     let mut ws = tc.scratch.take_whnf_eval_scratch();
     let res = eval_to_val_inner(env, tc, initial_delta, root_expr, force_root_proj, &mut ws);
     tc.scratch.return_whnf_eval_scratch(ws);
+    tc.nbe.end_reuse_scope(previous);
     tc.scratch.val_buf.truncate(val_mark);
     res
 }
@@ -1293,8 +1309,12 @@ fn eval_to_val_inner<'a>(
         spine: EMPTY_SPINE,
         spine_len: 0,
     };
+    let mut collector = gc::Collector::new(tc);
 
     loop {
+        if collector.due(tc) {
+            collector.collect(tc, &state, stack, fvar_memo, closed_memo);
+        }
         match state {
             EvalState::EvalExpr {
                 mut expr,
@@ -4989,6 +5009,23 @@ pub(crate) fn expand_lit_str<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn empty_spine_append_preserves_handles_without_allocating() {
+        let arena = GlobalArena::new();
+        for len in [0, 1, 17, 1024] {
+            let mut tc = TcState::new(&arena);
+            let mut spine = EMPTY_SPINE;
+            for i in 0..len {
+                let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(i as u64));
+                spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: spine });
+            }
+            let before = tc.nbe.mark();
+            let (result, result_len) = concat_spines(&mut tc, spine, EMPTY_SPINE, 0);
+            assert_eq!(result, spine);
+            assert_eq!(result_len, len);
+            assert_eq!(tc.nbe.mark(), before);
+        }
+    }
     use crate::arena::intern::GlobalArena;
     use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 

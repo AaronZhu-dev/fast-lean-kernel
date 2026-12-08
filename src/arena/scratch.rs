@@ -102,6 +102,14 @@ impl<K: Eq, V> GenMap<K, V> {
         self.len == 0
     }
 
+    /// Enumerate only live values; stale generations may contain recycled handles.
+    pub(crate) fn values_current(&self) -> impl Iterator<Item = &V> {
+        self.slots.iter().filter_map(move |slot| match slot {
+            Some((generation, _, value)) if *generation == self.gen => Some(value),
+            _ => None,
+        })
+    }
+
     #[inline]
     pub fn capacity(&self) -> usize {
         self.slots.len()
@@ -369,6 +377,17 @@ pub struct TypedBumpArena<V, E, S> {
     pub vals: ScratchPool<V>,
     pub envs: ScratchPool<E>,
     pub spines: ScratchPool<S>,
+    reuse: ReuseSlots,
+    allocations: u64,
+}
+
+/// Free handles belong to one evaluator invocation only. Nested evaluators
+/// suspend the outer lists so they cannot reuse slots below their rollback mark.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ReuseSlots {
+    pub vals: Vec<u32>,
+    pub envs: Vec<u32>,
+    pub spines: Vec<u32>,
 }
 
 impl<V, E, S> Default for TypedBumpArena<V, E, S> {
@@ -387,12 +406,18 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             vals: ScratchPool::with_capacity(vals_cap),
             envs: ScratchPool::with_capacity(envs_cap),
             spines: ScratchPool::with_capacity(spines_cap),
+            reuse: ReuseSlots::default(),
+            allocations: 0,
         }
     }
 
     #[inline]
     pub fn alloc_val(&mut self, v: V) -> ValId {
-        ValId(self.vals.alloc(v))
+        self.allocations = self.allocations.wrapping_add(1);
+        ValId(if let Some(id) = self.reuse.vals.pop() {
+            *self.vals.get_mut(id) = v;
+            id
+        } else { self.vals.alloc(v) })
     }
 
     #[inline]
@@ -407,7 +432,11 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
-        EnvId(self.envs.alloc(e))
+        self.allocations = self.allocations.wrapping_add(1);
+        EnvId(if let Some(id) = self.reuse.envs.pop() {
+            *self.envs.get_mut(id) = e;
+            id
+        } else { self.envs.alloc(e) })
     }
 
     #[inline]
@@ -417,8 +446,24 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn alloc_spine(&mut self, s: S) -> SpineId {
-        SpineId(self.spines.alloc(s))
+        self.allocations = self.allocations.wrapping_add(1);
+        SpineId(if let Some(id) = self.reuse.spines.pop() {
+            *self.spines.get_mut(id) = s;
+            id
+        } else { self.spines.alloc(s) })
     }
+
+    pub(crate) fn allocations(&self) -> u64 { self.allocations }
+
+    pub(crate) fn begin_reuse_scope(&mut self) -> ReuseSlots {
+        std::mem::take(&mut self.reuse)
+    }
+
+    pub(crate) fn end_reuse_scope(&mut self, previous: ReuseSlots) {
+        self.reuse = previous;
+    }
+
+    pub(crate) fn reuse_slots(&mut self) -> &mut ReuseSlots { &mut self.reuse }
 
     #[inline]
     pub fn get_spine(&self, id: SpineId) -> &S {
@@ -436,6 +481,9 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
+        self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
+        self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
         self.vals.rollback(mark.vals);
         self.envs.rollback(mark.envs);
         self.spines.rollback(mark.spines);
@@ -443,6 +491,9 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn clear(&mut self) {
+        self.reuse.vals.clear();
+        self.reuse.envs.clear();
+        self.reuse.spines.clear();
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
