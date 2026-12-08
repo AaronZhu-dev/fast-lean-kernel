@@ -246,27 +246,29 @@ impl Collector {
         let MarkWork { vals, envs, spines, bigs, .. } = marks;
         // Rebuild each free set, including holes left from a previous collection.
         // Handles of live nodes never change, preserving thunk and cache identity.
+        // NbE nodes are Copy and own no heap payload. Do not scrub dead nodes:
+        // tracing only follows marked reachable nodes, and allocation overwrites
+        // the entire slot before publishing a recycled handle. Leaving obsolete
+        // handles in unreachable slots avoids writes across the much larger node
+        // arenas. Cold BigUint slots below still need their heap limbs released.
         tc.nbe.reuse_slots().vals.clear();
         tc.nbe.reuse_slots().envs.clear();
         tc.nbe.reuse_slots().spines.clear();
         for (i, live) in vals.iter().enumerate() {
             if !live {
                 let i = i + self.floor.vals;
-                *tc.nbe.vals.get_mut(i as u32) = NbeVal::Sort(LevelId::ZERO);
                 tc.nbe.reuse_slots().vals.push(i as u32);
             }
         }
         for (i, live) in envs.iter().enumerate() {
             if !live {
                 let i = i + self.floor.envs;
-                *tc.nbe.envs.get_mut(i as u32) = NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
                 tc.nbe.reuse_slots().envs.push(i as u32);
             }
         }
         for (i, live) in spines.iter().enumerate() {
             if !live {
                 let i = i + self.floor.spines;
-                *tc.nbe.spines.get_mut(i as u32) = NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
                 tc.nbe.reuse_slots().spines.push(i as u32);
             }
         }
@@ -535,7 +537,17 @@ mod tests {
         assert_eq!(tc.scratch.alloc_big_nat(large.clone() + 4u64), unused);
         assert_eq!(tc.scratch.big_nats.len(), mark);
         assert!(matches!(tc.nbe.get_val(value), NbeVal::LitNatBig(id)
-            if tc.scratch.big_nats[*id as usize] == large + 1u64));
+            if tc.scratch.big_nats[*id as usize] == &large + 1u64));
+        // Retired Copy nodes can retain obsolete links, including cold handles.
+        // A later collection must not follow those unreachable links or retain
+        // their heap limbs. Repeating without allocation also covers old holes.
+        for _ in 0..2 {
+            gc.collect(&mut tc, &EvalState::ReturnVal(first_val), &[],
+                &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
+            assert!(tc.scratch.big_nats[gc.big_floor..].iter().all(|n| n.bits() == 0));
+            assert!(tc.nbe.reuse_slots().vals.contains(&value.0));
+            assert_eq!(tc.scratch.big_nats[prefix as usize], large);
+        }
     }
 
     #[test]
