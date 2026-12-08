@@ -1210,6 +1210,41 @@ fn is_partial_nat_binop(env: &KernelEnv<'_>, tc: &TcState<'_>, val: ValId) -> bo
 }
 
 #[inline]
+fn is_k_like_shape(rec: &RecursorInfo) -> bool {
+    rec.k && rec.rules.len() == 1 && rec.rules[0].nfields == 0 && rec.all.len() == 1
+}
+
+#[inline]
+fn is_manifest_ctor_thunk(tc: &TcState<'_>, val: ValId, rec: &RecursorInfo) -> bool {
+    if !is_k_like_shape(rec) {
+        return false;
+    }
+    let ctor_name = rec.rules[0].ctor;
+    let expected_args = rec.num_params;
+    let NbeVal::Thunk { expr, .. } = *tc.nbe.get_val(val) else {
+        return false;
+    };
+    let mut cur = tc.pool.strip_mdata(expr);
+    let mut n = 0u32;
+    for _ in 0..=expected_args {
+        let Some(hot) = tc.pool.get_expr(cur) else {
+            return false;
+        };
+        match hot.tag {
+            ExprTag::App => {
+                n += 1;
+                cur = tc.pool.strip_mdata(ExprId(hot.a));
+            }
+            ExprTag::Const => {
+                return NameId(hot.a) == ctor_name && n == expected_args;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+#[inline]
 fn is_already_lit_nat(tc: &TcState<'_>, val: ValId) -> bool {
     match *tc.nbe.get_val(val) {
         NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) => true,
@@ -2107,12 +2142,16 @@ fn eval_to_val_inner<'a>(
                         }
                         let args = push_spine_to_val_buf(tc, spine);
                         let major = tc.scratch.val_buf[args.start as usize + major_idx];
-                        if matches!(
-                            *tc.nbe.get_val(major),
-                            NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_)
-                        ) {
+                        let immediate_major = match *tc.nbe.get_val(major) {
+                            NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) => true,
+                            NbeVal::ConstLazy { name: c_name, .. } => {
+                                env.get_ctor(tc.decl_cutoff, c_name).is_some()
+                            }
+                            _ => false,
+                        };
+                        let fast_step = if immediate_major {
                             let allow_infer_eta = delta != DeltaMode::AbbrevStrict;
-                            match try_reduce_recursor_with_major(
+                            Some(try_reduce_recursor_with_major(
                                 env,
                                 tc,
                                 rec,
@@ -2121,7 +2160,28 @@ fn eval_to_val_inner<'a>(
                                 major_idx,
                                 major,
                                 allow_infer_eta,
-                            )? {
+                            )?)
+                        } else if delta != DeltaMode::AbbrevStrict
+                            && is_k_like_shape(rec)
+                            && !is_manifest_ctor_thunk(tc, major, rec)
+                        {
+                            // For K-like recursors (`Eq.rec`, etc.), check type-level K reduction
+                            // before forcing `major` so large Prop proofs (`Nat.eq_of_beq_eq_true`
+                            // on `10^9`) are not unfolded unnecessarily.
+                            try_k_like_rec_step(
+                                env,
+                                tc,
+                                rec,
+                                const_ls,
+                                args,
+                                major_idx,
+                                major,
+                            )?
+                        } else {
+                            None
+                        };
+                        if let Some(step) = fast_step {
+                            match step {
                                 RecStep::Reduced {
                                     rule_rhs,
                                     lp,
@@ -2142,7 +2202,7 @@ fn eval_to_val_inner<'a>(
                                     continue;
                                 }
                                 RecStep::ExpandLitStr(_) => {
-                                    unreachable!("LitNat major cannot return ExpandLitStr")
+                                    unreachable!("LitNat/ctor major cannot return ExpandLitStr")
                                 }
                                 RecStep::Stuck => {
                                     pop_val_slice(&mut tc.scratch.val_buf, args);
@@ -3205,24 +3265,12 @@ fn try_reduce_recursor_with_major<'a>(
     }
 
     // Case D: K-like reduction (`rec.k == true`, Defense #5).
-    let param_slice = ValSliceRef {
-        start: args.start,
-        len: rec.num_params,
-    };
-    if allow_infer_eta
-        && rec.k
-        && try_k_like_reduction(env, tc, rec, const_ls, param_slice, major_val)?
-    {
-        let rule = &rec.rules[0];
-        let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
-        let (sp, sp_len) = build_rec_prefix_tail_spine(tc, args, prefix_count, major_idx);
-        return Ok(RecStep::Reduced {
-            rule_rhs: rule.rhs,
-            lp,
-            la,
-            spine: sp,
-            spine_len: sp_len,
-        });
+    if allow_infer_eta {
+        if let Some(step) =
+            try_k_like_rec_step(env, tc, rec, const_ls, args, major_idx, major_val)?
+        {
+            return Ok(step);
+        }
     }
 
     // Case E: Structure-Eta on recursor major premise (`ind_meta.structure_eta.can_apply_at_runtime`).
@@ -3399,6 +3447,39 @@ fn try_structure_eta_recursor<'a>(
     }
 
     Ok(Some((ind_name, rule.nfields)))
+}
+
+#[inline]
+fn try_k_like_rec_step<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    rec: &RecursorInfo,
+    const_ls: LevelSliceRef,
+    args: ValSliceRef,
+    major_idx: usize,
+    major_val: ValId,
+) -> Result<Option<RecStep>, KernelError> {
+    if !is_k_like_shape(rec) {
+        return Ok(None);
+    }
+    let param_slice = ValSliceRef {
+        start: args.start,
+        len: rec.num_params,
+    };
+    if !try_k_like_reduction(env, tc, rec, const_ls, param_slice, major_val)? {
+        return Ok(None);
+    }
+    let rule = &rec.rules[0];
+    let prefix_count = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
+    let (lp, la) = rec_rule_levels(tc, rec, rule.rhs, const_ls);
+    let (sp, sp_len) = build_rec_prefix_tail_spine(tc, args, prefix_count, major_idx);
+    Ok(Some(RecStep::Reduced {
+        rule_rhs: rule.rhs,
+        lp,
+        la,
+        spine: sp,
+        spine_len: sp_len,
+    }))
 }
 
 /// Strict K-like reduction guard (Defense #5):
@@ -6076,5 +6157,436 @@ mod tests {
         assert_eq!(tc.scratch.big_nats.len(), before_len);
         let expected = BigUint::from(u64::MAX) + 6u64;
         assert_eq!(tc.pool.get_bignat(res), Some(&expected));
+    }
+
+    #[test]
+    fn whnf_k_like_skips_huge_major_unfold_and_preserves_soundness() {
+        use crate::types::{ConstructorInfo, RecursorRule};
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nu = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = arena.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = arena.intern_level(LevelNode::Param(nu));
+        let lv = arena.intern_level(LevelNode::Param(nv));
+        let sort_u = arena.intern_sort(lu);
+        let sort_v = arena.intern_sort(lv);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_succ = arena.intern_name_str(n_nat, "succ");
+        let n_nat_rec = arena.intern_name_str(n_nat, "rec");
+        let n_bool = arena.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let n_true = arena.intern_name_str(n_bool, "true");
+        let n_false = arena.intern_name_str(n_bool, "false");
+        let n_eq = arena.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_eq_refl = arena.intern_name_str(n_eq, "refl");
+        let n_eq_rec = arena.intern_name_str(n_eq, "rec");
+        let n_dec = arena.intern_name_str(NameId::ANONYMOUS, "Decidable");
+        let n_dec_intro = arena.intern_name_str(n_dec, "intro");
+        let n_wrap = arena.intern_name_str(NameId::ANONYMOUS, "WrapEq");
+        let n_wrap_mk = arena.intern_name_str(n_wrap, "mk");
+        let n_wrap_rec = arena.intern_name_str(n_wrap, "rec");
+        let n_huge_eq = arena.intern_name_str(NameId::ANONYMOUS, "hugeEqProof");
+        let n_ax_bad_idx = arena.intern_name_str(NameId::ANONYMOUS, "axEq12");
+        let n_ax_good_11 = arena.intern_name_str(NameId::ANONYMOUS, "axEq11");
+        let n_ax_wrap = arena.intern_name_str(NameId::ANONYMOUS, "axWrap1");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let bool_c = arena.intern_const(n_bool, &[]);
+        let eq_v = arena.intern_const(n_eq, &[lv]);
+        let eq_1 = arena.intern_const(n_eq, &[l1]);
+        let refl_v = arena.intern_const(n_eq_refl, &[lv]);
+        let refl_1 = arena.intern_const(n_eq_refl, &[l1]);
+        let dec_c = arena.intern_const(n_dec, &[]);
+        let wrap_c = arena.intern_const(n_wrap, &[]);
+        let wrap_mk_c = arena.intern_const(n_wrap_mk, &[]);
+
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+        let b2 = arena.intern_bvar(2);
+        let b3 = arena.intern_bvar(3);
+        let b4 = arena.intern_bvar(4);
+
+        // `Nat.rec.{u}`
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_zero_c = arena.intern_const(n_zero, &[]);
+        let nat_succ_c = arena.intern_const(n_succ, &[]);
+        let nat_mot_ty = arena.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let nat_m0_ty = arena.intern_app(b0, nat_zero_c);
+        let nat_succ_b0 = arena.intern_app(nat_succ_c, b0);
+        let nat_m_succ = arena.intern_app(b3, nat_succ_b0);
+        let nat_m_b1 = arena.intern_app(b2, b1);
+        let nat_ms_inner = arena.intern_forall(nx, nat_m_b1, nat_m_succ, BinderInfo::Default);
+        let nat_ms_ty = arena.intern_forall(nx, nat_c, nat_ms_inner, BinderInfo::Default);
+        let nat_res = arena.intern_app(b3, b0);
+        let nat_rec_t3 = arena.intern_forall(nx, nat_c, nat_res, BinderInfo::Default);
+        let nat_rec_t2 = arena.intern_forall(nx, nat_ms_ty, nat_rec_t3, BinderInfo::Default);
+        let nat_rec_t1 = arena.intern_forall(nx, nat_m0_ty, nat_rec_t2, BinderInfo::Default);
+        let nat_rec_ty = arena.intern_forall(nx, nat_mot_ty, nat_rec_t1, BinderInfo::Default);
+        let nat_z_inner = arena.intern_lam(nx, nat_ms_ty, b1, BinderInfo::Default);
+        let nat_z_mid = arena.intern_lam(nx, nat_m0_ty, nat_z_inner, BinderInfo::Default);
+        let nat_z_rhs = arena.intern_lam(nx, nat_mot_ty, nat_z_mid, BinderInfo::Default);
+
+        let nr_u = arena.intern_const(n_nat_rec, &[lu]);
+        let nr_1 = arena.intern_app(nr_u, b3);
+        let nr_2 = arena.intern_app(nr_1, b2);
+        let nr_3 = arena.intern_app(nr_2, b1);
+        let nr_4 = arena.intern_app(nr_3, b0);
+        let ms_n = arena.intern_app(b1, b0);
+        let ms_n_rec = arena.intern_app(ms_n, nr_4);
+        let nat_s_0 = arena.intern_lam(nx, nat_c, ms_n_rec, BinderInfo::Default);
+        let nat_s_1 = arena.intern_lam(nx, nat_ms_ty, nat_s_0, BinderInfo::Default);
+        let nat_s_2 = arena.intern_lam(nx, nat_m0_ty, nat_s_1, BinderInfo::Default);
+        let nat_s_rhs = arena.intern_lam(nx, nat_mot_ty, nat_s_2, BinderInfo::Default);
+
+        // `Eq.{v} : (α : Sort v) -> α -> α -> Prop`
+        let eq_t2 = arena.intern_forall(nx, b1, prop, BinderInfo::Default);
+        let eq_t1 = arena.intern_forall(nx, b0, eq_t2, BinderInfo::Default);
+        let eq_ty = arena.intern_forall(nx, sort_v, eq_t1, BinderInfo::Default);
+        // `Eq.refl.{v} : (α : Sort v) -> (a : α) -> Eq.{v} α a a`
+        let refl_body = {
+            let e1 = arena.intern_app(eq_v, b1);
+            let e2 = arena.intern_app(e1, b0);
+            arena.intern_app(e2, b0)
+        };
+        let refl_ty_inner = arena.intern_forall(nx, b0, refl_body, BinderInfo::Default);
+        let refl_ty = arena.intern_forall(nx, sort_v, refl_ty_inner, BinderInfo::Default);
+        let mk_eq_app = |a: &mut GlobalArena, eq_c: ExprId, ty: ExprId, x: ExprId, y: ExprId| {
+            let t1 = a.intern_app(eq_c, ty);
+            let t2 = a.intern_app(t1, x);
+            a.intern_app(t2, y)
+        };
+        let eq_mot_eq = mk_eq_app(&mut arena, eq_v, b2, b1, b0);
+        let eq_mot_inner = arena.intern_forall(nx, eq_mot_eq, sort_u, BinderInfo::Default);
+        let eq_mot_ty = arena.intern_forall(nx, b1, eq_mot_inner, BinderInfo::Default);
+        let refl_a = {
+            let r1 = arena.intern_app(refl_v, b2);
+            arena.intern_app(r1, b1)
+        };
+        let eq_min_ty = {
+            let m1 = arena.intern_app(b0, b1);
+            arena.intern_app(m1, refl_a)
+        };
+        let eq_h_ty = mk_eq_app(&mut arena, eq_v, b4, b3, b0);
+        let eq_res_ty = {
+            let m1 = arena.intern_app(b3, b1);
+            arena.intern_app(m1, b0)
+        };
+        let eq_r5 = arena.intern_forall(nx, eq_h_ty, eq_res_ty, BinderInfo::Default);
+        let eq_r4 = arena.intern_forall(nx, b3, eq_r5, BinderInfo::Default);
+        let eq_r3 = arena.intern_forall(nx, eq_min_ty, eq_r4, BinderInfo::Default);
+        let eq_r2 = arena.intern_forall(nx, eq_mot_ty, eq_r3, BinderInfo::Default);
+        let eq_r1 = arena.intern_forall(nx, b0, eq_r2, BinderInfo::Default);
+        let eq_rec_ty = arena.intern_forall(nx, sort_v, eq_r1, BinderInfo::Default);
+        let eq_rhs3 = arena.intern_lam(nx, eq_min_ty, b0, BinderInfo::Default);
+        let eq_rhs2 = arena.intern_lam(nx, eq_mot_ty, eq_rhs3, BinderInfo::Default);
+        let eq_rhs1 = arena.intern_lam(nx, b0, eq_rhs2, BinderInfo::Default);
+        let eq_rhs = arena.intern_lam(nx, sort_v, eq_rhs1, BinderInfo::Default);
+
+        // `Decidable (p : Prop)` with `Decidable.intro (p : Prop) (decide : Bool) (reflects : p) : Decidable p`
+        let dec_ty = arena.intern_forall(nx, prop, sort1, BinderInfo::Default);
+        let dec_p = arena.intern_app(dec_c, b2);
+        let dec_i2 = arena.intern_forall(nx, b1, dec_p, BinderInfo::Default);
+        let dec_i1 = arena.intern_forall(nx, bool_c, dec_i2, BinderInfo::Default);
+        let dec_intro_ty = arena.intern_forall(nx, prop, dec_i1, BinderInfo::Default);
+
+        // Non-`k` single-ctor `Prop` with 1 `Prop` field: `WrapEq (n : Nat) : Prop` | `mk (h : Eq Nat n n)`
+        let wrap_ty = arena.intern_forall(nx, nat_c, prop, BinderInfo::Default);
+        let eq_nat_b0_b0 = mk_eq_app(&mut arena, eq_1, nat_c, b0, b0);
+        let wrap_b1 = arena.intern_app(wrap_c, b1);
+        let wrap_mk_in = arena.intern_forall(nx, eq_nat_b0_b0, wrap_b1, BinderInfo::Default);
+        let wrap_mk_ty = arena.intern_forall(nx, nat_c, wrap_mk_in, BinderInfo::Default);
+        let wrap_b0 = arena.intern_app(wrap_c, b0);
+        let wrap_mot_n = arena.intern_forall(nx, wrap_b0, sort_u, BinderInfo::Default);
+        let wrap_mk_n_h = {
+            let w1 = arena.intern_app(wrap_mk_c, b2);
+            arena.intern_app(w1, b0)
+        };
+        let wrap_m_mk = arena.intern_app(b1, wrap_mk_n_h);
+        let eq_nat_b1_b1 = mk_eq_app(&mut arena, eq_1, nat_c, b1, b1);
+        let wrap_min_ty = arena.intern_forall(nx, eq_nat_b1_b1, wrap_m_mk, BinderInfo::Default);
+        let wrap_b2 = arena.intern_app(wrap_c, b2);
+        let wrap_m_b0 = arena.intern_app(b2, b0);
+        let wrap_r3 = arena.intern_forall(nx, wrap_b2, wrap_m_b0, BinderInfo::Default);
+        let wrap_r2 = arena.intern_forall(nx, wrap_min_ty, wrap_r3, BinderInfo::Default);
+        let wrap_r1 = arena.intern_forall(nx, wrap_mot_n, wrap_r2, BinderInfo::Default);
+        let wrap_rec_ty = arena.intern_forall(nx, nat_c, wrap_r1, BinderInfo::Default);
+        let eq_nat_b2_b2 = mk_eq_app(&mut arena, eq_1, nat_c, b2, b2);
+        let wrap_b1_b0 = arena.intern_app(b1, b0);
+        let wrap_rhs3 = arena.intern_lam(nx, eq_nat_b2_b2, wrap_b1_b0, BinderInfo::Default);
+        let wrap_rhs2 = arena.intern_lam(nx, wrap_min_ty, wrap_rhs3, BinderInfo::Default);
+        let wrap_rhs1 = arena.intern_lam(nx, wrap_mot_n, wrap_rhs2, BinderInfo::Default);
+        let wrap_rhs = arena.intern_lam(nx, nat_c, wrap_rhs1, BinderInfo::Default);
+
+        // `hugeEqProof : (n : Nat) -> Eq.{1} Nat n n`
+        let huge_ty = arena.intern_forall(nx, nat_c, eq_nat_b0_b0, BinderInfo::Default);
+        let huge_mot = arena.intern_lam(nx, nat_c, eq_nat_b0_b0, BinderInfo::Default);
+        let refl_zero = {
+            let r1 = arena.intern_app(refl_1, nat_c);
+            arena.intern_app(r1, nat_zero_c)
+        };
+        let huge_step = {
+            let succ_k = arena.intern_app(nat_succ_c, b1);
+            let eq_succ = mk_eq_app(&mut arena, eq_1, nat_c, succ_k, succ_k);
+            let wrap_b1_arg = arena.intern_app(wrap_c, b1);
+            let w_mot = arena.intern_lam(nx, wrap_b1_arg, eq_succ, BinderInfo::Default);
+            let refl_succ = {
+                let r1 = arena.intern_app(refl_1, nat_c);
+                arena.intern_app(r1, succ_k)
+            };
+            let w_min = arena.intern_lam(nx, eq_nat_b2_b2, refl_succ, BinderInfo::Default);
+            let w_maj = {
+                let w1 = arena.intern_app(wrap_mk_c, b1);
+                arena.intern_app(w1, b0)
+            };
+            let w_rec_0 = arena.intern_const(n_wrap_rec, &[LevelId::ZERO]);
+            let t1 = arena.intern_app(w_rec_0, b1);
+            let t2 = arena.intern_app(t1, w_mot);
+            let t3 = arena.intern_app(t2, w_min);
+            let t4 = arena.intern_app(t3, w_maj);
+            let step_inner = arena.intern_lam(nx, eq_nat_b0_b0, t4, BinderInfo::Default);
+            arena.intern_lam(nx, nat_c, step_inner, BinderInfo::Default)
+        };
+        let huge_val = {
+            let nr_0 = arena.intern_const(n_nat_rec, &[LevelId::ZERO]);
+            let t1 = arena.intern_app(nr_0, huge_mot);
+            let t2 = arena.intern_app(t1, refl_zero);
+            let t3 = arena.intern_app(t2, huge_step);
+            let t4 = arena.intern_app(t3, b0);
+            arena.intern_lam(nx, nat_c, t4, BinderInfo::Default)
+        };
+
+        let lit1 = arena.intern_nat_u64(1);
+        let lit2 = arena.intern_nat_u64(2);
+        let ax_bad_idx_ty = mk_eq_app(&mut arena, eq_1, nat_c, lit1, lit2);
+        let ax_good_11_ty = mk_eq_app(&mut arena, eq_1, nat_c, lit1, lit1);
+        let ax_wrap_ty = arena.intern_app(wrap_c, lit1);
+
+        let decls = vec![
+            Decl::Axiom { name: n_nat, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_zero,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: n_nat,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Constructor(ConstructorInfo {
+                name: n_succ,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: n_nat,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_nat_rec,
+                level_params: Box::new([nu]),
+                ty: nat_rec_ty,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule { ctor: n_zero, nfields: 0, rhs: nat_z_rhs },
+                    RecursorRule { ctor: n_succ, nfields: 1, rhs: nat_s_rhs },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_bool, level_params: Box::new([]), ty: sort1, is_unsafe: false },
+            Decl::Axiom { name: n_true, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
+            Decl::Axiom { name: n_false, level_params: Box::new([]), ty: bool_c, is_unsafe: false },
+            Decl::Axiom { name: n_eq, level_params: Box::new([nv]), ty: eq_ty, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_eq_refl,
+                level_params: Box::new([nv]),
+                ty: refl_ty,
+                indep_ind: n_eq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_eq_rec,
+                level_params: Box::new([nu, nv]),
+                ty: eq_rec_ty,
+                all: Box::new([n_eq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: n_eq_refl, nfields: 0, rhs: eq_rhs }]),
+                k: true,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_dec, level_params: Box::new([]), ty: dec_ty, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_dec_intro,
+                level_params: Box::new([]),
+                ty: dec_intro_ty,
+                indep_ind: n_dec,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            }),
+            Decl::Axiom { name: n_wrap, level_params: Box::new([]), ty: wrap_ty, is_unsafe: false },
+            Decl::Constructor(ConstructorInfo {
+                name: n_wrap_mk,
+                level_params: Box::new([]),
+                ty: wrap_mk_ty,
+                indep_ind: n_wrap,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }),
+            Decl::Recursor(RecursorInfo {
+                name: n_wrap_rec,
+                level_params: Box::new([nu]),
+                ty: wrap_rec_ty,
+                all: Box::new([n_wrap]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: n_wrap_mk, nfields: 1, rhs: wrap_rhs }]),
+                k: false,
+                is_unsafe: false,
+            }),
+            Decl::Theorem {
+                name: n_huge_eq,
+                level_params: Box::new([]),
+                ty: huge_ty,
+                val: huge_val,
+                all: Box::new([n_huge_eq]),
+            },
+            Decl::Axiom { name: n_ax_bad_idx, level_params: Box::new([]), ty: ax_bad_idx_ty, is_unsafe: false },
+            Decl::Axiom { name: n_ax_good_11, level_params: Box::new([]), ty: ax_good_11_ty, is_unsafe: false },
+            Decl::Axiom { name: n_ax_wrap, level_params: Box::new([]), ty: ax_wrap_ty, is_unsafe: false },
+        ];
+        let arena = finalize_arena(arena, decls);
+        let (env, mut tc) = setup_env(&arena);
+
+        let big_n = tc.pool.mk_nat_u64(1_000_000_000);
+        let lit1_e = tc.pool.mk_nat_u64(1);
+        let lit2_e = tc.pool.mk_nat_u64(2);
+        let nat_e = tc.pool.mk_const(n_nat, &[]);
+        let bool_e = tc.pool.mk_const(n_bool, &[]);
+        let true_e = tc.pool.mk_const(n_true, &[]);
+        let eq_1_e = tc.pool.mk_const(n_eq, &[l1]);
+        let refl_1_e = tc.pool.mk_const(n_eq_refl, &[l1]);
+        let eq_rec_1_1 = tc.pool.mk_const(n_eq_rec, &[l1, l1]);
+        let huge_c = tc.pool.mk_const(n_huge_eq, &[]);
+        let huge_n = tc.pool.mk_app(huge_c, big_n);
+        let dec_e = tc.pool.mk_const(n_dec, &[]);
+        let dec_intro_e = tc.pool.mk_const(n_dec_intro, &[]);
+
+        let mk_eq_e = |pool: &mut ExprPool<'_>, a: ExprId, b: ExprId| {
+            let t1 = pool.mk_app(eq_1_e, nat_e);
+            let t2 = pool.mk_app(t1, a);
+            pool.mk_app(t2, b)
+        };
+        let mk_eq_rec_e = |pool: &mut ExprPool<'_>, a: ExprId, mot: ExprId, min: ExprId, b: ExprId, h: ExprId| {
+            let t1 = pool.mk_app(eq_rec_1_1, nat_e);
+            let t2 = pool.mk_app(t1, a);
+            let t3 = pool.mk_app(t2, mot);
+            let t4 = pool.mk_app(t3, min);
+            let t5 = pool.mk_app(t4, b);
+            pool.mk_app(t5, h)
+        };
+
+        // 1. Positive: `Eq.rec Nat 1_000_000_000 mot true 1_000_000_000 (hugeEqProof 1_000_000_000)`
+        // reduces in O(1) without unfolding `hugeEqProof` in both `whnf` and `whnf_core`!
+        let b0_e = tc.pool.mk_bvar(0);
+        let eq_big_b0 = mk_eq_e(&mut tc.pool, big_n, b0_e);
+        let mot_bool_in = tc.pool.mk_lam(nx, eq_big_b0, bool_e, BinderInfo::Default);
+        let mot_bool = tc.pool.mk_lam(nx, nat_e, mot_bool_in, BinderInfo::Default);
+        let rec_huge = mk_eq_rec_e(&mut tc.pool, big_n, mot_bool, true_e, big_n, huge_n);
+        assert_eq!(whnf(&env, &mut tc, rec_huge).unwrap(), true_e);
+        assert_eq!(whnf_core(&env, &mut tc, rec_huge).unwrap(), true_e);
+        assert!(defeq::is_def_eq(&env, &mut tc, rec_huge, true_e).unwrap());
+
+        // 2. Positive: `Decidable.decide` projection over `Eq.rec` with `hugeEqProof` reduces to `true`!
+        let eq_nn = mk_eq_e(&mut tc.pool, big_n, big_n);
+        let dec_eq_nn = tc.pool.mk_app(dec_e, eq_nn);
+        let dec_witness = {
+            let t1 = tc.pool.mk_app(dec_intro_e, eq_nn);
+            let t2 = tc.pool.mk_app(t1, true_e);
+            tc.pool.mk_app(t2, huge_n)
+        };
+        let mot_dec_in = tc.pool.mk_lam(nx, eq_big_b0, dec_eq_nn, BinderInfo::Default);
+        let mot_dec = tc.pool.mk_lam(nx, nat_e, mot_dec_in, BinderInfo::Default);
+        let rec_dec = mk_eq_rec_e(&mut tc.pool, big_n, mot_dec, dec_witness, big_n, huge_n);
+        let proj_dec = tc.pool.mk_proj(n_dec, 0, rec_dec);
+        assert_eq!(whnf(&env, &mut tc, proj_dec).unwrap(), true_e);
+
+        // 3. Positive: manifest `Eq.refl` constructor major reduces cleanly via Case A fast path.
+        let refl_big = {
+            let t1 = tc.pool.mk_app(refl_1_e, nat_e);
+            tc.pool.mk_app(t1, big_n)
+        };
+        let rec_refl = mk_eq_rec_e(&mut tc.pool, big_n, mot_bool, true_e, big_n, refl_big);
+        assert_eq!(whnf(&env, &mut tc, rec_refl).unwrap(), true_e);
+
+        // 4. `AbbrevStrict` (`whnf_abbrev`) must NOT invoke `try_k_like_reduction` or unfold `hugeEqProof`.
+        assert_eq!(whnf_abbrev(&env, &mut tc, rec_huge).unwrap(), rec_huge);
+
+        // 5. Negative soundness: index mismatch (`1 != 2`) must stay stuck!
+        let eq_1_b0 = mk_eq_e(&mut tc.pool, lit1_e, b0_e);
+        let mot_1_bool_in = tc.pool.mk_lam(nx, eq_1_b0, bool_e, BinderInfo::Default);
+        let mot_1_bool = tc.pool.mk_lam(nx, nat_e, mot_1_bool_in, BinderInfo::Default);
+        let ax_bad = tc.pool.mk_const(n_ax_bad_idx, &[]);
+        let rec_bad_idx = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit2_e, ax_bad);
+        assert_eq!(whnf(&env, &mut tc, rec_bad_idx).unwrap(), rec_bad_idx);
+        assert!(!defeq::is_def_eq(&env, &mut tc, rec_bad_idx, true_e).unwrap());
+
+        // 6. Negative soundness: param mismatch (`2 != 1`) must stay stuck!
+        let eq_2_b0 = mk_eq_e(&mut tc.pool, lit2_e, b0_e);
+        let mot_2_bool_in = tc.pool.mk_lam(nx, eq_2_b0, bool_e, BinderInfo::Default);
+        let mot_2_bool = tc.pool.mk_lam(nx, nat_e, mot_2_bool_in, BinderInfo::Default);
+        let ax_good = tc.pool.mk_const(n_ax_good_11, &[]);
+        let rec_bad_param = mk_eq_rec_e(&mut tc.pool, lit2_e, mot_2_bool, true_e, lit1_e, ax_good);
+        assert_eq!(whnf(&env, &mut tc, rec_bad_param).unwrap(), rec_bad_param);
+
+        // 7. Negative soundness: ill-typed major (`Nat` instead of `Eq`, and ill-typed `App`) rejected!
+        let rec_wrong_ty = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit1_e, lit1_e);
+        assert_eq!(whnf(&env, &mut tc, rec_wrong_ty).unwrap(), rec_wrong_ty);
+        let refl_nat_1 = {
+            let t1 = tc.pool.mk_app(refl_1_e, nat_e);
+            tc.pool.mk_app(t1, lit1_e)
+        };
+        let bad_lam = tc.pool.mk_lam(nx, bool_e, refl_nat_1, BinderInfo::Default);
+        let ill_typed_app = tc.pool.mk_app(bad_lam, lit1_e);
+        let rec_ill_app = mk_eq_rec_e(&mut tc.pool, lit1_e, mot_1_bool, true_e, lit1_e, ill_typed_app);
+        assert!(whnf(&env, &mut tc, rec_ill_app).is_err());
+
+        // 8. Negative soundness: non-`k` (`rec.k = false`) `WrapEq.rec` must NOT K-reduce an Axiom!
+        let wrap_rec_1 = tc.pool.mk_const(n_wrap_rec, &[l1]);
+        let wrap_c_e = tc.pool.mk_const(n_wrap, &[]);
+        let wrap_1 = tc.pool.mk_app(wrap_c_e, lit1_e);
+        let wrap_mot = tc.pool.mk_lam(nx, wrap_1, bool_e, BinderInfo::Default);
+        let eq_1_1 = mk_eq_e(&mut tc.pool, lit1_e, lit1_e);
+        let wrap_min = tc.pool.mk_lam(nx, eq_1_1, true_e, BinderInfo::Default);
+        let ax_wrap_e = tc.pool.mk_const(n_ax_wrap, &[]);
+        let wr = {
+            let t1 = tc.pool.mk_app(wrap_rec_1, lit1_e);
+            let t2 = tc.pool.mk_app(t1, wrap_mot);
+            let t3 = tc.pool.mk_app(t2, wrap_min);
+            tc.pool.mk_app(t3, ax_wrap_e)
+        };
+        assert_eq!(whnf(&env, &mut tc, wr).unwrap(), wr);
     }
 }
