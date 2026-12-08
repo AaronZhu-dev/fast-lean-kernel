@@ -216,6 +216,182 @@ fn is_already_whnf_fast<'a>(
     None
 }
 
+/// Fast direct head-beta / zeta reduction when the peeled body head is already in WHNF under `mode`,
+/// avoiding `NbeVal` closure, `readback_val`, `FxHashMap`, and `subst_levels` allocations for common
+/// `(fun _ => PProd ... ) arg` / `(fun _ => Sort _) arg` redexes.
+fn try_fast_beta_whnf<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    mode: DeltaMode,
+    mut cur: ExprId,
+) -> Option<ExprId> {
+    let mut did_step = false;
+    for _ in 0..8 {
+        let clean = tc.pool.strip_mdata(cur);
+        let hot = tc.pool.get_expr(clean)?;
+        if hot.tag == ExprTag::App {
+            let Ok((head, args)) = unwrap_app_spine(&tc.pool, clean) else {
+                return if did_step { Some(cur) } else { None };
+            };
+            let hhot = tc.pool.get_expr(head)?;
+            if hhot.tag != ExprTag::Lam {
+                return if did_step {
+                    is_already_whnf_fast(env, tc, mode, cur)
+                } else {
+                    None
+                };
+            }
+            let mut body = head;
+            let mut peeled = 0usize;
+            while peeled < args.len() {
+                let bh = tc.pool.get_expr(tc.pool.strip_mdata(body))?;
+                if bh.tag == ExprTag::Lam {
+                    body = ExprId(bh.b);
+                    peeled += 1;
+                } else {
+                    break;
+                }
+            }
+            let rem = &args[peeled..];
+            if !is_body_head_guaranteed_whnf(env, tc, mode, body, rem.len()) {
+                return if did_step {
+                    is_already_whnf_fast(env, tc, mode, cur)
+                } else {
+                    None
+                };
+            }
+            let inst = if peeled == 1 {
+                tc.pool.instantiate_bvar0(body, args[0])
+            } else {
+                let rev: Vec<ExprId> = args[..peeled].iter().copied().rev().collect();
+                tc.pool.instantiate_bvars(body, &rev)
+            };
+            let mut next = inst;
+            for &a in rem {
+                next = tc.pool.mk_app(next, a);
+            }
+            cur = next;
+            did_step = true;
+        } else if hot.tag == ExprTag::LetE {
+            let val = ExprId(hot.b);
+            let body = ExprId(hot.c);
+            if !is_body_head_guaranteed_whnf(env, tc, mode, body, 0) {
+                return if did_step {
+                    is_already_whnf_fast(env, tc, mode, cur)
+                } else {
+                    None
+                };
+            }
+            cur = tc.pool.instantiate_bvar0(body, val);
+            did_step = true;
+        } else {
+            return if did_step {
+                is_already_whnf_fast(env, tc, mode, cur)
+            } else {
+                None
+            };
+        }
+    }
+    if did_step {
+        is_already_whnf_fast(env, tc, mode, cur)
+    } else {
+        None
+    }
+}
+
+/// Checks if `e` applied to `extra_spine_len` trailing arguments is guaranteed in WHNF WITHOUT
+/// ever forcing a substituted `BVar` at its spine head (so NbE sharing via `MemoThunk` is preserved).
+#[inline]
+fn is_body_head_guaranteed_whnf(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    mode: DeltaMode,
+    e: ExprId,
+    extra_spine_len: usize,
+) -> bool {
+    let mut cur = tc.pool.strip_mdata(e);
+    let mut spine_len = extra_spine_len;
+    let max_steps = 64usize;
+    for _ in 0..max_steps {
+        let Some(hot) = tc.pool.get_expr(cur) else {
+            return false;
+        };
+        match hot.tag {
+            ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LitStr => {
+                return spine_len == 0;
+            }
+            ExprTag::LitNat => {
+                return spine_len == 0 && (hot.c == 0 || tc.pool.get_bignat(cur).is_some());
+            }
+            ExprTag::BVar | ExprTag::LetE | ExprTag::Proj | ExprTag::MData => return false,
+            ExprTag::FVar => {
+                return tc
+                    .local_ctx
+                    .get(FVarId(hot.a))
+                    .is_none_or(|d| d.val.is_none());
+            }
+            ExprTag::App => {
+                cur = tc.pool.strip_mdata(ExprId(hot.a));
+                spine_len += 1;
+            }
+            ExprTag::Const => {
+                if tc.pool.get_const_levels(cur).is_none() {
+                    return false;
+                }
+                let name = NameId(hot.a);
+                if Some(name) == env.well_known.nat_succ
+                    && spine_len >= 1
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return false;
+                }
+                if env.well_known.nat_bin_op(name).is_some()
+                    && spine_len >= 2
+                    && env.is_registered(tc.decl_cutoff, name)
+                {
+                    return false;
+                }
+                if env.quot_ctor(tc.decl_cutoff).is_some()
+                    && ((env.quot_lift(tc.decl_cutoff) == Some(name) && spine_len >= 6)
+                        || (env.quot_ind(tc.decl_cutoff) == Some(name) && spine_len >= 5))
+                {
+                    return false;
+                }
+                if let Some(rec) = env.get_rec(tc.decl_cutoff, name) {
+                    let major_idx = (rec.num_params as usize)
+                        + (rec.num_motives as usize)
+                        + (rec.num_minors as usize)
+                        + (rec.num_indices as usize);
+                    if spine_len > major_idx {
+                        return false;
+                    }
+                }
+                if mode != DeltaMode::Off {
+                    if let Some(decl_id) = env.get_registered(tc.decl_cutoff, name) {
+                        match env.arena.get_decl(decl_id) {
+                            Decl::Definition {
+                                hints,
+                                safety: DefinitionSafety::Safe,
+                                ..
+                            } if mode == DeltaMode::Full
+                                || matches!(hints, ReducibilityHints::Abbrev) =>
+                            {
+                                return false;
+                            }
+                            Decl::Theorem { .. } if mode == DeltaMode::Full => {
+                                return false;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Full Weak Head Normal Form reduction:
 /// beta, zeta (including let-`FVar`s), delta (`Definition`/`Theorem` with dead-arg skipping),
 /// iota (including K-like), `Quot`, `Proj` (including `LitStr`), 1+14 native `Nat`, `Nat.succ(LitNat)`.
@@ -248,6 +424,10 @@ pub fn whnf<'a>(
             return Ok(hit_id);
         }
     }
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Full, e) {
+        tc.scratch.whnf_cache.insert(e.0, beta_fast.0);
+        return Ok(beta_fast);
+    }
     let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Full, e)?;
     tc.scratch.whnf_cache.insert(e.0, res.0);
     if let Some((sc, ce)) = session_key {
@@ -272,6 +452,9 @@ pub fn whnf_core<'a>(
 ) -> Result<ExprId, KernelError> {
     if let Some(fast) = is_already_whnf_fast(env, tc, DeltaMode::Off, e) {
         return Ok(fast);
+    }
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e) {
+        return Ok(beta_fast);
     }
     eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)
 }
@@ -304,6 +487,10 @@ pub(crate) fn whnf_core_cached<'a>(
     }
     if let Some(&cached) = core_cache.get(&e) {
         return Ok(cached);
+    }
+    if let Some(beta_fast) = try_fast_beta_whnf(env, tc, DeltaMode::Off, e) {
+        core_cache.insert(e, beta_fast);
+        return Ok(beta_fast);
     }
     let res = eval_and_readback_with_rollback(env, tc, DeltaMode::Off, e)?;
     core_cache.insert(e, res);
@@ -690,6 +877,41 @@ fn is_manifestly_stuck_fvar(tc: &TcState<'_>, val: ValId) -> bool {
 }
 
 #[inline]
+fn pending_spine_args(stack: &[WhnfFrame]) -> u32 {
+    let mut total: u32 = 0;
+    for frame in stack.iter().rev() {
+        match frame {
+            WhnfFrame::MemoThunk { spine_len, .. }
+            | WhnfFrame::MemoFVar { spine_len, .. }
+            | WhnfFrame::MemoClosedExpr { spine_len, .. } => {
+                total = total.saturating_add(*spine_len);
+                if total >= 2 {
+                    return total;
+                }
+            }
+            _ => break,
+        }
+    }
+    total
+}
+
+#[inline]
+fn is_partial_nat_binop(env: &KernelEnv<'_>, tc: &TcState<'_>, val: ValId) -> bool {
+    if let NbeVal::ConstLazy { name, spine, .. } = tc.nbe.get_val(val) {
+        if env.well_known.nat_bin_op(*name).is_some() {
+            let mut len = 0u32;
+            let mut cur = *spine;
+            while cur != EMPTY_SPINE && len < 2 {
+                len += 1;
+                cur = tc.nbe.get_spine(cur).prev;
+            }
+            return len < 2;
+        }
+    }
+    false
+}
+
+#[inline]
 fn is_already_lit_nat(tc: &TcState<'_>, val: ValId) -> bool {
     match tc.nbe.get_val(val) {
         NbeVal::LitNat(_) => true,
@@ -765,11 +987,15 @@ fn eval_to_val<'a>(
                     )
                 {
                     if let Some(&cached_val) = closed_memo.get(&(expr, delta)) {
-                        state = EvalState::ApplySpine {
-                            val: cached_val,
-                            spine,
-                            spine_len,
-                        };
+                        if spine_len == 0 && !is_partial_nat_binop(env, tc, cached_val) {
+                            state = EvalState::ReturnVal(cached_val);
+                        } else {
+                            state = EvalState::ApplySpine {
+                                val: cached_val,
+                                spine,
+                                spine_len,
+                            };
+                        }
                         continue;
                     }
                     if spine_len == 0 {
@@ -903,11 +1129,15 @@ fn eval_to_val<'a>(
                                 // Let-bound FVar zeta-unfolds in BOTH `whnf` and `whnf_core`,
                                 // memoized by `(fvar, delta)` to prevent exponential DAG blowup.
                                 if let Some(&cached_val) = fvar_memo.get(&(fvar, delta)) {
-                                    state = EvalState::ApplySpine {
-                                        val: cached_val,
-                                        spine,
-                                        spine_len,
-                                    };
+                                    if spine_len == 0 && !is_partial_nat_binop(env, tc, cached_val) {
+                                        state = EvalState::ReturnVal(cached_val);
+                                    } else {
+                                        state = EvalState::ApplySpine {
+                                            val: cached_val,
+                                            spine,
+                                            spine_len,
+                                        };
+                                    }
                                     continue;
                                 }
                                 stack.push(WhnfFrame::MemoFVar {
@@ -1287,46 +1517,60 @@ fn eval_to_val<'a>(
                 }
 
                 if let Some(op) = env.well_known.nat_bin_op(name) {
-                    if spine_len >= 2 && env.is_registered(tc.decl_cutoff, name) {
-                        let sp0 = tc.nbe.get_spine(spine);
-                        let arg0 = sp0.arg;
-                        let arg1 = tc.nbe.get_spine(sp0.prev).arg;
-                        if !is_manifestly_stuck_fvar(tc, arg0)
-                            && !is_manifestly_stuck_fvar(tc, arg1)
-                        {
-                            let args = spine_to_vec(tc, spine, spine_len);
-                            let trailing = args[2..].to_vec();
-                            let arg1_first = matches!(
-                                op,
-                                NativeNatBinOp::Add
-                                    | NativeNatBinOp::Sub
-                                    | NativeNatBinOp::Mul
-                                    | NativeNatBinOp::Pow
-                            ) && !is_already_lit_nat(tc, arg0);
-                            let (first_arg, other_arg) = if arg1_first {
-                                (arg1, arg0)
-                            } else {
-                                (arg0, arg1)
-                            };
-                            stack.push(WhnfFrame::NatBinOp1 {
-                                op,
+                    if env.is_registered(tc.decl_cutoff, name) {
+                        if spine_len >= 2 {
+                            let sp0 = tc.nbe.get_spine(spine);
+                            let arg0 = sp0.arg;
+                            let arg1 = tc.nbe.get_spine(sp0.prev).arg;
+                            if !is_manifestly_stuck_fvar(tc, arg0)
+                                && !is_manifestly_stuck_fvar(tc, arg1)
+                            {
+                                let args = spine_to_vec(tc, spine, spine_len);
+                                let trailing = args[2..].to_vec();
+                                let arg1_first = matches!(
+                                    op,
+                                    NativeNatBinOp::Add
+                                        | NativeNatBinOp::Sub
+                                        | NativeNatBinOp::Mul
+                                        | NativeNatBinOp::Pow
+                                ) && !is_already_lit_nat(tc, arg0);
+                                let (first_arg, other_arg) = if arg1_first {
+                                    (arg1, arg0)
+                                } else {
+                                    (arg0, arg1)
+                                };
+                                stack.push(WhnfFrame::NatBinOp1 {
+                                    op,
+                                    name,
+                                    const_ls,
+                                    other_arg,
+                                    arg1_first,
+                                    trailing,
+                                    prev_delta: delta,
+                                });
+                                delta = match delta {
+                                    DeltaMode::Full => DeltaMode::Full,
+                                    DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
+                                    DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
+                                };
+                                state = EvalState::ApplySpine {
+                                    val: first_arg,
+                                    spine: EMPTY_SPINE,
+                                    spine_len: 0,
+                                };
+                                continue;
+                            }
+                        } else if spine_len + pending_spine_args(&stack) >= 2 {
+                            // Do not delta-unfold a native `Nat` binary operator while pending
+                            // caller arguments (`MemoThunk` / `MemoFVar` / `MemoClosedExpr`) are
+                            // still waiting on `stack`; return `ConstLazy` so `ApplySpine` combines
+                            // the full spine and hits the native evaluator.
+                            let val = tc.nbe.alloc_val(NbeVal::ConstLazy {
                                 name,
-                                const_ls,
-                                other_arg,
-                                arg1_first,
-                                trailing,
-                                prev_delta: delta,
+                                levels: const_ls,
+                                spine,
                             });
-                            delta = match delta {
-                                DeltaMode::Full => DeltaMode::Full,
-                                DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
-                                DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
-                            };
-                            state = EvalState::ApplySpine {
-                                val: first_arg,
-                                spine: EMPTY_SPINE,
-                                spine_len: 0,
-                            };
+                            state = EvalState::ReturnVal(val);
                             continue;
                         }
                     }
@@ -1562,12 +1806,19 @@ fn eval_to_val<'a>(
                         spine,
                         spine_len,
                     } => {
-                        fvar_memo.insert((fvar, delta_used), ret_val);
-                        state = EvalState::ApplySpine {
-                            val: ret_val,
-                            spine,
-                            spine_len,
-                        };
+                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        if !partial_nat {
+                            fvar_memo.insert((fvar, delta_used), ret_val);
+                        }
+                        if spine_len == 0 && (!partial_nat || pending_spine_args(&stack) > 0) {
+                            state = EvalState::ReturnVal(ret_val);
+                        } else {
+                            state = EvalState::ApplySpine {
+                                val: ret_val,
+                                spine,
+                                spine_len,
+                            };
+                        }
                     }
 
                     WhnfFrame::MemoClosedExpr {
@@ -1576,8 +1827,11 @@ fn eval_to_val<'a>(
                         spine,
                         spine_len,
                     } => {
-                        closed_memo.insert((expr, delta_used), ret_val);
-                        if spine_len == 0 {
+                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        if !partial_nat {
+                            closed_memo.insert((expr, delta_used), ret_val);
+                        }
+                        if spine_len == 0 && (!partial_nat || pending_spine_args(&stack) > 0) {
                             state = EvalState::ReturnVal(ret_val);
                         } else {
                             state = EvalState::ApplySpine {
@@ -1595,15 +1849,20 @@ fn eval_to_val<'a>(
                         prev_delta,
                     } => {
                         delta = prev_delta;
-                        if ret_val != thunk_val {
+                        let partial_nat = is_partial_nat_binop(env, tc, ret_val);
+                        if ret_val != thunk_val && !partial_nat {
                             let forced = tc.nbe.get_val(ret_val).clone();
                             *tc.nbe.get_val_mut(thunk_val) = forced;
                         }
-                        state = EvalState::ApplySpine {
-                            val: ret_val,
-                            spine,
-                            spine_len,
-                        };
+                        if spine_len == 0 && (!partial_nat || pending_spine_args(&stack) > 0) {
+                            state = EvalState::ReturnVal(ret_val);
+                        } else {
+                            state = EvalState::ApplySpine {
+                                val: ret_val,
+                                spine,
+                                spine_len,
+                            };
+                        }
                     }
 
                     WhnfFrame::ReduceProj {
@@ -2926,6 +3185,12 @@ fn subst_expr_with_ref(
     la: LevelSliceRef,
 ) -> ExprId {
     if lp.len == 0 || la.len == 0 {
+        return expr;
+    }
+    if pool
+        .get_expr(expr)
+        .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) == 0)
+    {
         return expr;
     }
     let p_slice = get_level_slice(level_buf, lp);

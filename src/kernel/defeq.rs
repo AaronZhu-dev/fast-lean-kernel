@@ -336,16 +336,23 @@ fn is_def_eq_iter<'a>(
                                 se2,
                             ));
                         if !skip_shortcut {
-                            let mut pairs = build_pairs_cheap_first(
-                                &tc.pool,
-                                env,
-                                tc.decl_cutoff,
-                                &args1,
-                                &args2,
-                            );
-                            if se1 != se2 {
-                                pairs.push((ExprId(hot1.c), ExprId(hot2.c)));
-                            }
+                            let pairs = if se1 != se2 {
+                                let mut a1 = Vec::with_capacity(1 + args1.len());
+                                let mut a2 = Vec::with_capacity(1 + args2.len());
+                                a1.push(ExprId(hot1.c));
+                                a2.push(ExprId(hot2.c));
+                                a1.extend_from_slice(&args1);
+                                a2.extend_from_slice(&args2);
+                                build_pairs_cheap_first(&tc.pool, env, tc.decl_cutoff, &a1, &a2)
+                            } else {
+                                build_pairs_cheap_first(
+                                    &tc.pool,
+                                    env,
+                                    tc.decl_cutoff,
+                                    &args1,
+                                    &args2,
+                                )
+                            };
                             if pairs.is_empty() {
                                 state = DefEqState::Return(true);
                                 continue;
@@ -412,7 +419,11 @@ fn is_def_eq_iter<'a>(
                                 let use_used_mask = tracked > 0 && args1.len() >= tracked;
 
                                 let mut all_quick_eq = true;
-                                let mut all_truly_cheap = true;
+                                let is_ordinary_regular = matches!(
+                                    delta_priority(env, &tc.pool, tc.decl_cutoff, cur1),
+                                    Some((2, _, _))
+                                );
+                                let mut all_truly_cheap = !is_ordinary_regular;
                                 let mut diff_a1: Vec<ExprId> = Vec::new();
                                 let mut diff_a2: Vec<ExprId> = Vec::new();
 
@@ -437,13 +448,17 @@ fn is_def_eq_iter<'a>(
                                     diff_a1.push(a1);
                                     diff_a2.push(a2);
                                     if all_truly_cheap
-                                        && !(is_truly_cheap_expr(&tc.pool, env, tc.decl_cutoff, s1)
-                                            && is_truly_cheap_expr(
-                                                &tc.pool,
-                                                env,
-                                                tc.decl_cutoff,
-                                                s2,
-                                            ))
+                                        && !(is_cheap_or_ctor_proj(
+                                            env,
+                                            &tc.pool,
+                                            tc.decl_cutoff,
+                                            s1,
+                                        ) && is_cheap_or_ctor_proj(
+                                            env,
+                                            &tc.pool,
+                                            tc.decl_cutoff,
+                                            s2,
+                                        ))
                                     {
                                         all_truly_cheap = false;
                                     }
@@ -453,7 +468,8 @@ fn is_def_eq_iter<'a>(
                                     state = DefEqState::Return(true);
                                     continue;
                                 }
-                                let allow_shortcut = all_truly_cheap
+                                let allow_shortcut = is_ordinary_regular
+                                    || all_truly_cheap
                                     || should_try_args_before_unfold(env, tc.decl_cutoff, cname)
                                     || env.well_known.nat_bin_op(cname).is_some()
                                     || (is_abbrev_def(env, tc.decl_cutoff, cname)
@@ -588,53 +604,36 @@ fn is_def_eq_iter<'a>(
                             h2,
                             cur1,
                         ) {
-                            let (head2, args2) = whnf::unwrap_app_spine(&tc.pool, cur2)?;
-                            let orig_head2 = tc.pool.strip_mdata(head2);
-                            let w2_raw = whnf::whnf_proj_one_step(env, tc, head2)?;
-                            let reduced_head2 = tc.pool.strip_mdata(w2_raw);
-                            if reduced_head2 != orig_head2 {
-                                let rebuilt2 = if args2.is_empty() {
-                                    reduced_head2
-                                } else {
-                                    let mut acc = reduced_head2;
-                                    for arg in args2 {
-                                        acc = tc.pool.mk_app(acc, arg);
-                                    }
-                                    acc
-                                };
-                                let n2_w = whnf::whnf_core_cached(
-                                    env,
-                                    tc,
-                                    rebuilt2,
-                                    &mut whnf_core_cache,
-                                )?;
+                            if let Some(next2) =
+                                step_proj_once(env, tc, cur2, &mut whnf_core_cache)?
+                            {
                                 state = DefEqState::Step6Loop {
                                     cur1,
-                                    cur2: tc.pool.strip_mdata(n2_w),
+                                    cur2: next2,
                                     first_iter: false,
                                 };
                                 continue;
                             }
-                            let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
+                            let Some(next1) =
+                                step_delta_or_native_nat(env, tc, cur1, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n1_w =
-                                whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
-                                cur1: tc.pool.strip_mdata(n1_w),
+                                cur1: next1,
                                 cur2,
                                 first_iter: false,
                             };
                         } else {
-                            let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
+                            let Some(next1) =
+                                step_delta_or_native_nat(env, tc, cur1, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n1_w =
-                                whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
-                                cur1: tc.pool.strip_mdata(n1_w),
+                                cur1: next1,
                                 cur2,
                                 first_iter: false,
                             };
@@ -660,81 +659,64 @@ fn is_def_eq_iter<'a>(
                             h1,
                             cur2,
                         ) {
-                            let (head1, args1) = whnf::unwrap_app_spine(&tc.pool, cur1)?;
-                            let orig_head1 = tc.pool.strip_mdata(head1);
-                            let w1_raw = whnf::whnf_proj_one_step(env, tc, head1)?;
-                            let reduced_head1 = tc.pool.strip_mdata(w1_raw);
-                            if reduced_head1 != orig_head1 {
-                                let rebuilt1 = if args1.is_empty() {
-                                    reduced_head1
-                                } else {
-                                    let mut acc = reduced_head1;
-                                    for arg in args1 {
-                                        acc = tc.pool.mk_app(acc, arg);
-                                    }
-                                    acc
-                                };
-                                let n1_w = whnf::whnf_core_cached(
-                                    env,
-                                    tc,
-                                    rebuilt1,
-                                    &mut whnf_core_cache,
-                                )?;
+                            if let Some(next1) =
+                                step_proj_once(env, tc, cur1, &mut whnf_core_cache)?
+                            {
                                 state = DefEqState::Step6Loop {
-                                    cur1: tc.pool.strip_mdata(n1_w),
+                                    cur1: next1,
                                     cur2,
                                     first_iter: false,
                                 };
                                 continue;
                             }
-                            let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? else {
+                            let Some(next2) =
+                                step_delta_or_native_nat(env, tc, cur2, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n2_w =
-                                whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
                                 cur1,
-                                cur2: tc.pool.strip_mdata(n2_w),
+                                cur2: next2,
                                 first_iter: false,
                             };
                         } else {
-                            let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? else {
+                            let Some(next2) =
+                                step_delta_or_native_nat(env, tc, cur2, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n2_w =
-                                whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
                                 cur1,
-                                cur2: tc.pool.strip_mdata(n2_w),
+                                cur2: next2,
                                 first_iter: false,
                             };
                         }
                     }
                     (Some(prio1), Some(prio2)) => {
                         if prio1 > prio2 {
-                            let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
+                            let Some(next1) =
+                                step_delta_or_native_nat(env, tc, cur1, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n1_w =
-                                whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
-                                cur1: tc.pool.strip_mdata(n1_w),
+                                cur1: next1,
                                 cur2,
                                 first_iter: false,
                             };
                         } else if prio2 > prio1 {
-                            let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? else {
+                            let Some(next2) =
+                                step_delta_or_native_nat(env, tc, cur2, &mut whnf_core_cache)?
+                            else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n2_w =
-                                whnf::whnf_core_cached(env, tc, next2, &mut whnf_core_cache)?;
                             state = DefEqState::Step6Loop {
                                 cur1,
-                                cur2: tc.pool.strip_mdata(n2_w),
+                                cur2: next2,
                                 first_iter: false,
                             };
                         } else {
@@ -748,6 +730,20 @@ fn is_def_eq_iter<'a>(
                                 }
                                 _ => false,
                             };
+                            if let Some(w1) = try_eval_native_nat_before_unfold(env, tc, cur1)? {
+                                let next_cur2 = if same_const {
+                                    try_eval_native_nat_before_unfold(env, tc, cur2)?
+                                        .unwrap_or(cur2)
+                                } else {
+                                    cur2
+                                };
+                                state = DefEqState::Step6Loop {
+                                    cur1: w1,
+                                    cur2: next_cur2,
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
                             let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
                                 state = DefEqState::PostDelta { cur1, cur2 };
                                 continue;
@@ -756,14 +752,10 @@ fn is_def_eq_iter<'a>(
                                 whnf::whnf_core_cached(env, tc, next1, &mut whnf_core_cache)?;
                             let mut next_cur2 = cur2;
                             if same_const {
-                                if let Some(next2) = whnf::unfold_definition_step(env, tc, cur2)? {
-                                    let n2_w = whnf::whnf_core_cached(
-                                        env,
-                                        tc,
-                                        next2,
-                                        &mut whnf_core_cache,
-                                    )?;
-                                    next_cur2 = tc.pool.strip_mdata(n2_w);
+                                if let Some(next2) =
+                                    step_delta_or_native_nat(env, tc, cur2, &mut whnf_core_cache)?
+                                {
+                                    next_cur2 = next2;
                                 }
                             }
                             state = DefEqState::Step6Loop {
@@ -1512,16 +1504,210 @@ fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
 }
 
 #[inline]
+fn step_proj_once<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    cur: ExprId,
+    whnf_core_cache: &mut FxHashMap<ExprId, ExprId>,
+) -> Result<Option<ExprId>, KernelError> {
+    let (head, args) = whnf::unwrap_app_spine(&tc.pool, cur)?;
+    let orig_head = tc.pool.strip_mdata(head);
+    let w_raw = whnf::whnf_proj_one_step(env, tc, head)?;
+    let reduced_head = tc.pool.strip_mdata(w_raw);
+    if reduced_head == orig_head {
+        return Ok(None);
+    }
+    let rebuilt = if args.is_empty() {
+        reduced_head
+    } else {
+        let mut acc = reduced_head;
+        for arg in args {
+            acc = tc.pool.mk_app(acc, arg);
+        }
+        acc
+    };
+    let n_w = whnf::whnf_core_cached(env, tc, rebuilt, whnf_core_cache)?;
+    Ok(Some(tc.pool.strip_mdata(n_w)))
+}
+
+/// Evaluates a pure numeric-literal native `Nat` operator (`Nat.succ` / 14 binary `Nat` ops)
+/// with full `whnf` before `LazyDelta` would otherwise unfold it into Peano `Nat.brecOn` / `Nat.div.go`.
+/// Excludes general closed recursive calls (`g 19 0`) so lazy `Nat.add` reductions preserve `unfold-before-literal`.
+fn try_eval_native_nat_before_unfold<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    cur: ExprId,
+) -> Result<Option<ExprId>, KernelError> {
+    let (head, args) = whnf::unwrap_app_spine(&tc.pool, cur)?;
+    let Some(hot) = tc.pool.get_expr(head) else {
+        return Ok(None);
+    };
+    if hot.tag != ExprTag::Const {
+        return Ok(None);
+    }
+    let cname = NameId(hot.a);
+    let eligible = (Some(cname) == env.well_known.nat_succ
+        && !args.is_empty()
+        && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, args[0]))
+        || (env.well_known.nat_bin_op(cname).is_some()
+            && args.len() >= 2
+            && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, args[0])
+            && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, args[1]));
+    if !eligible {
+        return Ok(None);
+    }
+    let w_raw = whnf::whnf(env, tc, cur)?;
+    let w = tc.pool.strip_mdata(w_raw);
+    if w != tc.pool.strip_mdata(cur) {
+        Ok(Some(w))
+    } else {
+        Ok(None)
+    }
+}
+
+#[inline]
+fn step_delta_or_native_nat<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    cur: ExprId,
+    whnf_core_cache: &mut FxHashMap<ExprId, ExprId>,
+) -> Result<Option<ExprId>, KernelError> {
+    if let Some(w) = try_eval_native_nat_before_unfold(env, tc, cur)? {
+        return Ok(Some(w));
+    }
+    let Some(next) = whnf::unfold_definition_step(env, tc, cur)? else {
+        return Ok(None);
+    };
+    let n_w = whnf::whnf_core_cached(env, tc, next, whnf_core_cache)?;
+    Ok(Some(tc.pool.strip_mdata(n_w)))
+}
+
+#[inline]
+fn unwrap_typeclass_proj_field(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    did: crate::types::DeclId,
+    args: &[ExprId],
+) -> Option<NameId> {
+    let Decl::Definition {
+        val,
+        safety: DefinitionSafety::Safe,
+        ..
+    } = env.arena.get_decl(did)
+    else {
+        return None;
+    };
+    let mut body = pool.strip_mdata(*val);
+    let mut peeled = 0usize;
+    while peeled < args.len().min(16) {
+        let h = pool.get_expr(body)?;
+        if h.tag == ExprTag::Lam {
+            body = pool.strip_mdata(ExprId(h.b));
+            peeled += 1;
+        } else {
+            break;
+        }
+    }
+    // Strip outer `App`s from `body` to see `Proj(tc_name, field_idx, BVar(b))`.
+    let mut head = body;
+    for _ in 0..8 {
+        let h = pool.get_expr(head)?;
+        if h.tag == ExprTag::App {
+            head = pool.strip_mdata(ExprId(h.a));
+        } else {
+            break;
+        }
+    }
+    let ph = pool.get_expr(head)?;
+    if ph.tag != ExprTag::Proj {
+        return None;
+    }
+    let field_idx = ph.b as usize;
+    let bh = pool.get_expr(pool.strip_mdata(ExprId(ph.c)))?;
+    if bh.tag != ExprTag::BVar || (bh.a as usize) >= peeled {
+        return None;
+    }
+    let mut inst_expr = args[peeled - 1 - (bh.a as usize)];
+    for _ in 0..=4 {
+        let inst_name = unwrap_spine_head_const(pool, inst_expr)?;
+        let inst_did = env.get_registered(cutoff, inst_name)?;
+        let Decl::Definition {
+            val: inst_val,
+            safety: DefinitionSafety::Safe,
+            ..
+        } = env.arena.get_decl(inst_did)
+        else {
+            return None;
+        };
+        let mut iv = pool.strip_mdata(*inst_val);
+        while let Some(ih) = pool.get_expr(iv) {
+            if ih.tag == ExprTag::Lam {
+                iv = pool.strip_mdata(ExprId(ih.b));
+            } else {
+                break;
+            }
+        }
+        let (ctor_h, ctor_args) = whnf::unwrap_app_spine(pool, iv).ok()?;
+        let ch = pool.get_expr(ctor_h)?;
+        if ch.tag != ExprTag::Const {
+            return None;
+        }
+        let cn = NameId(ch.a);
+        if let Some(ctor) = env.get_ctor(cutoff, cn) {
+            let f_slot = ctor.num_params as usize + field_idx;
+            if ctor_args.len() == (ctor.num_params + ctor.num_fields) as usize
+                && f_slot < ctor_args.len()
+            {
+                let mut f_expr = pool.strip_mdata(ctor_args[f_slot]);
+                while let Some(fh) = pool.get_expr(f_expr) {
+                    if fh.tag == ExprTag::Lam {
+                        f_expr = pool.strip_mdata(ExprId(fh.b));
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(target_c) = unwrap_spine_head_const(pool, f_expr) {
+                    return Some(target_c);
+                }
+            }
+            return None;
+        }
+        inst_expr = iv;
+    }
+    None
+}
+
+#[inline]
 fn proj_se_may_reduce_to_struct_ctor(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
     cutoff: u32,
-    struct_name: NameId,
-    se: ExprId,
+    mut struct_name: NameId,
+    mut se: ExprId,
 ) -> bool {
-    let Some(cname) = unwrap_spine_head_const(pool, se) else {
+    for _ in 0..4 {
+        let clean = pool.strip_mdata(se);
+        let Some(hot) = pool.get_expr(clean) else {
+            return false;
+        };
+        if hot.tag == ExprTag::Proj {
+            struct_name = NameId(hot.a);
+            se = ExprId(hot.c);
+        } else {
+            break;
+        }
+    }
+    let Ok((head, args)) = whnf::unwrap_app_spine(pool, se) else {
         return false;
     };
+    let Some(hh) = pool.get_expr(head) else {
+        return false;
+    };
+    if hh.tag != ExprTag::Const {
+        return false;
+    }
+    let cname = NameId(hh.a);
     if env.has_ctor(cutoff, cname) {
         return true;
     }
@@ -1539,6 +1725,11 @@ fn proj_se_may_reduce_to_struct_ctor(
     }
 
     let mut target = env.arena.get_decl_meta(did).body_head;
+    if target == NameId::ANONYMOUS {
+        if let Some(tc_target) = unwrap_typeclass_proj_field(env, pool, cutoff, did, &args) {
+            target = tc_target;
+        }
+    }
     for hop in 0..=4 {
         if target == NameId::ANONYMOUS {
             break;
@@ -1556,12 +1747,42 @@ fn proj_se_may_reduce_to_struct_ctor(
             break;
         };
         if let Decl::Definition {
-            hints: ReducibilityHints::Abbrev,
+            hints: ReducibilityHints::Abbrev | ReducibilityHints::Regular(_),
             safety: DefinitionSafety::Safe,
             ..
         } = env.arena.get_decl(hop_did)
         {
-            target = env.arena.get_decl_meta(hop_did).body_head;
+            let next_target = env.arena.get_decl_meta(hop_did).body_head;
+            if next_target == NameId::ANONYMOUS {
+                // Follow nullary/wrapper projection aliases (e.g. `HDiv` -> `Div.div` -> `Int64.div`).
+                let Decl::Definition { val, .. } = env.arena.get_decl(hop_did) else {
+                    break;
+                };
+                let mut iv = pool.strip_mdata(*val);
+                while let Some(ih) = pool.get_expr(iv) {
+                    if ih.tag == ExprTag::Lam {
+                        iv = pool.strip_mdata(ExprId(ih.b));
+                    } else {
+                        break;
+                    }
+                }
+                if let Ok((ih, iargs)) = whnf::unwrap_app_spine(pool, iv) {
+                    if let Some(ihh) = pool.get_expr(ih) {
+                        if ihh.tag == ExprTag::Const {
+                            if let Some(hdid) = env.get_registered(cutoff, NameId(ihh.a)) {
+                                if let Some(t) =
+                                    unwrap_typeclass_proj_field(env, pool, cutoff, hdid, &iargs)
+                                {
+                                    target = t;
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            target = next_target;
         } else {
             break;
         }
@@ -1753,6 +1974,209 @@ fn is_ground_value(
     }
 }
 
+/// Strictly cheap expressions for pre-unfold arg shortcuts, OR constructor-reducible struct
+/// projection roundtrips (`(Int64.ofBitVec x).toBitVec`) on cheap inner terms.
+fn is_cheap_or_ctor_proj(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    root: ExprId,
+) -> bool {
+    let clean = pool.strip_mdata(root);
+    if is_truly_cheap_expr(pool, env, cutoff, clean) {
+        return true;
+    }
+    let Some(hot) = pool.get_expr(clean) else {
+        return false;
+    };
+    if hot.tag == ExprTag::Proj
+        && proj_se_may_reduce_to_struct_ctor(env, pool, cutoff, NameId(hot.a), ExprId(hot.c))
+    {
+        let mut inner = clean;
+        for _ in 0..4 {
+            inner = pool.strip_mdata(inner);
+            let Some(ih) = pool.get_expr(inner) else {
+                return false;
+            };
+            if ih.tag == ExprTag::Proj {
+                inner = ExprId(ih.c);
+            } else {
+                break;
+            }
+        }
+        if let Ok((_, args)) = whnf::unwrap_app_spine(pool, inner) {
+            return args.iter().all(|&a| is_truly_cheap_expr(pool, env, cutoff, a));
+        }
+    }
+    false
+}
+
+/// Returns `true` if `cname` resolves within a few hops to a recursive inductive `Recursor`
+/// (e.g. `Nat.rec` / `List.rec`), excluding pure numeric/typeclass ops.
+fn def_reaches_rec_ind(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    mut name: NameId,
+    mut args: &[ExprId],
+) -> bool {
+    for hop in 0..=4 {
+        if Some(name) == env.well_known.nat_succ || env.well_known.nat_bin_op(name).is_some() {
+            return false;
+        }
+        if env.has_ctor(cutoff, name) {
+            return false;
+        }
+        let Some(did) = env.get_registered(cutoff, name) else {
+            return false;
+        };
+        match env.arena.get_decl(did) {
+            Decl::Recursor(rec) => {
+                return rec
+                    .all
+                    .iter()
+                    .any(|&ind| env.get_ind_meta(cutoff, ind).is_some_and(|m| m.is_rec));
+            }
+            Decl::Definition {
+                safety: DefinitionSafety::Safe,
+                ..
+            } => {
+                if hop == 4 {
+                    return false;
+                }
+                let mut next = env.arena.get_decl_meta(did).body_head;
+                if next == NameId::ANONYMOUS {
+                    if let Some(tc_target) = unwrap_typeclass_proj_field(env, pool, cutoff, did, args)
+                    {
+                        next = tc_target;
+                    } else {
+                        return false;
+                    }
+                }
+                name = next;
+                args = &[];
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Returns `true` for closed numeric/struct literal expressions (`LitNat`, `OfNat`, `HPow`/`Nat.pow`,
+/// `Int32.size`, `Int32.minValue`, `BitVec.toNat`, `1 + 0`, etc.) without free variables or
+/// recursive function applications (`g 19 0`), allowing DAG-shared terms and `Theorem` proof fields.
+fn is_pure_nat_lit_expr(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    root: ExprId,
+) -> bool {
+    let mut visited = rustc_hash::FxHashSet::default();
+    let mut stack = vec![root];
+    let mut budget = 256usize;
+    let mut def_hops = 0usize;
+    while let Some(id) = stack.pop() {
+        let clean = pool.strip_mdata(id);
+        if !visited.insert(clean) {
+            continue;
+        }
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        let Some(hot) = pool.get_expr(clean) else {
+            return false;
+        };
+        match hot.tag {
+            ExprTag::LitNat | ExprTag::Sort => {}
+            ExprTag::Proj => {
+                stack.push(ExprId(hot.c));
+            }
+            ExprTag::Const => {
+                let cname = NameId(hot.a);
+                if env.has_ctor(cutoff, cname)
+                    || Some(cname) == env.well_known.nat_succ
+                    || env.well_known.nat_bin_op(cname).is_some()
+                {
+                    continue;
+                }
+                let Some(did) = env.get_registered(cutoff, cname) else {
+                    return false;
+                };
+                match env.arena.get_decl(did) {
+                    Decl::Inductive(_)
+                    | Decl::Axiom { .. }
+                    | Decl::Theorem { .. }
+                    | Decl::Opaque { .. } => {}
+                    Decl::Definition {
+                        val,
+                        safety: DefinitionSafety::Safe,
+                        ..
+                    } => {
+                        if def_reaches_rec_ind(env, pool, cutoff, cname, &[]) {
+                            return false;
+                        }
+                        if env.arena.get_decl_meta(did).lam_arity == 0 {
+                            if def_hops >= 16 {
+                                return false;
+                            }
+                            def_hops += 1;
+                            stack.push(*val);
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            ExprTag::App => {
+                let Ok((head, args)) = whnf::unwrap_app_spine(pool, clean) else {
+                    return false;
+                };
+                let Some(hh) = pool.get_expr(head) else {
+                    return false;
+                };
+                if hh.tag != ExprTag::Const {
+                    return false;
+                }
+                let cname = NameId(hh.a);
+                let is_native_nat = Some(cname) == env.well_known.nat_succ
+                    || env.well_known.nat_bin_op(cname).is_some();
+                if !is_native_nat && !env.has_ctor(cutoff, cname) {
+                    let Some(did) = env.get_registered(cutoff, cname) else {
+                        return false;
+                    };
+                    match env.arena.get_decl(did) {
+                        Decl::Inductive(_) | Decl::Axiom { .. } | Decl::Opaque { .. } => {}
+                        Decl::Theorem { .. } => {
+                            // Proof terms (e.g. `Fin.mk _ proof`) are never forced by `Nat` reduction.
+                            continue;
+                        }
+                        Decl::Definition {
+                            safety: DefinitionSafety::Safe,
+                            ..
+                        } => {
+                            if def_reaches_rec_ind(env, pool, cutoff, cname, &args) {
+                                return false;
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                for &a in args.iter().rev() {
+                    stack.push(a);
+                }
+            }
+            ExprTag::FVar
+            | ExprTag::BVar
+            | ExprTag::Lam
+            | ExprTag::ForallE
+            | ExprTag::LetE
+            | ExprTag::LitStr
+            | ExprTag::MData => return false,
+        }
+    }
+    true
+}
+
 /// Strictly cheap expressions for pre-unfold arg shortcuts:
 /// contains NO `Definition` (not even `Abbrev` or native `Nat` ops), NO `Theorem`,
 /// NO `Lam`/`ForallE`/`LetE`, and at most 16 AST nodes.
@@ -1804,7 +2228,7 @@ fn delta_priority(
     pool: &ExprPool<'_>,
     cutoff: u32,
     term: ExprId,
-) -> Option<(u8, u32)> {
+) -> Option<(u8, u32, u8)> {
     let mut cur = pool.strip_mdata(term);
     let mut spine_len = 0usize;
     let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
@@ -1827,6 +2251,13 @@ fn delta_priority(
         return None;
     }
     let name = NameId(hot.a);
+    let non_nat_op = if Some(name) == env.well_known.nat_succ
+        || env.well_known.nat_bin_op(name).is_some()
+    {
+        0
+    } else {
+        1
+    };
     let did = env.get_registered(cutoff, name)?;
     match env.arena.get_decl(did) {
         Decl::Definition {
@@ -1834,7 +2265,7 @@ fn delta_priority(
             safety: DefinitionSafety::Safe,
             ..
         } => match hints {
-            ReducibilityHints::Abbrev => Some((3, u32::MAX)),
+            ReducibilityHints::Abbrev => Some((3, u32::MAX, non_nat_op)),
             ReducibilityHints::Regular(h) => {
                 let meta = env.arena.get_decl_meta(did);
                 if spine_len >= meta.lam_arity as usize {
@@ -1848,7 +2279,7 @@ fn delta_priority(
                                 env.get_ind_meta(cutoff, ind)
                                     .is_some_and(|m| !m.is_rec)
                             }) {
-                                return Some((3, u32::MAX - 1));
+                                return Some((3, u32::MAX - 1, non_nat_op));
                             }
                             break;
                         }
@@ -1870,11 +2301,11 @@ fn delta_priority(
                         }
                     }
                 }
-                Some((2, *h))
+                Some((2, *h, non_nat_op))
             }
-            ReducibilityHints::Opaque => Some((1, 0)),
+            ReducibilityHints::Opaque => Some((1, 0, non_nat_op)),
         },
-        Decl::Theorem { .. } => Some((0, 0)),
+        Decl::Theorem { .. } => Some((0, 0, non_nat_op)),
         _ => None,
     }
 }
@@ -3956,12 +4387,12 @@ mod tests {
         let p_nat = delta_priority(&env, &tc.pool, tc.decl_cutoff, sat_nat);
         let p_reg = delta_priority(&env, &tc.pool, tc.decl_cutoff, plain_reg);
 
-        assert_eq!(p_abbrev, Some((3, u32::MAX)));
-        assert_eq!(p_direct, Some((3, u32::MAX - 1)));
-        assert_eq!(p_hop, Some((3, u32::MAX - 1)));
-        assert_eq!(p_unsat, Some((2, 0)));
-        assert_eq!(p_nat, Some((2, 0)));
-        assert_eq!(p_reg, Some((2, 100)));
+        assert_eq!(p_abbrev, Some((3, u32::MAX, 1)));
+        assert_eq!(p_direct, Some((3, u32::MAX - 1, 1)));
+        assert_eq!(p_hop, Some((3, u32::MAX - 1, 1)));
+        assert_eq!(p_unsat, Some((2, 0, 1)));
+        assert_eq!(p_nat, Some((2, 0, 1)));
+        assert_eq!(p_reg, Some((2, 100, 1)));
         assert!(p_abbrev > p_direct);
         assert!(p_direct > p_reg);
         assert!(p_hop > p_reg);

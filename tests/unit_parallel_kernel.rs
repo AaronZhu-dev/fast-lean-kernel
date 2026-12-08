@@ -4401,3 +4401,622 @@ fn wave1_fix_let_fold_hadd_vs_nat_add_without_brecon_explosion() {
         );
     }
 }
+
+#[test]
+fn issue158_pending_spine_sub_and_partial_nat_memo() {
+    fn build_base_sub_arena(variant: u8) -> GlobalArena {
+        let mut b = Builder::new();
+        let (eq_n, eq_refl) = b.add_eq();
+        let (nat_n, _nat_zero, nat_succ, nat_rec) = b.add_nat();
+
+        let nat_c = b.cnst(nat_n, &[]);
+        let succ_c = b.cnst(nat_succ, &[]);
+        let l1 = b.l_succ(LevelId::ZERO);
+        let eq1 = b.cnst(eq_n, &[l1]);
+        let refl1 = b.cnst(eq_refl, &[l1]);
+
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let type_u = b.l_succ(lu);
+        let sort_type_u = b.sort(type_u);
+        let sort_v = b.sort(lv);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+        let b3 = b.bvar(3);
+        let b4 = b.bvar(4);
+
+        // 1. `Sub.{u} (α : Type u) : Type u | mk (sub : α -> α -> α) : Sub α` + `Sub.sub` (`Abbrev`)
+        let sub_cls = b.name(&["Sub"]);
+        let sub_mk = b.name(&["Sub", "mk"]);
+        let sub_rec = b.name(&["Sub", "rec"]);
+        let sub_sub = b.name(&["Sub", "sub"]);
+        {
+            let sub_u = b.cnst(sub_cls, &[lu]);
+            let sub_mk_u = b.cnst(sub_mk, &[lu]);
+            let ind_ty = b.pi(&[sort_type_u], sort_type_u);
+            let fn_aa = b.pi(&[b0, b1], b2);
+            let sub_b1 = b.app(sub_u, &[b1]);
+            let mk_ty = b.pi(&[sort_type_u, fn_aa], sub_b1);
+            let sub_b0 = b.app(sub_u, &[b0]);
+            let mot_ty = b.pi(&[sub_b0], sort_v);
+            let mk_b20 = b.app(sub_mk_u, &[b2, b0]);
+            let minor_ret = b.app(b1, &[mk_b20]);
+            let fn_aa_at1 = b.pi(&[b1, b2], b3);
+            let minor_ty = b.pi(&[fn_aa_at1], minor_ret);
+            let sub_b2 = b.app(sub_u, &[b2]);
+            let rec_ret = b.app(b2, &[b0]);
+            let rec_ty = b.pi(&[sort_type_u, mot_ty, minor_ty, sub_b2], rec_ret);
+            let fn_aa_at2 = b.pi(&[b2, b3], b4);
+            let rhs_body = b.app(b1, &[b0]);
+            let rhs = b.lam(&[sort_type_u, mot_ty, minor_ty, fn_aa_at2], rhs_body);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: sub_cls,
+                    level_params: Box::new([u]),
+                    ty: ind_ty,
+                    num_params: 1,
+                    num_indices: 0,
+                    all: Box::new([sub_cls]),
+                    ctors: Box::new([sub_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: sub_mk,
+                    level_params: Box::new([u]),
+                    ty: mk_ty,
+                    indep_ind: sub_cls,
+                    cidx: 0,
+                    num_params: 1,
+                    num_fields: 1,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: sub_rec,
+                    level_params: Box::new([v, u]),
+                    ty: rec_ty,
+                    all: Box::new([sub_cls]),
+                    num_params: 1,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: sub_mk,
+                        nfields: 1,
+                        rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            let proj_ty = b.pi(&[sort_type_u, sub_b0], fn_aa_at1);
+            let proj_self = b.arena.intern_proj(sub_cls, 0, b0);
+            let proj_val = b.lam(&[sort_type_u, sub_b0], proj_self);
+            b.arena.push_decl(Decl::Definition {
+                name: sub_sub,
+                level_params: Box::new([u]),
+                ty: proj_ty,
+                val: proj_val,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([sub_sub]),
+            });
+        }
+
+        // 2. `Nat.add`, `Nat.pred`, and `Nat.sub` with real Peano `Nat.rec` fallback body + `instSubNat`.
+        let nat_rec_1 = b.cnst(nat_rec, &[l1]);
+        let nat_mot = b.lam(&[nat_c], nat_c);
+        let lit0 = b.arena.intern_nat_u64(0);
+        let lit32 = b.arena.intern_nat_u64(32);
+        let lit1500 = b.arena.intern_nat_u64(1500);
+        let lit_big = b.arena.intern_nat_u64(4_294_967_264);
+        let lit_big_m1 = b.arena.intern_nat_u64(4_294_967_263);
+        let lit_2p32 = b.arena.intern_nat_u64(4_294_967_296);
+
+        let nat_add = b.name(&["Nat", "add"]);
+        let succ_b0 = b.app(succ_c, &[b0]);
+        let add_step = b.lam(&[nat_c, nat_c], succ_b0);
+        let add_rec = b.app(nat_rec_1, &[nat_mot, b1, add_step, b0]);
+        let fn_nat2 = b.pi(&[nat_c, nat_c], nat_c);
+        let add_val = b.lam(&[nat_c, nat_c], add_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_add,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_add]),
+        });
+        let nat_add_c = b.cnst(nat_add, &[]);
+
+        let nat_pred = b.name(&["Nat", "pred"]);
+        let pred_step = b.lam(&[nat_c, nat_c], b1);
+        let pred_rec = b.app(nat_rec_1, &[nat_mot, lit0, pred_step, b0]);
+        let pred_ty = b.pi(&[nat_c], nat_c);
+        let pred_val = b.lam(&[nat_c], pred_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_pred,
+            level_params: Box::new([]),
+            ty: pred_ty,
+            val: pred_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_pred]),
+        });
+        let nat_pred_c = b.cnst(nat_pred, &[]);
+
+        let nat_sub = b.name(&["Nat", "sub"]);
+        let pred_ih = b.app(nat_pred_c, &[b0]);
+        let sub_step = b.lam(&[nat_c, nat_c], pred_ih);
+        let sub_rec = b.app(nat_rec_1, &[nat_mot, b1, sub_step, b0]);
+        let sub_val = b.lam(&[nat_c, nat_c], sub_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_sub,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: sub_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_sub]),
+        });
+        let nat_sub_c = b.cnst(nat_sub, &[]);
+
+        let inst_sub_nat = b.name(&["instSubNat"]);
+        let sub_cls_0 = b.cnst(sub_cls, &[LevelId::ZERO]);
+        let sub_mk_0 = b.cnst(sub_mk, &[LevelId::ZERO]);
+        let inst_sub_ty = b.app(sub_cls_0, &[nat_c]);
+        let inst_sub_val = b.app(sub_mk_0, &[nat_c, nat_sub_c]);
+        b.arena.push_decl(Decl::Definition {
+            name: inst_sub_nat,
+            level_params: Box::new([]),
+            ty: inst_sub_ty,
+            val: inst_sub_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([inst_sub_nat]),
+        });
+
+        let sub_fn_0 = b.cnst(sub_sub, &[LevelId::ZERO]);
+        let inst_sub_c = b.cnst(inst_sub_nat, &[]);
+        let proj_sub_nat = b.app(sub_fn_0, &[nat_c, inst_sub_c]);
+        let app_b0_x_big = b.app(b0, &[b1, lit_big]);
+        let caller_lam = b.lam(&[fn_nat2], app_b0_x_big);
+        let lhs_sym = b.app(caller_lam, &[proj_sub_nat]);
+
+        let sub_name = b.name(&["subFn"]);
+        let partial_name = b.name(&["subPartial"]);
+        let fn_nat1 = b.pi(&[nat_c], nat_c);
+        let app_partial = b.app(b0, &[lit32]);
+        let partial_rhs = b.app(b0, &[lit_2p32]);
+
+        match variant {
+            0 => {
+                // Good 1: thunked `Sub.sub Nat instSubNat` with pending spine
+                let rhs_sym = b.app(nat_sub_c, &[b0, lit_big]);
+                let sym_thm = b.name(&["pending_spine_sub_sym_good"]);
+                let sym_eq = b.app(eq1, &[nat_c, lhs_sym, rhs_sym]);
+                let sym_refl = b.app(refl1, &[nat_c, rhs_sym]);
+                let sym_ty = b.pi(&[nat_c], sym_eq);
+                let sym_val = b.lam(&[nat_c], sym_refl);
+                b.arena.push_decl(Decl::Theorem {
+                    name: sym_thm,
+                    level_params: Box::new([]),
+                    ty: sym_ty,
+                    val: sym_val,
+                    all: Box::new([sym_thm]),
+                });
+
+                // Good 2: partially-applied `let` thunk + `Sub.sub` thunk
+                let let_eq = b.app(eq1, &[nat_c, app_partial, lit_big]);
+                let let_refl = b.app(refl1, &[nat_c, lit_big]);
+                let inner_let_ty = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
+                let inner_let_val = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
+                let outer_let_ty = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_ty, false);
+                let outer_let_val = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_val, false);
+                let closed_thm = b.name(&["pending_spine_sub_closed_good"]);
+                b.arena.push_decl(Decl::Theorem {
+                    name: closed_thm,
+                    level_params: Box::new([]),
+                    ty: outer_let_ty,
+                    val: outer_let_val,
+                    all: Box::new([closed_thm]),
+                });
+
+                // Good 3: 1500-deep `Nat.succ` let-chain vs `Nat.add x 1500` (linear `ReturnVal`)
+                let x_var = b.bvar(1500);
+                let add_x_1500 = b.app(nat_add_c, &[x_var, lit1500]);
+                let mut f_eq_inner = b.app(eq1, &[nat_c, b0, add_x_1500]);
+                let mut f_refl_inner = b.app(refl1, &[nat_c, b0]);
+                for i in (0..1500u32).rev() {
+                    let cname = b.name(&[&format!("s{i}")]);
+                    let step_val = b.app(succ_c, &[b0]);
+                    f_eq_inner = b.arena.intern_let(cname, nat_c, step_val, f_eq_inner, false);
+                    f_refl_inner = b.arena.intern_let(cname, nat_c, step_val, f_refl_inner, false);
+                }
+                let chain_thm = b.name(&["nat_succ_let_chain_good"]);
+                let chain_ty = b.pi(&[nat_c], f_eq_inner);
+                let chain_val = b.lam(&[nat_c], f_refl_inner);
+                b.arena.push_decl(Decl::Theorem {
+                    name: chain_thm,
+                    level_params: Box::new([]),
+                    ty: chain_ty,
+                    val: chain_val,
+                    all: Box::new([chain_thm]),
+                });
+            }
+            1 => {
+                // Bad 1: `(fun f => f x 5) (Sub.sub Nat instSubNat) = Nat.sub x 4` (mismatch unfolds safely and rejects)
+                let lit4 = b.arena.intern_nat_u64(4);
+                let lit5 = b.arena.intern_nat_u64(5);
+                let app_b0_x_5 = b.app(b0, &[b1, lit5]);
+                let lam_5 = b.lam(&[fn_nat2], app_b0_x_5);
+                let lhs_bad1 = b.app(lam_5, &[proj_sub_nat]);
+                let rhs_bad = b.app(nat_sub_c, &[b0, lit4]);
+                let bad_thm1 = b.name(&["pending_spine_sub_sym_bad"]);
+                let bad_eq1 = b.app(eq1, &[nat_c, lhs_bad1, rhs_bad]);
+                let bad_refl1 = b.app(refl1, &[nat_c, rhs_bad]);
+                let bad_ty1 = b.pi(&[nat_c], bad_eq1);
+                let bad_val1 = b.lam(&[nat_c], bad_refl1);
+                b.arena.push_decl(Decl::Theorem {
+                    name: bad_thm1,
+                    level_params: Box::new([]),
+                    ty: bad_ty1,
+                    val: bad_val1,
+                    all: Box::new([bad_thm1]),
+                });
+            }
+            _ => {
+                // Bad 2: `(4_294_967_296 - 32) = 4_294_967_263`
+                let let_eq = b.app(eq1, &[nat_c, app_partial, lit_big_m1]);
+                let let_refl = b.app(refl1, &[nat_c, lit_big_m1]);
+                let inner_bad_ty = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
+                let inner_bad_val = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
+                let outer_bad_ty = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_ty, false);
+                let outer_bad_val = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_val, false);
+                let bad_thm2 = b.name(&["pending_spine_sub_closed_bad"]);
+                b.arena.push_decl(Decl::Theorem {
+                    name: bad_thm2,
+                    level_params: Box::new([]),
+                    ty: outer_bad_ty,
+                    val: outer_bad_val,
+                    all: Box::new([bad_thm2]),
+                });
+            }
+        }
+        b.finish()
+    }
+
+    let good_arena = build_base_sub_arena(0);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&good_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "pending-spine Nat.sub + Nat.succ chain MUST pass quickly on {threads} threads, got {out:?}"
+        );
+    }
+
+    let bad_arena1 = build_base_sub_arena(1);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&bad_arena1, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "mismatched thunked Nat.sub x 5 vs 4 MUST be Rejected on {threads} threads, got {out:?}"
+        );
+    }
+
+    let bad_arena2 = build_base_sub_arena(2);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&bad_arena2, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "wrong closed subtraction 4294967296 - 32 = 4294967263 MUST be Rejected on {threads} threads, got {out:?}"
+        );
+    }
+}
+
+#[test]
+fn issue158_ground_nat_div_before_unfold_and_regular_arg_shortcut() {
+    fn build_div_arena(variant: u8) -> GlobalArena {
+        let mut b = Builder::new();
+        let (true_n, true_intro) = b.add_true();
+        let (eq_n, eq_refl) = b.add_eq();
+        let (nat_n, _nat_zero, nat_succ, nat_rec) = b.add_nat();
+
+        let true_c = b.cnst(true_n, &[]);
+        let true_intro_c = b.cnst(true_intro, &[]);
+        let nat_c = b.cnst(nat_n, &[]);
+        let succ_c = b.cnst(nat_succ, &[]);
+        let l1 = b.l_succ(LevelId::ZERO);
+        let nat_rec_1 = b.cnst(nat_rec, &[l1]);
+        let eq1 = b.cnst(eq_n, &[l1]);
+        let refl1 = b.cnst(eq_refl, &[l1]);
+        let type0 = b.type0();
+
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b2 = b.bvar(2);
+
+        // Proof theorem inside struct field (exercises `Decl::Theorem` handling in `is_pure_nat_lit_expr`).
+        let trivial_proof = b.name(&["trivialProof"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: trivial_proof,
+            level_params: Box::new([]),
+            ty: true_c,
+            val: true_intro_c,
+            all: Box::new([trivial_proof]),
+        });
+        let trivial_proof_c = b.cnst(trivial_proof, &[]);
+
+        // Non-recursive struct `WrappedNat | mk (val : Nat) (ok : True) : WrappedNat` + `WrappedNat.toNat`.
+        let wn_n = b.name(&["WrappedNat"]);
+        let wn_mk = b.name(&["WrappedNat", "mk"]);
+        let wn_rec = b.name(&["WrappedNat", "rec"]);
+        let wn_tonat = b.name(&["WrappedNat", "toNat"]);
+        {
+            let u = b.name(&["u"]);
+            let lu = b.l_param(u);
+            let sort_u = b.sort(lu);
+            let wn_c = b.cnst(wn_n, &[]);
+            let mk_c = b.cnst(wn_mk, &[]);
+            let mk_ty = b.pi(&[nat_c, true_c], wn_c);
+            let mot_ty = b.pi(&[wn_c], sort_u);
+            let mk_10 = b.app(mk_c, &[b1, b0]);
+            let minor_ret = b.app(b2, &[mk_10]);
+            let minor_ty = b.pi(&[nat_c, true_c], minor_ret);
+            let rec_ret = b.app(b2, &[b0]);
+            let rec_ty = b.pi(&[mot_ty, minor_ty, wn_c], rec_ret);
+            let rhs_body = b.app(b2, &[b1, b0]);
+            let rhs = b.lam(&[mot_ty, minor_ty, nat_c, true_c], rhs_body);
+            b.arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: wn_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([wn_n]),
+                    ctors: Box::new([wn_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![ConstructorInfo {
+                    name: wn_mk,
+                    level_params: Box::new([]),
+                    ty: mk_ty,
+                    indep_ind: wn_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }],
+                vec![RecursorInfo {
+                    name: wn_rec,
+                    level_params: Box::new([u]),
+                    ty: rec_ty,
+                    all: Box::new([wn_n]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 1,
+                    num_minors: 1,
+                    rules: Box::new([RecursorRule {
+                        ctor: wn_mk,
+                        nfields: 2,
+                        rhs,
+                    }]),
+                    k: false,
+                    is_unsafe: false,
+                }],
+            );
+            let proj_0 = b.arena.intern_proj(wn_n, 0, b0);
+            let wn_tonat_ty = b.pi(&[wn_c], nat_c);
+            let wn_tonat_val = b.lam(&[wn_c], proj_0);
+            b.arena.push_decl(Decl::Definition {
+                name: wn_tonat,
+                level_params: Box::new([]),
+                ty: wn_tonat_ty,
+                val: wn_tonat_val,
+                hints: ReducibilityHints::Regular(0),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([wn_tonat]),
+            });
+        }
+        let wn_mk_c = b.cnst(wn_mk, &[]);
+        let wn_tonat_c = b.cnst(wn_tonat, &[]);
+
+        let lit0 = b.arena.intern_nat_u64(0);
+        let lit1 = b.arena.intern_nat_u64(1);
+        let lit2 = b.arena.intern_nat_u64(2);
+        let lit31 = b.arena.intern_nat_u64(31);
+        let lit32 = b.arena.intern_nat_u64(32);
+        let lit_2p30 = b.arena.intern_nat_u64(1_073_741_824);
+        let lit_2p30_m1 = b.arena.intern_nat_u64(1_073_741_823);
+        let lit_2p32 = b.arena.intern_nat_u64(4_294_967_296);
+        let lit_2p32_m1 = b.arena.intern_nat_u64(4_294_967_295);
+        let lit_20m = b.arena.intern_nat_u64(20_000_000);
+
+        let fn_nat2 = b.pi(&[nat_c, nat_c], nat_c);
+        let nat_mot = b.lam(&[nat_c], nat_c);
+        let nat_add = b.name(&["Nat", "add"]);
+        let succ_b0 = b.app(succ_c, &[b0]);
+        let add_step = b.lam(&[nat_c, nat_c], succ_b0);
+        let add_rec = b.app(nat_rec_1, &[nat_mot, b1, add_step, b0]);
+        let nat_add_val = b.lam(&[nat_c, nat_c], add_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_add,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: nat_add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_add]),
+        });
+        let nat_add_c = b.cnst(nat_add, &[]);
+
+        let nat_pow = b.name(&["Nat", "pow"]);
+        let add_ih = b.app(nat_add_c, &[b0, b0]);
+        let pow_step = b.lam(&[nat_c, nat_c], add_ih);
+        let pow_rec = b.app(nat_rec_1, &[nat_mot, lit1, pow_step, b0]);
+        let nat_pow_val = b.lam(&[nat_c, nat_c], pow_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_pow,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: nat_pow_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_pow]),
+        });
+        let nat_pow_c = b.cnst(nat_pow, &[]);
+
+        let nat_div = b.name(&["Nat", "div"]);
+        let keep_ih = b.lam(&[nat_c, nat_c], b0);
+        let div_rec = b.app(nat_rec_1, &[nat_mot, lit0, keep_ih, b1]);
+        let nat_div_val = b.lam(&[nat_c, nat_c], div_rec);
+        b.arena.push_decl(Decl::Definition {
+            name: nat_div,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: nat_div_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_div]),
+        });
+        let nat_div_c = b.cnst(nat_div, &[]);
+
+        let wrap_big = b.name(&["wrapOpBig"]);
+        let big_unused_rec = b.app(nat_rec_1, &[nat_mot, b0, keep_ih, lit_20m]);
+        let wrap_big_body = b.app(nat_add_c, &[big_unused_rec, b1]);
+        let wrap_big_val = b.lam(&[nat_c, nat_c], wrap_big_body);
+        b.arena.push_decl(Decl::Definition {
+            name: wrap_big,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: wrap_big_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([wrap_big]),
+        });
+        let wrap_big_c = b.cnst(wrap_big, &[]);
+
+        let wrap_exact = b.name(&["wrapOpExact"]);
+        let wrap_exact_body = b.app(nat_add_c, &[b0, b1]);
+        let wrap_exact_val = b.lam(&[nat_c, nat_c], wrap_exact_body);
+        b.arena.push_decl(Decl::Definition {
+            name: wrap_exact,
+            level_params: Box::new([]),
+            ty: fn_nat2,
+            val: wrap_exact_val,
+            hints: ReducibilityHints::Regular(0),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([wrap_exact]),
+        });
+        let wrap_exact_c = b.cnst(wrap_exact, &[]);
+
+        let pow_2_31 = b.app(nat_pow_c, &[lit2, lit31]);
+        let wn_expr = b.app(wn_mk_c, &[pow_2_31, trivial_proof_c]);
+        let wn_nat = b.app(wn_tonat_c, &[wn_expr]);
+        let div_expr = b.app(nat_div_c, &[wn_nat, lit2]);
+        let pow_2_32 = b.app(nat_pow_c, &[lit2, lit32]);
+
+        match variant {
+            0 => {
+                // Positive 1: ground `Nat.div` through `WrappedNat` (with `Theorem` proof field)
+                let ground_thm = b.name(&["ground_nat_div_wrapped_good"]);
+                let g_ty = b.app(eq1, &[nat_c, div_expr, lit_2p30]);
+                let g_val = b.app(refl1, &[nat_c, lit_2p30]);
+                b.arena.push_decl(Decl::Theorem {
+                    name: ground_thm,
+                    level_params: Box::new([]),
+                    ty: g_ty,
+                    val: g_val,
+                    all: Box::new([ground_thm]),
+                });
+
+                // Positive 2: symbolic `Regular(0)` arg shortcut + head beta-redex proof (`try_fast_beta_whnf`)
+                let wrap_lhs = b.app(wrap_big_c, &[b0, pow_2_32]);
+                let wrap_rhs = b.app(wrap_big_c, &[b0, lit_2p32]);
+                let eq_wrap = b.app(eq1, &[nat_c, wrap_lhs, wrap_rhs]);
+                let wrap_rhs_shifted = b.app(wrap_big_c, &[b1, lit_2p32]);
+                let refl_shifted = b.app(refl1, &[nat_c, wrap_rhs_shifted]);
+                let beta_lam = b.lam(&[nat_c], refl_shifted);
+                let beta_refl = b.app(beta_lam, &[lit0]);
+                let regular_thm = b.name(&["regular_arg_shortcut_pow_good"]);
+                let r_ty = b.pi(&[nat_c], eq_wrap);
+                let r_val = b.lam(&[nat_c], beta_refl);
+                b.arena.push_decl(Decl::Theorem {
+                    name: regular_thm,
+                    level_params: Box::new([]),
+                    ty: r_ty,
+                    val: r_val,
+                    all: Box::new([regular_thm]),
+                });
+            }
+            1 => {
+                // Negative 1: wrong `Nat.div` result
+                let bad_thm1 = b.name(&["ground_nat_div_wrapped_bad"]);
+                let bad_ty1 = b.app(eq1, &[nat_c, div_expr, lit_2p30_m1]);
+                let bad_val1 = b.app(refl1, &[nat_c, lit_2p30_m1]);
+                b.arena.push_decl(Decl::Theorem {
+                    name: bad_thm1,
+                    level_params: Box::new([]),
+                    ty: bad_ty1,
+                    val: bad_val1,
+                    all: Box::new([bad_thm1]),
+                });
+            }
+            _ => {
+                // Negative 2: mismatched `Regular` args `(x, 2^32) vs (x, 2^32 - 1)`
+                let w_lhs = b.app(wrap_exact_c, &[b0, pow_2_32]);
+                let w_rhs = b.app(wrap_exact_c, &[b0, lit_2p32_m1]);
+                let bad_thm2 = b.name(&["regular_arg_shortcut_pow_bad"]);
+                let bad_eq2 = b.app(eq1, &[nat_c, w_lhs, w_rhs]);
+                let bad_refl2 = b.app(refl1, &[nat_c, w_rhs]);
+                let bad_ty2 = b.pi(&[nat_c], bad_eq2);
+                let bad_val2 = b.lam(&[nat_c], bad_refl2);
+                b.arena.push_decl(Decl::Theorem {
+                    name: bad_thm2,
+                    level_params: Box::new([]),
+                    ty: bad_ty2,
+                    val: bad_val2,
+                    all: Box::new([bad_thm2]),
+                });
+            }
+        }
+        b.finish()
+    }
+
+    let good_arena = build_div_arena(0);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&good_arena, threads);
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "ground Nat.div + Regular arg shortcut MUST pass fast on {threads} threads, got {out:?}"
+        );
+    }
+
+    let bad_arena1 = build_div_arena(1);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&bad_arena1, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "wrong ground Nat.div result MUST be Rejected on {threads} threads, got {out:?}"
+        );
+    }
+
+    let bad_arena2 = build_div_arena(2);
+    for threads in [1usize, 4, 8] {
+        let out = check_arena_parallel(&bad_arena2, threads);
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+            "mismatched Regular def args (2^32 vs 2^32-1) MUST be Rejected on {threads} threads, got {out:?}"
+        );
+    }
+}
