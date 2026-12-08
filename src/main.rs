@@ -35,7 +35,7 @@ fn print_usage() {
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean)\n\
-         \x20 --lean-path <Dir>        Root directory for .olean lookup (repeatable; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
+         \x20 --lean-path <Dir>        Search path for .olean lookup (repeatable, ':'/';'-separated; fallback: LEAN_PATH, LEAN_INIT_LIB)\n\
          \x20 --public-only            Load public .olean only (skip .olean.private proof bodies)\n\
          \x20 --strict-arena           Enforce strict Arena policy (reject unsafe/partial, decline trustCompiler)\n\
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
@@ -147,34 +147,40 @@ fn parse_args() -> Result<CliArgs, String> {
     Ok(cli)
 }
 
+fn push_split_paths(roots: &mut Vec<PathBuf>, value: &std::ffi::OsStr) {
+    for part in env::split_paths(value) {
+        #[cfg(windows)]
+        {
+            if !part.as_os_str().is_empty() {
+                roots.push(part);
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            if let Some(s) = part.to_str() {
+                for sub in s.split(';') {
+                    if !sub.is_empty() {
+                        roots.push(PathBuf::from(sub));
+                    }
+                }
+            } else if !part.as_os_str().is_empty() {
+                roots.push(part);
+            }
+        }
+    }
+}
+
 fn build_search_path(cli_paths: &[String]) -> OleanSearchPath {
     let mut roots: Vec<PathBuf> = Vec::new();
     if !cli_paths.is_empty() {
         for p in cli_paths {
-            if !p.is_empty() {
-                roots.push(PathBuf::from(p));
-            }
+            push_split_paths(&mut roots, std::ffi::OsStr::new(p));
         }
     } else {
-        if let Ok(lp) = env::var("LEAN_PATH") {
-            #[cfg(windows)]
-            {
-                for p in lp.split(';') {
-                    if !p.is_empty() {
-                        roots.push(PathBuf::from(p));
-                    }
-                }
-            }
-            #[cfg(not(windows))]
-            {
-                for p in lp.split([':', ';']) {
-                    if !p.is_empty() {
-                        roots.push(PathBuf::from(p));
-                    }
-                }
-            }
+        if let Some(lp) = env::var_os("LEAN_PATH") {
+            push_split_paths(&mut roots, &lp);
         }
-        if let Ok(init_lib) = env::var("LEAN_INIT_LIB") {
+        if let Some(init_lib) = env::var_os("LEAN_INIT_LIB") {
             if !init_lib.is_empty() {
                 roots.push(PathBuf::from(init_lib));
             }
@@ -191,6 +197,14 @@ fn effective_thread_count(requested: usize) -> usize {
     }
 }
 
+fn json_non_neg_f64(v: f64) -> f64 {
+    if v.is_finite() && v >= 0.0 {
+        v
+    } else {
+        0.0
+    }
+}
+
 fn peak_rss_mib() -> f64 {
     #[cfg(target_os = "linux")]
     {
@@ -199,7 +213,7 @@ fn peak_rss_mib() -> f64 {
                 if let Some(rest) = line.strip_prefix("VmHWM:") {
                     if let Some(tok) = rest.split_whitespace().next() {
                         if let Ok(kib) = tok.parse::<f64>() {
-                            return kib / 1024.0;
+                            return json_non_neg_f64(kib / 1024.0);
                         }
                     }
                 }
@@ -235,6 +249,7 @@ fn json_escape(s: &str) -> String {
 
 struct RunReport<'a> {
     label: &'a str,
+    modules: &'a [String],
     threads: usize,
     policy: CheckPolicy,
     load_summary: Option<&'a ModuleClosureSummary>,
@@ -242,6 +257,13 @@ struct RunReport<'a> {
     total_wall: Duration,
     rss_mib: f64,
     outcome: &'a KernelOutcome,
+}
+
+fn policy_name(policy: CheckPolicy) -> &'static str {
+    match policy {
+        CheckPolicy::OleanLibrary => "olean_library",
+        CheckPolicy::StrictArena => "strict_arena",
+    }
 }
 
 fn print_stats_stderr(r: &RunReport<'_>) {
@@ -295,44 +317,72 @@ fn print_stats_stderr(r: &RunReport<'_>) {
     }
 }
 
-fn print_json_stdout(r: &RunReport<'_>) {
+fn format_json_report(r: &RunReport<'_>) -> String {
     let ok = matches!(r.outcome, KernelOutcome::Accepted);
-    let wall_s = r.total_wall.as_secs_f64().max(1e-9);
-    let load_s = r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64());
+    let wall_s = json_non_neg_f64(r.total_wall.as_secs_f64()).max(1e-9);
+    let rss_mib = json_non_neg_f64(r.rss_mib);
+    let load_s = json_non_neg_f64(r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64()));
+    let dag_s = json_non_neg_f64(r.stats.dag_time.as_secs_f64());
+    let check_s = json_non_neg_f64(r.stats.check_time.as_secs_f64());
+    let ideal_speedup = json_non_neg_f64(r.stats.ideal_weighted_speedup);
     let modules_loaded = r.load_summary.map_or(1, |l| l.modules);
+    let policy_str = policy_name(r.policy);
+    let modules_field = if r.modules.is_empty() {
+        String::new()
+    } else {
+        let items: Vec<String> = r.modules.iter().map(|m| json_escape(m)).collect();
+        format!(", \"modules\": [{}]", items.join(", "))
+    };
     let (outcome_str, err_field) = match r.outcome {
         KernelOutcome::Accepted => ("accepted", String::new()),
-        KernelOutcome::Rejected(e) => {
-            ("rejected", format!(", \"error\": {}", json_escape(&e.to_string())))
-        }
+        KernelOutcome::Rejected(e) => (
+            "rejected",
+            format!(", \"error\": {}", json_escape(&e.to_string())),
+        ),
         KernelOutcome::Declined(reason) => {
             ("declined", format!(", \"error\": {}", json_escape(reason)))
         }
     };
-    println!(
-        "{{\"kernel\": \"fast-lean-kernel\", \"runs\": [{{\"module\": {}, \"constants\": {}, \"wall_s\": {:.6}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}}}]}}",
+    format!(
+        "{{\"kernel\": \"fast-lean-kernel\", \"runs\": [{{\"module\": {}, \"constants\": {}, \"wall_s\": {:.6}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"policy\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}{}}}]}}",
         json_escape(r.label),
         r.stats.total_decls,
         wall_s,
-        r.rss_mib,
+        rss_mib,
         ok,
         json_escape(outcome_str),
+        json_escape(policy_str),
         r.threads,
         modules_loaded,
         load_s,
-        r.stats.dag_time.as_secs_f64(),
-        r.stats.check_time.as_secs_f64(),
+        dag_s,
+        check_s,
         r.stats.safe_checked,
         r.stats.inductive_blocks,
         r.stats.unsafe_skipped,
         r.stats.trust_axioms,
         r.stats.dag_nodes,
         r.stats.dag_edges,
-        r.stats.ideal_weighted_speedup,
+        ideal_speedup,
         r.stats.cache_stats.hits,
         r.stats.cache_stats.misses,
+        modules_field,
         err_field,
-    );
+    )
+}
+
+fn print_json_stdout(r: &RunReport<'_>) {
+    println!("{}", format_json_report(r));
+}
+
+fn finish_run(cli: &CliArgs, report: &RunReport<'_>) -> ! {
+    if cli.stats {
+        print_stats_stderr(report);
+    }
+    if cli.json {
+        print_json_stdout(report);
+    }
+    exit_for_outcome(report.outcome);
 }
 
 fn main() {
@@ -383,6 +433,7 @@ fn main() {
                     let stats = CheckStats::default();
                     let report = RunReport {
                         label: &label,
+                        modules: &cli.olean_modules,
                         threads: eff_threads,
                         policy,
                         load_summary: Some(&load_summary),
@@ -391,13 +442,7 @@ fn main() {
                         rss_mib: peak_rss_mib(),
                         outcome: &outcome,
                     };
-                    if cli.stats {
-                        print_stats_stderr(&report);
-                    }
-                    if cli.json {
-                        print_json_stdout(&report);
-                    }
-                    exit_for_outcome(outcome);
+                    finish_run(&cli, &report);
                 }
                 let config = CheckConfig {
                     num_threads: req_threads,
@@ -407,6 +452,7 @@ fn main() {
                 let (outcome, stats) = check_arena_with_config(&arena, config);
                 let report = RunReport {
                     label: &label,
+                    modules: &cli.olean_modules,
                     threads: eff_threads,
                     policy,
                     load_summary: Some(&load_summary),
@@ -415,19 +461,14 @@ fn main() {
                     rss_mib: peak_rss_mib(),
                     outcome: &outcome,
                 };
-                if cli.stats {
-                    print_stats_stderr(&report);
-                }
-                if cli.json {
-                    print_json_stdout(&report);
-                }
-                exit_for_outcome(outcome);
+                finish_run(&cli, &report);
             }
             Err(err) => {
                 let outcome = KernelOutcome::Rejected(err);
                 let stats = CheckStats::default();
                 let report = RunReport {
                     label: &label,
+                    modules: &cli.olean_modules,
                     threads: eff_threads,
                     policy,
                     load_summary: None,
@@ -436,13 +477,7 @@ fn main() {
                     rss_mib: peak_rss_mib(),
                     outcome: &outcome,
                 };
-                if cli.stats {
-                    print_stats_stderr(&report);
-                }
-                if cli.json {
-                    print_json_stdout(&report);
-                }
-                exit_for_outcome(outcome);
+                finish_run(&cli, &report);
             }
         }
     }
@@ -458,9 +493,9 @@ fn main() {
     };
 
     let wall_start = Instant::now();
-    let (label, outcome, stats) = if let Some(path) = cli.input_file {
-        let (outcome, stats) = check_file_with_config(&path, config);
-        (path, outcome, stats)
+    let (label, outcome, stats) = if let Some(path) = cli.input_file.as_deref() {
+        let (outcome, stats) = check_file_with_config(path, config);
+        (path.to_string(), outcome, stats)
     } else if let Ok(in_path) = env::var("IN") {
         let (outcome, stats) = check_file_with_config(&in_path, config);
         (in_path, outcome, stats)
@@ -475,6 +510,7 @@ fn main() {
     };
     let report = RunReport {
         label: &label,
+        modules: &[],
         threads: eff_threads,
         policy,
         load_summary: None,
@@ -484,17 +520,10 @@ fn main() {
         outcome: &outcome,
     };
 
-    if cli.stats {
-        print_stats_stderr(&report);
-    }
-    if cli.json {
-        print_json_stdout(&report);
-    }
-
-    exit_for_outcome(outcome);
+    finish_run(&cli, &report);
 }
 
-fn exit_for_outcome(outcome: KernelOutcome) -> ! {
+fn exit_for_outcome(outcome: &KernelOutcome) -> ! {
     match outcome {
         KernelOutcome::Accepted => process::exit(0),
         KernelOutcome::Rejected(err) => {
@@ -505,5 +534,81 @@ fn exit_for_outcome(outcome: KernelOutcome) -> ! {
             eprintln!("DECLINED: {reason}");
             process::exit(2);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use fast_lean_kernel::types::KernelError;
+
+    #[test]
+    fn push_split_paths_handles_colon_semicolon_and_empty_segments() {
+        let mut roots = Vec::new();
+        #[cfg(not(windows))]
+        push_split_paths(&mut roots, std::ffi::OsStr::new("dir1:dir2::dir3"));
+        push_split_paths(&mut roots, std::ffi::OsStr::new("dir4;dir5;"));
+        push_split_paths(&mut roots, std::ffi::OsStr::new(""));
+        #[cfg(not(windows))]
+        assert_eq!(
+            roots,
+            vec![
+                PathBuf::from("dir1"),
+                PathBuf::from("dir2"),
+                PathBuf::from("dir3"),
+                PathBuf::from("dir4"),
+                PathBuf::from("dir5"),
+            ]
+        );
+        #[cfg(windows)]
+        assert_eq!(roots, vec![PathBuf::from("dir4"), PathBuf::from("dir5")]);
+    }
+
+    #[test]
+    fn format_json_report_includes_policy_modules_and_safe_floats() {
+        let mods = vec!["Init.Prelude".to_string(), "Init.Core".to_string()];
+        let stats = CheckStats {
+            total_decls: 12,
+            ideal_weighted_speedup: f64::NAN,
+            ..CheckStats::default()
+        };
+        let outcome = KernelOutcome::Accepted;
+        let report = RunReport {
+            label: "Init.Prelude,Init.Core",
+            modules: &mods,
+            threads: 4,
+            policy: CheckPolicy::OleanLibrary,
+            load_summary: None,
+            stats: &stats,
+            total_wall: Duration::from_millis(25),
+            rss_mib: f64::NEG_INFINITY,
+            outcome: &outcome,
+        };
+        let json = format_json_report(&report);
+        assert!(json.contains("\"kernel\": \"fast-lean-kernel\""));
+        assert!(json.contains("\"module\": \"Init.Prelude,Init.Core\""));
+        assert!(json.contains("\"policy\": \"olean_library\""));
+        assert!(json.contains("\"modules\": [\"Init.Prelude\", \"Init.Core\"]"));
+        assert!(json.contains("\"peak_rss_mib\": 0.000"));
+        assert!(json.contains("\"ideal_weighted_speedup\": 0.000"));
+        assert!(json.contains("\"ok\": true"));
+
+        let err_outcome = KernelOutcome::Rejected(KernelError::new("TEST", "bad"));
+        let err_report = RunReport {
+            label: "Missing",
+            modules: &["Missing".to_string()],
+            threads: 1,
+            policy: CheckPolicy::StrictArena,
+            load_summary: None,
+            stats: &stats,
+            total_wall: Duration::ZERO,
+            rss_mib: -1.0,
+            outcome: &err_outcome,
+        };
+        let err_json = format_json_report(&err_report);
+        assert!(err_json.contains("\"policy\": \"strict_arena\""));
+        assert!(err_json.contains("\"modules\": [\"Missing\"]"));
+        assert!(err_json.contains("\"ok\": false"));
+        assert!(err_json.contains("\"peak_rss_mib\": 0.000"));
     }
 }
