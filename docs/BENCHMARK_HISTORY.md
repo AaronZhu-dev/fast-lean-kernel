@@ -1,0 +1,9 @@
+# `fast-lean-kernel` Benchmark History (SSOT Ledger)
+
+> Canonical data source: `bench_data/history.jsonl`. Every entry is measured on real hardware with `bad.UNSOUND_FALSE_ACCEPT == 0`.
+
+## Arena 238 & `.olean.private` Milestone Ledger
+
+| Timestamp (UTC) | Label | Commit | Host | Arena 238 (`bad`/`unsound`/`good`) | Arena Wall (`16j`) | `p50` / `p90` | `Init.Prelude` (8T vs `leck --fresh`) | `Init.Core` (8T vs `leck --fresh`) |
+| :--- | :--- | :---: | :--- | :---: | ---: | :---: | :---: | :---: |
+| `2026-12-08T03:15:00Z` | `M3-Demo2-48c-baseline` | `93dcc35` | `48c-linux-x86_64` | `98 / 0 / 140` ✅ | `60.04s` | `5.04ms / 1042.7ms` | `0.109s` vs `0.72s` (**6.61×**) | `0.176s` vs `1.05s` (**5.97×**) |

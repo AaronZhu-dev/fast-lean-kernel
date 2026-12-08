@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only pre-release repository hygiene audit (Python 3.11+)."""
+"""Read-only pre-release repository hygiene audit (Python 3.10+)."""
 import argparse
 import ast
 import json
@@ -9,7 +9,11 @@ import re
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
-import tomllib
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    tomllib = None
 
 
 CHECKS = ("Cargo dependencies", "Rust unsafe", "Secret patterns", "Python scripts")
@@ -30,7 +34,34 @@ def dependencies(doc):
                     yield name, package
 
 
+def _fallback_cargo_findings(source):
+    in_dep = False
+    sec_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+    key_re = re.compile(r'^\s*(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*=\s*(.*)$')
+    pkg_re = re.compile(r'package\s*=\s*["\']([^"\']+)["\']')
+    for lineno, raw in enumerate(source.splitlines(), 1):
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        msec = sec_re.match(line)
+        if msec:
+            parts = [p.strip().strip('"').strip("'") for p in msec.group(1).split(".")]
+            in_dep = any(p in DEP_TABLES for p in parts)
+            continue
+        if in_dep:
+            mkey = key_re.match(line)
+            if mkey:
+                name = mkey.group(1) or mkey.group(2)
+                mpkg = pkg_re.search(mkey.group(3))
+                pkg = mpkg.group(1) if mpkg else name
+                if name in BANNED or pkg in BANNED:
+                    yield lineno, "forbidden dependency " + (name if name in BANNED else pkg)
+
+
 def cargo_findings(source):
+    if tomllib is None:
+        yield from _fallback_cargo_findings(source)
+        return
     try:
         pending = set(dependencies(tomllib.loads(source)))
     except (tomllib.TOMLDecodeError, AttributeError, TypeError):
@@ -194,5 +225,6 @@ def main():
 
 
 if __name__ == "__main__":
-    sys.stdout.reconfigure(encoding="utf-8")
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8")
     sys.exit(main())

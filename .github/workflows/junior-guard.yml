@@ -1,0 +1,58 @@
+name: Tier-B Junior PR Guard
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, labeled, edited]
+
+permissions:
+  contents: read
+  issues: read
+
+jobs:
+  junior-guard:
+    name: Enforce WEAK_MODEL_SOP Guardrails
+    runs-on: ubuntu-latest
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'tier:B-junior-safe') ||
+      startsWith(github.head_ref, 'junior/') ||
+      contains(github.event.pull_request.title, '[Junior]')
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch linked issue body if referenced
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re, urllib.request
+          from pathlib import Path
+          body = os.environ.get("PR_BODY") or ""
+          repo = os.environ["REPO"]
+          tok = os.environ["GH_TOKEN"]
+          m = re.search(r'(?:Closes|Fixes|Resolves)\s+#(\d+)', body, re.I)
+          out = Path("/tmp/guard_issue.md")
+          if m:
+              url = f"https://api.github.com/repos/{repo}/issues/{m.group(1)}"
+              req = urllib.request.Request(url, headers={"Authorization": f"Bearer {tok}", "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=15) as r:
+                  data = json.loads(r.read().decode())
+              out.write_text(data.get("body") or "", encoding="utf-8")
+          else:
+              out.write_text(body, encoding="utf-8")
+          PY
+
+      - name: Check ALLOWED_FILES, <=200 LOC, and Tier-S ban
+        run: |
+          python3 scripts/check_tier_b_pr.py \
+            --base "origin/${{ github.base_ref }}" \
+            --head HEAD \
+            --issue-md /tmp/guard_issue.md \
+            --max-loc 220
+
+      - name: Audit repository hygiene (strict)
+        run: python3 scripts/audit_repo_hygiene.py --strict

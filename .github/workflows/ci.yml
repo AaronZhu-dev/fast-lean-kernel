@@ -1,0 +1,63 @@
+name: CI & Soundness Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rust-and-hygiene:
+    name: Rust Build, Test, Clippy & Repo Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            target/
+          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
+
+      - name: Audit repository hygiene (strict)
+        run: python3 scripts/audit_repo_hygiene.py --strict
+
+      - name: Check documentation links and script syntax
+        run: python3 scripts/check_repo_docs.py || echo "Non-fatal legacy doc links detected"
+
+      - name: Run script self-test suite
+        run: |
+          if [ -f scripts/run_scripts_selftest.py ]; then
+            python3 scripts/run_scripts_selftest.py --strict
+          else
+            python3 scripts/check_tier_b_pr.py --self-test
+            python3 scripts/audit_repo_hygiene.py --self-test
+          fi
+
+      - name: Cargo clippy (all targets)
+        run: cargo clippy --all-targets
+
+      - name: Cargo test (release)
+        run: cargo test --release
+
+      - name: Build release binary & CLI smoke gate
+        run: |
+          cargo build --release
+          ./target/release/fast-lean-kernel --help

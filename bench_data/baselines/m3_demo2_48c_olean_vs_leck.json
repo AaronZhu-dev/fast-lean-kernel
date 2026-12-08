@@ -1,0 +1,22 @@
+{
+  "commit": "93dcc35",
+  "host": "48c-linux-x86_64",
+  "lean_version": "4.36.0",
+  "mode": "transitive-closure (--fresh vs --olean --threads 8)",
+  "modules": [
+    {"module": "Init.Prelude", "constants": 2352, "ours_8t_s": 0.109, "ours_rss_mib": 14.6, "leck_fresh_s": 0.72, "leck_rss_mib": 101.0, "speedup": 6.61},
+    {"module": "Init.Core", "constants": 4487, "ours_8t_s": 0.176, "ours_rss_mib": 24.1, "leck_fresh_s": 1.05, "leck_rss_mib": 108.5, "speedup": 5.97},
+    {"module": "Init.Data.Nat.Basic", "constants": 5349, "ours_8t_s": 0.271, "ours_rss_mib": 26.8, "leck_fresh_s": 1.27, "leck_rss_mib": 111.6, "speedup": 4.69},
+    {"module": "Init.Data.List.Basic", "constants": 6102, "ours_8t_s": 0.335, "ours_rss_mib": 33.6, "leck_fresh_s": 1.54, "leck_rss_mib": 113.8, "speedup": 4.60}
+  ],
+  "ndjson_init_prelude_4way": {
+    "fast_lean_kernel_4t_s": 0.07,
+    "fast_lean_kernel_4t_rss_mib": 14.6,
+    "fast_lean_kernel_1t_s": 0.19,
+    "con_ron_4t_s": 0.78,
+    "con_ron_4t_rss_mib": 39.5,
+    "con_leche_4t_s": 0.75,
+    "con_leche_4t_rss_mib": 25.8,
+    "official_arena_s": 0.38
+  }
+}
