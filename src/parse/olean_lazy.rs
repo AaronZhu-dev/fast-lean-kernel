@@ -27,7 +27,7 @@ use rustc_hash::FxHashSet;
 use std::{
     collections::{HashMap, VecDeque},
     fs::{self, File},
-    io::{self, BufReader, Read},
+    io::{self, BufReader, Cursor, Read},
     path::{Path, PathBuf},
     sync::Mutex,
     thread,
@@ -76,6 +76,9 @@ pub struct LazyModuleEntry {
     pub private_bytes: u64,
     pub server_bytes: u64,
     pub imports: Vec<String>,
+    toolchain: Toolchain,
+    is_module: bool,
+    import_flags: u8,
 }
 
 impl LazyModuleEntry {
@@ -147,6 +150,10 @@ pub struct LazyWaveContext<'a> {
     pub wave_decl_start: usize,
     pub wave_decl_end: usize,
     pub materialized_theorem_slots: &'a [usize],
+    /// Stable names for callbacks that topologically reorder the wave suffix.
+    pub materialized_theorem_names: &'a [NameId],
+    /// Alternate proof bodies retained by the checked streaming entry point.
+    pub extra_theorems: &'a [Decl],
 }
 
 fn open_sibling_readonly(public: &Path, extension: &str) -> Result<Option<(File, u64)>> {
@@ -244,6 +251,9 @@ fn inspect_module_metadata(
         private_bytes,
         server_bytes,
         imports: meta.imports.clone(),
+        toolchain: meta.toolchain.clone(),
+        is_module: meta.is_module,
+        import_flags: meta.import_flags,
     };
     Ok(DiscoveredMeta { entry, meta })
 }
@@ -669,33 +679,47 @@ struct DecodedLazyModule {
 
 fn decode_lazy_module(entry: &LazyModuleEntry, include_private: bool) -> Result<DecodedLazyModule> {
     let pub_bytes = fs::read(&entry.public_path).map_err(io_error)?;
-    if include_private && entry.has_private {
-        if let Some(priv_bytes) = read_sibling_bytes(&entry.public_path, "olean.private")? {
-            let srv_bytes = read_sibling_bytes(&entry.public_path, "olean.server")?;
-            let (arena, _constants, _upgrades) =
-                match lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes) {
-                    Ok(res) => res,
-                    Err(e)
-                        if e.code == "olean_format"
-                            && e.detail == "public and private import lists differ" =>
-                    {
-                        let mut pub_arena = GlobalArena::new();
-                        load_olean_into_arena(&pub_bytes, &mut pub_arena)?;
-                        let mut priv_arena = GlobalArena::new();
-                        load_olean_into_arena(&priv_bytes, &mut priv_arena)?;
-                        let upgrades = reconcile(&mut pub_arena, priv_arena)?;
-                        (pub_arena, 0, upgrades)
-                    }
-                    Err(e) => return Err(e),
-                };
-            return Ok(DecodedLazyModule {
-                arena,
-                has_private: true,
-                total_bytes: (pub_bytes.len() as u64)
-                    .saturating_add(priv_bytes.len() as u64)
-                    .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
-            });
-        }
+    let private = if include_private { read_sibling_bytes(&entry.public_path, "olean.private")? } else { None };
+    let server = if private.is_some() { read_sibling_bytes(&entry.public_path, "olean.server")? } else { None };
+    // Discovery and decoding are separated in time. Do not silently drop a
+    // missing private part or check the wrong import closure after a rewrite.
+    let current = metadata_with_private(&pub_bytes,
+        private.as_deref().map(|b| (Cursor::new(b), b.len() as u64)),
+        || Ok(server.as_deref().map(|b| (Cursor::new(b), b.len() as u64))))?;
+    if private.is_some() != entry.has_private
+        || pub_bytes.len() as u64 != entry.public_bytes
+        || private.as_ref().map_or(0, |b| b.len() as u64) != entry.private_bytes
+        || server.as_ref().map_or(0, |b| b.len() as u64) != entry.server_bytes
+        || current.toolchain != entry.toolchain || current.imports != entry.imports
+        || current.is_module != entry.is_module || current.import_flags != entry.import_flags
+    {
+        return Err(KernelError::new("olean_changed_since_discovery", entry.name.clone()));
+    }
+    if let Some(priv_bytes) = private {
+        let srv_bytes = server;
+        let (arena, _constants, _upgrades) =
+            match lower_private_parts(&pub_bytes, srv_bytes.as_deref(), &priv_bytes) {
+                Ok(res) => res,
+                Err(e)
+                    if e.code == "olean_format"
+                        && e.detail == "public and private import lists differ" =>
+                {
+                    let mut pub_arena = GlobalArena::new();
+                    load_olean_into_arena(&pub_bytes, &mut pub_arena)?;
+                    let mut priv_arena = GlobalArena::new();
+                    load_olean_into_arena(&priv_bytes, &mut priv_arena)?;
+                    let upgrades = reconcile(&mut pub_arena, priv_arena)?;
+                    (pub_arena, 0, upgrades)
+                }
+                Err(e) => return Err(e),
+            };
+        return Ok(DecodedLazyModule {
+            arena,
+            has_private: true,
+            total_bytes: (pub_bytes.len() as u64)
+                .saturating_add(priv_bytes.len() as u64)
+                .saturating_add(srv_bytes.as_ref().map_or(0, |v| v.len() as u64)),
+        });
     }
     let mut arena = GlobalArena::new();
     load_olean_into_arena(&pub_bytes, &mut arena)?;
@@ -728,6 +752,23 @@ pub fn load_closure_lazy_with_hook<F>(
 where
     F: FnMut(&GlobalArena, &LazyWaveContext<'_>) -> Result<()>,
 {
+    load_closure_lazy_with_mut_hook(search, entries, options, num_threads, false,
+        |arena, context| verify_wave(arena, context))
+}
+
+// Only the checked kernel adapter can mutate declarations. It may reorder the
+// wave suffix, but must preserve expression/name/level storage and the prefix.
+pub(crate) fn load_closure_lazy_with_mut_hook<F>(
+    search: &OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &LazyLoadOptions,
+    num_threads: usize,
+    check_reexports: bool,
+    mut verify_wave: F,
+) -> Result<(GlobalArena, LazyClosureSummary)>
+where
+    F: FnMut(&mut GlobalArena, &LazyWaveContext<'_>) -> Result<()>,
+{
     let total_start = Instant::now();
     let threads = if num_threads == 0 {
         thread::available_parallelism().map_or(1, |n| n.get())
@@ -755,11 +796,16 @@ where
         // 1. Decode only this wave's modules in parallel, releasing raw file bytes immediately.
         let mut decoded_slots: Vec<Option<Result<DecodedLazyModule>>> =
             (0..wave_entries.len()).map(|_| None).collect();
-        let next = std::sync::atomic::AtomicUsize::new(0);
         let worker_count = threads.min(wave_entries.len()).max(1);
-        let shared_slots = Mutex::new(&mut decoded_slots);
-
-        thread::scope(|scope| {
+        if worker_count == 1 {
+            for (i, entry) in wave_entries.iter().enumerate() {
+                decoded_slots[i] = Some(decode_lazy_module(entry, options.include_private)
+                    .map_err(|err| context(&entry.name, err)));
+            }
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let shared_slots = Mutex::new(&mut decoded_slots);
+            thread::scope(|scope| {
             for _ in 0..worker_count {
                 scope.spawn(|| loop {
                     let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -771,7 +817,8 @@ where
                     shared_slots.lock().expect("wave decode slot")[i] = Some(res);
                 });
             }
-        });
+            });
+        }
 
         let mut shards: Vec<DecodedLazyModule> = Vec::with_capacity(wave_entries.len());
         let mut wave_bytes = 0u64;
@@ -833,7 +880,7 @@ where
                                 is_unsafe: false,
                             });
                         }
-                        if !verified_theorems.contains(&r_name) {
+                        if check_reexports || !verified_theorems.contains(&r_name) {
                             pending_proofs.push(PendingTheoremProof {
                                 shard_idx,
                                 name: r_name,
@@ -1019,6 +1066,8 @@ where
         // 4. Phase B: Materialize wave theorem proof bodies strictly ABOVE `proof_ckpt`.
         let mut undo_slots: Vec<(usize, Decl, DeclMeta, NameId)> = Vec::with_capacity(pending_proofs.len());
         let mut materialized_slots: Vec<usize> = Vec::with_capacity(pending_proofs.len());
+        let mut materialized_names = Vec::with_capacity(pending_proofs.len());
+        let mut extra_theorems = Vec::new();
         let mut seen_slot_in_wave: FxHashSet<usize> = FxHashSet::default();
 
         for pt in pending_proofs {
@@ -1027,10 +1076,9 @@ where
             };
             let slot = slot_id.0 as usize;
             // Skip already-verified theorem re-exports from earlier waves, and deduplicate within wave.
-            if verified_theorems.contains(&pt.name) || !seen_slot_in_wave.insert(slot) {
-                continue;
-            }
-            if !matches!(arena.decls[slot], Decl::Axiom { .. }) {
+            let extra = verified_theorems.contains(&pt.name) || !seen_slot_in_wave.insert(slot);
+            if extra && !check_reexports { continue; }
+            if !extra && !matches!(arena.decls[slot], Decl::Axiom { .. }) {
                 continue;
             }
             let r_val = remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, &mut arena, pt.src_val);
@@ -1043,6 +1091,10 @@ where
                 val: r_val,
                 all: pt.all,
             };
+            if extra {
+                extra_theorems.push(thm_decl);
+                continue;
+            }
             // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
             // then swap_remove places the full Theorem into `slot` and restores decls.len().
             arena.push_decl(thm_decl);
@@ -1050,6 +1102,7 @@ where
             arena.decl_meta.swap_remove(slot);
             undo_slots.push((slot, stub_decl, stub_meta, pt.name));
             materialized_slots.push(slot);
+            materialized_names.push(pt.name);
         }
 
         // Release all decoded wave shards and remap tables BEFORE verification hook runs!
@@ -1068,12 +1121,17 @@ where
             wave_decl_start,
             wave_decl_end: arena.num_decls(),
             materialized_theorem_slots: &materialized_slots,
+            materialized_theorem_names: &materialized_names,
+            extra_theorems: &extra_theorems,
         };
-        let verify_res = verify_wave(&arena, &wave_ctx);
+        let verify_res = verify_wave(&mut arena, &wave_ctx);
 
         // 6. Phase D: Unconditionally demote verified theorems back to proof-stripped stubs & reclaim!
         let theorems_materialized = undo_slots.len();
-        for (slot, stub_decl, stub_meta, thm_name) in undo_slots {
+        for (_slot, stub_decl, stub_meta, thm_name) in undo_slots {
+            // The checked callback can reorder declarations; names and their
+            // map remain stable while proof-only expression storage rolls back.
+            let slot = arena.get_decl_id(thm_name).expect("materialized theorem remains present").0 as usize;
             arena.decls[slot] = stub_decl;
             arena.decl_meta[slot] = stub_meta;
             if verify_res.is_ok() {
@@ -1112,6 +1170,8 @@ where
 
 /// Convenience helper: stream-load a module closure, reclaiming all `Decl::Theorem` proof-exclusive
 /// expressions after each wave and returning the compact persistent arena + telemetry.
+/// This loader-only helper accepts its hook without checking proof bodies.
+/// Use `kernel::decl::check_olean_closure_streaming` for actual verification.
 pub fn load_closure_stripped(
     search: &OleanSearchPath,
     entries: &[impl AsRef<str>],

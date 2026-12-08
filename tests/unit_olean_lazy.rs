@@ -5,7 +5,7 @@
 
 use fast_lean_kernel::{
     kernel::{
-        decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig},
+        decl::{check_arena_with_config, check_olean_closure_streaming, topo_sort_olean_arena, CheckConfig},
         CheckPolicy,
     },
     parse::{
@@ -71,6 +71,48 @@ impl OleanBuilder {
 
     fn at(&self) -> u64 {
         BASE_ADDR + self.0.len() as u64
+    }
+
+    fn proof_refs(imports: &[&str], axioms: &[(&str, Option<&str>)], proofs: &[(&str, &str, &str)]) -> Vec<u8> {
+        let mut b = Self::new();
+        let mut imps = Vec::new();
+        for &imp in imports {
+            let name = b.name(&[imp]);
+            imps.push(b.ctor(0, &[name], &[0, 1, 0]));
+        }
+        let imps = b.array(&imps);
+        let prop = b.ctor(3, &[1], &[0; 8]);
+        let mut names = Vec::new();
+        let mut decls = Vec::new();
+        for &(name, ty) in axioms {
+            let name = b.name(&[name]);
+            let ty = match ty {
+                None => prop,
+                Some(ty) => { let n = b.name(&[ty]); b.ctor(4, &[n, 1], &[0; 8]) }
+            };
+            let common = b.ctor(0, &[name, 1, ty], &[]);
+            let value = b.ctor(0, &[common], &[0]);
+            decls.push(b.ctor(0, &[value], &[]));
+            names.push(name);
+        }
+        for &(name, ty, proof) in proofs {
+            let name = b.name(&[name]);
+            let ty_name = b.name(&[ty]);
+            let ty = b.ctor(4, &[ty_name, 1], &[0; 8]);
+            let value_name = b.name(&[proof]);
+            let proof = b.ctor(4, &[value_name, 1], &[0; 8]);
+            let common = b.ctor(0, &[name, 1, ty], &[]);
+            let all = b.ctor(1, &[name, 1], &[]);
+            let value = b.ctor(0, &[common, proof, all], &[]);
+            decls.push(b.ctor(2, &[value], &[]));
+            names.push(name);
+        }
+        let names = b.array(&names);
+        let decls = b.array(&decls);
+        let empty = b.array(&[]);
+        let root = b.ctor(0, &[imps, names, decls, empty, empty], &[1]);
+        b.0[88..96].copy_from_slice(&root.to_le_bytes());
+        b.0
     }
 
     fn ctor(&mut self, tag: u8, fields: &[u64], scalars: &[u8]) -> u64 {
@@ -202,6 +244,81 @@ fn write_mod(root: &Path, mod_name: &str, bytes: &[u8]) {
     p.set_extension("olean");
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, bytes).unwrap();
+}
+
+fn checked_stream(lib: &Path, module: &str) -> (KernelOutcome, fast_lean_kernel::kernel::decl::CheckStats,
+    Option<fast_lean_kernel::parse::olean_lazy::LazyClosureSummary>) {
+    check_olean_closure_streaming(&OleanSearchPath::new(vec![lib.to_path_buf()]), &[module],
+        &LazyLoadOptions { wave_budget_bytes: 1, ..LazyLoadOptions::default() },
+        CheckConfig { num_threads: 2, policy: CheckPolicy::OleanLibrary, ..CheckConfig::default() })
+}
+
+#[test]
+fn checked_stream_sorts_and_checks_each_wave_once_before_reclaim() {
+    let dir = TempDir::new("checked-waves");
+    write_mod(dir.path(), "A", &OleanBuilder::proof_refs(&[], &[("P", None), ("h", Some("P"))],
+        &[("z", "P", "later"), ("later", "P", "h")]));
+    write_mod(dir.path(), "B", &OleanBuilder::proof_refs(&["A"], &[], &[("b", "P", "z")]));
+    let (outcome, stats, summary) = checked_stream(dir.path(), "B");
+    assert!(matches!(outcome, KernelOutcome::Accepted), "{outcome:?}");
+    assert_eq!(stats.total_decls, 5);
+    assert_eq!(stats.safe_checked, 5, "old declarations must not be checked again");
+    let summary = summary.unwrap();
+    assert_eq!(summary.waves, 2);
+    assert_eq!(summary.theorems_verified_and_stripped, 3);
+    assert!(summary.total_exprs_reclaimed > 0);
+}
+
+#[test]
+fn checked_stream_rejects_invalid_reexport_and_cross_wave_upgrade_cycles() {
+    for (case, base_axioms, first, second, code) in [
+        ("bad-export", vec![("P", None), ("h", Some("P"))], ("t", "P", "h"), ("t", "P", "P"), "TYPE_MISMATCH"),
+        ("cycle", vec![("P", None), ("a", Some("P"))], ("b", "P", "a"), ("a", "P", "b"), "CYCLIC_DECL"),
+    ] {
+        let dir = TempDir::new(case);
+        write_mod(dir.path(), "A", &OleanBuilder::proof_refs(&[], &base_axioms, &[first]));
+        write_mod(dir.path(), "B", &OleanBuilder::proof_refs(&["A"], &[], &[second]));
+        let (outcome, _, summary) = checked_stream(dir.path(), "B");
+        let KernelOutcome::Rejected(error) = outcome else { panic!("{case}: {outcome:?}") };
+        assert_eq!(error.code, code, "{case}: {error:?}");
+        assert!(summary.is_none());
+    }
+}
+
+#[test]
+fn checked_stream_accepts_independent_axiom_upgrade_and_drops_old_expr_caches() {
+    let dir = TempDir::new("good-upgrade");
+    write_mod(dir.path(), "A", &OleanBuilder::proof_refs(&[],
+        &[("P", None), ("a", Some("P")), ("h", Some("P"))], &[("b", "P", "a")]));
+    write_mod(dir.path(), "B", &OleanBuilder::proof_refs(&["A"], &[], &[("a", "P", "h")]));
+    let (outcome, stats, summary) = checked_stream(dir.path(), "B");
+    assert!(matches!(outcome, KernelOutcome::Accepted), "{outcome:?}");
+    assert_eq!(stats.safe_checked, 5);
+    assert!(summary.is_some());
+
+    let dir = TempDir::new("reused-proof-id");
+    write_mod(dir.path(), "A", &OleanBuilder::proof_refs(&[],
+        &[("P", None), ("Q", None), ("h", Some("P")), ("k", Some("Q"))], &[("a", "P", "h")]));
+    write_mod(dir.path(), "B", &OleanBuilder::proof_refs(&["A"], &[], &[("bad", "P", "k")]));
+    let (outcome, _, _) = checked_stream(dir.path(), "B");
+    assert!(matches!(outcome, KernelOutcome::Rejected(_)), "stale proof ExprId must not hide mismatched type: {outcome:?}");
+}
+
+#[test]
+fn lazy_decode_rejects_same_size_import_rewrite_after_discovery() {
+    let dir = TempDir::new("changed-imports");
+    write_mod(dir.path(), "A", &OleanBuilder::proof_refs(&[], &[("P", None)], &[]));
+    let before = OleanBuilder::proof_refs(&["A"], &[], &[]);
+    let after = OleanBuilder::proof_refs(&["Z"], &[], &[]);
+    assert_eq!(before.len(), after.len());
+    write_mod(dir.path(), "B", &before);
+    let error = load_closure_lazy_with_hook(&OleanSearchPath::new(vec![dir.path().to_path_buf()]), &["B"],
+        &LazyLoadOptions { wave_budget_bytes: 1, ..LazyLoadOptions::default() }, 1,
+        |_, wave| {
+            if wave.wave_index == 0 { write_mod(dir.path(), "B", &after); }
+            Ok(())
+        }).expect_err("new import must not bypass full-closure checking");
+    assert_eq!(error.code, "olean_changed_since_discovery");
 }
 
 #[test]

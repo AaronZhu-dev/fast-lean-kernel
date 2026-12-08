@@ -152,6 +152,120 @@ pub fn check_arena_parallel(arena: &GlobalArena, num_threads: usize) -> KernelOu
     .0
 }
 
+/// Verify a complete module closure in bounded proof waves under `config.policy`.
+/// All safe declarations and alternate theorem proofs are checked before
+/// proof-only expressions are reclaimed; the accepted prefix is reused.
+///
+/// This returns verification results, not an unchecked proof-stripped arena.
+/// `summary.elapsed` includes decoding, checking and reclamation. Axiom audits
+/// and kproof overlays use the existing eager/session APIs. The combined
+/// `ideal_weighted_speedup` is not estimated across waves (reported as zero).
+pub fn check_olean_closure_streaming(
+    search: &crate::parse::olean_loader::OleanSearchPath,
+    entries: &[impl AsRef<str>],
+    options: &crate::parse::olean_lazy::LazyLoadOptions,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats, Option<crate::parse::olean_lazy::LazyClosureSummary>) {
+    use crate::parse::olean_lazy::load_closure_lazy_with_mut_hook;
+    let mut session: Option<IncrementalCheckSession> = None;
+    // Retain compact dependency edges, not proof expressions. Without this,
+    // a later axiom upgrade could hide a cycle through an earlier elided proof.
+    let mut proof_edges: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
+    let mut stats = CheckStats::default();
+    let mut check_failure = None;
+    let loaded = load_closure_lazy_with_mut_hook(
+        search, entries, options, config.num_threads, true, |arena, wave| {
+            if session.is_none() {
+                // Anchor persistent level IDs to the true empty base (only
+                // level zero), not the first materialized wave's temporary
+                // proof levels, whose numeric IDs will later be reused.
+                let empty = GlobalArena::new();
+                let mut parallel_env = ParallelEnv::new(&empty);
+                let base_env_ckpt = parallel_env.checkpoint();
+                session = Some(IncrementalCheckSession {
+                    arena_id: arena.arena_id(), policy: config.policy, base_decl_len: 0,
+                    base_compiler_partials: Vec::new(), parallel_env, base_env_ckpt,
+                    session_cache: (config.cache_shard_limit > 0).then(||
+                        MonotonicSessionCache::new_with_policy_and_base_cutoff(
+                            arena, config.cache_shard_limit, config.policy, 0)),
+                });
+            }
+            let verifier = session.as_mut().expect("streaming session initialized");
+            if wave.wave_decl_start != verifier.base_decl_len {
+                return Err(KernelError::new("INVALID_BASE_DECL", "streaming wave prefix changed"));
+            }
+            let upgraded: Vec<_> = wave.materialized_theorem_names.iter().filter_map(|&name| {
+                let idx = arena.get_decl_id(name)?.0 as usize;
+                (idx < verifier.base_decl_len).then_some(idx)
+            }).collect();
+            let sort_start = Instant::now();
+            topo_sort_arena_range_with_upgrades(arena, verifier.base_decl_len, &upgraded)?;
+            stats.dag_time += sort_start.elapsed();
+
+            // Declaration IDs in the old prefix never move. Resolve new names
+            // after sorting, and remember each checked proof's direct edges.
+            for name in wave.materialized_theorem_names {
+                let idx = arena.get_decl_id(*name).expect("materialized name").0 as usize;
+                remember_streaming_proof_edges(arena, idx, &arena.decls[idx], &mut proof_edges);
+            }
+            for extra in wave.extra_theorems {
+                let idx = arena.get_decl_id(extra.name()).expect("re-export name").0 as usize;
+                remember_streaming_proof_edges(arena, idx, extra, &mut proof_edges);
+            }
+            let (outcome, checked) = verifier.check_delta_with_proof_edges(
+                arena, config.num_threads, wave.extra_theorems, &upgraded, Some(&proof_edges));
+            stats.total_decls = arena.decls.len();
+            stats.safe_checked += checked.safe_checked;
+            stats.inductive_blocks += checked.inductive_blocks;
+            stats.unsafe_skipped += checked.unsafe_skipped;
+            stats.trust_axioms += checked.trust_axioms;
+            stats.dag_nodes += checked.dag_nodes;
+            stats.dag_edges += checked.dag_edges;
+            stats.dag_time += checked.dag_time;
+            stats.check_time += checked.check_time;
+            if !matches!(outcome, KernelOutcome::Accepted) {
+                check_failure = Some(outcome);
+                return Err(KernelError::new("STREAMING_CHECK_FAILED", "wave verification failed"));
+            }
+
+            // No cache entry may survive reclamation of wave ExprIds/LevelIds.
+            // Keep verified inductive metadata (which owns persisted levels),
+            // while invalidating expression caches before the loader rolls back.
+            if let Some(cache) = &mut verifier.session_cache {
+                cache.clear();
+                cache.mark_base_cutoff(arena.decls.len() as u32);
+            }
+            stats.cache_stats = verifier.cache_stats();
+            if config.policy == CheckPolicy::OleanLibrary {
+                verifier.base_compiler_partials.extend(arena.decls.iter().enumerate()
+                    .skip(verifier.base_decl_len).filter(|(_, d)| is_compiler_partial(arena, d))
+                    .map(|(idx, d)| (d.name(), DeclId(idx as u32))));
+            }
+            verifier.base_decl_len = arena.decls.len();
+            verifier.base_env_ckpt = verifier.parallel_env.checkpoint();
+            Ok(())
+        });
+    match loaded {
+        Ok((_arena, summary)) => (KernelOutcome::Accepted, stats, Some(summary)),
+        Err(err) => (check_failure.unwrap_or(KernelOutcome::Rejected(err)), stats, None),
+    }
+}
+
+fn remember_streaming_proof_edges(
+    arena: &GlobalArena,
+    index: usize,
+    proof: &Decl,
+    remembered: &mut FxHashMap<usize, Vec<usize>>,
+) {
+    let mut seen = FxHashSet::default();
+    let mut deps = Vec::new();
+    collect_decl_unit_deps(arena, proof, index, false, 0, &mut seen, &mut deps);
+    let entry = remembered.entry(index).or_default();
+    entry.extend(deps);
+    entry.sort_unstable();
+    entry.dedup();
+}
+
 pub fn check_arena_with_config(
     arena: &GlobalArena,
     config: CheckConfig,
@@ -1796,6 +1910,18 @@ impl IncrementalCheckSession {
         extra_theorems: &[Decl],
         upgraded_base_indices: &[usize],
     ) -> (KernelOutcome, CheckStats) {
+        self.check_delta_with_proof_edges(arena, num_threads, extra_theorems,
+            upgraded_base_indices, None)
+    }
+
+    fn check_delta_with_proof_edges(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_base_indices: &[usize],
+        proof_edges: Option<&FxHashMap<usize, Vec<usize>>>,
+    ) -> (KernelOutcome, CheckStats) {
         let effective_threads = if num_threads == 0 {
             std::thread::available_parallelism().map_or(1, |n| n.get())
         } else {
@@ -1909,7 +2035,7 @@ impl IncrementalCheckSession {
                 }
             }
             if let Err(err_outcome) =
-                check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems)
+                check_reexport_and_upgrade_cycles(arena, upgraded_base_indices, extra_theorems, proof_edges)
             {
                 stats.dag_time = dag_start.elapsed();
                 return (err_outcome, stats);
@@ -2517,6 +2643,7 @@ fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
     upgraded_base_indices: &[usize],
     extra_theorems: &[Decl],
+    proof_edges: Option<&FxHashMap<usize, Vec<usize>>>,
 ) -> Result<(), KernelOutcome> {
     let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
     let mut start_units: Vec<usize> =
@@ -2554,15 +2681,21 @@ fn check_reexport_and_upgrade_cycles(
         let mut seen_units = FxHashSet::default();
         let mut deps = Vec::new();
         for idx in u_start..u_end {
-            collect_decl_unit_deps(
-                arena,
-                &arena.decls[idx],
-                u_start,
-                is_ind_block,
-                min_unit_start,
-                &mut seen_units,
-                &mut deps,
-            );
+            if let Some(remembered) = proof_edges.and_then(|edges| edges.get(&idx)) {
+                for &dep in remembered {
+                    if dep >= min_unit_start && seen_units.insert(dep) { deps.push(dep); }
+                }
+            } else {
+                collect_decl_unit_deps(
+                    arena,
+                    &arena.decls[idx],
+                    u_start,
+                    is_ind_block,
+                    min_unit_start,
+                    &mut seen_units,
+                    &mut deps,
+                );
+            }
             if let Some(extras) = extra_by_idx.get(&idx) {
                 for extra in extras {
                     collect_decl_unit_deps(
