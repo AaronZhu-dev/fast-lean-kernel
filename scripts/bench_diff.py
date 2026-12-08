@@ -29,7 +29,7 @@ Conventions, not quoted issue text: the issue body was truncated before spelling
 exit status for "no regression" (0 is inferred from context), and 2 for bad input follows
 arena_manifest.py and render_bench_report.py.
 """
-import argparse, json, math, sys
+import argparse, json, math, pathlib, subprocess, sys, tempfile
 
 CATEGORIES = ("bad", "good")
 # Statuses run_arena_bench.py emits per category, in report order; any other name is listed after them.
@@ -160,18 +160,41 @@ def render(res: dict) -> str:
     out += ["", "### Sources", "", f"- baseline: `{md(base['path'])}`", f"- candidate: `{md(cand['path'])}`"]
     return "\n".join(out)
 
+def self_test():
+    with tempfile.TemporaryDirectory() as tmp:
+        def wr(n, bad, wall, good=None, unsound=()):
+            p, good = pathlib.Path(tmp, n), good or {"PASS": 3}
+            s = {"bad": bad, "good": good, "total_wall_s": wall, "total_tests": sum(bad.values()) + sum(good.values())}
+            p.write_text(json.dumps({"summary": s, "unsound": list(unsound)}), encoding="utf-8")
+            return str(p)
+        b, f, s = wr("b", {"PASS": 2}, 2.0), wr("f", {"PASS": 2}, 1.0), wr("s", {"PASS": 1}, 1.0)
+        r, u = wr("r", {"PASS": 2}, 1.0, {"PASS": 2, "FALSE_REJECT": 1}), {"UNSOUND_FALSE_ACCEPT": 2}
+        ub, um = wr("ub", u, 2.0, unsound=["a", "c"]), wr("um", u, 2.0, unsound=["a", "b"])
+        for n, t in (("bad", "{"), ("empty", "{}")): pathlib.Path(tmp, n).write_text(t, encoding="utf-8")
+        for args, rc, ks in [((b, b), 0, ("[OK]", "1.00x")), ((b, f, "--json"), 0, ('"verdict": "OK"', '"speedup": 2.0')),
+            ((b, r), 1, ("[REGRESSION]", "good FALSE_REJECT")), ((b, s), 1, ("[NOT COMPARABLE]", "not comparable")),
+            ((ub, um), 1, ("[REGRESSION]", "[UNCHANGED]", "[NEW]", "`c`")), ((ub, f), 0, ("[OK]", "fixed in", "`a`", "`c`")),
+            ((b, f"{tmp}/miss"), 2, ()), ((b, f"{tmp}/bad"), 2, ()), ((b, f"{tmp}/empty"), 2, ())]:
+            p = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True, encoding="utf-8")
+            assert p.returncode == rc and all(k in p.stdout for k in ks), (args, p.returncode, p.stdout)
+    print("self-test passed")
+
 def main():
     ap = argparse.ArgumentParser(
         description="Diff two run_arena_bench.py --out-json results (baseline vs candidate) as a GitHub Markdown "
                     "report, or as JSON with --json. Exit status: 0 = no regression, 1 = false accept, regression or "
                     "not comparable, 2 = an input file is unreadable or violates the schema.")
-    ap.add_argument("baseline", help="bench result JSON of the baseline run")
-    ap.add_argument("candidate", help="bench result JSON of the candidate run")
+    ap.add_argument("baseline", nargs="?", help="bench result JSON of the baseline run")
+    ap.add_argument("candidate", nargs="?", help="bench result JSON of the candidate run")
     ap.add_argument("--json", action="store_true", help="print a JSON object instead of the Markdown report")
+    ap.add_argument("--self-test", action="store_true", help="run built-in self-tests")
     args = ap.parse_args()
+    if args.self_test: return self_test()
+    if args.baseline is None or args.candidate is None: ap.error("baseline and candidate are required")
     res = compare(load_run(args.baseline, "baseline"), load_run(args.candidate, "candidate"))
     print(json.dumps(res, indent=2) if args.json else render(res))
     sys.exit(res["exit_code"])
 
 if __name__ == "__main__":
+    if hasattr(sys.stdout, "reconfigure"): sys.stdout.reconfigure(encoding="utf-8")
     main()
