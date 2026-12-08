@@ -235,7 +235,7 @@ impl Remap {
             let id = match n {
                 NameNode::Anonymous => NameId::ANONYMOUS,
                 NameNode::Num { parent, n } => dst.intern_name_num(m.name(*parent), *n),
-                NameNode::Str { parent, s } => dst.intern_name_str(m.name(*parent), s),
+                NameNode::Str { parent, s } => dst.intern_shared_name_str(m.name(*parent), s),
             };
             m.names.push(id)
         }
@@ -374,7 +374,7 @@ impl Remap {
     }
 }
 /// Reusable remapping scratch buffers that consume `src.names` by value to move
-/// unique `Box<str>` allocations directly into `dst` without cloning.
+/// shared string components directly into `dst` without copying their bytes.
 pub(super) struct RemapBuf {
     names: Vec<NameId>,
     levels: Vec<LevelId>,
