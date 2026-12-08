@@ -1,22 +1,8 @@
 #!/usr/bin/env python3
-"""Structural health check and declaration viewer for one lean4export NDJSON v3.1.0 file.
-
-Usage:
-  python3 scripts/inspect_ndjson.py FILE                 # summary: `meta` header, Name / Level / Expr totals,
-                                                        # declarations per kind, isUnsafe / partial / numNested > 0 lists
-  python3 scripts/inspect_ndjson.py FILE --decl NAME [--max-depth N] [--max-nodes N] [--json]
-
-`--decl NAME` matches a dotted name exactly (an inductive type / constructor / recursor name selects
-its whole `inductive` block; a name defined twice is printed twice). Expressions are expanded as
-trees: a head ending in ` ...` hides the children cut off by `--max-depth` / `--max-nodes`; children
-keep the record's field order (app: fn, arg; lam / forallE: binder type, body; letE: type, value,
-body). `--json` prints the same report as JSON.
-
-Exit status: 0 = done, 1 = malformed content (invalid UTF-8 / JSON, or a record that does not fit
-the v3.1.0 layout), 2 = FILE cannot be read or --decl matches nothing.
-"""
-import argparse, json, sys
+"""Structural health check and declaration viewer for one lean4export NDJSON v3.1.0 file."""
+import argparse, json, subprocess, sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 DECL_KINDS = ("axiom", "def", "thm", "opaque", "quot", "inductive")
 TABLES = {"in": "names", "il": "levels", "ie": "exprs"}   # id key of a table record -> its table
@@ -26,15 +12,13 @@ NAME_KEYS = ("name", "levelParams", "all", "ctors", "induct", "ctor")   # fields
 EXPR_KEYS = ("type", "value", "rhs")                      # fields holding an ExprIdx
 KIDS = {"app": ("fn", "arg"), "lam": ("type", "body"), "forallE": ("type", "body"),
         "letE": ("type", "value", "body"), "proj": ("struct",), "mdata": ("expr",)}   # child ExprIdx of an Expr
-
 def load(path: Path) -> dict:
     """Parse `path`: the tables map an index to its payload, `decls` keeps (line, kind, body) in file order, `meta` is (line, body) or None."""
     doc = {"meta": None, "names": {}, "levels": {}, "exprs": {}, "decls": []}
     try:
-        lines = [(no, line) for no, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if line.strip()]
+        lines = [(no, line) for no, line in enumerate(path.resolve().read_text(encoding="utf-8").splitlines(), 1) if line.strip()]
     except OSError as e:
-        print(f"error: cannot read {path}: {e.strerror}", file=sys.stderr)
-        sys.exit(2)
+        print(f"error: cannot read {path}: {e.strerror}", file=sys.stderr); sys.exit(2)
     except UnicodeDecodeError as e:
         sys.exit(f"error: {path}: malformed content, not valid UTF-8: {e}")
     try:
@@ -58,7 +42,6 @@ def load(path: Path) -> dict:
     except (ValueError, TypeError, KeyError, AttributeError) as e:
         sys.exit(f"error: {path}:{no}: malformed record: {e}")
     return doc
-
 def name_str(doc: dict, idx) -> str:
     """Dotted form of a NameIdx (`Nat.succ`, `a.1`); index 0 is `[anonymous]`, an undefined one `<name#N>`."""
     parts = []
@@ -66,7 +49,6 @@ def name_str(doc: dict, idx) -> str:
         idx, seg = doc["names"][idx]
         parts.append(str(seg))
     return ".".join(reversed(parts)) if parts else "[anonymous]" if idx == 0 else f"<name#{idx}>"
-
 def level_str(doc: dict, idx: int) -> str:
     """Render a LevelIdx: `0`, a parameter name, `succ(..)`, `max(.., ..)` or `imax(.., ..)`."""
     kind, arg = doc["levels"].get(idx, (None, idx))
@@ -75,7 +57,6 @@ def level_str(doc: dict, idx: int) -> str:
     if kind == "param":
         return name_str(doc, arg)
     return f"{kind}({', '.join(level_str(doc, a) for a in (arg if isinstance(arg, list) else [arg]))})"
-
 def expr_head(doc: dict, idx: int) -> tuple:
     """Head line and child ExprIdx list (in record field order) of one ExprIdx."""
     tag, b = doc["exprs"].get(idx, (None, None))
@@ -91,7 +72,6 @@ def expr_head(doc: dict, idx: int) -> tuple:
     if tag is None:
         return f"<expr#{idx}>", kids
     return tag if kids else f"{tag} {level_str(doc, b) if tag == 'sort' else b if tag == 'natVal' else json.dumps(b)[:60]}", kids
-
 def expr_tree(doc: dict, root: int, max_depth: int, max_nodes: int) -> list:
     """`[(depth, head), ...]` pre-order tree view of an ExprIdx; a node cut by `max_depth` or `max_nodes` keeps a bare head plus ` ...`."""
     out, stack = [], [(root, 0)]
@@ -103,7 +83,6 @@ def expr_tree(doc: dict, root: int, max_depth: int, max_nodes: int) -> list:
         if not cut and kids:
             stack += [(k, depth + 1) for k in reversed(kids)]
     return out
-
 def resolve(doc: dict, key: str, value, args):
     """Field value for output: expression root -> {"ie": N, "tree": [...]}, name index -> dotted name, nested entry lists recursively."""
     if key in EXPR_KEYS:
@@ -113,7 +92,6 @@ def resolve(doc: dict, key: str, value, args):
     if key in NAME_KEYS:
         return [name_str(doc, v) for v in value] if isinstance(value, list) else name_str(doc, value)
     return value
-
 def entry_lines(entry: dict, head: str, pad: str) -> list:
     """Text lines of a resolved declaration or nested entry: `head`, then its fields (expression roots as `key = ie N` + tree), nested lists recursing."""
     def order(k):   # name references, scalars, expression roots, then nested entry lists
@@ -124,21 +102,17 @@ def entry_lines(entry: dict, head: str, pad: str) -> list:
         if k in EXPR_KEYS:
             out += [f"{pad}  {k} = ie {v['ie']}"] + [f"{pad}    {'  ' * d}{h}" for d, h in v["tree"]]
         elif isinstance(v, list) and v and isinstance(v[0], dict):
-            out += [line for j, item in enumerate(v)
-                    for line in entry_lines(item, f"{k}[{j}] {item.get('name', '')}".rstrip(), pad + "  ")]
+            out += [line for j, item in enumerate(v) for line in entry_lines(item, f"{k}[{j}] {item.get('name', '')}".rstrip(), pad + "  ")]
         else:
             out.append(f"{pad}  {k}: " + (f"[{', '.join(v)}]" if isinstance(v, list) else v if isinstance(v, str) else json.dumps(v)))
     return out
-
 def entries(kind: str, body: dict) -> list:
     """`[(label, entry)]` of a declaration: itself, or every type / ctor / rec of its `inductive` block."""
     if kind != "inductive":
         return [(kind, body)]
     return [(f"{kind}.{part}[{i}]", entry) for part in PARTS for i, entry in enumerate(body[part])]
-
 def summarize(doc: dict, path: Path) -> dict:
-    """Health summary: `meta` header fields, table sizes, declarations per kind, and the flagged ones as
-    `flag -> [{"decl", "name", "line", "via"}]`: unsafe (`isUnsafe` / `safety: unsafe`), `partial`, or `numNested > 0`."""
+    """Health summary: `meta` header, table sizes, decl counts, and flagged decls (`isUnsafe`, `partial`, `numNested>0`)."""
     flags = {"isUnsafe": [], "partial": [], "numNested>0": []}
     for no, kind, body in doc["decls"]:
         for label, e in entries(kind, body):
@@ -157,42 +131,68 @@ def summarize(doc: dict, path: Path) -> dict:
     except (TypeError, KeyError, AttributeError):
         pass  # unreadable `meta` header: the three fields stay None and render_summary() prints the warning
     return s
-
 def render_summary(s: dict) -> str:
     """Summary text: one `key=value` line per section, then one line per flagged declaration."""
-    out = [f"=== {s['path']} ==="] + [f"{sec}:" + "".join(f" {k}={v if v is not None else '-'}" for k, v in s[sec].items())
-                                      for sec in ("meta", "tables", "decls")]
+    out = [f"=== {s['path']} ==="] + [f"{sec}:" + "".join(f" {k}={v if v is not None else '-'}" for k, v in s[sec].items()) for sec in ("meta", "tables", "decls")]
     if s["meta"]["format"] != "3.1.0" or s["meta"]["line"] != 1:
         out[1] += "  [WARN] expected a 3.1.0 `meta` header on line 1"
     for flag, hits in s["flags"].items():
         out += [f"{flag} ({len(hits)}):"] + [f"  {h['decl']} {h['name']}  line {h['line']}  {h['via']}" for h in hits]
     return "\n".join(out)
-
+def self_test():
+    """End-to-end self-test covering summary, --decl, --json, and error exit codes."""
+    me = str(Path(__file__).resolve())
+    def run(*a): return subprocess.run([sys.executable, me, *a], shell=False, capture_output=True, text=True, errors="replace")
+    with TemporaryDirectory() as tmp:
+        d = Path(tmp).resolve()
+        good, bad = d / "good.ndjson", d / "bad.ndjson"
+        recs = [
+            {"meta": {"exporter": {"name": "test", "version": "1"}, "format": {"version": "3.1.0"}, "lean": {"version": "4.0"}}},
+            {"in": 1, "str": {"pre": 0, "str": "MyAx"}}, {"in": 2, "str": {"pre": 0, "str": "MyDef"}}, {"in": 3, "str": {"pre": 0, "str": "MyInd"}},
+            {"in": 4, "str": {"pre": 3, "str": "mk"}}, {"in": 5, "str": {"pre": 3, "str": "rec"}}, {"il": 1, "succ": 0},
+            {"ie": 0, "sort": 1}, {"ie": 1, "const": {"name": 3, "us": [1]}}, {"ie": 2, "app": {"fn": 1, "arg": 0}},
+            {"axiom": {"name": 1, "levelParams": [], "type": 0, "isUnsafe": True}}, {"def": {"name": 2, "levelParams": [], "type": 2, "value": 1, "safety": "safe"}},
+            {"inductive": {"types": [{"name": 3, "levelParams": [], "type": 0}], "ctors": [{"name": 4, "type": 1}], "recs": [{"name": 5, "type": 1}]}},
+        ]
+        good.resolve().write_text("\n".join(json.dumps(r) for r in recs) + "\n", encoding="utf-8")
+        bad.resolve().write_text("{not-json\n", encoding="utf-8")
+        r0 = run(str(good))
+        assert r0.returncode == 0 and "isUnsafe (1):" in r0.stdout and "MyAx" in r0.stdout and "axiom=1 def=1" in r0.stdout and "inductive=1" in r0.stdout
+        rj = run(str(good), "--json")
+        assert rj.returncode == 0
+        js = json.loads(rj.stdout)
+        assert js["meta"]["format"] == "3.1.0" and js["tables"] == {"names": 5, "levels": 1, "exprs": 3} and len(js["flags"]["isUnsafe"]) == 1
+        r_decl = run(str(good), "--decl", "MyDef")
+        assert r_decl.returncode == 0 and "def MyDef" in r_decl.stdout and "type = ie 2" in r_decl.stdout
+        r_ind = run(str(good), "--decl", "MyInd.mk", "--json")
+        assert r_ind.returncode == 0 and json.loads(r_ind.stdout)[0]["decl"] == "inductive"
+        assert run(str(good), "--decl", "Missing.Decl").returncode == 2
+        assert run(str(bad)).returncode == 1
+        assert run(str(d / "missing.ndjson")).returncode == 2
+        assert run().returncode == 2
+    print("Self-test passed")
 def main():
     ap = argparse.ArgumentParser(description="Structural health check and declaration viewer for one lean4export NDJSON v3.1.0 file.")
-    ap.add_argument("path", type=Path, help="NDJSON v3.1.0 file, e.g. one exported by lean4export")
+    ap.add_argument("path", nargs="?", type=Path, help="NDJSON v3.1.0 file, e.g. one exported by lean4export")
     ap.add_argument("--decl", metavar="NAME", help="print the declaration NAME (type / value / inductive block) instead of the summary")
     ap.add_argument("--max-depth", type=int, default=6, metavar="N", help="expression nesting kept per tree (default: 6)")
     ap.add_argument("--max-nodes", type=int, default=200, metavar="N", help="expression nodes printed per tree (default: 200)")
     ap.add_argument("--json", action="store_true", help="print the same report as JSON")
+    ap.add_argument("--self-test", action="store_true", help="run built-in self-tests")
     args = ap.parse_args()
+    if args.self_test: return self_test()
+    if args.path is None: ap.error("path is required unless --self-test is passed")
     getattr(sys.stdout, "reconfigure", lambda **_: None)(errors="backslashreplace")  # never choke on a non-UTF-8 console
     doc = load(args.path)
     try:
         if args.decl is not None:
             found = [hit for hit in doc["decls"] if any(name_str(doc, e["name"]) == args.decl for _, e in entries(hit[1], hit[2]))]
-            if not found:
-                print(f"error: no declaration named `{args.decl}` in {args.path}", file=sys.stderr)
-                sys.exit(2)
+            if not found: print(f"error: no declaration named `{args.decl}` in {args.path}", file=sys.stderr); sys.exit(2)
             data = [{"decl": kind, "line": no, **{k: resolve(doc, k, v, args) for k, v in body.items()}} for no, kind, body in found]
-            text = "\n".join(line for d in data
-                             for line in entry_lines(d, f"{d['decl']} {d.get('name', 'block')}  ({args.path}:{d['line']})", ""))
+            text = "\n".join(line for d in data for line in entry_lines(d, f"{d['decl']} {d.get('name', 'block')}  ({args.path}:{d['line']})", ""))
         else:
-            data = summarize(doc, args.path)
-            text = render_summary(data)
+            data = summarize(doc, args.path); text = render_summary(data)
     except (KeyError, TypeError, IndexError, ValueError, AttributeError, RecursionError) as e:
         sys.exit(f"error: {args.path}: malformed record: {e!r}")
     print(json.dumps(data, indent=2) if args.json else text)
-
-if __name__ == "__main__":
-    main()
+if __name__ == "__main__": main()
