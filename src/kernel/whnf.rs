@@ -153,7 +153,7 @@ fn is_already_whnf_fast<'a>(
     let clean = tc.pool.strip_mdata(e);
     let mut cur = clean;
     let mut spine_len: u32 = 0;
-    let max_steps = tc.pool.arena.expr_hot.len() + tc.pool.scratch_len() + 4;
+    let max_steps = tc.pool.arena().expr_hot.len() + tc.pool.scratch_len() + 4;
     for _ in 0..max_steps {
         let hot = tc.pool.get_expr(cur)?;
         match hot.tag {
@@ -1002,7 +1002,13 @@ pub(crate) struct WhnfEvalScratch {
     stack: Vec<WhnfFrame>,
     closed_memo: GenMap<u64, ValId>,
     fvar_memo: GenMap<u64, ValId>,
+    // A count-bounded cache can otherwise pin gigabytes in just a few large
+    // literal results. Charge admission conservatively until this invocation
+    // ends; small values and all nonliteral memoization keep their old policy.
+    closed_big_budget_left: u64,
 }
+
+const CLOSED_BIG_MEMO_BUDGET: u64 = 4 * 1024 * 1024;
 
 impl WhnfEvalScratch {
     pub(crate) fn new() -> Self {
@@ -1010,6 +1016,7 @@ impl WhnfEvalScratch {
             stack: Vec::with_capacity(64),
             closed_memo: GenMap::with_growable_pow2(1 << 8, 1 << 20),
             fvar_memo: GenMap::with_growable_pow2(1 << 6, 1 << 18),
+            closed_big_budget_left: CLOSED_BIG_MEMO_BUDGET,
         }
     }
 
@@ -1018,6 +1025,7 @@ impl WhnfEvalScratch {
         self.stack.clear();
         self.closed_memo.clear_o1();
         self.fvar_memo.clear_o1();
+        self.closed_big_budget_left = CLOSED_BIG_MEMO_BUDGET;
     }
 
     pub(crate) fn shrink_if_bloated(&mut self) {
@@ -1302,6 +1310,7 @@ fn eval_to_val_inner<'a>(
     let stack = &mut ws.stack;
     let fvar_memo = &mut ws.fvar_memo;
     let closed_memo = &mut ws.closed_memo;
+    let closed_big_budget_left = &mut ws.closed_big_budget_left;
     let mut state = EvalState::EvalExpr {
         expr: root_expr,
         env: EMPTY_ENV,
@@ -2450,7 +2459,17 @@ fn eval_to_val_inner<'a>(
                         spine_len,
                     } => {
                         let partial_nat = is_partial_nat_binop(env, tc, ret_val);
-                        if !partial_nat {
+                        let admit = match tc.nbe.get_val(ret_val) {
+                            NbeVal::LitNatBig(id) => {
+                                let bytes = tc.scratch.big_nats[*id as usize].bits().div_ceil(64).saturating_mul(8);
+                                if bytes <= *closed_big_budget_left {
+                                    *closed_big_budget_left -= bytes;
+                                    true
+                                } else { false }
+                            }
+                            _ => true,
+                        };
+                        if !partial_nat && admit {
                             closed_memo.insert(closed_memo_key(expr, delta_used), ret_val);
                         }
                         if spine_len == 0 && (!partial_nat || pending_spine_args(stack) > 0) {
@@ -4938,7 +4957,7 @@ pub(crate) fn unwrap_app_spine_into(
 ) -> Result<ExprId, KernelError> {
     let mark = out.len();
     let mut cur = pool.strip_mdata(root);
-    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
     for _ in 0..max_steps {
         let Some(hot) = pool.get_expr(cur) else {
             out.truncate(mark);
@@ -5011,6 +5030,89 @@ pub(crate) fn expand_lit_str<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn big_nat_pressure_probe(node_only: bool) {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let add = arena.intern_name_str(nat, "add");
+        let ty = arena.intern_const(nat, &[]);
+        let arrow = arena.intern_forall(NameId::ANONYMOUS, ty, ty, BinderInfo::Default);
+        let add_ty = arena.intern_forall(NameId::ANONYMOUS, ty, arrow, BinderInfo::Default);
+        arena.push_decl(Decl::Axiom { name: nat, level_params: Box::new([]), ty: sort1, is_unsafe: false });
+        arena.push_decl(Decl::Axiom { name: add, level_params: Box::new([]), ty: add_ty, is_unsafe: false });
+        let (env, mut tc) = setup_env(&arena);
+        let large = (BigUint::from(1u64) << 524_287usize) + 17u64;
+        let lit = tc.pool.mk_nat(NatVal::Big(large.clone()));
+        let fv = tc.local_ctx.push_let(ty, lit, BinderInfo::Default);
+        let source = tc.pool.mk_fvar(fv);
+        let add_c = tc.pool.mk_const(add, &[]);
+        let step = tc.pool.mk_app(add_c, source);
+        let mut root = tc.pool.mk_nat_u64(0);
+        for _ in 0..2_000 { root = tc.pool.mk_app(step, root); }
+        gc::take_samples();
+        gc::node_only_reference(node_only);
+        let before = tc.nbe.allocations();
+        let result = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+        gc::node_only_reference(false);
+        let NbeVal::LitNatBig(id) = *tc.nbe.get_val(result) else { panic!("expected big Nat") };
+        assert_eq!(tc.scratch.big_nats[id as usize], &large * 2_000u32);
+        let allocations = tc.nbe.allocations().wrapping_sub(before);
+        assert!(allocations < 65_536, "must stay below the node trigger");
+        let samples = gc::take_samples();
+        let final_bytes = tc.scratch.big_nats.iter().map(|n| n.bits().div_ceil(64) * 8).sum::<u64>();
+        let peak_used_bytes = samples.iter().map(|s| s.used_limb_bytes_before).max().unwrap_or(0).max(final_bytes);
+        println!("BIG_NAT_PRESSURE node_only={node_only} allocations={allocations} collections={} peak_used_limb_bytes={peak_used_bytes} final_used_limb_bytes={final_bytes} samples={samples:?}", samples.len());
+        if node_only {
+            assert!(samples.is_empty());
+            assert!(peak_used_bytes > 100 * 1024 * 1024);
+        } else {
+            assert!(!samples.is_empty());
+            assert!(peak_used_bytes < 20 * 1024 * 1024);
+        }
+    }
+
+    #[test]
+    fn automatic_big_nat_byte_pressure() { big_nat_pressure_probe(false); }
+
+    #[test]
+    fn automatic_big_nat_node_only_reference() { big_nat_pressure_probe(true); }
+
+    #[test]
+    fn automatic_gc_crosses_threshold_with_suspended_outer_prefix() {
+        let mut arena = GlobalArena::new();
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let domain = arena.intern_sort(one);
+        let zero = arena.intern_sort(LevelId::ZERO);
+        let b0 = arena.intern_bvar(0);
+        let identity = arena.intern_lam(NameId::ANONYMOUS, domain, b0, BinderInfo::Default);
+        let mut root = zero;
+        for _ in 0..70_000 { root = arena.intern_app(identity, root); }
+        let env = KernelEnv::new(&arena);
+        let mut tc = TcState::new(&arena);
+        for _ in 0..200_000 {
+            let val = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+            tc.nbe.alloc_env(NbeEnvFrame { val, prev: EMPTY_ENV, len: 1 });
+            tc.nbe.alloc_spine(NbeSpine { arg: val, prev: EMPTY_SPINE });
+        }
+        // Model the suspended caller's owned prefix and free lists. The inner
+        // call uses the normal evaluator, collection trigger and nested scope.
+        let outer = tc.nbe.begin_reuse_scope();
+        gc::take_samples();
+        let result = eval_to_val(&env, &mut tc, DeltaMode::Full, root, false).unwrap();
+        assert!(matches!(tc.nbe.get_val(result), NbeVal::Sort(LevelId::ZERO)));
+        let samples = gc::take_samples();
+        assert!(!samples.is_empty(), "must cross the automatic GC threshold");
+        for sample in &samples {
+            assert_eq!(sample.prefix_protected, 600_000);
+            assert_eq!(sample.prefix_scanned, 0);
+            assert!(sample.live_slots <= sample.suffix_slots);
+            assert_eq!(sample.used_limb_bytes_before, 0);
+        }
+        println!("AUTOMATIC_NESTED_PREFIX collections={} samples={samples:?}", samples.len());
+        tc.nbe.end_reuse_scope(outer);
+    }
+
     #[test]
     fn empty_spine_append_preserves_handles_without_allocating() {
         let arena = GlobalArena::new();

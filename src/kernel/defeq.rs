@@ -1701,7 +1701,7 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
 #[inline]
 fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
     let mut cur = pool.strip_mdata(e);
-    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
     for _ in 0..max_steps {
         let hot = pool.get_expr(cur)?;
         match hot.tag {
@@ -1752,7 +1752,7 @@ fn try_eval_native_nat_before_unfold<'a>(
     let mut a0 = ExprId::INVALID;
     let mut a1 = ExprId::INVALID;
     let mut n_args = 0usize;
-    let max_steps = tc.pool.arena.expr_hot.len() + tc.pool.scratch_len() + 4;
+    let max_steps = tc.pool.arena().expr_hot.len() + tc.pool.scratch_len() + 4;
     let head = {
         let mut out = None;
         for _ in 0..max_steps {
@@ -2674,7 +2674,7 @@ fn delta_priority(
 ) -> Option<(u8, u32, u8)> {
     let mut cur = pool.strip_mdata(term);
     let mut spine_len = 0usize;
-    let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
     let mut head_hot = None;
     for _ in 0..max_steps {
         let hot = pool.get_expr(cur)?;

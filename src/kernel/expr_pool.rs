@@ -264,7 +264,7 @@ fn hash_expr_str(s: &str) -> u64 {
 /// Two-tier thread-local scratch expression pool over an immutable `GlobalArena`.
 #[derive(Debug)]
 pub struct ExprPool<'a> {
-    pub arena: &'a GlobalArena,
+    arena: &'a GlobalArena,
     pub levels: LevelPool<'a>,
     scratch_exprs: Vec<ExprHot>,
     scratch_cold_levels: Vec<LevelId>,
@@ -360,6 +360,22 @@ impl<'a> ExprStore for ExprPool<'a> {
 }
 
 impl<'a> ExprPool<'a> {
+    /// The immutable arena this pool and its level pool are bound to.
+    /// Construct a new pool to use a different arena; numeric IDs and caches
+    /// are meaningful only in the arena that assigned them.
+    ///
+    /// ```compile_fail
+    /// use fast_lean_kernel::{arena::intern::GlobalArena, kernel::expr_pool::ExprPool};
+    /// let a = GlobalArena::new();
+    /// let b = GlobalArena::new();
+    /// let mut pool = ExprPool::new(&a);
+    /// pool.arena = &b;
+    /// ```
+    #[inline]
+    pub fn arena(&self) -> &'a GlobalArena {
+        self.arena
+    }
+
     /// Create a new scratch pool borrowing `arena` and `arena.levels`.
     pub fn new(arena: &'a GlobalArena) -> Self {
         Self::with_levels(arena, LevelPool::from_arena(arena))
@@ -1746,6 +1762,31 @@ mod tests {
     use super::*;
     use crate::kernel::{KernelEnv, TcState};
     use crate::types::{Decl, DefinitionSafety, ReducibilityHints};
+
+    #[test]
+    fn application_cache_is_bound_to_its_original_arena() {
+        let mut a = GlobalArena::new();
+        let mut b = GlobalArena::new();
+        let af = a.intern_bvar(0);
+        let aa = a.intern_bvar(1);
+        let bf = b.intern_bvar(0);
+        let ba = b.intern_bvar(1);
+        assert_eq!((af, aa), (bf, ba));
+        b.intern_bvar(2);
+        let ax = a.intern_app(af, aa);
+        let bx = b.intern_app(bf, ba);
+        assert_ne!(ax, bx);
+        let mut ap = ExprPool::new(&a);
+        let mut bp = ExprPool::new(&b);
+        for _ in 0..3 {
+            assert!(std::ptr::eq(ap.arena(), &a));
+            assert!(std::ptr::eq(bp.arena(), &b));
+            assert_eq!(ap.mk_app(af, aa), ax);
+            assert_eq!(bp.mk_app(bf, ba), bx);
+            ap.clear_scratch();
+            bp.clear_scratch();
+        }
+    }
 
     #[test]
     fn global_app_cache_checks_full_keys_and_survives_scratch_reset() {
