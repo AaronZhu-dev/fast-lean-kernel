@@ -1,17 +1,23 @@
 //! Definitional Equality Engine (`is_def_eq`):
-//! Proof Irrelevance / Cheap-First Spine / Lazy Delta / Lam-Eta / Structure-Eta / Nat & Str Literals.
+//! Value-Level NbE (`is_def_eq_val`) with Local Structural Hash-Consing, Proof Irrelevance,
+//! Cheap-First Spine, Lazy Delta, Lam-Eta, Structure-Eta, and Native Nat & Str Literals.
 //! 100% iterative explicit-stack engine (zero `is_def_eq` OS stack recursion).
 //! OWNER: Role 2 (`nbe-defeq`).
 
 use crate::arena::scratch::GenMap;
 use crate::kernel::expr_pool::ExprPool;
-use crate::kernel::whnf::{self, two_consts_levels_equiv, unwrap_app_spine_into};
+use crate::kernel::whnf::{
+    self, unwrap_app_spine_into, DeltaMode, LevelSliceId, LevelSubstId, NbeVal, EMPTY_ENV,
+    EMPTY_LEVEL_SUBST, EMPTY_SPINE,
+};
 use crate::kernel::{infer, ExprStore, KernelEnv, LocalCtx, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
-    expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprId, ExprTag, FVarId,
-    KernelError, LevelId, NameId, QuotKind, ReducibilityHints,
+    expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
+    KernelError, LevelId, NameId, QuotKind, ReducibilityHints, SpineId, ValId,
 };
+use num_bigint::BigUint;
+use num_traits::ToPrimitive;
 
 pub fn is_def_eq_with_levels<'a>(
     _env: &KernelEnv<'a>,
@@ -31,26 +37,98 @@ pub(crate) struct PairSliceRef {
 const EMPTY_PAIR_SLICE: PairSliceRef = PairSliceRef { start: 0, len: 0 };
 
 #[derive(Debug)]
-pub(crate) struct DefEqScratch {
-    stack: Vec<DefEqFrame>,
-    whnf_core_cache: GenMap<ExprId, ExprId>,
-    prop_cache: GenMap<ExprId, bool>,
+pub(crate) struct DefEqValScratch {
+    stack: Vec<DefEqValFrame>,
+    /// Exact order-independent `(min(v1, v2), max(v1, v2)) -> bool` cache.
+    /// Defense #1: NEVER use transitive Union-Find!
+    val_defeq_cache: GenMap<(u32, u32), bool>,
+    /// Value-level `whnf_core` (`DeltaMode::Off`) cache within this `is_def_eq` call.
+    whnf_core_val_cache: GenMap<ValId, ValId>,
+    /// Value-level Proof Irrelevance cache: `None` = non-Prop, `Some(ty_val)` = Prop with type `ty_val`.
+    val_prop_cache: GenMap<ValId, Option<ValId>>,
+    /// Open-expression `is_prop` fallback cache.
+    expr_prop_cache: GenMap<ExprId, bool>,
+    /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
+    gc_epoch: u32,
 }
 
-impl DefEqScratch {
+impl DefEqValScratch {
     pub(crate) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(64),
-            whnf_core_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
-            prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
+            val_defeq_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            whnf_core_val_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            val_prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
+            expr_prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
+            gc_epoch: 0,
         }
     }
 
     #[inline]
     pub(crate) fn clear_o1(&mut self) {
         self.stack.clear();
-        self.whnf_core_cache.clear_o1();
-        self.prop_cache.clear_o1();
+        self.val_defeq_cache.clear_o1();
+        self.whnf_core_val_cache.clear_o1();
+        self.val_prop_cache.clear_o1();
+        self.expr_prop_cache.clear_o1();
+        self.gc_epoch = 0;
+    }
+
+    #[inline]
+    pub(crate) fn invalidate_after_gc(&mut self) {
+        self.val_defeq_cache.clear_o1();
+        self.whnf_core_val_cache.clear_o1();
+        self.val_prop_cache.clear_o1();
+        self.expr_prop_cache.clear_o1();
+        self.gc_epoch = self.gc_epoch.wrapping_add(1);
+    }
+
+    pub(crate) fn for_each_stack_root(&self, mut visit: impl FnMut(whnf::NbeGcRoot)) {
+        for frame in &self.stack {
+            match *frame {
+                DefEqValFrame::CacheResult { .. }
+                | DefEqValFrame::RestoreCtx { .. }
+                | DefEqValFrame::AndList { .. }
+                | DefEqValFrame::StructEtaType { .. }
+                | DefEqValFrame::ProjArgsThen { .. } => {}
+                DefEqValFrame::DefShortcutArgs { cur1, cur2, .. }
+                | DefEqValFrame::ProjShortcutArgs { cur1, cur2, .. }
+                | DefEqValFrame::ClosureEnvShortcut { cur1, cur2, .. } => {
+                    visit(whnf::NbeGcRoot::Val(cur1));
+                    visit(whnf::NbeGcRoot::Val(cur2));
+                }
+                DefEqValFrame::RecShortcutArgs { t1, t2, .. } => {
+                    visit(whnf::NbeGcRoot::Val(t1));
+                    visit(whnf::NbeGcRoot::Val(t2));
+                }
+                DefEqValFrame::ForallDomVal {
+                    env1,
+                    env2,
+                    dom1_val,
+                    ..
+                }
+                | DefEqValFrame::LamDomVal {
+                    env1,
+                    env2,
+                    dom1_val,
+                    ..
+                } => {
+                    visit(whnf::NbeGcRoot::Env(env1));
+                    visit(whnf::NbeGcRoot::Env(env2));
+                    visit(whnf::NbeGcRoot::Val(dom1_val));
+                }
+                DefEqValFrame::LamEtaDomVal {
+                    dom1_val,
+                    env1,
+                    other_val,
+                    ..
+                } => {
+                    visit(whnf::NbeGcRoot::Val(dom1_val));
+                    visit(whnf::NbeGcRoot::Env(env1));
+                    visit(whnf::NbeGcRoot::Val(other_val));
+                }
+            }
+        }
     }
 
     pub(crate) fn shrink_if_bloated(&mut self) {
@@ -58,177 +136,31 @@ impl DefEqScratch {
             self.stack.clear();
             self.stack.shrink_to(1_024);
         }
-        self.whnf_core_cache.shrink_to_if_gt(1 << 14, 1 << 8);
-        self.prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
+        self.val_defeq_cache.shrink_to_if_gt(1 << 14, 1 << 8);
+        self.whnf_core_val_cache.shrink_to_if_gt(1 << 14, 1 << 8);
+        self.val_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
+        self.expr_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
     }
 }
 
-/// Definitional equality check following the exact 8-step order from `SPEC.md §2.4`:
-/// 1. Strip `MData`, syntactic `==`
+/// Definitional equality check following the exact 8-step order from `SPEC.md §2.4`
+/// in the NbE value domain (`ValId`, zero `eval ↔ readback` ping-pong):
+/// 1. Strip `MData`, syntactic / hash-consed `==`
 /// 2. Order-independent exact pair cache `(min(a,b), max(a,b))` (Defense #1: NO Union-Find!)
-/// 3. `whnf_core` on both sides
-/// 4. Structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `ForallE` telescope)
+/// 3. Value-level `whnf_core` (`DeltaMode::Off`) on both sides
+/// 4. Structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `Pi` telescope)
 /// 5. Proof Irrelevance BEFORE comparing `Prop` ctor args or `Lam` bodies (Defense #2)
 /// 6. Lazy Delta + Same-Head Spine loop (`Lam`, cheap-first `Constructor`, positive-only `Definition`/`Theorem`)
 /// 7. Post-delta normal-form checks (`LitNat`, `LitStr`, `Lam`-Eta, Structure-Eta, stuck neutrals)
-/// 8. Store final `bool` in `tc.scratch.defeq_cache`
+/// 8. Store final `bool` in `tc.scratch.defeq_cache` (+ `SessionCache` when closed & true)
 pub fn is_def_eq<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     t1: ExprId,
     t2: ExprId,
 ) -> Result<bool, KernelError> {
-    let entry_ctx_len = tc.local_ctx.len();
-    let res = is_def_eq_iter(env, tc, t1, t2);
-    if res.is_err() {
-        tc.local_ctx.pop_to(entry_ctx_len);
-    }
-    res
-}
-
-#[derive(Debug)]
-enum DefEqFrame {
-    CacheResult {
-        cache_key: (u32, u32),
-    },
-    RestoreCtx {
-        saved_len: usize,
-    },
-    AndList {
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    DefShortcutArgs {
-        cur1: ExprId,
-        cur2: ExprId,
-        h1: ExprId,
-        h2: ExprId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    ProjShortcutArgs {
-        cur1: ExprId,
-        cur2: ExprId,
-        h1: ExprId,
-        h2: ExprId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    RecShortcutArgs {
-        t1: ExprId,
-        t2: ExprId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    ForallDom {
-        b1: ExprId,
-        b2: ExprId,
-        info: BinderInfo,
-        inst_d1: ExprId,
-        fvars_fwd: Vec<ExprId>,
-        saved_len: usize,
-    },
-    LamDom {
-        b1: ExprId,
-        b2: ExprId,
-        info: BinderInfo,
-        inst_d1: ExprId,
-        fvars_fwd: Vec<ExprId>,
-        saved_len: usize,
-    },
-    LamEtaDom {
-        dom1: ExprId,
-        body1: ExprId,
-        info1: BinderInfo,
-        other: ExprId,
-    },
-    StructEtaType {
-        pairs: PairSliceRef,
-    },
-    ProjArgsThen {
-        pairs: PairSliceRef,
-    },
-}
-
-enum DefEqState {
-    CheckPair {
-        t1: ExprId,
-        t2: ExprId,
-    },
-    CheckPairWhnfCore {
-        t1: ExprId,
-        t2: ExprId,
-    },
-    Step6Loop {
-        cur1: ExprId,
-        cur2: ExprId,
-        first_iter: bool,
-    },
-    ContinueLazyDelta {
-        cur1: ExprId,
-        cur2: ExprId,
-        h1: ExprId,
-        h2: ExprId,
-    },
-    ForallLoop {
-        e1: ExprId,
-        e2: ExprId,
-        fvars_fwd: Vec<ExprId>,
-        saved_len: usize,
-    },
-    LamLoop {
-        e1: ExprId,
-        e2: ExprId,
-        fvars_fwd: Vec<ExprId>,
-        saved_len: usize,
-    },
-    PostDelta {
-        cur1: ExprId,
-        cur2: ExprId,
-    },
-    Return(bool),
-}
-
-#[inline]
-fn pop_pair_slice(pair_buf: &mut Vec<(ExprId, ExprId)>, pairs: PairSliceRef) {
-    if pairs.len > 0 {
-        debug_assert!(pairs.start as usize <= pair_buf.len());
-        pair_buf.truncate(pairs.start as usize);
-    }
-}
-
-#[inline]
-fn enter_and_list_buf(
-    pairs: PairSliceRef,
-    pair_buf: &mut Vec<(ExprId, ExprId)>,
-    stack: &mut Vec<DefEqFrame>,
-) -> DefEqState {
-    if pairs.len == 0 {
-        return DefEqState::Return(true);
-    }
-    let first = pair_buf[pairs.start as usize];
-    if pairs.len == 1 {
-        pop_pair_slice(pair_buf, pairs);
-        return DefEqState::CheckPair {
-            t1: first.0,
-            t2: first.1,
-        };
-    }
-    stack.push(DefEqFrame::AndList { pairs, idx: 1 });
-    DefEqState::CheckPair {
-        t1: first.0,
-        t2: first.1,
-    }
-}
-
-fn is_def_eq_iter<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    root1: ExprId,
-    root2: ExprId,
-) -> Result<bool, KernelError> {
-    let t1 = tc.pool.strip_mdata(root1);
-    let t2 = tc.pool.strip_mdata(root2);
+    let t1 = tc.pool.strip_mdata(t1);
+    let t2 = tc.pool.strip_mdata(t2);
     if t1 == t2 {
         return Ok(true);
     }
@@ -252,477 +184,872 @@ fn is_def_eq_iter<'a>(
         }
     }
 
-    let pair_mark = tc.scratch.defeq_pair_buf.len();
+    let entry_ctx_len = tc.local_ctx.len();
+    let nbe_mark = tc.nbe.mark();
+    let big_nat_mark = tc.scratch.big_nats.len();
+    let pair_mark = tc.scratch.defeq_val_pair_buf.len();
+    let val_mark = tc.scratch.val_buf.len();
     let expr_mark = tc.scratch.expr_buf.len();
-    let mut ds = tc.scratch.take_defeq_scratch();
-    let res = is_def_eq_loop(env, tc, t1, t2, &mut ds);
-    for frame in ds.stack.drain(..) {
-        match frame {
-            DefEqFrame::ForallDom { fvars_fwd, .. } | DefEqFrame::LamDom { fvars_fwd, .. } => {
-                tc.scratch.return_expr_vec(fvars_fwd);
+    let prev_reuse = tc.nbe.begin_reuse_scope();
+    let prev_big_free = std::mem::take(&mut tc.scratch.big_nat_free);
+    let mut collector = whnf::NbeCollector::new(tc);
+    let prev_intern_enabled = tc.scratch.nbe_intern.enabled;
+    tc.scratch.nbe_intern.clear_o1();
+    tc.scratch.nbe_intern.enabled = true;
+
+    let v1 = whnf::intern_expr_to_val(env, tc, t1);
+    let v2 = whnf::intern_expr_to_val(env, tc, t2);
+    let mut ds = tc.scratch.take_defeq_val_scratch();
+    let res = is_def_eq_val_loop(env, tc, v1, v2, &mut collector, &mut ds);
+
+    if res.is_err() {
+        tc.local_ctx.pop_to(entry_ctx_len);
+    }
+    tc.scratch.return_defeq_val_scratch(ds);
+    tc.scratch.defeq_val_pair_buf.truncate(pair_mark);
+    tc.scratch.val_buf.truncate(val_mark);
+    tc.scratch.expr_buf.truncate(expr_mark);
+    tc.nbe.end_reuse_scope(prev_reuse);
+    tc.scratch.big_nat_free = prev_big_free;
+    tc.nbe.rollback(nbe_mark);
+    tc.scratch.big_nats.truncate(big_nat_mark);
+    tc.scratch
+        .big_nat_free
+        .retain(|&id| (id as usize) < big_nat_mark);
+    tc.scratch.nbe_intern.clear_o1();
+    tc.scratch.nbe_intern.enabled = prev_intern_enabled;
+
+    if let Ok(eq) = res {
+        tc.scratch.defeq_cache.insert(cache_key, eq);
+        if eq {
+            if let Some(sc) = env.session_cache {
+                if let (Some(c1), Some(c2)) = (
+                    ClosedExprId::try_from_arena(env.arena, t1),
+                    ClosedExprId::try_from_arena(env.arena, t2),
+                ) {
+                    sc.insert_defeq_true(c1, c2, tc.current_decl_id);
+                }
             }
-            _ => {}
         }
     }
-    tc.scratch.return_defeq_scratch(ds);
-    tc.scratch.defeq_pair_buf.truncate(pair_mark);
-    tc.scratch.expr_buf.truncate(expr_mark);
     res
 }
 
-fn is_def_eq_loop<'a>(
+#[derive(Debug)]
+enum DefEqValFrame {
+    CacheResult {
+        cache_key: (u32, u32),
+        expr_key: Option<(u32, u32)>,
+        epoch: u32,
+    },
+    RestoreCtx {
+        saved_len: usize,
+    },
+    AndList {
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    DefShortcutArgs {
+        cur1: ValId,
+        cur2: ValId,
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    ProjShortcutArgs {
+        cur1: ValId,
+        cur2: ValId,
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    RecShortcutArgs {
+        t1: ValId,
+        t2: ValId,
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    ClosureEnvShortcut {
+        cur1: ValId,
+        cur2: ValId,
+        pairs: PairSliceRef,
+        idx: usize,
+    },
+    ForallDomVal {
+        b1: ExprId,
+        env1: EnvId,
+        env1_len: u32,
+        ls1: LevelSubstId,
+        b2: ExprId,
+        env2: EnvId,
+        env2_len: u32,
+        ls2: LevelSubstId,
+        info: BinderInfo,
+        dom1_raw: ExprId,
+        dom1_val: ValId,
+        saved_len: usize,
+    },
+    LamDomVal {
+        b1: ExprId,
+        env1: EnvId,
+        env1_len: u32,
+        ls1: LevelSubstId,
+        b2: ExprId,
+        env2: EnvId,
+        env2_len: u32,
+        ls2: LevelSubstId,
+        info: BinderInfo,
+        dom1_raw: ExprId,
+        dom1_val: ValId,
+        saved_len: usize,
+    },
+    LamEtaDomVal {
+        dom1_raw: ExprId,
+        dom1_val: ValId,
+        body1: ExprId,
+        env1: EnvId,
+        env1_len: u32,
+        ls1: LevelSubstId,
+        info1: BinderInfo,
+        other_val: ValId,
+    },
+    StructEtaType {
+        pairs: PairSliceRef,
+    },
+    ProjArgsThen {
+        pairs: PairSliceRef,
+    },
+}
+
+enum DefEqValState {
+    CheckPair {
+        v1: ValId,
+        v2: ValId,
+    },
+    CheckPairWhnfCore {
+        v1: ValId,
+        v2: ValId,
+    },
+    Step6Loop {
+        cur1: ValId,
+        cur2: ValId,
+        first_iter: bool,
+    },
+    ContinueLazyDelta {
+        cur1: ValId,
+        cur2: ValId,
+    },
+    ForallValLoop {
+        e1: ExprId,
+        env1: EnvId,
+        env1_len: u32,
+        ls1: LevelSubstId,
+        e2: ExprId,
+        env2: EnvId,
+        env2_len: u32,
+        ls2: LevelSubstId,
+        saved_len: usize,
+    },
+    LamValLoop {
+        e1: ExprId,
+        env1: EnvId,
+        env1_len: u32,
+        ls1: LevelSubstId,
+        e2: ExprId,
+        env2: EnvId,
+        env2_len: u32,
+        ls2: LevelSubstId,
+        saved_len: usize,
+    },
+    PostDelta {
+        cur1: ValId,
+        cur2: ValId,
+    },
+    Return(bool),
+}
+
+#[inline]
+fn pop_val_pair_slice(pair_buf: &mut Vec<(ValId, ValId)>, pairs: PairSliceRef) {
+    if pairs.len > 0 {
+        debug_assert!(pairs.start as usize <= pair_buf.len());
+        pair_buf.truncate(pairs.start as usize);
+    }
+}
+
+#[inline]
+fn enter_val_and_list_buf(
+    pairs: PairSliceRef,
+    pair_buf: &mut Vec<(ValId, ValId)>,
+    stack: &mut Vec<DefEqValFrame>,
+) -> DefEqValState {
+    if pairs.len == 0 {
+        return DefEqValState::Return(true);
+    }
+    let first = pair_buf[pairs.start as usize];
+    if pairs.len == 1 {
+        pop_val_pair_slice(pair_buf, pairs);
+        return DefEqValState::CheckPair {
+            v1: first.0,
+            v2: first.1,
+        };
+    }
+    stack.push(DefEqValFrame::AndList { pairs, idx: 1 });
+    DefEqValState::CheckPair {
+        v1: first.0,
+        v2: first.1,
+    }
+}
+
+#[inline]
+fn eval_val_with_roots<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    root1: ExprId,
-    root2: ExprId,
-    ds: &mut DefEqScratch,
+    val: ValId,
+    other: ValId,
+    mode: DeltaMode,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<ValId, KernelError> {
+    let mut roots = whnf::DefEqGcRoots {
+        ds,
+        cur_v1: val,
+        cur_v2: other,
+    };
+    whnf::eval_val_to_whnf(env, tc, val, mode, Some(collector), Some(&mut roots))
+}
+
+#[inline]
+fn whnf_core_val_cached<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    other: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<ValId, KernelError> {
+    if let Some(&cached) = ds.whnf_core_val_cache.get(&val) {
+        return Ok(cached);
+    }
+    let res = eval_val_with_roots(env, tc, val, other, DeltaMode::Off, collector, ds)?;
+    ds.whnf_core_val_cache.insert(val, res);
+    Ok(res)
+}
+
+#[inline]
+fn unfold_val_with_roots<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    other: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<ValId>, KernelError> {
+    let mut roots = whnf::DefEqGcRoots {
+        ds,
+        cur_v1: val,
+        cur_v2: other,
+    };
+    whnf::unfold_val_one_step_whnf_core(env, tc, val, collector, Some(&mut roots))
+}
+
+#[inline]
+fn step_proj_val_with_roots<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    other: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<ValId>, KernelError> {
+    let mut roots = whnf::DefEqGcRoots {
+        ds,
+        cur_v1: val,
+        cur_v2: other,
+    };
+    whnf::step_proj_val_once_whnf_core(env, tc, val, collector, Some(&mut roots))
+}
+
+#[inline]
+fn materialize_dom_expr<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    dom_raw: ExprId,
+    env_id: EnvId,
+    ls_id: LevelSubstId,
+    dom_val: ValId,
+) -> Result<ExprId, KernelError> {
+    if let Some(hot) = tc.pool.get_expr(dom_raw) {
+        if (hot.loose_bvar_range == 0 || env_id == EMPTY_ENV)
+            && ((hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 || ls_id.is_empty())
+        {
+            return Ok(dom_raw);
+        }
+    }
+    whnf::readback_val_public(env, tc, dom_val)
+}
+
+#[inline]
+fn unwrap_val_spine_into(tc: &mut TcState<'_>, mut spine: SpineId) -> usize {
+    let start = tc.scratch.val_buf.len();
+    while spine != EMPTY_SPINE {
+        let node = *tc.nbe.get_spine(spine);
+        tc.scratch.val_buf.push(node.arg);
+        spine = node.prev;
+    }
+    tc.scratch.val_buf.len() - start
+}
+
+fn is_def_eq_val_loop<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    root1: ValId,
+    root2: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
 ) -> Result<bool, KernelError> {
-    let mut state = DefEqState::CheckPair {
-        t1: root1,
-        t2: root2,
+    let mut state = DefEqValState::CheckPair {
+        v1: root1,
+        v2: root2,
     };
 
     loop {
         match state {
-            DefEqState::CheckPair { t1, t2 } => {
-                // Step 1: Strip MData, syntactic equality fast-path.
-                let t1 = tc.pool.strip_mdata(t1);
-                let t2 = tc.pool.strip_mdata(t2);
-                if t1 == t2 {
-                    state = DefEqState::Return(true);
+            DefEqValState::CheckPair { v1, v2 } => {
+                // Step 1: Structural hash-consed pointer equality fast-path.
+                if v1 == v2 {
+                    state = DefEqValState::Return(true);
+                    continue;
+                }
+
+                // Step 1.5: Same-syntax closure fast-path (`Lam`/`Pi`/`Thunk` with identical
+                // `ExprId` and equivalent `lsubst` whose live `0..loose_bvar_range` env entries
+                // are already pointer-equal or cached `true` in `val_defeq_cache`).
+                if same_expr_closure_envs_already_eq(tc, v1, v2, ds) {
+                    state = DefEqValState::Return(true);
                     continue;
                 }
 
                 // Step 2: Order-independent exact pair cache (Defense #1: ZERO Union-Find).
-                let cache_key = if t1.0 <= t2.0 {
-                    (t1.0, t2.0)
+                let cache_key = if v1.0 <= v2.0 {
+                    (v1.0, v2.0)
                 } else {
-                    (t2.0, t1.0)
+                    (v2.0, v1.0)
                 };
-                if let Some(&cached) = tc.scratch.defeq_cache.get(&cache_key) {
-                    state = DefEqState::Return(cached);
+                if let Some(&cached) = ds.val_defeq_cache.get(&cache_key) {
+                    state = DefEqValState::Return(cached);
                     continue;
                 }
-                if let Some(sc) = env.session_cache {
-                    if let (Some(c1), Some(c2)) = (
-                        ClosedExprId::try_from_arena(env.arena, t1),
-                        ClosedExprId::try_from_arena(env.arena, t2),
-                    ) {
-                        if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
-                            tc.scratch.defeq_cache.insert(cache_key, true);
-                            state = DefEqState::Return(true);
-                            continue;
+
+                // Cross-call cache hit for closed thunks (reuses `defeq_cache` / `session_cache`).
+                let expr_key = if let (
+                    NbeVal::Thunk {
+                        expr: e1,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                    },
+                    NbeVal::Thunk {
+                        expr: e2,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                    },
+                ) = (*tc.nbe.get_val(v1), *tc.nbe.get_val(v2))
+                {
+                    let ekey = if e1.0 <= e2.0 {
+                        (e1.0, e2.0)
+                    } else {
+                        (e2.0, e1.0)
+                    };
+                    if let Some(&cached) = tc.scratch.defeq_cache.get(&ekey) {
+                        ds.val_defeq_cache.insert(cache_key, cached);
+                        state = DefEqValState::Return(cached);
+                        continue;
+                    }
+                    if let Some(sc) = env.session_cache {
+                        if let (Some(c1), Some(c2)) = (
+                            ClosedExprId::try_from_arena(env.arena, e1),
+                            ClosedExprId::try_from_arena(env.arena, e2),
+                        ) {
+                            if sc.get_defeq_true(c1, c2, tc.current_decl_id) {
+                                tc.scratch.defeq_cache.insert(ekey, true);
+                                ds.val_defeq_cache.insert(cache_key, true);
+                                state = DefEqValState::Return(true);
+                                continue;
+                            }
                         }
                     }
-                }
-                ds.stack.push(DefEqFrame::CacheResult { cache_key });
+                    Some(ekey)
+                } else {
+                    None
+                };
 
-                // Step 2.5: Positive-only pre-`whnf_core` structural congruence for same-head `Recursor`
-                // applications (`Nat.rec` on huge `LitNat` / symbolic `major` avoids `O(2^K)` unrolling).
-                if let Some(pairs) = try_rec_shortcut(env, tc, t1, t2)? {
+                ds.stack.push(DefEqValFrame::CacheResult {
+                    cache_key,
+                    expr_key,
+                    epoch: ds.gc_epoch,
+                });
+
+                // Step 2.5: Positive-only pre-`whnf_core` structural congruence for same-head
+                // `Nat.rec` applications on large numeric majors (`LitNat >= 16`).
+                if let Some(pairs) = try_rec_shortcut_val(env, tc, v1, v2, ds)? {
                     if pairs.len == 0 {
-                        state = DefEqState::Return(true);
+                        state = DefEqValState::Return(true);
                     } else {
-                        let first = tc.scratch.defeq_pair_buf[pairs.start as usize];
-                        ds.stack.push(DefEqFrame::RecShortcutArgs {
-                            t1,
-                            t2,
+                        let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                        ds.stack.push(DefEqValFrame::RecShortcutArgs {
+                            t1: v1,
+                            t2: v2,
                             pairs,
                             idx: 1,
                         });
-                        state = DefEqState::CheckPair {
-                            t1: first.0,
-                            t2: first.1,
+                        state = DefEqValState::CheckPair {
+                            v1: first.0,
+                            v2: first.1,
                         };
                     }
                     continue;
                 }
 
-                state = DefEqState::CheckPairWhnfCore { t1, t2 };
+                // Step 2.6: Positive-only pre-`whnf_core` environment congruence for same-`ExprId`
+                // `Lam`/`Pi`/`Thunk` closures differing only in a handful of live env bindings.
+                if let Some(pairs) = try_same_expr_closure_env_shortcut(env, tc, v1, v2, ds) {
+                    if pairs.len == 0 {
+                        state = DefEqValState::Return(true);
+                    } else {
+                        let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                        ds.stack.push(DefEqValFrame::RecShortcutArgs {
+                            t1: v1,
+                            t2: v2,
+                            pairs,
+                            idx: 1,
+                        });
+                        state = DefEqValState::CheckPair {
+                            v1: first.0,
+                            v2: first.1,
+                        };
+                    }
+                    continue;
+                }
+
+                state = DefEqValState::CheckPairWhnfCore { v1, v2 };
             }
 
-            DefEqState::CheckPairWhnfCore { t1, t2 } => {
-                // Step 3: `whnf_core` on both sides (NO head delta).
-                let w1_raw = whnf::whnf_core_cached(env, tc, t1, &mut ds.whnf_core_cache)?;
-                let w1 = tc.pool.strip_mdata(w1_raw);
-                let w2_raw = whnf::whnf_core_cached(env, tc, t2, &mut ds.whnf_core_cache)?;
-                let w2 = tc.pool.strip_mdata(w2_raw);
+            DefEqValState::CheckPairWhnfCore { v1, v2 } => {
+                let orig_e1 = match *tc.nbe.get_val(v1) {
+                    NbeVal::Thunk {
+                        expr,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                    }
+                    | NbeVal::Lam {
+                        expr,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                        ..
+                    } => Some(expr),
+                    _ => None,
+                };
+                let orig_e2 = match *tc.nbe.get_val(v2) {
+                    NbeVal::Thunk {
+                        expr,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                    }
+                    | NbeVal::Lam {
+                        expr,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                        ..
+                    } => Some(expr),
+                    _ => None,
+                };
+
+                // Step 3: Value-level `whnf_core` (`DeltaMode::Off`) on both sides.
+                let w1 = whnf_core_val_cached(env, tc, v1, v2, collector, ds)?;
+                let w2 = whnf_core_val_cached(env, tc, v2, w1, collector, ds)?;
 
                 // Step 4: Safe structural fast-paths (before `infer_type`).
-                if let Some(next_state) = try_structural_fast_paths(tc, w1, w2)? {
+                if let Some(next_state) = try_structural_fast_paths_val(env, tc, w1, w2, ds)? {
                     state = next_state;
                     continue;
                 }
 
-                // Step 5: Proof Irrelevance (Defense #2 — BEFORE comparing `Prop` ctor args or `Lam` bodies!).
-                // Short-circuit `!p1` BEFORE inferring `ty2` or checking `p2`, while strictly preserving
-                // Defense #2 `ensure_sort` validation inside `is_prop_cached`!
-                let ty1 = if let Some(&c) = tc.scratch.infer_cache.get(&t1.0) {
-                    ExprId(c)
-                } else if w1 != t1 {
-                    if let Some(&c) = tc.scratch.infer_cache.get(&w1.0) {
-                        ExprId(c)
-                    } else {
-                        infer::infer_type(env, tc, w1)?
-                    }
-                } else {
-                    infer::infer_type(env, tc, w1)?
-                };
-                if is_prop_cached(env, tc, ty1, &mut ds.prop_cache)? {
-                    let ty2 = if let Some(&c) = tc.scratch.infer_cache.get(&t2.0) {
-                        ExprId(c)
-                    } else if w2 != t2 {
-                        if let Some(&c) = tc.scratch.infer_cache.get(&w2.0) {
-                            ExprId(c)
-                        } else {
-                            infer::infer_type(env, tc, w2)?
-                        }
-                    } else {
-                        infer::infer_type(env, tc, w2)?
-                    };
-                    if is_prop_cached(env, tc, ty2, &mut ds.prop_cache)? {
-                        state = DefEqState::CheckPair { t1: ty1, t2: ty2 };
+                // Step 5: Proof Irrelevance (Defense #2 — BEFORE comparing `Prop` ctor args or
+                // `Lam` bodies!). O(1) non-Prop fast bypass ONLY for guaranteed well-typed
+                // non-Prop heads; all other values fall back to `infer_cache` / `readback_val`
+                // + `infer_type` + strict `ensure_sort` (`#14807`).
+                if let Some(ty1_val) = check_val_is_prop(env, tc, w1, orig_e1, ds)? {
+                    if let Some(ty2_val) = check_val_is_prop(env, tc, w2, orig_e2, ds)? {
+                        state = DefEqValState::CheckPair {
+                            v1: ty1_val,
+                            v2: ty2_val,
+                        };
                         continue;
                     }
                 }
 
-                // Step 6: Lazy Delta + Same-Head Spine Loop.
-                state = DefEqState::Step6Loop {
+                // Step 6: Lazy Delta + Same-Head Spine Loop directly in `NbeVal`.
+                state = DefEqValState::Step6Loop {
                     cur1: w1,
                     cur2: w2,
                     first_iter: true,
                 };
             }
 
-            DefEqState::Step6Loop {
+            DefEqValState::Step6Loop {
                 cur1,
                 cur2,
                 first_iter,
             } => {
-                let cur1 = tc.pool.strip_mdata(cur1);
-                let cur2 = tc.pool.strip_mdata(cur2);
-
                 if !first_iter {
-                    if let Some(next_state) = try_structural_fast_paths(tc, cur1, cur2)? {
+                    if let Some(next_state) =
+                        try_structural_fast_paths_val(env, tc, cur1, cur2, ds)?
+                    {
                         state = next_state;
                         continue;
                     }
                 }
 
-                // `Lam` vs `Lam` telescope.
-                if let (Some(h1), Some(h2)) = (tc.pool.get_expr(cur1), tc.pool.get_expr(cur2)) {
-                    if h1.tag == ExprTag::Lam && h2.tag == ExprTag::Lam {
-                        state = DefEqState::LamLoop {
-                            e1: cur1,
-                            e2: cur2,
-                            fvars_fwd: tc.scratch.take_expr_vec(),
+                match (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)) {
+                    // `Lam` vs `Lam` telescope in O(1) environment extension (no `instantiate_bvars`).
+                    (
+                        NbeVal::Lam {
+                            expr: e1,
+                            env: env1,
+                            lsubst: ls1,
+                            ..
+                        },
+                        NbeVal::Lam {
+                            expr: e2,
+                            env: env2,
+                            lsubst: ls2,
+                            ..
+                        },
+                    ) => {
+                        if e1 == e2 {
+                            if let Some(pairs) =
+                                try_same_expr_closure_env_shortcut(env, tc, cur1, cur2, ds)
+                            {
+                                if pairs.len == 0 {
+                                    state = DefEqValState::Return(true);
+                                } else {
+                                    let first =
+                                        tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                                    ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
+                                        cur1,
+                                        cur2,
+                                        pairs,
+                                        idx: 1,
+                                    });
+                                    state = DefEqValState::CheckPair {
+                                        v1: first.0,
+                                        v2: first.1,
+                                    };
+                                }
+                                continue;
+                            }
+                        }
+                        let env1_len = whnf::compute_env_len(tc, env1);
+                        let env2_len = whnf::compute_env_len(tc, env2);
+                        state = DefEqValState::LamValLoop {
+                            e1,
+                            env1,
+                            env1_len,
+                            ls1,
+                            e2,
+                            env2,
+                            env2_len,
+                            ls2,
                             saved_len: tc.local_ctx.len(),
                         };
                         continue;
                     }
-                }
 
-                // Same-head spine check using reusable `tc.scratch.expr_buf`.
-                let expr_mark = tc.scratch.expr_buf.len();
-                let h1 = unwrap_app_spine_into(&tc.pool, cur1, &mut tc.scratch.expr_buf)?;
-                let a1_end = tc.scratch.expr_buf.len();
-                let h2 = unwrap_app_spine_into(&tc.pool, cur2, &mut tc.scratch.expr_buf)?;
-                let a2_end = tc.scratch.expr_buf.len();
-                let a1_len = a1_end - expr_mark;
-                let a2_len = a2_end - a1_end;
-
-                if let (Some(hot1), Some(hot2)) = (tc.pool.get_expr(h1), tc.pool.get_expr(h2)) {
-                    if hot1.tag == ExprTag::Proj
-                        && hot2.tag == ExprTag::Proj
-                        && hot1.a == hot2.a
-                        && hot1.b == hot2.b
-                        && a1_len == a2_len
-                    {
-                        let struct_name = NameId(hot1.a);
-                        let se1 = tc.pool.strip_mdata(ExprId(hot1.c));
-                        let se2 = tc.pool.strip_mdata(ExprId(hot2.c));
-                        let skip_shortcut = proj_se_may_reduce_to_struct_ctor(
-                            env,
-                            &tc.pool,
-                            tc.decl_cutoff,
-                            struct_name,
-                            se1,
-                            &mut tc.scratch.expr_buf,
-                        ) || (se2 != se1
-                            && proj_se_may_reduce_to_struct_ctor(
-                                env,
-                                &tc.pool,
-                                tc.decl_cutoff,
-                                struct_name,
-                                se2,
-                                &mut tc.scratch.expr_buf,
-                            ));
-                        if !skip_shortcut {
-                            let pairs = if se1 != se2 {
-                                build_pairs_with_prefix_cheap_first_into(
-                                    &tc.pool,
+                    // Same-head `NeutralProj` shortcut.
+                    (
+                        NbeVal::NeutralProj {
+                            struct_name: s1,
+                            field_idx: f1,
+                            struct_val: sv1,
+                            spine: sp1,
+                        },
+                        NbeVal::NeutralProj {
+                            struct_name: s2,
+                            field_idx: f2,
+                            struct_val: sv2,
+                            spine: sp2,
+                        },
+                    ) if s1 == s2 && f1 == f2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len == a2_len {
+                            let skip_shortcut =
+                                proj_val_may_reduce_to_struct_ctor(env, tc, s1, sv1)
+                                    || (sv2 != sv1
+                                        && proj_val_may_reduce_to_struct_ctor(env, tc, s1, sv2));
+                            if !skip_shortcut {
+                                let prefix = (sv1 != sv2).then_some((sv1, sv2));
+                                let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                    tc,
                                     env,
-                                    tc.decl_cutoff,
-                                    Some((ExprId(hot1.c), ExprId(hot2.c))),
-                                    &tc.scratch.expr_buf[expr_mark..a1_end],
-                                    &tc.scratch.expr_buf[a1_end..a2_end],
-                                    &mut tc.scratch.defeq_pair_buf,
-                                )
-                            } else {
-                                build_pairs_cheap_first_into(
-                                    &tc.pool,
-                                    env,
-                                    tc.decl_cutoff,
-                                    &tc.scratch.expr_buf[expr_mark..a1_end],
-                                    &tc.scratch.expr_buf[a1_end..a2_end],
-                                    &mut tc.scratch.defeq_pair_buf,
-                                )
-                            };
-                            tc.scratch.expr_buf.truncate(expr_mark);
-                            if pairs.len == 0 {
-                                state = DefEqState::Return(true);
-                                continue;
-                            }
-                            let first = tc.scratch.defeq_pair_buf[pairs.start as usize];
-                            ds.stack.push(DefEqFrame::ProjShortcutArgs {
-                                cur1,
-                                cur2,
-                                h1,
-                                h2,
-                                pairs,
-                                idx: 1,
-                            });
-                            state = DefEqState::CheckPair {
-                                t1: first.0,
-                                t2: first.1,
-                            };
-                            continue;
-                        }
-                    }
-
-                    if hot1.tag == ExprTag::Const
-                        && hot2.tag == ExprTag::Const
-                        && NameId(hot1.a) == NameId(hot2.a)
-                        && a1_len == a2_len
-                    {
-                        let cname = NameId(hot1.a);
-                        if env.has_ctor(tc.decl_cutoff, cname) {
-                            // Constructor: injective, strictly cheap-first comparison (Defense #5).
-                            if !two_consts_levels_equiv(&mut tc.pool, h1, h2)? {
-                                tc.scratch.expr_buf.truncate(expr_mark);
-                                state = DefEqState::Return(false);
-                                continue;
-                            }
-                            let pairs = build_pairs_cheap_first_into(
-                                &tc.pool,
-                                env,
-                                tc.decl_cutoff,
-                                &tc.scratch.expr_buf[expr_mark..a1_end],
-                                &tc.scratch.expr_buf[a1_end..a2_end],
-                                &mut tc.scratch.defeq_pair_buf,
-                            );
-                            tc.scratch.expr_buf.truncate(expr_mark);
-                            state = enter_and_list_buf(
-                                pairs,
-                                &mut tc.scratch.defeq_pair_buf,
-                                &mut ds.stack,
-                            );
-                            continue;
-                        }
-
-                        if is_unfoldable_def(env, tc.decl_cutoff, cname)
-                            && two_consts_levels_equiv(&mut tc.pool, h1, h2)?
-                        {
-                            let did = env
-                                .get_registered(tc.decl_cutoff, cname)
-                                .expect("unfoldable def must be registered");
-                            let meta = env.arena.get_decl_meta(did);
-                            let tracked = (meta.lam_arity as usize).min(64);
-                            let use_used_mask = tracked > 0 && a1_len >= tracked;
-
-                            let mut all_quick_eq = true;
-                            let is_ordinary_regular = matches!(
-                                delta_priority(env, &tc.pool, tc.decl_cutoff, cur1),
-                                Some((2, _, _))
-                            );
-                            let mut all_truly_cheap = !is_ordinary_regular;
-                            let mut differing_args = 0u64;
-                            let mut untracked_difference = false;
-                            let mut any_nat_rec_diff = false;
-                            let is_abbrev = is_abbrev_def(env, tc.decl_cutoff, cname);
-                            let diff_mark = a2_end;
-
-                            for i in 0..a1_len {
-                                if use_used_mask
-                                    && i < tracked
-                                    && ((meta.used_args >> i) & 1) == 0
-                                {
-                                    continue;
-                                }
-                                let a1 = tc.scratch.expr_buf[expr_mark + i];
-                                let a2 = tc.scratch.expr_buf[a1_end + i];
-                                let s1 = tc.pool.strip_mdata(a1);
-                                let s2 = tc.pool.strip_mdata(a2);
-                                if s1 == s2 {
-                                    continue;
-                                }
-                                let key = if s1.0 <= s2.0 {
-                                    (s1.0, s2.0)
-                                } else {
-                                    (s2.0, s1.0)
-                                };
-                                if tc.scratch.defeq_cache.get(&key) == Some(&true) {
-                                    continue;
-                                }
-                                all_quick_eq = false;
-                                if i < 64 {
-                                    differing_args |= 1u64 << i;
-                                } else {
-                                    untracked_difference = true;
-                                }
-                                tc.scratch.expr_buf.push(a1);
-                                tc.scratch.expr_buf.push(a2);
-                                if all_truly_cheap {
-                                    let c1 = is_cheap_or_ctor_proj(
-                                        env,
-                                        &tc.pool,
-                                        tc.decl_cutoff,
-                                        s1,
-                                        &mut tc.scratch.expr_buf,
-                                    );
-                                    let c2 = c1
-                                        && is_cheap_or_ctor_proj(
-                                            env,
-                                            &tc.pool,
-                                            tc.decl_cutoff,
-                                            s2,
-                                            &mut tc.scratch.expr_buf,
-                                        );
-                                    if !c2 {
-                                        all_truly_cheap = false;
-                                    }
-                                }
-                                if is_abbrev
-                                    && !any_nat_rec_diff
-                                    && is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, a1)
-                                    && is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, a2)
-                                {
-                                    any_nat_rec_diff = true;
-                                }
-                            }
-
-                            if all_quick_eq {
-                                tc.scratch.expr_buf.truncate(expr_mark);
-                                state = DefEqState::Return(true);
-                                continue;
-                            }
-                            let allow_shortcut = is_ordinary_regular
-                                || all_truly_cheap
-                                || should_try_args_before_unfold(env, tc.decl_cutoff, cname)
-                                || env.well_known.nat_bin_op(cname).is_some()
-                                || any_nat_rec_diff
-                                || (!untracked_difference
-                                    && matches!(env.arena.get_decl(did),
-                                        Decl::Definition { hints: ReducibilityHints::Regular(_), .. })
-                                    && differing_args & !elim_wrapper_used_mask(
-                                        env, &tc.pool, tc.decl_cutoff, did,
-                                        &tc.scratch.expr_buf[expr_mark..a1_end],
-                                    ) == 0);
-                            let diff_end = tc.scratch.expr_buf.len();
-                            if allow_shortcut && diff_end > diff_mark {
-                                let pairs = build_interleaved_pairs_cheap_first_into(
-                                    &tc.pool,
-                                    env,
-                                    tc.decl_cutoff,
-                                    &tc.scratch.expr_buf[diff_mark..diff_end],
-                                    &mut tc.scratch.defeq_pair_buf,
+                                    prefix,
+                                    v_mark,
+                                    a1_end,
+                                    a1_end,
+                                    a2_end,
                                 );
-                                tc.scratch.expr_buf.truncate(expr_mark);
-                                let first = tc.scratch.defeq_pair_buf[pairs.start as usize];
-                                ds.stack.push(DefEqFrame::DefShortcutArgs {
+                                tc.scratch.val_buf.truncate(v_mark);
+                                if pairs.len == 0 {
+                                    state = DefEqValState::Return(true);
+                                    continue;
+                                }
+                                let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                                ds.stack.push(DefEqValFrame::ProjShortcutArgs {
                                     cur1,
                                     cur2,
-                                    h1,
-                                    h2,
                                     pairs,
                                     idx: 1,
                                 });
-                                state = DefEqState::CheckPair {
-                                    t1: first.0,
-                                    t2: first.1,
+                                state = DefEqValState::CheckPair {
+                                    v1: first.0,
+                                    v2: first.1,
                                 };
                                 continue;
                             }
                         }
+                        tc.scratch.val_buf.truncate(v_mark);
                     }
+
+                    // Same-head `ConstLazy` (Constructor injective check OR positive-only Def shortcut).
+                    (
+                        NbeVal::ConstLazy {
+                            name: n1,
+                            levels: ls1,
+                            spine: sp1,
+                        },
+                        NbeVal::ConstLazy {
+                            name: n2,
+                            levels: ls2,
+                            spine: sp2,
+                        },
+                    ) if n1 == n2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len == a2_len {
+                            if env.has_ctor(tc.decl_cutoff, n1) {
+                                if !whnf::level_slices_equiv(
+                                    &mut tc.pool,
+                                    &tc.scratch.nbe_levels,
+                                    ls1,
+                                    ls2,
+                                ) {
+                                    tc.scratch.val_buf.truncate(v_mark);
+                                    state = DefEqValState::Return(false);
+                                    continue;
+                                }
+                                let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                    tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                                );
+                                tc.scratch.val_buf.truncate(v_mark);
+                                state = enter_val_and_list_buf(
+                                    pairs,
+                                    &mut tc.scratch.defeq_val_pair_buf,
+                                    &mut ds.stack,
+                                );
+                                continue;
+                            }
+
+                            if is_unfoldable_def(env, tc.decl_cutoff, n1)
+                                && whnf::level_slices_equiv(
+                                    &mut tc.pool,
+                                    &tc.scratch.nbe_levels,
+                                    ls1,
+                                    ls2,
+                                )
+                            {
+                                let did = env
+                                    .get_registered(tc.decl_cutoff, n1)
+                                    .expect("unfoldable def must be registered");
+                                let meta = env.arena.get_decl_meta(did);
+                                let tracked = (meta.lam_arity as usize).min(64);
+                                let use_used_mask = tracked > 0 && a1_len >= tracked;
+
+                                let mut all_quick_eq = true;
+                                let is_ordinary_regular = matches!(
+                                    delta_priority_for_const(env, tc.decl_cutoff, n1, a1_len),
+                                    Some((2, _, _))
+                                );
+                                let mut all_truly_cheap = !is_ordinary_regular;
+                                let mut differing_args = 0u64;
+                                let mut untracked_difference = false;
+                                let mut any_nat_rec_diff = false;
+                                let is_abbrev = is_abbrev_def(env, tc.decl_cutoff, n1);
+                                let diff_mark = a2_end;
+
+                                for i in 0..a1_len {
+                                    if use_used_mask
+                                        && i < tracked
+                                        && ((meta.used_args >> i) & 1) == 0
+                                    {
+                                        continue;
+                                    }
+                                    let a1 = tc.scratch.val_buf[v_mark + i];
+                                    let a2 = tc.scratch.val_buf[a1_end + i];
+                                    if a1 == a2 {
+                                        continue;
+                                    }
+                                    let key = if a1.0 <= a2.0 {
+                                        (a1.0, a2.0)
+                                    } else {
+                                        (a2.0, a1.0)
+                                    };
+                                    if ds.val_defeq_cache.get(&key) == Some(&true) {
+                                        continue;
+                                    }
+                                    all_quick_eq = false;
+                                    if i < 64 {
+                                        differing_args |= 1u64 << i;
+                                    } else {
+                                        untracked_difference = true;
+                                    }
+                                    tc.scratch.val_buf.push(a1);
+                                    tc.scratch.val_buf.push(a2);
+                                    if all_truly_cheap {
+                                        let c1 = is_val_cheap_or_ctor_proj(env, tc, a1);
+                                        let c2 = c1 && is_val_cheap_or_ctor_proj(env, tc, a2);
+                                        if !c2 {
+                                            all_truly_cheap = false;
+                                        }
+                                    }
+                                    if is_abbrev
+                                        && !any_nat_rec_diff
+                                        && is_val_nat_rec_app(env, tc, a1)
+                                        && is_val_nat_rec_app(env, tc, a2)
+                                    {
+                                        any_nat_rec_diff = true;
+                                    }
+                                }
+
+                                if all_quick_eq {
+                                    tc.scratch.val_buf.truncate(v_mark);
+                                    state = DefEqValState::Return(true);
+                                    continue;
+                                }
+                                let allow_shortcut = is_ordinary_regular
+                                    || all_truly_cheap
+                                    || should_try_args_before_unfold(env, tc.decl_cutoff, n1)
+                                    || env.well_known.nat_bin_op(n1).is_some()
+                                    || any_nat_rec_diff
+                                    || (!untracked_difference
+                                        && matches!(
+                                            env.arena.get_decl(did),
+                                            Decl::Definition {
+                                                hints: ReducibilityHints::Regular(_),
+                                                ..
+                                            }
+                                        )
+                                        && differing_args
+                                            & !elim_wrapper_used_mask_val(
+                                                env,
+                                                tc,
+                                                did,
+                                                &tc.scratch.val_buf[v_mark..a1_end],
+                                            )
+                                            == 0);
+                                let diff_end = tc.scratch.val_buf.len();
+                                if allow_shortcut && diff_end > diff_mark {
+                                    let pairs =
+                                        build_val_interleaved_pairs_cheap_first_into(
+                                            tc, env, None, diff_mark, diff_end,
+                                        );
+                                    tc.scratch.val_buf.truncate(v_mark);
+                                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                                    ds.stack.push(DefEqValFrame::DefShortcutArgs {
+                                        cur1,
+                                        cur2,
+                                        pairs,
+                                        idx: 1,
+                                    });
+                                    state = DefEqValState::CheckPair {
+                                        v1: first.0,
+                                        v2: first.1,
+                                    };
+                                    continue;
+                                }
+                            }
+                        }
+                        tc.scratch.val_buf.truncate(v_mark);
+                    }
+
+                    _ => {}
                 }
 
-                tc.scratch.expr_buf.truncate(expr_mark);
-                state = DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 };
+                state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
             }
 
-            DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 } => {
-                let p1 = delta_priority(env, &tc.pool, tc.decl_cutoff, cur1);
-                let p2 = delta_priority(env, &tc.pool, tc.decl_cutoff, cur2);
+            DefEqValState::ContinueLazyDelta { mut cur1, mut cur2 } => {
+                let p1 = delta_priority_val(env, tc, cur1);
+                let p2 = delta_priority_val(env, tc, cur2);
                 match (p1, p2) {
                     (None, None) => {
-                        let mut next_cur1 = cur1;
-                        let mut next_cur2 = cur2;
                         let mut changed = false;
 
-                        if tc.pool.get_expr(h1).is_some_and(|h| h.tag == ExprTag::Proj) {
+                        if matches!(*tc.nbe.get_val(cur1), NbeVal::NeutralProj { .. }) {
                             if let Some(n1) =
-                                step_proj_once(env, tc, cur1, &mut ds.whnf_core_cache)?
+                                step_proj_val_with_roots(env, tc, cur1, cur2, collector, ds)?
                             {
-                                next_cur1 = n1;
+                                cur1 = n1;
                                 changed = true;
                             }
                         }
 
-                        if tc.pool.get_expr(h2).is_some_and(|h| h.tag == ExprTag::Proj) {
+                        if matches!(*tc.nbe.get_val(cur2), NbeVal::NeutralProj { .. }) {
                             if let Some(n2) =
-                                step_proj_once(env, tc, cur2, &mut ds.whnf_core_cache)?
+                                step_proj_val_with_roots(env, tc, cur2, cur1, collector, ds)?
                             {
-                                next_cur2 = n2;
+                                cur2 = n2;
                                 changed = true;
                             }
                         }
 
                         if changed {
-                            state = DefEqState::Step6Loop {
-                                cur1: next_cur1,
-                                cur2: next_cur2,
+                            state = DefEqValState::Step6Loop {
+                                cur1,
+                                cur2,
                                 first_iter: false,
                             };
                         } else {
-                            state = DefEqState::PostDelta { cur1, cur2 };
+                            state = DefEqValState::PostDelta { cur1, cur2 };
                         }
                     }
                     (Some(_), None) => {
-                        if is_ground_value(env, &tc.pool, &tc.local_ctx, tc.decl_cutoff, cur2) {
-                            let w1_raw = whnf::whnf(env, tc, cur1)?;
-                            let w1 = tc.pool.strip_mdata(w1_raw);
+                        if is_val_ground_value(env, tc, cur2) {
+                            let w1 = eval_val_with_roots(
+                                env,
+                                tc,
+                                cur1,
+                                cur2,
+                                DeltaMode::Full,
+                                collector,
+                                ds,
+                            )?;
                             if w1 == cur1 {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                             } else {
-                                state = DefEqState::Step6Loop {
+                                state = DefEqValState::Step6Loop {
                                     cur1: w1,
                                     cur2,
                                     first_iter: false,
                                 };
                             }
-                        } else if proj_head_should_reduce_before_delta(
-                            env,
-                            &tc.pool,
-                            tc.decl_cutoff,
-                            h2,
-                            cur1,
-                            &mut tc.scratch.expr_buf,
-                        ) {
+                        } else if proj_val_head_should_reduce_before_delta(env, tc, cur2, cur1) {
                             if let Some(next2) =
-                                step_proj_once(env, tc, cur2, &mut ds.whnf_core_cache)?
+                                step_proj_val_with_roots(env, tc, cur2, cur1, collector, ds)?
                             {
-                                state = DefEqState::Step6Loop {
+                                state = DefEqValState::Step6Loop {
                                     cur1,
                                     cur2: next2,
                                     first_iter: false,
@@ -730,24 +1057,24 @@ fn is_def_eq_loop<'a>(
                                 continue;
                             }
                             let Some(next1) =
-                                step_delta_or_native_nat(env, tc, cur1, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur1, cur2, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
                             };
                         } else {
                             let Some(next1) =
-                                step_delta_or_native_nat(env, tc, cur1, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur1, cur2, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
@@ -755,30 +1082,30 @@ fn is_def_eq_loop<'a>(
                         }
                     }
                     (None, Some(_)) => {
-                        if is_ground_value(env, &tc.pool, &tc.local_ctx, tc.decl_cutoff, cur1) {
-                            let w2_raw = whnf::whnf(env, tc, cur2)?;
-                            let w2 = tc.pool.strip_mdata(w2_raw);
+                        if is_val_ground_value(env, tc, cur1) {
+                            let w2 = eval_val_with_roots(
+                                env,
+                                tc,
+                                cur2,
+                                cur1,
+                                DeltaMode::Full,
+                                collector,
+                                ds,
+                            )?;
                             if w2 == cur2 {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                             } else {
-                                state = DefEqState::Step6Loop {
+                                state = DefEqValState::Step6Loop {
                                     cur1,
                                     cur2: w2,
                                     first_iter: false,
                                 };
                             }
-                        } else if proj_head_should_reduce_before_delta(
-                            env,
-                            &tc.pool,
-                            tc.decl_cutoff,
-                            h1,
-                            cur2,
-                            &mut tc.scratch.expr_buf,
-                        ) {
+                        } else if proj_val_head_should_reduce_before_delta(env, tc, cur1, cur2) {
                             if let Some(next1) =
-                                step_proj_once(env, tc, cur1, &mut ds.whnf_core_cache)?
+                                step_proj_val_with_roots(env, tc, cur1, cur2, collector, ds)?
                             {
-                                state = DefEqState::Step6Loop {
+                                state = DefEqValState::Step6Loop {
                                     cur1: next1,
                                     cur2,
                                     first_iter: false,
@@ -786,24 +1113,24 @@ fn is_def_eq_loop<'a>(
                                 continue;
                             }
                             let Some(next2) =
-                                step_delta_or_native_nat(env, tc, cur2, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur2, cur1, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
                             };
                         } else {
                             let Some(next2) =
-                                step_delta_or_native_nat(env, tc, cur2, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur2, cur1, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
@@ -813,69 +1140,72 @@ fn is_def_eq_loop<'a>(
                     (Some(prio1), Some(prio2)) => {
                         if prio1 > prio2 {
                             let Some(next1) =
-                                step_delta_or_native_nat(env, tc, cur1, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur1, cur2, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
                             };
                         } else if prio2 > prio1 {
                             let Some(next2) =
-                                step_delta_or_native_nat(env, tc, cur2, &mut ds.whnf_core_cache)?
+                                step_delta_or_native_nat_val(env, tc, cur2, cur1, collector, ds)?
                             else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            state = DefEqState::Step6Loop {
+                            state = DefEqValState::Step6Loop {
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
                             };
                         } else {
                             let same_const = matches!(
-                                (tc.pool.get_expr(h1), tc.pool.get_expr(h2)),
-                                (Some(a), Some(b))
-                                    if a.tag == ExprTag::Const
-                                        && b.tag == ExprTag::Const
-                                        && a.a == b.a
+                                (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)),
+                                (
+                                    NbeVal::ConstLazy { name: n1, .. },
+                                    NbeVal::ConstLazy { name: n2, .. }
+                                ) if n1 == n2
                             );
-                            if let Some(w1) = try_eval_native_nat_before_unfold(env, tc, cur1)? {
+                            if let Some(w1) = try_eval_native_nat_val_before_unfold(
+                                env, tc, cur1, cur2, collector, ds,
+                            )? {
                                 let next_cur2 = if same_const {
-                                    try_eval_native_nat_before_unfold(env, tc, cur2)?
-                                        .unwrap_or(cur2)
+                                    try_eval_native_nat_val_before_unfold(
+                                        env, tc, cur2, w1, collector, ds,
+                                    )?
+                                    .unwrap_or(cur2)
                                 } else {
                                     cur2
                                 };
-                                state = DefEqState::Step6Loop {
+                                state = DefEqValState::Step6Loop {
                                     cur1: w1,
                                     cur2: next_cur2,
                                     first_iter: false,
                                 };
                                 continue;
                             }
-                            let Some(next1) = whnf::unfold_definition_step(env, tc, cur1)? else {
-                                state = DefEqState::PostDelta { cur1, cur2 };
+                            let Some(next1) =
+                                unfold_val_with_roots(env, tc, cur1, cur2, collector, ds)?
+                            else {
+                                state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let n1_w =
-                                whnf::whnf_core_cached(env, tc, next1, &mut ds.whnf_core_cache)?;
                             let mut next_cur2 = cur2;
                             if same_const {
-                                if let Some(next2) = step_delta_or_native_nat(
-                                    env,
-                                    tc,
-                                    cur2,
-                                    &mut ds.whnf_core_cache,
+                                if let Some(next2) = step_delta_or_native_nat_val(
+                                    env, tc, cur2, next1, collector, ds,
                                 )? {
                                     next_cur2 = next2;
+                                } else {
+                                    next_cur2 = cur2;
                                 }
                             }
-                            state = DefEqState::Step6Loop {
-                                cur1: tc.pool.strip_mdata(n1_w),
+                            state = DefEqValState::Step6Loop {
+                                cur1: next1,
                                 cur2: next_cur2,
                                 first_iter: false,
                             };
@@ -884,54 +1214,40 @@ fn is_def_eq_loop<'a>(
                 }
             }
 
-            DefEqState::ForallLoop {
+            DefEqValState::ForallValLoop {
                 mut e1,
+                mut env1,
+                mut env1_len,
+                ls1,
                 mut e2,
-                mut fvars_fwd,
+                mut env2,
+                mut env2_len,
+                ls2,
                 saved_len,
             } => loop {
                 e1 = tc.pool.strip_mdata(e1);
                 e2 = tc.pool.strip_mdata(e2);
-                if e1 == e2 {
-                    tc.scratch.return_expr_vec(fvars_fwd);
+                if e1 == e2
+                    && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds)
+                {
                     tc.local_ctx.pop_to(saved_len);
-                    state = DefEqState::Return(true);
+                    state = DefEqValState::Return(true);
                     break;
                 }
                 let (Some(h1), Some(h2)) = (tc.pool.get_expr(e1), tc.pool.get_expr(e2)) else {
-                    tc.scratch.return_expr_vec(fvars_fwd);
                     return Err(KernelError::new("INVALID_EXPR", "ForallE out of bounds"));
                 };
                 if h1.tag != ExprTag::ForallE || h2.tag != ExprTag::ForallE {
-                    let b1 = instantiate_with_fwd_fvars(
-                        &mut tc.pool,
-                        &mut tc.scratch.expr_buf,
-                        e1,
-                        &fvars_fwd,
-                    );
-                    let b2 = instantiate_with_fwd_fvars(
-                        &mut tc.pool,
-                        &mut tc.scratch.expr_buf,
-                        e2,
-                        &fvars_fwd,
-                    );
-                    tc.scratch.return_expr_vec(fvars_fwd);
-                    ds.stack.push(DefEqFrame::RestoreCtx { saved_len });
-                    state = DefEqState::CheckPair { t1: b1, t2: b2 };
+                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1);
+                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2);
+                    ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });
+                    state = DefEqValState::CheckPair { v1, v2 };
                     break;
                 }
-                let d1 = instantiate_with_fwd_fvars(
-                    &mut tc.pool,
-                    &mut tc.scratch.expr_buf,
-                    ExprId(h1.a),
-                    &fvars_fwd,
-                );
-                let d2 = instantiate_with_fwd_fvars(
-                    &mut tc.pool,
-                    &mut tc.scratch.expr_buf,
-                    ExprId(h2.a),
-                    &fvars_fwd,
-                );
+                let dom1_raw = ExprId(h1.a);
+                let dom2_raw = ExprId(h2.a);
+                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
+                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2);
                 let info = tc
                     .pool
                     .get_binder(e1)
@@ -940,73 +1256,79 @@ fn is_def_eq_loop<'a>(
                         info: BinderInfo::Default,
                     })
                     .info;
-                if d1 == d2 {
-                    let fv = tc.local_ctx.push_local(d1, info);
-                    fvars_fwd.push(tc.pool.mk_fvar(fv));
+                if d1_val == d2_val || same_expr_closure_envs_already_eq(tc, d1_val, d2_val, ds) {
+                    let d1_expr = materialize_dom_expr(env, tc, dom1_raw, env1, ls1, d1_val)?;
+                    let fv = tc.local_ctx.push_local(d1_expr, info);
+                    let fv_val = whnf::intern_val(
+                        tc,
+                        NbeVal::NeutralFVar {
+                            fvar: fv,
+                            spine: EMPTY_SPINE,
+                        },
+                    );
+                    env1_len += 1;
+                    env1 = whnf::intern_env(tc, fv_val, env1, env1_len);
+                    env2_len += 1;
+                    env2 = whnf::intern_env(tc, fv_val, env2, env2_len);
                     e1 = ExprId(h1.b);
                     e2 = ExprId(h2.b);
                 } else {
-                    ds.stack.push(DefEqFrame::ForallDom {
+                    ds.stack.push(DefEqValFrame::ForallDomVal {
                         b1: ExprId(h1.b),
+                        env1,
+                        env1_len,
+                        ls1,
                         b2: ExprId(h2.b),
+                        env2,
+                        env2_len,
+                        ls2,
                         info,
-                        inst_d1: d1,
-                        fvars_fwd,
+                        dom1_raw,
+                        dom1_val: d1_val,
                         saved_len,
                     });
-                    state = DefEqState::CheckPair { t1: d1, t2: d2 };
+                    state = DefEqValState::CheckPair {
+                        v1: d1_val,
+                        v2: d2_val,
+                    };
                     break;
                 }
             },
 
-            DefEqState::LamLoop {
+            DefEqValState::LamValLoop {
                 mut e1,
+                mut env1,
+                mut env1_len,
+                ls1,
                 mut e2,
-                mut fvars_fwd,
+                mut env2,
+                mut env2_len,
+                ls2,
                 saved_len,
             } => loop {
                 e1 = tc.pool.strip_mdata(e1);
                 e2 = tc.pool.strip_mdata(e2);
-                if e1 == e2 {
-                    tc.scratch.return_expr_vec(fvars_fwd);
+                if e1 == e2
+                    && envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds)
+                {
                     tc.local_ctx.pop_to(saved_len);
-                    state = DefEqState::Return(true);
+                    state = DefEqValState::Return(true);
                     break;
                 }
                 let (Some(h1), Some(h2)) = (tc.pool.get_expr(e1), tc.pool.get_expr(e2)) else {
-                    tc.scratch.return_expr_vec(fvars_fwd);
                     return Err(KernelError::new("INVALID_EXPR", "Lam out of bounds"));
                 };
                 if h1.tag != ExprTag::Lam || h2.tag != ExprTag::Lam {
-                    let b1 = instantiate_with_fwd_fvars(
-                        &mut tc.pool,
-                        &mut tc.scratch.expr_buf,
-                        e1,
-                        &fvars_fwd,
-                    );
-                    let b2 = instantiate_with_fwd_fvars(
-                        &mut tc.pool,
-                        &mut tc.scratch.expr_buf,
-                        e2,
-                        &fvars_fwd,
-                    );
-                    tc.scratch.return_expr_vec(fvars_fwd);
-                    ds.stack.push(DefEqFrame::RestoreCtx { saved_len });
-                    state = DefEqState::CheckPair { t1: b1, t2: b2 };
+                    let v1 = whnf::intern_thunk_with_env(env, tc, e1, env1, env1_len, ls1);
+                    let v2 = whnf::intern_thunk_with_env(env, tc, e2, env2, env2_len, ls2);
+                    ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });
+                    state = DefEqValState::CheckPair { v1, v2 };
                     break;
                 }
-                let d1 = instantiate_with_fwd_fvars(
-                    &mut tc.pool,
-                    &mut tc.scratch.expr_buf,
-                    ExprId(h1.a),
-                    &fvars_fwd,
-                );
-                let d2 = instantiate_with_fwd_fvars(
-                    &mut tc.pool,
-                    &mut tc.scratch.expr_buf,
-                    ExprId(h2.a),
-                    &fvars_fwd,
-                );
+                let dom1_raw = ExprId(h1.a);
+                let dom2_raw = ExprId(h2.a);
+                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
+                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2);
                 let info = tc
                     .pool
                     .get_binder(e1)
@@ -1015,397 +1337,651 @@ fn is_def_eq_loop<'a>(
                         info: BinderInfo::Default,
                     })
                     .info;
-                if d1 == d2 {
-                    let fv = tc.local_ctx.push_local(d1, info);
-                    fvars_fwd.push(tc.pool.mk_fvar(fv));
+                if d1_val == d2_val || same_expr_closure_envs_already_eq(tc, d1_val, d2_val, ds) {
+                    let d1_expr = materialize_dom_expr(env, tc, dom1_raw, env1, ls1, d1_val)?;
+                    let fv = tc.local_ctx.push_local(d1_expr, info);
+                    let fv_val = whnf::intern_val(
+                        tc,
+                        NbeVal::NeutralFVar {
+                            fvar: fv,
+                            spine: EMPTY_SPINE,
+                        },
+                    );
+                    env1_len += 1;
+                    env1 = whnf::intern_env(tc, fv_val, env1, env1_len);
+                    env2_len += 1;
+                    env2 = whnf::intern_env(tc, fv_val, env2, env2_len);
                     e1 = ExprId(h1.b);
                     e2 = ExprId(h2.b);
                 } else {
-                    ds.stack.push(DefEqFrame::LamDom {
+                    ds.stack.push(DefEqValFrame::LamDomVal {
                         b1: ExprId(h1.b),
+                        env1,
+                        env1_len,
+                        ls1,
                         b2: ExprId(h2.b),
+                        env2,
+                        env2_len,
+                        ls2,
                         info,
-                        inst_d1: d1,
-                        fvars_fwd,
+                        dom1_raw,
+                        dom1_val: d1_val,
                         saved_len,
                     });
-                    state = DefEqState::CheckPair { t1: d1, t2: d2 };
+                    state = DefEqValState::CheckPair {
+                        v1: d1_val,
+                        v2: d2_val,
+                    };
                     break;
                 }
             },
 
-            DefEqState::PostDelta { cur1, cur2 } => {
-                let cur1 = tc.pool.strip_mdata(cur1);
-                let cur2 = tc.pool.strip_mdata(cur2);
-
-                if let Some(next_state) = try_structural_fast_paths(tc, cur1, cur2)? {
+            DefEqValState::PostDelta { cur1, cur2 } => {
+                if let Some(next_state) = try_structural_fast_paths_val(env, tc, cur1, cur2, ds)? {
                     state = next_state;
                     continue;
                 }
 
-                let (Some(h1), Some(h2)) = (tc.pool.get_expr(cur1), tc.pool.get_expr(cur2)) else {
-                    return Err(KernelError::new("INVALID_EXPR", "ExprId out of bounds"));
-                };
+                let v1_copy = *tc.nbe.get_val(cur1);
+                let v2_copy = *tc.nbe.get_val(cur2);
 
-                if h1.tag == ExprTag::Lam && h2.tag == ExprTag::Lam {
-                    state = DefEqState::LamLoop {
-                        e1: cur1,
-                        e2: cur2,
-                        fvars_fwd: tc.scratch.take_expr_vec(),
+                if let (
+                    NbeVal::Lam {
+                        expr: e1,
+                        env: env1,
+                        lsubst: ls1,
+                        ..
+                    },
+                    NbeVal::Lam {
+                        expr: e2,
+                        env: env2,
+                        lsubst: ls2,
+                        ..
+                    },
+                ) = (v1_copy, v2_copy)
+                {
+                    let env1_len = whnf::compute_env_len(tc, env1);
+                    let env2_len = whnf::compute_env_len(tc, env2);
+                    state = DefEqValState::LamValLoop {
+                        e1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        e2,
+                        env2,
+                        env2_len,
+                        ls2,
                         saved_len: tc.local_ctx.len(),
                     };
                     continue;
                 }
 
                 // `LitNat` vs `Nat.zero` / `Nat.succ _`.
-                if h1.tag == ExprTag::LitNat && h2.tag != ExprTag::LitNat {
-                    if let Some(next_state) = try_lit_nat_vs_expr(env, tc, cur1, cur2)? {
+                let is_nat1 = matches!(v1_copy, NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_));
+                let is_nat2 = matches!(v2_copy, NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_));
+                if is_nat1 && !is_nat2 {
+                    if let Some(next_state) = try_lit_nat_val_vs_val(env, tc, v1_copy, cur2) {
                         state = next_state;
                         continue;
                     }
-                } else if h2.tag == ExprTag::LitNat && h1.tag != ExprTag::LitNat {
-                    if let Some(next_state) = try_lit_nat_vs_expr(env, tc, cur2, cur1)? {
+                } else if is_nat2 && !is_nat1 {
+                    if let Some(next_state) = try_lit_nat_val_vs_val(env, tc, v2_copy, cur1) {
                         state = next_state;
                         continue;
                     }
                 }
 
                 // `LitStr` vs non-`LitStr`.
-                if h1.tag == ExprTag::LitStr && h2.tag != ExprTag::LitStr {
-                    if let Some(exp1) = whnf::expand_lit_str(env, tc, cur1) {
-                        state = DefEqState::CheckPair { t1: exp1, t2: cur2 };
-                        continue;
+                if let (NbeVal::LitStr(s1), _) = (v1_copy, v2_copy) {
+                    if !matches!(v2_copy, NbeVal::LitStr(_)) {
+                        if let Some(exp1) = whnf::expand_lit_str(env, tc, s1) {
+                            let exp1_val = whnf::intern_expr_to_val(env, tc, exp1);
+                            state = DefEqValState::CheckPair {
+                                v1: exp1_val,
+                                v2: cur2,
+                            };
+                            continue;
+                        }
                     }
-                } else if h2.tag == ExprTag::LitStr && h1.tag != ExprTag::LitStr {
-                    if let Some(exp2) = whnf::expand_lit_str(env, tc, cur2) {
-                        state = DefEqState::CheckPair { t1: cur1, t2: exp2 };
+                } else if let NbeVal::LitStr(s2) = v2_copy {
+                    if let Some(exp2) = whnf::expand_lit_str(env, tc, s2) {
+                        let exp2_val = whnf::intern_expr_to_val(env, tc, exp2);
+                        state = DefEqValState::CheckPair {
+                            v1: cur1,
+                            v2: exp2_val,
+                        };
                         continue;
                     }
                 }
 
                 // `Lam`-Eta (always `whnf(infer_type(other)?)` before Eta!).
-                if h1.tag == ExprTag::Lam && h2.tag != ExprTag::Lam {
-                    state = enter_lam_eta(env, tc, cur1, cur2, &mut ds.stack)?;
+                if matches!(v1_copy, NbeVal::Lam { .. }) && !matches!(v2_copy, NbeVal::Lam { .. }) {
+                    state = enter_lam_eta_val(env, tc, v1_copy, cur2, &mut ds.stack)?;
                     continue;
                 }
-                if h2.tag == ExprTag::Lam && h1.tag != ExprTag::Lam {
-                    state = enter_lam_eta(env, tc, cur2, cur1, &mut ds.stack)?;
+                if matches!(v2_copy, NbeVal::Lam { .. }) && !matches!(v1_copy, NbeVal::Lam { .. }) {
+                    state = enter_lam_eta_val(env, tc, v2_copy, cur1, &mut ds.stack)?;
                     continue;
                 }
 
                 // Structure-Eta (gated on `ind_meta.structure_eta.can_apply_at_runtime(is_prop(whnf_ty)?)`).
-                if let Some(next_state) = enter_structure_eta(env, tc, cur1, cur2, &mut ds.stack)? {
+                if let Some(next_state) =
+                    enter_structure_eta_val(env, tc, cur1, cur2, &mut ds.stack)?
+                {
                     state = next_state;
                     continue;
                 }
 
-                // Stuck neutral heads (`FVar`, `BVar`, `Proj`, `Const`).
-                let expr_mark = tc.scratch.expr_buf.len();
-                let head1 = unwrap_app_spine_into(&tc.pool, cur1, &mut tc.scratch.expr_buf)?;
-                let a1_end = tc.scratch.expr_buf.len();
-                let head2 = unwrap_app_spine_into(&tc.pool, cur2, &mut tc.scratch.expr_buf)?;
-                let a2_end = tc.scratch.expr_buf.len();
-                if (a1_end - expr_mark) != (a2_end - a1_end) {
-                    tc.scratch.expr_buf.truncate(expr_mark);
-                    state = DefEqState::Return(false);
-                    continue;
-                }
-
-                let (Some(nh1), Some(nh2)) = (tc.pool.get_expr(head1), tc.pool.get_expr(head2))
-                else {
-                    tc.scratch.expr_buf.truncate(expr_mark);
-                    state = DefEqState::Return(false);
-                    continue;
-                };
-
-                match (nh1.tag, nh2.tag) {
-                    (ExprTag::FVar, ExprTag::FVar) | (ExprTag::BVar, ExprTag::BVar)
-                        if nh1.a == nh2.a =>
-                    {
-                        let pairs = build_pairs_cheap_first_into(
-                            &tc.pool,
-                            env,
-                            tc.decl_cutoff,
-                            &tc.scratch.expr_buf[expr_mark..a1_end],
-                            &tc.scratch.expr_buf[a1_end..a2_end],
-                            &mut tc.scratch.defeq_pair_buf,
-                        );
-                        tc.scratch.expr_buf.truncate(expr_mark);
-                        state = enter_and_list_buf(
-                            pairs,
-                            &mut tc.scratch.defeq_pair_buf,
-                            &mut ds.stack,
-                        );
-                    }
-                    (ExprTag::Proj, ExprTag::Proj) if nh1.a == nh2.a && nh1.b == nh2.b => {
-                        let e1 = ExprId(nh1.c);
-                        let e2 = ExprId(nh2.c);
-                        let pairs = build_pairs_cheap_first_into(
-                            &tc.pool,
-                            env,
-                            tc.decl_cutoff,
-                            &tc.scratch.expr_buf[expr_mark..a1_end],
-                            &tc.scratch.expr_buf[a1_end..a2_end],
-                            &mut tc.scratch.defeq_pair_buf,
-                        );
-                        tc.scratch.expr_buf.truncate(expr_mark);
-                        if e1 == e2 {
-                            state = enter_and_list_buf(
+                // Stuck neutral heads (`NeutralFVar`, `NeutralBVar`, `NeutralProj`, `ConstLazy`).
+                match (v1_copy, v2_copy) {
+                    (
+                        NbeVal::NeutralFVar {
+                            fvar: f1,
+                            spine: sp1,
+                        },
+                        NbeVal::NeutralFVar {
+                            fvar: f2,
+                            spine: sp2,
+                        },
+                    ) if f1 == f2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len != a2_len {
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            );
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = enter_val_and_list_buf(
                                 pairs,
-                                &mut tc.scratch.defeq_pair_buf,
+                                &mut tc.scratch.defeq_val_pair_buf,
                                 &mut ds.stack,
                             );
-                        } else if pairs.len == 0 {
-                            state = DefEqState::CheckPair { t1: e1, t2: e2 };
-                        } else {
-                            ds.stack.push(DefEqFrame::ProjArgsThen { pairs });
-                            state = DefEqState::CheckPair { t1: e1, t2: e2 };
                         }
                     }
-                    (ExprTag::Const, ExprTag::Const) if nh1.a == nh2.a => {
-                        if !two_consts_levels_equiv(&mut tc.pool, head1, head2)? {
-                            tc.scratch.expr_buf.truncate(expr_mark);
-                            state = DefEqState::Return(false);
+                    (
+                        NbeVal::NeutralBVar {
+                            idx: i1,
+                            spine: sp1,
+                        },
+                        NbeVal::NeutralBVar {
+                            idx: i2,
+                            spine: sp2,
+                        },
+                    ) if i1 == i2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len != a2_len {
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = DefEqValState::Return(false);
                         } else {
-                            let pairs = build_pairs_cheap_first_into(
-                                &tc.pool,
-                                env,
-                                tc.decl_cutoff,
-                                &tc.scratch.expr_buf[expr_mark..a1_end],
-                                &tc.scratch.expr_buf[a1_end..a2_end],
-                                &mut tc.scratch.defeq_pair_buf,
+                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
                             );
-                            tc.scratch.expr_buf.truncate(expr_mark);
-                            state = enter_and_list_buf(
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = enter_val_and_list_buf(
                                 pairs,
-                                &mut tc.scratch.defeq_pair_buf,
+                                &mut tc.scratch.defeq_val_pair_buf,
+                                &mut ds.stack,
+                            );
+                        }
+                    }
+                    (
+                        NbeVal::NeutralProj {
+                            struct_name: s1,
+                            field_idx: f1,
+                            struct_val: sv1,
+                            spine: sp1,
+                        },
+                        NbeVal::NeutralProj {
+                            struct_name: s2,
+                            field_idx: f2,
+                            struct_val: sv2,
+                            spine: sp2,
+                        },
+                    ) if s1 == s2 && f1 == f2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len != a2_len {
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            );
+                            tc.scratch.val_buf.truncate(v_mark);
+                            if sv1 == sv2 {
+                                state = enter_val_and_list_buf(
+                                    pairs,
+                                    &mut tc.scratch.defeq_val_pair_buf,
+                                    &mut ds.stack,
+                                );
+                            } else if pairs.len == 0 {
+                                state = DefEqValState::CheckPair { v1: sv1, v2: sv2 };
+                            } else {
+                                ds.stack.push(DefEqValFrame::ProjArgsThen { pairs });
+                                state = DefEqValState::CheckPair { v1: sv1, v2: sv2 };
+                            }
+                        }
+                    }
+                    (
+                        NbeVal::ConstLazy {
+                            name: n1,
+                            levels: ls1,
+                            spine: sp1,
+                        },
+                        NbeVal::ConstLazy {
+                            name: n2,
+                            levels: ls2,
+                            spine: sp2,
+                        },
+                    ) if n1 == n2 => {
+                        let v_mark = tc.scratch.val_buf.len();
+                        let a1_len = unwrap_val_spine_into(tc, sp1);
+                        let a1_end = tc.scratch.val_buf.len();
+                        let a2_len = unwrap_val_spine_into(tc, sp2);
+                        let a2_end = tc.scratch.val_buf.len();
+                        if a1_len != a2_len
+                            || !whnf::level_slices_equiv(
+                                &mut tc.pool,
+                                &tc.scratch.nbe_levels,
+                                ls1,
+                                ls2,
+                            )
+                        {
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
+                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            );
+                            tc.scratch.val_buf.truncate(v_mark);
+                            state = enter_val_and_list_buf(
+                                pairs,
+                                &mut tc.scratch.defeq_val_pair_buf,
                                 &mut ds.stack,
                             );
                         }
                     }
                     _ => {
-                        tc.scratch.expr_buf.truncate(expr_mark);
-                        state = DefEqState::Return(false);
+                        state = DefEqValState::Return(false);
                     }
                 }
             }
 
-            DefEqState::Return(res) => {
+            DefEqValState::Return(res) => {
                 let Some(frame) = ds.stack.pop() else {
                     return Ok(res);
                 };
                 match frame {
-                    DefEqFrame::CacheResult { cache_key } => {
-                        tc.scratch.defeq_cache.insert(cache_key, res);
-                        if res {
-                            if let Some(sc) = env.session_cache {
-                                if let (Some(c1), Some(c2)) = (
-                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.0)),
-                                    ClosedExprId::try_from_arena(env.arena, ExprId(cache_key.1)),
-                                ) {
-                                    sc.insert_defeq_true(c1, c2, tc.current_decl_id);
+                    DefEqValFrame::CacheResult {
+                        cache_key,
+                        expr_key,
+                        epoch,
+                    } => {
+                        if epoch == ds.gc_epoch {
+                            ds.val_defeq_cache.insert(cache_key, res);
+                        }
+                        if let Some(ekey) = expr_key {
+                            tc.scratch.defeq_cache.insert(ekey, res);
+                            if res {
+                                if let Some(sc) = env.session_cache {
+                                    if let (Some(c1), Some(c2)) = (
+                                        ClosedExprId::try_from_arena(env.arena, ExprId(ekey.0)),
+                                        ClosedExprId::try_from_arena(env.arena, ExprId(ekey.1)),
+                                    ) {
+                                        sc.insert_defeq_true(c1, c2, tc.current_decl_id);
+                                    }
                                 }
                             }
                         }
-                        state = DefEqState::Return(res);
+                        state = DefEqValState::Return(res);
                     }
-                    DefEqFrame::RestoreCtx { saved_len } => {
+                    DefEqValFrame::RestoreCtx { saved_len } => {
                         tc.local_ctx.pop_to(saved_len);
-                        state = DefEqState::Return(res);
+                        state = DefEqValState::Return(res);
                     }
-                    DefEqFrame::AndList { pairs, idx } => {
+                    DefEqValFrame::AndList { pairs, idx } => {
                         if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(false);
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(false);
                         } else if idx + 1 >= pairs.len as usize {
-                            let last = tc.scratch.defeq_pair_buf[pairs.start as usize + idx];
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::CheckPair {
-                                t1: last.0,
-                                t2: last.1,
+                            let last = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::CheckPair {
+                                v1: last.0,
+                                v2: last.1,
                             };
                         } else {
-                            let next = tc.scratch.defeq_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqFrame::AndList {
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::AndList {
                                 pairs,
                                 idx: idx + 1,
                             });
-                            state = DefEqState::CheckPair {
-                                t1: next.0,
-                                t2: next.1,
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
                             };
                         }
                     }
-                    DefEqFrame::DefShortcutArgs {
+                    DefEqValFrame::DefShortcutArgs {
                         cur1,
                         cur2,
-                        h1,
-                        h2,
                         pairs,
                         idx,
                     } => {
                         if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 };
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
                         } else if idx >= pairs.len as usize {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(true);
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(true);
                         } else {
-                            let next = tc.scratch.defeq_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqFrame::DefShortcutArgs {
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::DefShortcutArgs {
                                 cur1,
                                 cur2,
-                                h1,
-                                h2,
                                 pairs,
                                 idx: idx + 1,
                             });
-                            state = DefEqState::CheckPair {
-                                t1: next.0,
-                                t2: next.1,
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
                             };
                         }
                     }
-                    DefEqFrame::ProjShortcutArgs {
+                    DefEqValFrame::ProjShortcutArgs {
                         cur1,
                         cur2,
-                        h1,
-                        h2,
                         pairs,
                         idx,
                     } => {
                         if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::ContinueLazyDelta { cur1, cur2, h1, h2 };
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
                         } else if idx >= pairs.len as usize {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(true);
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(true);
                         } else {
-                            let next = tc.scratch.defeq_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqFrame::ProjShortcutArgs {
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::ProjShortcutArgs {
                                 cur1,
                                 cur2,
-                                h1,
-                                h2,
                                 pairs,
                                 idx: idx + 1,
                             });
-                            state = DefEqState::CheckPair {
-                                t1: next.0,
-                                t2: next.1,
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
                             };
                         }
                     }
-                    DefEqFrame::RecShortcutArgs {
-                        t1,
-                        t2,
-                        pairs,
-                        idx,
-                    } => {
+                    DefEqValFrame::RecShortcutArgs { t1, t2, pairs, idx } => {
                         if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::CheckPairWhnfCore { t1, t2 };
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::CheckPairWhnfCore { v1: t1, v2: t2 };
                         } else if idx >= pairs.len as usize {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(true);
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(true);
                         } else {
-                            let next = tc.scratch.defeq_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqFrame::RecShortcutArgs {
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::RecShortcutArgs {
                                 t1,
                                 t2,
                                 pairs,
                                 idx: idx + 1,
                             });
-                            state = DefEqState::CheckPair {
-                                t1: next.0,
-                                t2: next.1,
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
                             };
                         }
                     }
-                    DefEqFrame::ForallDom {
-                        b1,
-                        b2,
-                        info,
-                        inst_d1,
-                        mut fvars_fwd,
-                        saved_len,
+                    DefEqValFrame::ClosureEnvShortcut {
+                        cur1,
+                        cur2,
+                        pairs,
+                        idx,
                     } => {
                         if !res {
-                            tc.scratch.return_expr_vec(fvars_fwd);
-                            tc.local_ctx.pop_to(saved_len);
-                            state = DefEqState::Return(false);
-                        } else {
-                            let fv = tc.local_ctx.push_local(inst_d1, info);
-                            fvars_fwd.push(tc.pool.mk_fvar(fv));
-                            state = DefEqState::ForallLoop {
-                                e1: b1,
-                                e2: b2,
-                                fvars_fwd,
-                                saved_len,
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = match (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)) {
+                                (
+                                    NbeVal::Lam {
+                                        expr: e1,
+                                        env: env1,
+                                        lsubst: ls1,
+                                        ..
+                                    },
+                                    NbeVal::Lam {
+                                        expr: e2,
+                                        env: env2,
+                                        lsubst: ls2,
+                                        ..
+                                    },
+                                ) => {
+                                    let env1_len = whnf::compute_env_len(tc, env1);
+                                    let env2_len = whnf::compute_env_len(tc, env2);
+                                    DefEqValState::LamValLoop {
+                                        e1,
+                                        env1,
+                                        env1_len,
+                                        ls1,
+                                        e2,
+                                        env2,
+                                        env2_len,
+                                        ls2,
+                                        saved_len: tc.local_ctx.len(),
+                                    }
+                                }
+                                (
+                                    NbeVal::Pi {
+                                        expr: e1,
+                                        env: env1,
+                                        lsubst: ls1,
+                                    },
+                                    NbeVal::Pi {
+                                        expr: e2,
+                                        env: env2,
+                                        lsubst: ls2,
+                                    },
+                                ) => {
+                                    let env1_len = whnf::compute_env_len(tc, env1);
+                                    let env2_len = whnf::compute_env_len(tc, env2);
+                                    DefEqValState::ForallValLoop {
+                                        e1,
+                                        env1,
+                                        env1_len,
+                                        ls1,
+                                        e2,
+                                        env2,
+                                        env2_len,
+                                        ls2,
+                                        saved_len: tc.local_ctx.len(),
+                                    }
+                                }
+                                _ => DefEqValState::Return(false),
                             };
-                        }
-                    }
-                    DefEqFrame::LamDom {
-                        b1,
-                        b2,
-                        info,
-                        inst_d1,
-                        mut fvars_fwd,
-                        saved_len,
-                    } => {
-                        if !res {
-                            tc.scratch.return_expr_vec(fvars_fwd);
-                            tc.local_ctx.pop_to(saved_len);
-                            state = DefEqState::Return(false);
+                        } else if idx >= pairs.len as usize {
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(true);
                         } else {
-                            let fv = tc.local_ctx.push_local(inst_d1, info);
-                            fvars_fwd.push(tc.pool.mk_fvar(fv));
-                            state = DefEqState::LamLoop {
-                                e1: b1,
-                                e2: b2,
-                                fvars_fwd,
-                                saved_len,
-                            };
-                        }
-                    }
-                    DefEqFrame::LamEtaDom {
-                        dom1,
-                        body1,
-                        info1,
-                        other,
-                    } => {
-                        if !res {
-                            state = DefEqState::Return(false);
-                        } else {
-                            let saved_len = tc.local_ctx.len();
-                            let fv = tc.local_ctx.push_local(dom1, info1);
-                            let fv_e = tc.pool.mk_fvar(fv);
-                            let lhs = tc.pool.instantiate_bvar0(body1, fv_e);
-                            let rhs = tc.pool.mk_app(other, fv_e);
-                            ds.stack.push(DefEqFrame::RestoreCtx { saved_len });
-                            state = DefEqState::CheckPair { t1: lhs, t2: rhs };
-                        }
-                    }
-                    DefEqFrame::StructEtaType { pairs } => {
-                        if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(false);
-                        } else {
-                            state = enter_and_list_buf(
+                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
+                            ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
+                                cur1,
+                                cur2,
                                 pairs,
-                                &mut tc.scratch.defeq_pair_buf,
+                                idx: idx + 1,
+                            });
+                            state = DefEqValState::CheckPair {
+                                v1: next.0,
+                                v2: next.1,
+                            };
+                        }
+                    }
+                    DefEqValFrame::ForallDomVal {
+                        b1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        b2,
+                        env2,
+                        env2_len,
+                        ls2,
+                        info,
+                        dom1_raw,
+                        dom1_val,
+                        saved_len,
+                    } => {
+                        if !res {
+                            tc.local_ctx.pop_to(saved_len);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let d1_expr =
+                                materialize_dom_expr(env, tc, dom1_raw, env1, ls1, dom1_val)?;
+                            let fv = tc.local_ctx.push_local(d1_expr, info);
+                            let fv_val = whnf::intern_val(
+                                tc,
+                                NbeVal::NeutralFVar {
+                                    fvar: fv,
+                                    spine: EMPTY_SPINE,
+                                },
+                            );
+                            let next_env1 = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
+                            let next_env2 = whnf::intern_env(tc, fv_val, env2, env2_len + 1);
+                            state = DefEqValState::ForallValLoop {
+                                e1: b1,
+                                env1: next_env1,
+                                env1_len: env1_len + 1,
+                                ls1,
+                                e2: b2,
+                                env2: next_env2,
+                                env2_len: env2_len + 1,
+                                ls2,
+                                saved_len,
+                            };
+                        }
+                    }
+                    DefEqValFrame::LamDomVal {
+                        b1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        b2,
+                        env2,
+                        env2_len,
+                        ls2,
+                        info,
+                        dom1_raw,
+                        dom1_val,
+                        saved_len,
+                    } => {
+                        if !res {
+                            tc.local_ctx.pop_to(saved_len);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let d1_expr =
+                                materialize_dom_expr(env, tc, dom1_raw, env1, ls1, dom1_val)?;
+                            let fv = tc.local_ctx.push_local(d1_expr, info);
+                            let fv_val = whnf::intern_val(
+                                tc,
+                                NbeVal::NeutralFVar {
+                                    fvar: fv,
+                                    spine: EMPTY_SPINE,
+                                },
+                            );
+                            let next_env1 = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
+                            let next_env2 = whnf::intern_env(tc, fv_val, env2, env2_len + 1);
+                            state = DefEqValState::LamValLoop {
+                                e1: b1,
+                                env1: next_env1,
+                                env1_len: env1_len + 1,
+                                ls1,
+                                e2: b2,
+                                env2: next_env2,
+                                env2_len: env2_len + 1,
+                                ls2,
+                                saved_len,
+                            };
+                        }
+                    }
+                    DefEqValFrame::LamEtaDomVal {
+                        dom1_raw,
+                        dom1_val,
+                        body1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        info1,
+                        other_val,
+                    } => {
+                        if !res {
+                            state = DefEqValState::Return(false);
+                        } else {
+                            let d1_expr =
+                                materialize_dom_expr(env, tc, dom1_raw, env1, ls1, dom1_val)?;
+                            let saved_len = tc.local_ctx.len();
+                            let fv = tc.local_ctx.push_local(d1_expr, info1);
+                            let fv_val = whnf::intern_val(
+                                tc,
+                                NbeVal::NeutralFVar {
+                                    fvar: fv,
+                                    spine: EMPTY_SPINE,
+                                },
+                            );
+                            let next_env = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
+                            let lhs = whnf::intern_thunk_with_env(
+                                env,
+                                tc,
+                                body1,
+                                next_env,
+                                env1_len + 1,
+                                ls1,
+                            );
+                            let rhs = match whnf::apply_val_to_arg_intern(tc, other_val, fv_val) {
+                                Some(v) => v,
+                                None => {
+                                    let other_e = whnf::readback_val_public(env, tc, other_val)?;
+                                    let fv_e = tc.pool.mk_fvar(fv);
+                                    let app = tc.pool.mk_app(other_e, fv_e);
+                                    whnf::intern_expr_to_val(env, tc, app)
+                                }
+                            };
+                            ds.stack.push(DefEqValFrame::RestoreCtx { saved_len });
+                            state = DefEqValState::CheckPair { v1: lhs, v2: rhs };
+                        }
+                    }
+                    DefEqValFrame::StructEtaType { pairs } => {
+                        if !res {
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(false);
+                        } else {
+                            state = enter_val_and_list_buf(
+                                pairs,
+                                &mut tc.scratch.defeq_val_pair_buf,
                                 &mut ds.stack,
                             );
                         }
                     }
-                    DefEqFrame::ProjArgsThen { pairs } => {
+                    DefEqValFrame::ProjArgsThen { pairs } => {
                         if !res {
-                            pop_pair_slice(&mut tc.scratch.defeq_pair_buf, pairs);
-                            state = DefEqState::Return(false);
+                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+                            state = DefEqValState::Return(false);
                         } else {
-                            state = enter_and_list_buf(
+                            state = enter_val_and_list_buf(
                                 pairs,
-                                &mut tc.scratch.defeq_pair_buf,
+                                &mut tc.scratch.defeq_val_pair_buf,
                                 &mut ds.stack,
                             );
                         }
@@ -1416,39 +1992,1232 @@ fn is_def_eq_loop<'a>(
     }
 }
 
-/// Step 4 structural fast-paths (`==`, `Sort`, `LitNat`, `LitStr`, `ForallE` telescope).
-fn try_structural_fast_paths<'a>(
-    tc: &mut TcState<'a>,
-    e1: ExprId,
-    e2: ExprId,
-) -> Result<Option<DefEqState>, KernelError> {
-    if e1 == e2 {
-        return Ok(Some(DefEqState::Return(true)));
+const MAX_CLOSURE_ENV_SHORTCUT_PAIRS: usize = 16;
+
+#[inline]
+fn level_substs_equiv(
+    pool: &mut ExprPool<'_>,
+    store: &whnf::NbeLevelStore,
+    ls1: LevelSubstId,
+    ls2: LevelSubstId,
+) -> bool {
+    if ls1 == ls2 {
+        return true;
     }
-    let (Some(h1), Some(h2)) = (tc.pool.get_expr(e1), tc.pool.get_expr(e2)) else {
-        return Err(KernelError::new(
-            "INVALID_EXPR",
-            "ExprId out of bounds in is_def_eq",
-        ));
+    let (lp1, la1) = store.get_subst(ls1);
+    let (lp2, la2) = store.get_subst(ls2);
+    if lp1 != lp2 {
+        let p1 = store.get_levels(lp1);
+        let p2 = store.get_levels(lp2);
+        if p1.as_slice() != p2.as_slice() {
+            return false;
+        }
+    }
+    whnf::level_slices_equiv(pool, store, la1, la2)
+}
+
+#[inline]
+fn envs_agree_on_loose_bvars(
+    tc: &TcState<'_>,
+    expr: ExprId,
+    env1: EnvId,
+    ls1: LevelSubstId,
+    env2: EnvId,
+    ls2: LevelSubstId,
+    ds: &DefEqValScratch,
+) -> bool {
+    let Some(hot) = tc.pool.get_expr(expr) else {
+        return false;
     };
-    match (h1.tag, h2.tag) {
-        (ExprTag::Sort, ExprTag::Sort) => Ok(Some(DefEqState::Return(
-            tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a)),
+    if ls1 != ls2 && (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
+        return false;
+    }
+    if env1 == env2 {
+        return true;
+    }
+    let lbr = hot.loose_bvar_range;
+    if lbr == u16::MAX {
+        return false;
+    }
+    let mut cur1 = env1;
+    let mut cur2 = env2;
+    for _ in 0..lbr {
+        if cur1 == cur2 {
+            return true;
+        }
+        if cur1 == EMPTY_ENV || cur2 == EMPTY_ENV {
+            return false;
+        }
+        let f1 = *tc.nbe.get_env(cur1);
+        let f2 = *tc.nbe.get_env(cur2);
+        if f1.val != f2.val {
+            let key = if f1.val.0 <= f2.val.0 {
+                (f1.val.0, f2.val.0)
+            } else {
+                (f2.val.0, f1.val.0)
+            };
+            if ds.val_defeq_cache.get(&key) != Some(&true) {
+                return false;
+            }
+        }
+        cur1 = f1.prev;
+        cur2 = f2.prev;
+    }
+    true
+}
+
+#[inline]
+fn same_expr_closure_envs_already_eq(
+    tc: &TcState<'_>,
+    v1: ValId,
+    v2: ValId,
+    ds: &DefEqValScratch,
+) -> bool {
+    match (*tc.nbe.get_val(v1), *tc.nbe.get_val(v2)) {
+        (
+            NbeVal::Lam {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+                ..
+            },
+            NbeVal::Lam {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+                ..
+            },
+        )
+        | (
+            NbeVal::Pi {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+            },
+            NbeVal::Pi {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+            },
+        )
+        | (
+            NbeVal::Thunk {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+            },
+            NbeVal::Thunk {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+            },
+        ) if e1 == e2 => envs_agree_on_loose_bvars(tc, e1, env1, ls1, env2, ls2, ds),
+        _ => false,
+    }
+}
+
+fn try_same_expr_closure_env_shortcut(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    v1: ValId,
+    v2: ValId,
+    ds: &DefEqValScratch,
+) -> Option<PairSliceRef> {
+    let (expr, env1, ls1, env2, ls2) = match (*tc.nbe.get_val(v1), *tc.nbe.get_val(v2)) {
+        (
+            NbeVal::Lam {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+                ..
+            },
+            NbeVal::Lam {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+                ..
+            },
+        )
+        | (
+            NbeVal::Pi {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+            },
+            NbeVal::Pi {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+            },
+        )
+        | (
+            NbeVal::Thunk {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+            },
+            NbeVal::Thunk {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+            },
+        ) if e1 == e2 => (e1, env1, ls1, env2, ls2),
+        _ => return None,
+    };
+    let hot = tc.pool.get_expr(expr)?;
+    let lbr = hot.loose_bvar_range;
+    let has_lparam = (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0;
+    if ls1 != ls2
+        && has_lparam
+        && !level_substs_equiv(&mut tc.pool, &tc.scratch.nbe_levels, ls1, ls2)
+    {
+        return None;
+    }
+    if env1 == env2 {
+        return Some(EMPTY_PAIR_SLICE);
+    }
+    if lbr == u16::MAX {
+        return None;
+    }
+    let v_mark = tc.scratch.val_buf.len();
+    let mut cur1 = env1;
+    let mut cur2 = env2;
+    let mut pair_count = 0usize;
+    for _ in 0..lbr {
+        if cur1 == cur2 {
+            break;
+        }
+        if cur1 == EMPTY_ENV || cur2 == EMPTY_ENV {
+            tc.scratch.val_buf.truncate(v_mark);
+            return None;
+        }
+        let f1 = *tc.nbe.get_env(cur1);
+        let f2 = *tc.nbe.get_env(cur2);
+        if f1.val != f2.val {
+            if (f1.val == v1 && f2.val == v2) || (f1.val == v2 && f2.val == v1) {
+                tc.scratch.val_buf.truncate(v_mark);
+                return None;
+            }
+            let key = if f1.val.0 <= f2.val.0 {
+                (f1.val.0, f2.val.0)
+            } else {
+                (f2.val.0, f1.val.0)
+            };
+            match ds.val_defeq_cache.get(&key) {
+                Some(&true) => {}
+                Some(&false) => {
+                    tc.scratch.val_buf.truncate(v_mark);
+                    return None;
+                }
+                None => {
+                    let mut dup = false;
+                    let mut k = v_mark;
+                    while k < tc.scratch.val_buf.len() {
+                        let p0 = tc.scratch.val_buf[k];
+                        let p1 = tc.scratch.val_buf[k + 1];
+                        if (p0 == f1.val && p1 == f2.val) || (p0 == f2.val && p1 == f1.val) {
+                            dup = true;
+                            break;
+                        }
+                        k += 2;
+                    }
+                    if !dup {
+                        if pair_count >= MAX_CLOSURE_ENV_SHORTCUT_PAIRS {
+                            tc.scratch.val_buf.truncate(v_mark);
+                            return None;
+                        }
+                        tc.scratch.val_buf.push(f1.val);
+                        tc.scratch.val_buf.push(f2.val);
+                        pair_count += 1;
+                    }
+                }
+            }
+        }
+        cur1 = f1.prev;
+        cur2 = f2.prev;
+    }
+    let v_end = tc.scratch.val_buf.len();
+    let pairs = build_val_interleaved_pairs_cheap_first_into(tc, env, None, v_mark, v_end);
+    tc.scratch.val_buf.truncate(v_mark);
+    Some(pairs)
+}
+
+/// Step 4 structural fast-paths directly on `NbeVal` (`==`, `Sort`, `LitNat`, `LitStr`, `Pi`).
+fn try_structural_fast_paths_val(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    v1: ValId,
+    v2: ValId,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<DefEqValState>, KernelError> {
+    if v1 == v2 || same_expr_closure_envs_already_eq(tc, v1, v2, ds) {
+        return Ok(Some(DefEqValState::Return(true)));
+    }
+    match (*tc.nbe.get_val(v1), *tc.nbe.get_val(v2)) {
+        (NbeVal::Sort(l1), NbeVal::Sort(l2)) => Ok(Some(DefEqValState::Return(
+            tc.pool.levels.is_equiv(l1, l2),
         ))),
-        (ExprTag::LitNat, ExprTag::LitNat) => Ok(Some(DefEqState::Return(
-            tc.pool.get_nat_val(e1) == tc.pool.get_nat_val(e2),
+        (NbeVal::LitNatSmall(a), NbeVal::LitNatSmall(b)) => {
+            Ok(Some(DefEqValState::Return(a == b)))
+        }
+        (NbeVal::LitNatSmall(_), NbeVal::LitNatBig(_))
+        | (NbeVal::LitNatBig(_), NbeVal::LitNatSmall(_)) => Ok(Some(DefEqValState::Return(false))),
+        (NbeVal::LitNatBig(i1), NbeVal::LitNatBig(i2)) => Ok(Some(DefEqValState::Return(
+            i1 == i2 || tc.scratch.big_nats[i1 as usize] == tc.scratch.big_nats[i2 as usize],
         ))),
-        (ExprTag::LitStr, ExprTag::LitStr) => Ok(Some(DefEqState::Return(
-            tc.pool.get_str(e1) == tc.pool.get_str(e2),
+        (NbeVal::LitStr(e1), NbeVal::LitStr(e2)) => Ok(Some(DefEqValState::Return(
+            e1 == e2 || tc.pool.get_str(e1) == tc.pool.get_str(e2),
         ))),
-        (ExprTag::ForallE, ExprTag::ForallE) => Ok(Some(DefEqState::ForallLoop {
-            e1,
-            e2,
-            fvars_fwd: tc.scratch.take_expr_vec(),
-            saved_len: tc.local_ctx.len(),
-        })),
+        (
+            NbeVal::Pi {
+                expr: e1,
+                env: env1,
+                lsubst: ls1,
+            },
+            NbeVal::Pi {
+                expr: e2,
+                env: env2,
+                lsubst: ls2,
+            },
+        ) => {
+            if e1 == e2 {
+                if let Some(pairs) = try_same_expr_closure_env_shortcut(env, tc, v1, v2, ds) {
+                    if pairs.len == 0 {
+                        return Ok(Some(DefEqValState::Return(true)));
+                    }
+                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+                    ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
+                        cur1: v1,
+                        cur2: v2,
+                        pairs,
+                        idx: 1,
+                    });
+                    return Ok(Some(DefEqValState::CheckPair {
+                        v1: first.0,
+                        v2: first.1,
+                    }));
+                }
+            }
+            let env1_len = whnf::compute_env_len(tc, env1);
+            let env2_len = whnf::compute_env_len(tc, env2);
+            Ok(Some(DefEqValState::ForallValLoop {
+                e1,
+                env1,
+                env1_len,
+                ls1,
+                e2,
+                env2,
+                env2_len,
+                ls2,
+                saved_len: tc.local_ctx.len(),
+            }))
+        }
         _ => Ok(None),
     }
+}
+
+/// O(1) non-Prop check for a constant head `name.{levels}` applied to `spine_len` arguments.
+#[inline]
+fn decl_const_known_non_prop(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    name: NameId,
+    levels: LevelSliceId,
+    spine_len: u32,
+) -> bool {
+    if let Some(ctor) = env.get_ctor(tc.decl_cutoff, name) {
+        let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ctor.indep_ind) else {
+            return false;
+        };
+        if levels.len(&tc.scratch.nbe_levels) != ctor.level_params.len() {
+            return false;
+        }
+        if spine_len > ctor.num_params + ctor.num_fields {
+            return false;
+        }
+        if whnf::level_is_always_nonzero(&tc.pool, ind_meta.result_level) {
+            return true;
+        }
+        if ind_meta.level_params.is_empty() {
+            return !tc.pool.levels.is_zero(ind_meta.result_level);
+        }
+        let lp = tc
+            .scratch
+            .nbe_levels
+            .intern_names_as_levels(&ind_meta.level_params);
+        let lsubst = tc.scratch.nbe_levels.intern_subst(lp, levels);
+        let inst_l = whnf::subst_level_with_id(
+            &mut tc.pool,
+            &tc.scratch.nbe_levels,
+            ind_meta.result_level,
+            lsubst,
+        );
+        return !tc.pool.levels.is_zero(inst_l);
+    }
+    if let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, name) {
+        return levels.len(&tc.scratch.nbe_levels) == ind_meta.level_params.len()
+            && spine_len <= ind_meta.num_params + ind_meta.num_indices;
+    }
+    let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+        return false;
+    };
+    let decl_lparams: &[NameId] = match env.arena.get_decl(did) {
+        Decl::Definition { level_params, .. }
+        | Decl::Axiom { level_params, .. }
+        | Decl::Opaque { level_params, .. }
+        | Decl::Theorem { level_params, .. } => level_params.as_ref(),
+        Decl::Recursor(rec) => rec.level_params.as_ref(),
+        _ => return false,
+    };
+    if levels.len(&tc.scratch.nbe_levels) != decl_lparams.len() {
+        return false;
+    }
+    match whnf::get_or_analyze_decl_prop_info(env, tc, did) {
+        whnf::DeclPropInfo::AlwaysNonProp { max_arity } => spine_len <= max_arity as u32,
+        whnf::DeclPropInfo::NonPropIfLevelNonZero {
+            max_arity,
+            level_expr,
+        } => {
+            if spine_len > max_arity as u32 {
+                return false;
+            }
+            if decl_lparams.is_empty() {
+                return !tc.pool.levels.is_zero(level_expr);
+            }
+            let lp = tc.scratch.nbe_levels.intern_names_as_levels(decl_lparams);
+            let lsubst = tc.scratch.nbe_levels.intern_subst(lp, levels);
+            let inst_l = whnf::subst_level_with_id(
+                &mut tc.pool,
+                &tc.scratch.nbe_levels,
+                level_expr,
+                lsubst,
+            );
+            !tc.pool.levels.is_zero(inst_l)
+        }
+        _ => false,
+    }
+}
+
+/// Conservative O(1) non-Prop bypass (Defense #2): returns `true` ONLY when `val` is guaranteed
+/// to have a non-Prop, non-stuck sort (zero `readback_val`, zero `infer_type`).
+#[inline]
+fn try_val_known_non_prop(env: &KernelEnv<'_>, tc: &mut TcState<'_>, val: ValId) -> bool {
+    match *tc.nbe.get_val(val) {
+        NbeVal::Sort(_) => true,
+        NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) => env
+            .well_known
+            .nat
+            .and_then(|n| env.get_ind_meta(tc.decl_cutoff, n))
+            .is_some_and(|m| !tc.pool.levels.is_zero(m.result_level)),
+        NbeVal::LitStr(_) => env
+            .well_known
+            .string
+            .and_then(|n| env.get_ind_meta(tc.decl_cutoff, n))
+            .is_some_and(|m| !tc.pool.levels.is_zero(m.result_level)),
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            let spine_len = whnf::compute_spine_len(tc, spine);
+            decl_const_known_non_prop(env, tc, name, levels, spine_len)
+        }
+        NbeVal::Lam { expr, lsubst, .. } => {
+            let mut cur = tc.pool.strip_mdata(expr);
+            while let Some(hot) = tc.pool.get_expr(cur) {
+                if hot.tag == ExprTag::Lam {
+                    cur = tc.pool.strip_mdata(ExprId(hot.b));
+                } else {
+                    break;
+                }
+            }
+            let Some(bhot) = tc.pool.get_expr(cur) else {
+                return false;
+            };
+            match bhot.tag {
+                ExprTag::Sort | ExprTag::ForallE => true,
+                ExprTag::LitNat => env
+                    .well_known
+                    .nat
+                    .and_then(|n| env.get_ind_meta(tc.decl_cutoff, n))
+                    .is_some_and(|m| !tc.pool.levels.is_zero(m.result_level)),
+                ExprTag::LitStr => env
+                    .well_known
+                    .string
+                    .and_then(|n| env.get_ind_meta(tc.decl_cutoff, n))
+                    .is_some_and(|m| !tc.pool.levels.is_zero(m.result_level)),
+                ExprTag::Const | ExprTag::App => {
+                    let mut head = cur;
+                    let mut app_args = 0u32;
+                    while let Some(hh) = tc.pool.get_expr(head) {
+                        if hh.tag == ExprTag::App {
+                            app_args += 1;
+                            head = tc.pool.strip_mdata(ExprId(hh.a));
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(hhot) = tc.pool.get_expr(head) else {
+                        return false;
+                    };
+                    if hhot.tag != ExprTag::Const {
+                        return false;
+                    }
+                    let cname = NameId(hhot.a);
+                    let raw_ls_len = hhot.c as usize;
+                    let const_ls = if raw_ls_len == 0 {
+                        whnf::EMPTY_LEVEL_SLICE
+                    } else if lsubst.is_empty() || (hhot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                        let Some(raw_ls) = tc.pool.get_const_levels(head) else {
+                            return false;
+                        };
+                        tc.scratch.nbe_levels.intern_levels(raw_ls)
+                    } else if raw_ls_len <= 16 {
+                        let mut raw_arr = [LevelId::ZERO; 16];
+                        {
+                            let Some(raw_ls) = tc.pool.get_const_levels(head) else {
+                                return false;
+                            };
+                            raw_arr[..raw_ls_len].copy_from_slice(raw_ls);
+                        }
+                        let mut inst_arr = [LevelId::ZERO; 16];
+                        for i in 0..raw_ls_len {
+                            inst_arr[i] = whnf::subst_level_with_id(
+                                &mut tc.pool,
+                                &tc.scratch.nbe_levels,
+                                raw_arr[i],
+                                lsubst,
+                            );
+                        }
+                        tc.scratch.nbe_levels.intern_levels(&inst_arr[..raw_ls_len])
+                    } else {
+                        return false;
+                    };
+                    decl_const_known_non_prop(env, tc, cname, const_ls, app_args)
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Value-level type peeling for `ConstLazy` applications known to return a `Prop` inductive
+/// (`AlwaysPropInd` or `Prop` `Constructor`): computes the instantiated type directly as a `ValId`
+/// without reading back ANY unused arguments (e.g., proof trees `h1, h2` in `Eq.trans`).
+#[inline]
+fn try_const_known_prop_type_val(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    name: NameId,
+    levels: LevelSliceId,
+    spine: SpineId,
+) -> Option<ValId> {
+    let spine_len = whnf::compute_spine_len(tc, spine);
+    let (decl_ty, decl_lparams): (ExprId, &[NameId]) =
+        if let Some(ctor) = env.get_ctor(tc.decl_cutoff, name) {
+            let ind_meta = env.get_ind_meta(tc.decl_cutoff, ctor.indep_ind)?;
+            if !tc.pool.levels.is_zero(ind_meta.result_level)
+                || levels.len(&tc.scratch.nbe_levels) != ctor.level_params.len()
+                || spine_len > ctor.num_params + ctor.num_fields
+            {
+                return None;
+            }
+            (ctor.ty, ctor.level_params.as_ref())
+        } else {
+            let did = env.get_registered(tc.decl_cutoff, name)?;
+            let whnf::DeclPropInfo::AlwaysPropInd { max_arity } =
+                whnf::get_or_analyze_decl_prop_info(env, tc, did)
+            else {
+                return None;
+            };
+            if spine_len > max_arity as u32 {
+                return None;
+            }
+            let (ty, lps): (ExprId, &[NameId]) = match env.arena.get_decl(did) {
+                Decl::Definition {
+                    ty, level_params, ..
+                }
+                | Decl::Axiom {
+                    ty, level_params, ..
+                }
+                | Decl::Opaque {
+                    ty, level_params, ..
+                }
+                | Decl::Theorem {
+                    ty, level_params, ..
+                } => (*ty, level_params.as_ref()),
+                _ => return None,
+            };
+            if levels.len(&tc.scratch.nbe_levels) != lps.len() {
+                return None;
+            }
+            (ty, lps)
+        };
+
+    let mut cur_ty = tc.pool.strip_mdata(decl_ty);
+    for _ in 0..spine_len {
+        let hot = tc.pool.get_expr(cur_ty)?;
+        if hot.tag != ExprTag::ForallE {
+            return None;
+        }
+        cur_ty = tc.pool.strip_mdata(ExprId(hot.b));
+    }
+    let ret_hot = tc.pool.get_expr(cur_ty)?;
+    let (args_env, env_len) = if ret_hot.loose_bvar_range == 0 || spine_len == 0 {
+        (EMPTY_ENV, 0u32)
+    } else {
+        let mut env_acc = EMPTY_ENV;
+        let mut len_acc = 0u32;
+        let mut cur_sp = spine;
+        while cur_sp != EMPTY_SPINE {
+            let sp_node = *tc.nbe.get_spine(cur_sp);
+            len_acc += 1;
+            env_acc = whnf::intern_env(tc, sp_node.arg, env_acc, len_acc);
+            cur_sp = sp_node.prev;
+        }
+        (env_acc, len_acc)
+    };
+    let lsubst = if !decl_lparams.is_empty() && (ret_hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
+        let lp = tc.scratch.nbe_levels.intern_names_as_levels(decl_lparams);
+        tc.scratch.nbe_levels.intern_subst(lp, levels)
+    } else {
+        EMPTY_LEVEL_SUBST
+    };
+    Some(whnf::intern_thunk_with_env(
+        env, tc, cur_ty, args_env, env_len, lsubst,
+    ))
+}
+
+/// Peels a `ForallE` telescope in `NbeVal` along `spine`, evaluating non-`ForallE` type aliases
+/// lazily via `eval_val_to_whnf(DeltaMode::Full)` without ever reading back any argument in `spine`.
+fn peel_pi_spine_val<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    head_ty: ExprId,
+    head_env: EnvId,
+    head_env_len: u32,
+    head_lsubst: LevelSubstId,
+    mut spine: SpineId,
+) -> Result<Option<ValId>, KernelError> {
+    let mut cur_ty = head_ty;
+    let mut cur_env = head_env;
+    let mut cur_env_len = head_env_len;
+    let mut cur_lsubst = head_lsubst;
+
+    while spine != EMPTY_SPINE {
+        let sp_node = *tc.nbe.get_spine(spine);
+        spine = sp_node.prev;
+
+        cur_ty = tc.pool.strip_mdata(cur_ty);
+        let Some(mut hot) = tc.pool.get_expr(cur_ty) else {
+            return Ok(None);
+        };
+        if hot.tag != ExprTag::ForallE {
+            let ty_thunk =
+                whnf::intern_thunk_with_env(env, tc, cur_ty, cur_env, cur_env_len, cur_lsubst);
+            let ty_w = whnf::eval_val_to_whnf(env, tc, ty_thunk, DeltaMode::Full, None, None)?;
+            match *tc.nbe.get_val(ty_w) {
+                NbeVal::Pi {
+                    expr,
+                    env: pe,
+                    lsubst: pl,
+                } => {
+                    cur_ty = tc.pool.strip_mdata(expr);
+                    cur_env = pe;
+                    cur_env_len = whnf::compute_env_len(tc, pe);
+                    cur_lsubst = pl;
+                    let Some(ph) = tc.pool.get_expr(cur_ty) else {
+                        return Ok(None);
+                    };
+                    if ph.tag != ExprTag::ForallE {
+                        return Ok(None);
+                    }
+                    hot = ph;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let body = ExprId(hot.b);
+        let body_closed = tc
+            .pool
+            .get_expr(body)
+            .is_some_and(|h| h.loose_bvar_range == 0);
+        if body_closed {
+            cur_env = EMPTY_ENV;
+            cur_env_len = 0;
+        } else {
+            cur_env_len += 1;
+            cur_env = whnf::intern_env(tc, sp_node.arg, cur_env, cur_env_len);
+        }
+        cur_ty = body;
+    }
+
+    Ok(Some(whnf::intern_thunk_with_env(
+        env,
+        tc,
+        cur_ty,
+        cur_env,
+        cur_env_len,
+        cur_lsubst,
+    )))
+}
+
+/// Pure value-level unchecked type inference (`infer_only`) for `ConstLazy`, `NeutralFVar`,
+/// and `NeutralProj` — computes the result type as a `ValId` without reading back any spine
+/// arguments or captured closures.
+fn infer_val_type_fast<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    depth: u8,
+) -> Result<Option<ValId>, KernelError> {
+    if depth >= 8 {
+        return Ok(None);
+    }
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+                return Ok(None);
+            };
+            let (decl_ty, decl_lparams): (ExprId, &[NameId]) = match env.arena.get_decl(did) {
+                Decl::Definition {
+                    ty, level_params, ..
+                }
+                | Decl::Axiom {
+                    ty, level_params, ..
+                }
+                | Decl::Opaque {
+                    ty, level_params, ..
+                }
+                | Decl::Theorem {
+                    ty, level_params, ..
+                }
+                | Decl::Quot {
+                    ty, level_params, ..
+                } => (*ty, level_params.as_ref()),
+                Decl::Inductive(ind) => (ind.ty, ind.level_params.as_ref()),
+                Decl::Constructor(ctor) => (ctor.ty, ctor.level_params.as_ref()),
+                Decl::Recursor(rec) => (rec.ty, rec.level_params.as_ref()),
+            };
+            if levels.len(&tc.scratch.nbe_levels) != decl_lparams.len() {
+                return Ok(None);
+            }
+            let lsubst = if !decl_lparams.is_empty()
+                && tc
+                    .pool
+                    .get_expr(decl_ty)
+                    .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
+            {
+                let lp = tc.scratch.nbe_levels.intern_names_as_levels(decl_lparams);
+                tc.scratch.nbe_levels.intern_subst(lp, levels)
+            } else {
+                EMPTY_LEVEL_SUBST
+            };
+            peel_pi_spine_val(env, tc, decl_ty, EMPTY_ENV, 0, lsubst, spine)
+        }
+        NbeVal::NeutralFVar { fvar, spine } => {
+            let Some(decl) = tc.local_ctx.get(fvar) else {
+                return Ok(None);
+            };
+            let fvar_ty = decl.ty;
+            peel_pi_spine_val(env, tc, fvar_ty, EMPTY_ENV, 0, EMPTY_LEVEL_SUBST, spine)
+        }
+        NbeVal::NeutralProj {
+            struct_name,
+            field_idx,
+            struct_val,
+            spine,
+        } => {
+            let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, struct_name) else {
+                return Ok(None);
+            };
+            if ind_meta.ctors.len() != 1 || field_idx >= ind_meta.structure_eta.num_fields {
+                return Ok(None);
+            }
+            let Some(ctor) = env.get_ctor(tc.decl_cutoff, ind_meta.ctors[0]) else {
+                return Ok(None);
+            };
+            let Some(struct_ty_v) = infer_val_type_fast(env, tc, struct_val, depth + 1)? else {
+                return Ok(None);
+            };
+            let struct_ty_w =
+                whnf::eval_val_to_whnf(env, tc, struct_ty_v, DeltaMode::Full, None, None)?;
+            let NbeVal::ConstLazy {
+                name: ty_name,
+                levels: ind_ls,
+                spine: ind_sp,
+            } = *tc.nbe.get_val(struct_ty_w)
+            else {
+                return Ok(None);
+            };
+            if ty_name != struct_name
+                || ind_ls.len(&tc.scratch.nbe_levels) != ctor.level_params.len()
+            {
+                return Ok(None);
+            }
+            let ctor_lsubst = if !ctor.level_params.is_empty()
+                && tc
+                    .pool
+                    .get_expr(ctor.ty)
+                    .is_some_and(|h| (h.flags & expr_flags::HAS_LEVEL_PARAM) != 0)
+            {
+                let lp = tc
+                    .scratch
+                    .nbe_levels
+                    .intern_names_as_levels(&ctor.level_params);
+                tc.scratch.nbe_levels.intern_subst(lp, ind_ls)
+            } else {
+                EMPTY_LEVEL_SUBST
+            };
+            let mut cur_ty = tc.pool.strip_mdata(ctor.ty);
+            let mut cur_env = EMPTY_ENV;
+            let mut cur_env_len = 0u32;
+            let mut cur_sp = ind_sp;
+            for _ in 0..ctor.num_params {
+                if cur_sp == EMPTY_SPINE {
+                    return Ok(None);
+                }
+                let sp_node = *tc.nbe.get_spine(cur_sp);
+                cur_sp = sp_node.prev;
+                let Some(hot) = tc.pool.get_expr(cur_ty) else {
+                    return Ok(None);
+                };
+                if hot.tag != ExprTag::ForallE {
+                    return Ok(None);
+                }
+                let body = ExprId(hot.b);
+                if tc
+                    .pool
+                    .get_expr(body)
+                    .is_some_and(|h| h.loose_bvar_range == 0)
+                {
+                    cur_env = EMPTY_ENV;
+                    cur_env_len = 0;
+                } else {
+                    cur_env_len += 1;
+                    cur_env = whnf::intern_env(tc, sp_node.arg, cur_env, cur_env_len);
+                }
+                cur_ty = tc.pool.strip_mdata(body);
+            }
+            for f in 0..field_idx {
+                let Some(hot) = tc.pool.get_expr(cur_ty) else {
+                    return Ok(None);
+                };
+                if hot.tag != ExprTag::ForallE {
+                    return Ok(None);
+                }
+                let body = ExprId(hot.b);
+                if tc
+                    .pool
+                    .get_expr(body)
+                    .is_some_and(|h| h.loose_bvar_range == 0)
+                {
+                    cur_env = EMPTY_ENV;
+                    cur_env_len = 0;
+                } else {
+                    let prev_proj = whnf::intern_val(
+                        tc,
+                        NbeVal::NeutralProj {
+                            struct_name,
+                            field_idx: f,
+                            struct_val,
+                            spine: EMPTY_SPINE,
+                        },
+                    );
+                    cur_env_len += 1;
+                    cur_env = whnf::intern_env(tc, prev_proj, cur_env, cur_env_len);
+                }
+                cur_ty = tc.pool.strip_mdata(body);
+            }
+            let Some(fhot) = tc.pool.get_expr(cur_ty) else {
+                return Ok(None);
+            };
+            if fhot.tag != ExprTag::ForallE {
+                return Ok(None);
+            }
+            let field_ty_raw = ExprId(fhot.a);
+            peel_pi_spine_val(
+                env,
+                tc,
+                field_ty_raw,
+                cur_env,
+                cur_env_len,
+                ctor_lsubst,
+                spine,
+            )
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Checks whether `ty_val` (a type in `NbeVal`) has sort `Prop` (`Sort 0`), staying in `NbeVal`
+/// for `Sort`, `Inductive` types, type aliases, and `Pi` telescopes with `Sort`/`Inductive`
+/// codomains; falls back to `readback_val_public` + `is_prop_cached` (strict `ensure_sort`)
+/// for stuck or symbolic types (preserving Defense #2 `#14807`).
+fn val_type_is_prop<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    ty_val: ValId,
+    ds: &mut DefEqValScratch,
+) -> Result<bool, KernelError> {
+    let mut ty_w = whnf::eval_val_to_whnf(env, tc, ty_val, DeltaMode::Off, None, None)?;
+    for _ in 0..32 {
+        match *tc.nbe.get_val(ty_w) {
+            NbeVal::Sort(_) => return Ok(false),
+            NbeVal::ConstLazy {
+                name,
+                levels,
+                spine,
+            } => {
+                if let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, name) {
+                    if levels.len(&tc.scratch.nbe_levels) == ind_meta.level_params.len()
+                        && whnf::compute_spine_len(tc, spine)
+                            == ind_meta.num_params + ind_meta.num_indices
+                    {
+                        if whnf::level_is_always_nonzero(&tc.pool, ind_meta.result_level) {
+                            return Ok(false);
+                        }
+                        if ind_meta.level_params.is_empty() {
+                            return Ok(tc.pool.levels.is_zero(ind_meta.result_level));
+                        }
+                        let lp = tc
+                            .scratch
+                            .nbe_levels
+                            .intern_names_as_levels(&ind_meta.level_params);
+                        let lsubst = tc.scratch.nbe_levels.intern_subst(lp, levels);
+                        let inst_l = whnf::subst_level_with_id(
+                            &mut tc.pool,
+                            &tc.scratch.nbe_levels,
+                            ind_meta.result_level,
+                            lsubst,
+                        );
+                        return Ok(tc.pool.levels.is_zero(inst_l));
+                    }
+                } else if is_unfoldable_def(env, tc.decl_cutoff, name) {
+                    let next = whnf::eval_val_to_whnf(env, tc, ty_w, DeltaMode::Full, None, None)?;
+                    if next != ty_w {
+                        ty_w = next;
+                        continue;
+                    }
+                }
+                break;
+            }
+            NbeVal::Pi { expr, lsubst, .. } => {
+                let mut cur = tc.pool.strip_mdata(expr);
+                while let Some(hot) = tc.pool.get_expr(cur) {
+                    if hot.tag == ExprTag::ForallE {
+                        cur = tc.pool.strip_mdata(ExprId(hot.b));
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(chot) = tc.pool.get_expr(cur) {
+                    if chot.tag == ExprTag::Sort {
+                        return Ok(false);
+                    }
+                    if chot.tag == ExprTag::Const || chot.tag == ExprTag::App {
+                        let mut head = cur;
+                        let mut app_args = 0u32;
+                        while let Some(hh) = tc.pool.get_expr(head) {
+                            if hh.tag == ExprTag::App {
+                                app_args += 1;
+                                head = tc.pool.strip_mdata(ExprId(hh.a));
+                            } else {
+                                break;
+                            }
+                        }
+                        if let Some(hhot) = tc.pool.get_expr(head) {
+                            if hhot.tag == ExprTag::Const {
+                                if let Some(ind_meta) =
+                                    env.get_ind_meta(tc.decl_cutoff, NameId(hhot.a))
+                                {
+                                    if app_args == ind_meta.num_params + ind_meta.num_indices {
+                                        if whnf::level_is_always_nonzero(
+                                            &tc.pool,
+                                            ind_meta.result_level,
+                                        ) {
+                                            return Ok(false);
+                                        }
+                                        if tc.pool.levels.is_zero(ind_meta.result_level) {
+                                            return Ok(true);
+                                        }
+                                        let raw_ls_len = hhot.c as usize;
+                                        if raw_ls_len == ind_meta.level_params.len()
+                                            && raw_ls_len <= 16
+                                        {
+                                            if let Some(raw_ls) = tc.pool.get_const_levels(head) {
+                                                let mut raw_arr = [LevelId::ZERO; 16];
+                                                raw_arr[..raw_ls_len].copy_from_slice(raw_ls);
+                                                let mut inst_arr = [LevelId::ZERO; 16];
+                                                for i in 0..raw_ls_len {
+                                                    inst_arr[i] = if lsubst.is_empty() {
+                                                        raw_arr[i]
+                                                    } else {
+                                                        whnf::subst_level_with_id(
+                                                            &mut tc.pool,
+                                                            &tc.scratch.nbe_levels,
+                                                            raw_arr[i],
+                                                            lsubst,
+                                                        )
+                                                    };
+                                                }
+                                                let head_ls_id = tc
+                                                    .scratch
+                                                    .nbe_levels
+                                                    .intern_levels(&inst_arr[..raw_ls_len]);
+                                                let lp = tc
+                                                    .scratch
+                                                    .nbe_levels
+                                                    .intern_names_as_levels(&ind_meta.level_params);
+                                                let sub = tc
+                                                    .scratch
+                                                    .nbe_levels
+                                                    .intern_subst(lp, head_ls_id);
+                                                let inst_l = whnf::subst_level_with_id(
+                                                    &mut tc.pool,
+                                                    &tc.scratch.nbe_levels,
+                                                    ind_meta.result_level,
+                                                    sub,
+                                                );
+                                                return Ok(tc.pool.levels.is_zero(inst_l));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                break;
+            }
+            _ => break,
+        }
+    }
+    let ty_expr = whnf::readback_val_public(env, tc, ty_w)?;
+    is_prop_cached(env, tc, ty_expr, &mut ds.expr_prop_cache)
+}
+
+/// Value-level Prop / non-Prop check for `NbeVal::Lam` with `LetE`/`BVar`/`FVar`/`Proj`/`App`
+/// bodies: opens the `Lam`/`LetE` telescope directly in `NbeVal` without `finish_lam_pi_readback`
+/// on the closure body. Returns `Ok(Some(None))` when proven non-Prop, `Ok(Some(Some(pi_ty_val)))`
+/// when proven Prop (reading back only the small body type `body_ty_val`), or `Ok(None)` to fall back.
+fn check_lam_val_is_prop_fast<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    expr: ExprId,
+    lam_env: EnvId,
+    lsubst: LevelSubstId,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<Option<ValId>>, KernelError> {
+    let saved_ctx_len = tc.local_ctx.len();
+    let res = (|| -> Result<Option<Option<ValId>>, KernelError> {
+        let mut cur = tc.pool.strip_mdata(expr);
+        let mut cur_env = lam_env;
+        let mut cur_env_len = whnf::compute_env_len(tc, lam_env);
+        let mut binders = [(NameId::ANONYMOUS, BinderInfo::Default, ExprId(0), FVarId(0)); 64];
+        let mut peeled = 0usize;
+        while peeled < binders.len() {
+            let Some(hot) = tc.pool.get_expr(cur) else {
+                return Ok(None);
+            };
+            if hot.tag != ExprTag::Lam {
+                break;
+            }
+            let dom_raw = ExprId(hot.a);
+            let d_val =
+                whnf::intern_thunk_with_env(env, tc, dom_raw, cur_env, cur_env_len, lsubst);
+            let d_expr = materialize_dom_expr(env, tc, dom_raw, cur_env, lsubst, d_val)?;
+            let cb = tc.pool.get_binder(cur).unwrap_or(ColdBinder {
+                name: NameId::ANONYMOUS,
+                info: BinderInfo::Default,
+            });
+            let fv = tc.local_ctx.push_local(d_expr, cb.info);
+            binders[peeled] = (cb.name, cb.info, d_expr, fv);
+            let fv_val = whnf::intern_val(
+                tc,
+                NbeVal::NeutralFVar {
+                    fvar: fv,
+                    spine: EMPTY_SPINE,
+                },
+            );
+            cur_env_len += 1;
+            cur_env = whnf::intern_env(tc, fv_val, cur_env, cur_env_len);
+            cur = tc.pool.strip_mdata(ExprId(hot.b));
+            peeled += 1;
+        }
+        let mut let_peeled = 0u32;
+        while let_peeled < 64 {
+            let Some(hot) = tc.pool.get_expr(cur) else {
+                return Ok(None);
+            };
+            if hot.tag != ExprTag::LetE {
+                break;
+            }
+            let val_raw = ExprId(hot.b);
+            let val_v =
+                whnf::intern_thunk_with_env(env, tc, val_raw, cur_env, cur_env_len, lsubst);
+            cur_env_len += 1;
+            cur_env = whnf::intern_env(tc, val_v, cur_env, cur_env_len);
+            cur = tc.pool.strip_mdata(ExprId(hot.c));
+            let_peeled += 1;
+        }
+        let body_val = whnf::intern_thunk_with_env(env, tc, cur, cur_env, cur_env_len, lsubst);
+        let body_w = whnf::eval_val_to_whnf(env, tc, body_val, DeltaMode::Off, None, None)?;
+        if try_val_known_non_prop(env, tc, body_w) {
+            return Ok(Some(None));
+        }
+        let body_ty_opt = if let NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } = *tc.nbe.get_val(body_w)
+        {
+            if let Some(ty_v) = try_const_known_prop_type_val(env, tc, name, levels, spine) {
+                Some((ty_v, true))
+            } else if let Some(ty_v) = infer_val_type_fast(env, tc, body_w, 0)? {
+                let is_p = val_type_is_prop(env, tc, ty_v, ds)?;
+                Some((ty_v, is_p))
+            } else {
+                None
+            }
+        } else if let Some(ty_v) = infer_val_type_fast(env, tc, body_w, 0)? {
+            let is_p = val_type_is_prop(env, tc, ty_v, ds)?;
+            Some((ty_v, is_p))
+        } else {
+            None
+        };
+        if let Some((body_ty_val, is_p)) = body_ty_opt {
+            if !is_p {
+                return Ok(Some(None));
+            }
+            if peeled == 0 {
+                return Ok(Some(Some(body_ty_val)));
+            }
+            // Body has type in `Prop`, so `fun (x_0 : d_0) .. => body` has type `∀ x_0.. => body_ty : Prop`.
+            // Read back ONLY the small `body_ty_val` (never the lambda proof body!).
+            let mut acc = whnf::readback_val_public(env, tc, body_ty_val)?;
+            for i in (0..peeled).rev() {
+                let (bname, binfo, bdom, bfv) = binders[i];
+                let abs = tc.pool.abstract_fvar(acc, bfv);
+                let mut dom_abs = bdom;
+                for j in (0..i).rev() {
+                    dom_abs = tc.pool.abstract_fvar(dom_abs, binders[j].3);
+                }
+                acc = tc.pool.mk_forall(bname, dom_abs, abs, binfo);
+            }
+            return Ok(Some(Some(whnf::intern_expr_to_val(env, tc, acc))));
+        }
+        Ok(None)
+    })();
+    tc.local_ctx.pop_to(saved_ctx_len);
+    res
+}
+
+/// Returns `Ok(Some(ty_val))` if `val` has type `ty_val : Prop`, or `Ok(None)` if non-Prop.
+/// Preserves Defense #2 (`ensure_sort` rejecting stuck `#14807` sorts) on every non-bypassed value.
+#[inline]
+fn check_val_is_prop<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    orig_expr: Option<ExprId>,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<ValId>, KernelError> {
+    if try_val_known_non_prop(env, tc, val) {
+        return Ok(None);
+    }
+    if let Some(&cached) = ds.val_prop_cache.get(&val) {
+        return Ok(cached);
+    }
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy {
+            name,
+            levels,
+            spine,
+        } => {
+            if let Some(ty_val) = try_const_known_prop_type_val(env, tc, name, levels, spine) {
+                let out = Some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+            if let Some(ty_val) = infer_val_type_fast(env, tc, val, 0)? {
+                let is_p = val_type_is_prop(env, tc, ty_val, ds)?;
+                let out = is_p.then_some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+        }
+        NbeVal::NeutralFVar { .. } | NbeVal::NeutralProj { .. } => {
+            if let Some(ty_val) = infer_val_type_fast(env, tc, val, 0)? {
+                let is_p = val_type_is_prop(env, tc, ty_val, ds)?;
+                let out = is_p.then_some(ty_val);
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+        }
+        NbeVal::Lam {
+            expr,
+            env: lam_env,
+            lsubst,
+            ..
+        } if lam_env != EMPTY_ENV || !lsubst.is_empty() => {
+            if let Some(out) = check_lam_val_is_prop_fast(env, tc, expr, lam_env, lsubst, ds)? {
+                ds.val_prop_cache.insert(val, out);
+                return Ok(out);
+            }
+        }
+        _ => {}
+    }
+    let ty = if let Some(oe) = orig_expr.and_then(|e| tc.scratch.infer_cache.get(&e.0).copied()) {
+        ExprId(oe)
+    } else {
+        match *tc.nbe.get_val(val) {
+            NbeVal::NeutralFVar {
+                fvar,
+                spine: EMPTY_SPINE,
+            } => {
+                if let Some(decl) = tc.local_ctx.get(fvar) {
+                    decl.ty
+                } else {
+                    let expr = whnf::readback_val_public(env, tc, val)?;
+                    infer::infer_type_only(env, tc, expr)?
+                }
+            }
+            NbeVal::Lam {
+                expr,
+                env: EMPTY_ENV,
+                lsubst: EMPTY_LEVEL_SUBST,
+                ..
+            } => {
+                if let Some(&c) = tc.scratch.infer_cache.get(&expr.0) {
+                    ExprId(c)
+                } else {
+                    infer::infer_type_only(env, tc, expr)?
+                }
+            }
+            _ => {
+                let expr = whnf::readback_val_public(env, tc, val)?;
+                if let Some(&c) = tc.scratch.infer_cache.get(&expr.0) {
+                    ExprId(c)
+                } else {
+                    infer::infer_type_only(env, tc, expr)?
+                }
+            }
+        }
+    };
+    let is_p = is_prop_cached(env, tc, ty, &mut ds.expr_prop_cache)?;
+    let out = if is_p {
+        Some(whnf::intern_expr_to_val(env, tc, ty))
+    } else {
+        None
+    };
+    ds.val_prop_cache.insert(val, out);
+    Ok(out)
 }
 
 #[inline]
@@ -1472,7 +3241,7 @@ fn is_prop_cached<'a>(
             {
                 return Ok(cached);
             }
-            let res = infer::is_prop(env, tc, ty)?;
+            let res = infer::is_prop_only(env, tc, ty)?;
             tc.scratch.prop_cache.insert(ty.0, res);
             if clean != ty {
                 tc.scratch.prop_cache.insert(clean.0, res);
@@ -1483,51 +3252,9 @@ fn is_prop_cached<'a>(
     if let Some(&cached) = open_prop_cache.get(&ty) {
         return Ok(cached);
     }
-    let res = infer::is_prop(env, tc, ty)?;
+    let res = infer::is_prop_only(env, tc, ty)?;
     open_prop_cache.insert(ty, res);
     Ok(res)
-}
-
-#[inline]
-fn instantiate_with_fwd_fvars(
-    pool: &mut ExprPool<'_>,
-    expr_buf: &mut Vec<ExprId>,
-    expr: ExprId,
-    fvars_fwd: &[ExprId],
-) -> ExprId {
-    if fvars_fwd.is_empty() {
-        return expr;
-    }
-    let take_n = match pool.get_expr(expr) {
-        Some(hot) => {
-            if hot.loose_bvar_range == 0 {
-                return expr;
-            }
-            if hot.loose_bvar_range == 1 {
-                return pool.instantiate_bvar0(expr, *fvars_fwd.last().unwrap());
-            }
-            if hot.loose_bvar_range == u16::MAX {
-                fvars_fwd.len()
-            } else {
-                (hot.loose_bvar_range as usize).min(fvars_fwd.len())
-            }
-        }
-        None => fvars_fwd.len(),
-    };
-    let tail = &fvars_fwd[fvars_fwd.len() - take_n..];
-    if take_n <= 16 {
-        let mut rev = [ExprId::INVALID; 16];
-        for (dst, &src) in rev[..take_n].iter_mut().zip(tail.iter().rev()) {
-            *dst = src;
-        }
-        pool.instantiate_bvars(expr, &rev[..take_n])
-    } else {
-        let mark = expr_buf.len();
-        expr_buf.extend(tail.iter().copied().rev());
-        let res = pool.instantiate_bvars(expr, &expr_buf[mark..]);
-        expr_buf.truncate(mark);
-        res
-    }
 }
 
 #[inline]
@@ -1551,103 +3278,179 @@ fn is_large_lit_nat(pool: &ExprPool<'_>, e: ExprId) -> bool {
         .is_some_and(|hot| hot.tag == ExprTag::LitNat && !(hot.c == 0 && hot.b == 0 && hot.a < 16))
 }
 
-/// Positive-only pre-`whnf_core` structural congruence for same-head `Nat.rec` applications
-/// on large numeric majors (`LitNat >= 16`), avoiding `O(2^K)` unrolling into `PProd` / `Nat.below`.
-fn try_rec_shortcut<'a>(
+#[inline]
+fn is_large_lit_nat_val(tc: &TcState<'_>, v: ValId) -> bool {
+    match *tc.nbe.get_val(v) {
+        NbeVal::LitNatSmall(n) => n >= 16,
+        NbeVal::LitNatBig(_) => true,
+        NbeVal::Thunk { expr, .. } => is_large_lit_nat(&tc.pool, expr),
+        _ => false,
+    }
+}
+
+/// Extracts the head `Nat` recursor name from an unforced `NbeVal` (`ConstLazy`, `MemoConst`, or `Thunk`).
+#[inline]
+fn peek_nat_rec_head(env: &KernelEnv<'_>, tc: &TcState<'_>, v: ValId) -> Option<NameId> {
+    let rname = match *tc.nbe.get_val(v) {
+        NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. }
+            if spine != EMPTY_SPINE =>
+        {
+            name
+        }
+        NbeVal::Thunk { expr, .. } => {
+            let hot = tc.pool.get_expr(expr)?;
+            if hot.tag != ExprTag::App {
+                return None;
+            }
+            unwrap_spine_head_const(&tc.pool, expr)?
+        }
+        _ => return None,
+    };
+    let rec = env.get_rec(tc.decl_cutoff, rname)?;
+    if rec.k || rec.all.first().copied() != env.well_known.nat {
+        return None;
+    }
+    Some(rname)
+}
+
+/// Unwraps a `Nat` recursor `NbeVal` (`ConstLazy`, `MemoConst`, or `Thunk`) into `(const_ls, arg_len)`
+/// pushing its argument `ValId`s into `tc.scratch.val_buf`.
+fn unwrap_nat_rec_val_into<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    t1: ExprId,
-    t2: ExprId,
-) -> Result<Option<PairSliceRef>, KernelError> {
-    let Some(h1_hot) = tc.pool.get_expr(t1) else {
-        return Ok(None);
-    };
-    let Some(h2_hot) = tc.pool.get_expr(t2) else {
-        return Ok(None);
-    };
-    if h1_hot.tag != ExprTag::App || h2_hot.tag != ExprTag::App {
-        return Ok(None);
+    v: ValId,
+) -> Result<Option<(LevelSliceId, usize)>, KernelError> {
+    match *tc.nbe.get_val(v) {
+        NbeVal::ConstLazy { levels, spine, .. } | NbeVal::MemoConst { levels, spine, .. } => {
+            let len = unwrap_val_spine_into(tc, spine);
+            Ok(Some((levels, len)))
+        }
+        NbeVal::Thunk {
+            expr,
+            env: t_env,
+            lsubst,
+        } => {
+            let expr_mark = tc.scratch.expr_buf.len();
+            let head = unwrap_app_spine_into(&tc.pool, expr, &mut tc.scratch.expr_buf)?;
+            let a_end = tc.scratch.expr_buf.len();
+            let a_len = a_end - expr_mark;
+            let head_clean = tc.pool.strip_mdata(head);
+            let Some(hhot) = tc.pool.get_expr(head_clean) else {
+                tc.scratch.expr_buf.truncate(expr_mark);
+                return Ok(None);
+            };
+            let ls_len = hhot.c as usize;
+            let const_ls = if ls_len == 0 {
+                whnf::EMPTY_LEVEL_SLICE
+            } else if lsubst.is_empty() || (hhot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
+                let Some(raw_ls) = tc.pool.get_const_levels(head_clean) else {
+                    tc.scratch.expr_buf.truncate(expr_mark);
+                    return Ok(None);
+                };
+                tc.scratch.nbe_levels.intern_levels(raw_ls)
+            } else if ls_len <= 16 {
+                let mut raw_arr = [LevelId::ZERO; 16];
+                {
+                    let Some(raw_ls) = tc.pool.get_const_levels(head_clean) else {
+                        tc.scratch.expr_buf.truncate(expr_mark);
+                        return Ok(None);
+                    };
+                    raw_arr[..ls_len].copy_from_slice(raw_ls);
+                }
+                let mut inst_arr = [LevelId::ZERO; 16];
+                for i in 0..ls_len {
+                    inst_arr[i] = whnf::subst_level_with_id(
+                        &mut tc.pool,
+                        &tc.scratch.nbe_levels,
+                        raw_arr[i],
+                        lsubst,
+                    );
+                }
+                tc.scratch.nbe_levels.intern_levels(&inst_arr[..ls_len])
+            } else {
+                tc.scratch.expr_buf.truncate(expr_mark);
+                return Ok(None);
+            };
+            let env_len = whnf::compute_env_len(tc, t_env);
+            for i in expr_mark..a_end {
+                let arg_e = tc.scratch.expr_buf[i];
+                let arg_v = whnf::intern_thunk_with_env(env, tc, arg_e, t_env, env_len, lsubst);
+                tc.scratch.val_buf.push(arg_v);
+            }
+            tc.scratch.expr_buf.truncate(expr_mark);
+            Ok(Some((const_ls, a_len)))
+        }
+        _ => Ok(None),
     }
+}
 
-    let Some(rname) = unwrap_spine_head_const(&tc.pool, t1) else {
+/// Positive-only pre-`whnf_core` structural congruence for same-head `Nat.rec` applications
+/// on large numeric majors (`LitNat >= 16`), avoiding `O(2^K)` unrolling into `PProd` / `Nat.below`.
+fn try_rec_shortcut_val<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    v1: ValId,
+    v2: ValId,
+    ds: &DefEqValScratch,
+) -> Result<Option<PairSliceRef>, KernelError> {
+    let Some(rname) = peek_nat_rec_head(env, tc, v1) else {
         return Ok(None);
     };
-    if unwrap_spine_head_const(&tc.pool, t2) != Some(rname) {
+    if peek_nat_rec_head(env, tc, v2) != Some(rname) {
         return Ok(None);
     }
     let Some(rec) = env.get_rec(tc.decl_cutoff, rname) else {
         return Ok(None);
     };
-    if rec.k || rec.all.first().copied() != env.well_known.nat {
-        return Ok(None);
-    }
-
-    let expr_mark = tc.scratch.expr_buf.len();
-    let head1 = unwrap_app_spine_into(&tc.pool, t1, &mut tc.scratch.expr_buf)?;
-    let a1_end = tc.scratch.expr_buf.len();
-    let head2 = unwrap_app_spine_into(&tc.pool, t2, &mut tc.scratch.expr_buf)?;
-    let a2_end = tc.scratch.expr_buf.len();
-    let a1_len = a1_end - expr_mark;
-    let a2_len = a2_end - a1_end;
-
-    if a1_len != a2_len {
-        tc.scratch.expr_buf.truncate(expr_mark);
-        return Ok(None);
-    }
     let major_idx =
         (rec.num_params + rec.num_motives + rec.num_minors + rec.num_indices) as usize;
-    if major_idx >= a1_len {
-        tc.scratch.expr_buf.truncate(expr_mark);
+    let v_mark = tc.scratch.val_buf.len();
+    let Some((ls1, a1_len)) = unwrap_nat_rec_val_into(env, tc, v1)? else {
+        tc.scratch.val_buf.truncate(v_mark);
         return Ok(None);
-    }
-    if !(is_large_lit_nat(&tc.pool, tc.scratch.expr_buf[expr_mark + major_idx])
-        && is_large_lit_nat(&tc.pool, tc.scratch.expr_buf[a1_end + major_idx]))
+    };
+    let a1_end = tc.scratch.val_buf.len();
+    let Some((ls2, a2_len)) = unwrap_nat_rec_val_into(env, tc, v2)? else {
+        tc.scratch.val_buf.truncate(v_mark);
+        return Ok(None);
+    };
+    let a2_end = tc.scratch.val_buf.len();
+    if a1_len != a2_len
+        || major_idx >= a1_len
+        || !(is_large_lit_nat_val(tc, tc.scratch.val_buf[v_mark + major_idx])
+            && is_large_lit_nat_val(tc, tc.scratch.val_buf[a1_end + major_idx]))
+        || !whnf::level_slices_equiv(&mut tc.pool, &tc.scratch.nbe_levels, ls1, ls2)
     {
-        tc.scratch.expr_buf.truncate(expr_mark);
+        tc.scratch.val_buf.truncate(v_mark);
         return Ok(None);
     }
-
-    if !two_consts_levels_equiv(&mut tc.pool, head1, head2)? {
-        tc.scratch.expr_buf.truncate(expr_mark);
-        return Ok(None);
-    }
-
-    let mut major_pair: Option<(ExprId, ExprId)> = None;
+    let mut major_pair: Option<(ValId, ValId)> = None;
     let rest_mark = a2_end;
     for i in 0..a1_len {
-        let a1 = tc.scratch.expr_buf[expr_mark + i];
-        let a2 = tc.scratch.expr_buf[a1_end + i];
-        let s1 = tc.pool.strip_mdata(a1);
-        let s2 = tc.pool.strip_mdata(a2);
-        if s1 == s2 {
+        let a1 = tc.scratch.val_buf[v_mark + i];
+        let a2 = tc.scratch.val_buf[a1_end + i];
+        if a1 == a2 {
             continue;
         }
-        let key = if s1.0 <= s2.0 {
-            (s1.0, s2.0)
+        let key = if a1.0 <= a2.0 {
+            (a1.0, a2.0)
         } else {
-            (s2.0, s1.0)
+            (a2.0, a1.0)
         };
-        if tc.scratch.defeq_cache.get(&key) == Some(&true) {
+        if ds.val_defeq_cache.get(&key) == Some(&true) {
             continue;
         }
         if i == major_idx {
             major_pair = Some((a1, a2));
         } else {
-            tc.scratch.expr_buf.push(a1);
-            tc.scratch.expr_buf.push(a2);
+            tc.scratch.val_buf.push(a1);
+            tc.scratch.val_buf.push(a2);
         }
     }
-
-    let rest_end = tc.scratch.expr_buf.len();
-    let pairs = build_pairs_with_prefix_cheap_first_interleaved_into(
-        &tc.pool,
-        env,
-        tc.decl_cutoff,
-        major_pair,
-        &tc.scratch.expr_buf[rest_mark..rest_end],
-        &mut tc.scratch.defeq_pair_buf,
-    );
-    tc.scratch.expr_buf.truncate(expr_mark);
+    let rest_end = tc.scratch.val_buf.len();
+    let pairs =
+        build_val_interleaved_pairs_cheap_first_into(tc, env, major_pair, rest_mark, rest_end);
+    tc.scratch.val_buf.truncate(v_mark);
     Ok(Some(pairs))
 }
 
@@ -1709,6 +3512,20 @@ fn is_nat_rec_app(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
 }
 
 #[inline]
+fn is_val_nat_rec_app(env: &KernelEnv<'_>, tc: &TcState<'_>, v: ValId) -> bool {
+    match *tc.nbe.get_val(v) {
+        NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. }
+            if spine != EMPTY_SPINE =>
+        {
+            env.get_rec(tc.decl_cutoff, name)
+                .is_some_and(|rec| !rec.k && rec.all.first().copied() == env.well_known.nat)
+        }
+        NbeVal::Thunk { expr, .. } => is_nat_rec_app(&tc.pool, env, tc.decl_cutoff, expr),
+        _ => false,
+    }
+}
+
+#[inline]
 fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
     let mut cur = pool.strip_mdata(e);
     let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
@@ -1723,84 +3540,39 @@ fn unwrap_spine_head_const(pool: &ExprPool<'_>, e: ExprId) -> Option<NameId> {
     None
 }
 
-#[inline]
-fn step_proj_once<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    cur: ExprId,
-    whnf_core_cache: &mut GenMap<ExprId, ExprId>,
-) -> Result<Option<ExprId>, KernelError> {
-    let expr_mark = tc.scratch.expr_buf.len();
-    let head = unwrap_app_spine_into(&tc.pool, cur, &mut tc.scratch.expr_buf)?;
-    let args_end = tc.scratch.expr_buf.len();
-    let orig_head = tc.pool.strip_mdata(head);
-    let w_raw = whnf::whnf_proj_one_step(env, tc, head)?;
-    let reduced_head = tc.pool.strip_mdata(w_raw);
-    if reduced_head == orig_head {
-        tc.scratch.expr_buf.truncate(expr_mark);
-        return Ok(None);
-    }
-    let mut acc = reduced_head;
-    for i in expr_mark..args_end {
-        let arg = tc.scratch.expr_buf[i];
-        acc = tc.pool.mk_app(acc, arg);
-    }
-    tc.scratch.expr_buf.truncate(expr_mark);
-    let n_w = whnf::whnf_core_cached(env, tc, acc, whnf_core_cache)?;
-    Ok(Some(tc.pool.strip_mdata(n_w)))
-}
-
 /// Evaluates a pure numeric-literal native `Nat` operator (`Nat.succ` / 14 binary `Nat` ops)
-/// with full `whnf` before `LazyDelta` would otherwise unfold it into Peano `Nat.brecOn` / `Nat.div.go`.
-/// Excludes general closed recursive calls (`g 19 0`) so lazy `Nat.add` reductions preserve `unfold-before-literal`.
-fn try_eval_native_nat_before_unfold<'a>(
+/// with full `DeltaMode::Full` directly in `NbeVal` before `LazyDelta` would otherwise unfold
+/// it into Peano `Nat.brecOn` / `Nat.div.go`.
+fn try_eval_native_nat_val_before_unfold<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    cur: ExprId,
-) -> Result<Option<ExprId>, KernelError> {
-    let mut c = tc.pool.strip_mdata(cur);
-    let mut a0 = ExprId::INVALID;
-    let mut a1 = ExprId::INVALID;
-    let mut n_args = 0usize;
-    let max_steps = tc.pool.arena().expr_hot.len() + tc.pool.scratch_len() + 4;
-    let head = {
-        let mut out = None;
-        for _ in 0..max_steps {
-            let hot = tc.pool.get_expr(c).ok_or_else(|| {
-                KernelError::new("INVALID_EXPR", format!("ExprId({}) out of bounds", c.0))
-            })?;
-            if hot.tag == ExprTag::App {
-                a1 = a0;
-                a0 = ExprId(hot.b);
-                n_args += 1;
-                c = tc.pool.strip_mdata(ExprId(hot.a));
-            } else {
-                out = Some((c, hot));
-                break;
-            }
-        }
-        out
+    cur: ValId,
+    other: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<ValId>, KernelError> {
+    let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(cur) else {
+        return Ok(None);
     };
-    let Some((_, hot)) = head else {
-        return Err(KernelError::new("INVALID_EXPR", "cyclic App spine"));
-    };
-    if hot.tag != ExprTag::Const {
+    let is_succ = Some(name) == env.well_known.nat_succ;
+    let is_bin = !is_succ && env.well_known.nat_bin_op(name).is_some();
+    if (!is_succ && !is_bin) || spine == EMPTY_SPINE {
         return Ok(None);
     }
-    let cname = NameId(hot.a);
-    let eligible = (Some(cname) == env.well_known.nat_succ
-        && n_args >= 1
-        && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, a0, &mut tc.scratch.expr_buf))
-        || (env.well_known.nat_bin_op(cname).is_some()
-            && n_args >= 2
-            && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, a0, &mut tc.scratch.expr_buf)
-            && is_pure_nat_lit_expr(env, &tc.pool, tc.decl_cutoff, a1, &mut tc.scratch.expr_buf));
+    let sp0 = *tc.nbe.get_spine(spine);
+    let eligible = if is_succ {
+        is_val_pure_nat_lit(env, tc, sp0.arg)
+    } else if sp0.prev != EMPTY_SPINE {
+        let sp1 = *tc.nbe.get_spine(sp0.prev);
+        is_val_pure_nat_lit(env, tc, sp0.arg) && is_val_pure_nat_lit(env, tc, sp1.arg)
+    } else {
+        false
+    };
     if !eligible {
         return Ok(None);
     }
-    let w_raw = whnf::whnf(env, tc, cur)?;
-    let w = tc.pool.strip_mdata(w_raw);
-    if w != tc.pool.strip_mdata(cur) {
+    let w = eval_val_with_roots(env, tc, cur, other, DeltaMode::Full, collector, ds)?;
+    if w != cur {
         Ok(Some(w))
     } else {
         Ok(None)
@@ -1808,20 +3580,18 @@ fn try_eval_native_nat_before_unfold<'a>(
 }
 
 #[inline]
-fn step_delta_or_native_nat<'a>(
+fn step_delta_or_native_nat_val<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    cur: ExprId,
-    whnf_core_cache: &mut GenMap<ExprId, ExprId>,
-) -> Result<Option<ExprId>, KernelError> {
-    if let Some(w) = try_eval_native_nat_before_unfold(env, tc, cur)? {
+    cur: ValId,
+    other: ValId,
+    collector: &mut whnf::NbeCollector,
+    ds: &mut DefEqValScratch,
+) -> Result<Option<ValId>, KernelError> {
+    if let Some(w) = try_eval_native_nat_val_before_unfold(env, tc, cur, other, collector, ds)? {
         return Ok(Some(w));
     }
-    let Some(next) = whnf::unfold_definition_step(env, tc, cur)? else {
-        return Ok(None);
-    };
-    let n_w = whnf::whnf_core_cached(env, tc, next, whnf_core_cache)?;
-    Ok(Some(tc.pool.strip_mdata(n_w)))
+    unfold_val_with_roots(env, tc, cur, other, collector, ds)
 }
 
 #[inline]
@@ -2086,30 +3856,293 @@ fn unwrap_typeclass_proj_fields_from_slice(
 }
 
 #[inline]
-fn proj_head_should_reduce_before_delta(
+fn unwrap_val_head_const(tc: &TcState<'_>, v: ValId) -> Option<NameId> {
+    match *tc.nbe.get_val(v) {
+        NbeVal::ConstLazy { name, .. } | NbeVal::MemoConst { name, .. } => Some(name),
+        NbeVal::Thunk { expr, .. } => unwrap_spine_head_const(&tc.pool, expr),
+        _ => None,
+    }
+}
+
+#[inline]
+fn proj_val_may_reduce_to_struct_ctor(
     env: &KernelEnv<'_>,
-    pool: &ExprPool<'_>,
-    cutoff: u32,
-    head: ExprId,
-    other_term: ExprId,
-    expr_buf: &mut Vec<ExprId>,
+    tc: &mut TcState<'_>,
+    mut struct_name: NameId,
+    mut sv: ValId,
 ) -> bool {
-    let Some(hot) = pool.get_expr(head) else {
+    for _ in 0..4 {
+        match *tc.nbe.get_val(sv) {
+            NbeVal::NeutralProj {
+                struct_name: s,
+                struct_val,
+                spine,
+                ..
+            } if spine == EMPTY_SPINE => {
+                struct_name = s;
+                sv = struct_val;
+            }
+            _ => break,
+        }
+    }
+    match *tc.nbe.get_val(sv) {
+        NbeVal::Thunk { expr, .. } => proj_se_may_reduce_to_struct_ctor(
+            env,
+            &tc.pool,
+            tc.decl_cutoff,
+            struct_name,
+            expr,
+            &mut tc.scratch.expr_buf,
+        ),
+        NbeVal::ConstLazy {
+            name: cname, spine, ..
+        } => {
+            if env.has_ctor(tc.decl_cutoff, cname) {
+                return true;
+            }
+            let Some(did) = env.get_registered(tc.decl_cutoff, cname) else {
+                return false;
+            };
+            let Decl::Definition {
+                val: def_val,
+                safety: DefinitionSafety::Safe,
+                ..
+            } = env.arena.get_decl(did)
+            else {
+                return false;
+            };
+            let mut target = env.arena.get_decl_meta(did).body_head;
+            if target == NameId::ANONYMOUS {
+                // Check if `did` is a typeclass projection on a concrete instance argument in `spine`.
+                let mut body = tc.pool.strip_mdata(*def_val);
+                let mut peeled = 0usize;
+                let sp_len = whnf::compute_spine_len(tc, spine) as usize;
+                while peeled < sp_len.min(16) {
+                    let Some(h) = tc.pool.get_expr(body) else {
+                        break;
+                    };
+                    if h.tag == ExprTag::Lam {
+                        body = tc.pool.strip_mdata(ExprId(h.b));
+                        peeled += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let mut head = body;
+                for _ in 0..8 {
+                    let Some(h) = tc.pool.get_expr(head) else {
+                        break;
+                    };
+                    if h.tag == ExprTag::App {
+                        head = tc.pool.strip_mdata(ExprId(h.a));
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(ph) = tc.pool.get_expr(head) {
+                    if ph.tag == ExprTag::Proj {
+                        let field_idx = ph.b as usize;
+                        if let Some(bh) = tc.pool.get_expr(tc.pool.strip_mdata(ExprId(ph.c))) {
+                            if bh.tag == ExprTag::BVar && (bh.a as usize) < peeled {
+                                let arg_pos = peeled - 1 - (bh.a as usize);
+                                let mut cur_sp = spine;
+                                let mut inst_val = None;
+                                for i in 0..=arg_pos {
+                                    if cur_sp == EMPTY_SPINE {
+                                        break;
+                                    }
+                                    let node = *tc.nbe.get_spine(cur_sp);
+                                    if i == arg_pos {
+                                        inst_val = Some(node.arg);
+                                    }
+                                    cur_sp = node.prev;
+                                }
+                                if let Some(iv) = inst_val {
+                                    if let Some(mut inst_name) = unwrap_val_head_const(tc, iv) {
+                                        for _ in 0..=4 {
+                                            let Some(inst_did) =
+                                                env.get_registered(tc.decl_cutoff, inst_name)
+                                            else {
+                                                break;
+                                            };
+                                            let Decl::Definition {
+                                                val: inst_v,
+                                                safety: DefinitionSafety::Safe,
+                                                ..
+                                            } = env.arena.get_decl(inst_did)
+                                            else {
+                                                break;
+                                            };
+                                            let mut iv_e = tc.pool.strip_mdata(*inst_v);
+                                            while let Some(ih) = tc.pool.get_expr(iv_e) {
+                                                if ih.tag == ExprTag::Lam {
+                                                    iv_e = tc.pool.strip_mdata(ExprId(ih.b));
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            let mark = tc.scratch.expr_buf.len();
+                                            let Ok(ctor_h) = unwrap_app_spine_into(
+                                                &tc.pool,
+                                                iv_e,
+                                                &mut tc.scratch.expr_buf,
+                                            ) else {
+                                                break;
+                                            };
+                                            let end = tc.scratch.expr_buf.len();
+                                            let ch_name = tc
+                                                .pool
+                                                .get_expr(ctor_h)
+                                                .filter(|c| c.tag == ExprTag::Const)
+                                                .map(|c| NameId(c.a));
+                                            if let Some(cn) = ch_name {
+                                                if let Some(ctor) =
+                                                    env.get_ctor(tc.decl_cutoff, cn)
+                                                {
+                                                    let f_slot =
+                                                        ctor.num_params as usize + field_idx;
+                                                    let ctor_len = end - mark;
+                                                    if ctor_len
+                                                        == (ctor.num_params + ctor.num_fields)
+                                                            as usize
+                                                        && f_slot < ctor_len
+                                                    {
+                                                        let mut f_expr = tc.pool.strip_mdata(
+                                                            tc.scratch.expr_buf[mark + f_slot],
+                                                        );
+                                                        while let Some(fh) =
+                                                            tc.pool.get_expr(f_expr)
+                                                        {
+                                                            if fh.tag == ExprTag::Lam {
+                                                                f_expr = tc
+                                                                    .pool
+                                                                    .strip_mdata(ExprId(fh.b));
+                                                            } else {
+                                                                break;
+                                                            }
+                                                        }
+                                                        if let Some(t) = unwrap_spine_head_const(
+                                                            &tc.pool, f_expr,
+                                                        ) {
+                                                            target = t;
+                                                        }
+                                                    }
+                                                    tc.scratch.expr_buf.truncate(mark);
+                                                    break;
+                                                }
+                                            }
+                                            tc.scratch.expr_buf.truncate(mark);
+                                            let Some(next_inst) =
+                                                unwrap_spine_head_const(&tc.pool, iv_e)
+                                            else {
+                                                break;
+                                            };
+                                            inst_name = next_inst;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for hop in 0..=4 {
+                if target == NameId::ANONYMOUS {
+                    break;
+                }
+                if env
+                    .get_ctor(tc.decl_cutoff, target)
+                    .is_some_and(|c| c.indep_ind == struct_name)
+                {
+                    return true;
+                }
+                if hop == 4 {
+                    break;
+                }
+                let Some(hop_did) = env.get_registered(tc.decl_cutoff, target) else {
+                    break;
+                };
+                if let Decl::Definition {
+                    hints: ReducibilityHints::Abbrev | ReducibilityHints::Regular(_),
+                    safety: DefinitionSafety::Safe,
+                    val,
+                    ..
+                } = env.arena.get_decl(hop_did)
+                {
+                    let next_target = env.arena.get_decl_meta(hop_did).body_head;
+                    if next_target == NameId::ANONYMOUS {
+                        let mut iv = tc.pool.strip_mdata(*val);
+                        while let Some(ih) = tc.pool.get_expr(iv) {
+                            if ih.tag == ExprTag::Lam {
+                                iv = tc.pool.strip_mdata(ExprId(ih.b));
+                            } else {
+                                break;
+                            }
+                        }
+                        let mark = tc.scratch.expr_buf.len();
+                        if let Ok(ih) =
+                            unwrap_app_spine_into(&tc.pool, iv, &mut tc.scratch.expr_buf)
+                        {
+                            let end = tc.scratch.expr_buf.len();
+                            if let Some(ihh) = tc.pool.get_expr(ih) {
+                                if ihh.tag == ExprTag::Const {
+                                    if let Some(hdid) =
+                                        env.get_registered(tc.decl_cutoff, NameId(ihh.a))
+                                    {
+                                        if let Some(t) = unwrap_typeclass_proj_fields_from_slice(
+                                            env,
+                                            &tc.pool,
+                                            tc.decl_cutoff,
+                                            hdid,
+                                            &mut tc.scratch.expr_buf,
+                                            mark,
+                                            end,
+                                        ) {
+                                            tc.scratch.expr_buf.truncate(mark);
+                                            target = t;
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        tc.scratch.expr_buf.truncate(mark);
+                        break;
+                    }
+                    target = next_target;
+                } else {
+                    break;
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn proj_val_head_should_reduce_before_delta(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    proj_val: ValId,
+    other_val: ValId,
+) -> bool {
+    let NbeVal::NeutralProj {
+        struct_name,
+        struct_val,
+        ..
+    } = *tc.nbe.get_val(proj_val)
+    else {
         return false;
     };
-    if hot.tag != ExprTag::Proj {
-        return false;
-    }
-    if let Some(other_head) = unwrap_spine_head_const(pool, other_term) {
+    if let Some(other_head) = unwrap_val_head_const(tc, other_val) {
         if Some(other_head) == env.well_known.nat_succ
             || env.well_known.nat_bin_op(other_head).is_some()
         {
             return true;
         }
     }
-    let struct_name = NameId(hot.a);
-    let se = ExprId(hot.c);
-    proj_se_may_reduce_to_struct_ctor(env, pool, cutoff, struct_name, se, expr_buf)
+    proj_val_may_reduce_to_struct_ctor(env, tc, struct_name, struct_val)
 }
 
 #[inline]
@@ -2672,199 +4705,16 @@ fn is_truly_cheap_expr(
     true
 }
 
-/// Bounded abstract interpretation for congruence ordering only. Track possibly
-/// used wrapper parameters and nullary constructors, without evaluating arithmetic.
-/// Known enum cases discard dead branches; unknown cases union all branches.
-/// Thus `false && expensive` unfolds immediately, while symbolic conditions can
-/// still use congruence before expanding costly arithmetic. Unknown syntax/budget
-/// exhaustion returns ALL bits. No result of this analysis establishes equality.
-fn elim_wrapper_used_mask(
-    env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32,
-    did: crate::types::DeclId, args: &[ExprId],
-) -> u64 {
-    #[derive(Clone, Copy)]
-    struct Value { used: u64, ctor: Option<NameId> }
-    const UNKNOWN: Value = Value { used: u64::MAX, ctor: None };
-    const LOCAL: Value = Value { used: 0, ctor: None };
-    fn definition(
-        env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32,
-        did: crate::types::DeclId, actual: &[Value], budget: &mut usize, depth: usize,
-    ) -> Value {
-        if depth == 0 { return UNKNOWN; }
-        let Decl::Definition { val, safety: DefinitionSafety::Safe, .. } =
-            env.arena.get_decl(did) else { return UNKNOWN; };
-        let mut expr = *val;
-        let mut bindings = [LOCAL; 64];
-        let mut len = 0;
-        loop {
-            if *budget == 0 { return UNKNOWN; }
-            *budget -= 1;
-            let hot = env.arena.get_expr(expr);
-            match hot.tag {
-                ExprTag::MData => expr = ExprId(hot.a),
-                ExprTag::Lam if len < bindings.len() => {
-                    bindings[len] = actual.get(len).copied().unwrap_or(UNKNOWN);
-                    len += 1;
-                    expr = ExprId(hot.b);
-                }
-                ExprTag::Lam => return UNKNOWN,
-                _ => break,
-            }
-        }
-        evaluate(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
-    }
-    fn evaluate(
-        env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, mut expr: ExprId,
-        bindings: &[Value], budget: &mut usize, depth: usize,
-    ) -> Value {
-        if depth == 0 || *budget == 0 { return UNKNOWN; }
-        *budget -= 1;
-        let Some(hot) = pool.get_expr(expr) else { return UNKNOWN; };
-        match hot.tag {
-            ExprTag::BVar => bindings.len().checked_sub(hot.a as usize + 1)
-                .map_or(UNKNOWN, |i| bindings[i]),
-            ExprTag::Const => {
-                let name = NameId(hot.a);
-                if env.get_ctor(cutoff, name).is_some_and(|c|
-                    c.num_params == 0 && c.num_fields == 0) {
-                    Value { used: 0, ctor: Some(name) }
-                } else { UNKNOWN }
-            }
-            ExprTag::MData => evaluate(env, pool, cutoff, ExprId(hot.a), bindings, budget, depth - 1),
-            ExprTag::Lam => {
-                // Minor arguments are functions of constructor fields. Those
-                // binders are local, not parameters of the enclosing wrapper.
-                let mut extended = [LOCAL; 64];
-                extended[..bindings.len()].copy_from_slice(bindings);
-                let mut len = bindings.len();
-                loop {
-                    if *budget == 0 || len == extended.len() { return UNKNOWN; }
-                    *budget -= 1;
-                    let Some(h) = pool.get_expr(expr) else { return UNKNOWN; };
-                    match h.tag {
-                        ExprTag::Lam => { len += 1; expr = ExprId(h.b); }
-                        ExprTag::MData => expr = ExprId(h.a),
-                        _ => break,
-                    }
-                }
-                evaluate(env, pool, cutoff, expr, &extended[..len], budget, depth - 1)
-            }
-            ExprTag::App => {
-                let application = expr;
-                let mut args = [ExprId(0); 64];
-                let mut len = 0;
-                loop {
-                    if *budget == 0 { return UNKNOWN; }
-                    *budget -= 1;
-                    let Some(h) = pool.get_expr(expr) else { return UNKNOWN; };
-                    match h.tag {
-                        ExprTag::App if len < args.len() => {
-                            args[len] = ExprId(h.b); len += 1; expr = ExprId(h.a);
-                        }
-                        ExprTag::MData => expr = ExprId(h.a),
-                        ExprTag::App => return UNKNOWN,
-                        _ => break,
-                    }
-                }
-                args[..len].reverse();
-                let Some(head) = pool.get_expr(expr) else { return UNKNOWN; };
-                if head.tag != ExprTag::Const {
-                    return evaluate(env, pool, cutoff, expr, bindings, budget, depth - 1);
-                }
-                let name = NameId(head.a);
-                if let Some(rec) = env.get_rec(cutoff, name) {
-                    let minors = (rec.num_params as usize) + (rec.num_motives as usize);
-                    let end = minors + rec.num_minors as usize;
-                    let major = end + rec.num_indices as usize;
-                    if major >= len || rec.all.len() != 1 || rec.num_motives != 1
-                        || !env.get_ind_meta(cutoff, rec.all[0]).is_some_and(|m| !m.is_rec) {
-                        return UNKNOWN;
-                    }
-                    let scrut = evaluate(env, pool, cutoff, args[major], bindings, budget, depth - 1);
-                    if let Some(ctor) = scrut.ctor.and_then(|n| env.get_ctor(cutoff, n)) {
-                        if ctor.indep_ind == rec.all[0] && ctor.cidx < rec.num_minors {
-                            let mut selected = evaluate(env, pool, cutoff,
-                                args[minors + ctor.cidx as usize], bindings, budget, depth - 1);
-                            selected.used |= scrut.used;
-                            return selected;
-                        }
-                    }
-                    let mut result = Value { used: scrut.used, ctor: None };
-                    for (i, &minor) in args[minors..end].iter().enumerate() {
-                        let branch = evaluate(env, pool, cutoff, minor, bindings, budget, depth - 1);
-                        result.used |= branch.used;
-                        if i == 0 { result.ctor = branch.ctor; }
-                        else if result.ctor != branch.ctor { result.ctor = None; }
-                    }
-                    result
-                } else {
-                    let Some(did) = env.get_registered(cutoff, name) else { return UNKNOWN; };
-                    let expandable = match env.arena.get_decl(did) {
-                        Decl::Definition { hints: ReducibilityHints::Abbrev, .. } => true,
-                        Decl::Definition { hints: ReducibilityHints::Regular(_), .. } =>
-                            matches!(delta_priority(env, pool, cutoff, application), Some((3, _, _))),
-                        _ => false,
-                    };
-                    if !expandable {
-                        return UNKNOWN;
-                    }
-                    let mut actual = [LOCAL; 64];
-                    for (i, &arg) in args[..len].iter().enumerate() {
-                        actual[i] = evaluate(env, pool, cutoff, arg, bindings, budget, depth - 1);
-                    }
-                    definition(env, pool, cutoff, did, &actual[..len], budget, depth - 1)
-                }
-            }
-            _ => UNKNOWN,
-        }
-    }
-    let mut actual = [LOCAL; 64];
-    if args.len() > actual.len() { return u64::MAX; }
-    for (i, &arg) in args.iter().enumerate() {
-        // Give each constructor probe its own small budget. A large dead
-        // argument cannot consume the wrapper analysis' budget or allocate.
-        let ctor = evaluate(env, pool, cutoff, arg, &[], &mut 64, 16).ctor;
-        actual[i] = Value { used: 1u64 << i, ctor };
-    }
-    let tracked = if args.len() == 64 { u64::MAX } else { (1u64 << args.len()) - 1 };
-    if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
-        return tracked;
-    }
-    definition(env, pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used & tracked
-}
-
-/// Reducibility priority for Lazy Delta:
+/// Core reducibility priority computation for a `Const(name)` applied to `spine_len` args:
 /// `Abbrev` > saturated non-recursive eliminator-wrapper `Regular` > `Regular(h)` descending `h`
 /// > `Definition(Opaque)` > `Theorem`.
 #[inline]
-fn delta_priority(
+fn delta_priority_for_const(
     env: &KernelEnv<'_>,
-    pool: &ExprPool<'_>,
     cutoff: u32,
-    term: ExprId,
+    name: NameId,
+    spine_len: usize,
 ) -> Option<(u8, u32, u8)> {
-    let mut cur = pool.strip_mdata(term);
-    let mut spine_len = 0usize;
-    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
-    let mut head_hot = None;
-    for _ in 0..max_steps {
-        let hot = pool.get_expr(cur)?;
-        match hot.tag {
-            ExprTag::App => {
-                spine_len += 1;
-                cur = pool.strip_mdata(ExprId(hot.a));
-            }
-            _ => {
-                head_hot = Some(hot);
-                break;
-            }
-        }
-    }
-    let hot = head_hot?;
-    if hot.tag != ExprTag::Const {
-        return None;
-    }
-    let name = NameId(hot.a);
     let non_nat_op = if Some(name) == env.well_known.nat_succ
         || env.well_known.nat_bin_op(name).is_some()
     {
@@ -2924,6 +4774,753 @@ fn delta_priority(
     }
 }
 
+#[inline]
+fn delta_priority_val(env: &KernelEnv<'_>, tc: &TcState<'_>, val: ValId) -> Option<(u8, u32, u8)> {
+    let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(val) else {
+        return None;
+    };
+    let spine_len = whnf::compute_spine_len(tc, spine) as usize;
+    delta_priority_for_const(env, tc.decl_cutoff, name, spine_len)
+}
+
+#[derive(Clone, Copy)]
+struct WrapperAbsVal {
+    used: u64,
+    ctor: Option<NameId>,
+}
+
+const WRAPPER_ABS_UNKNOWN: WrapperAbsVal = WrapperAbsVal {
+    used: u64::MAX,
+    ctor: None,
+};
+const WRAPPER_ABS_LOCAL: WrapperAbsVal = WrapperAbsVal {
+    used: 0,
+    ctor: None,
+};
+
+fn wrapper_abs_eval_def(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    did: crate::types::DeclId,
+    actual: &[WrapperAbsVal],
+    budget: &mut usize,
+    depth: usize,
+) -> WrapperAbsVal {
+    if depth == 0 {
+        return WRAPPER_ABS_UNKNOWN;
+    }
+    let Decl::Definition {
+        val,
+        safety: DefinitionSafety::Safe,
+        ..
+    } = env.arena.get_decl(did)
+    else {
+        return WRAPPER_ABS_UNKNOWN;
+    };
+    let mut expr = *val;
+    let mut bindings = [WRAPPER_ABS_LOCAL; 64];
+    let mut len = 0;
+    loop {
+        if *budget == 0 {
+            return WRAPPER_ABS_UNKNOWN;
+        }
+        *budget -= 1;
+        let hot = env.arena.get_expr(expr);
+        match hot.tag {
+            ExprTag::MData => expr = ExprId(hot.a),
+            ExprTag::Lam if len < bindings.len() => {
+                bindings[len] = actual.get(len).copied().unwrap_or(WRAPPER_ABS_UNKNOWN);
+                len += 1;
+                expr = ExprId(hot.b);
+            }
+            ExprTag::Lam => return WRAPPER_ABS_UNKNOWN,
+            _ => break,
+        }
+    }
+    wrapper_abs_eval_expr(env, pool, cutoff, expr, &bindings[..len], budget, depth - 1)
+}
+
+fn wrapper_abs_eval_expr(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    mut expr: ExprId,
+    bindings: &[WrapperAbsVal],
+    budget: &mut usize,
+    depth: usize,
+) -> WrapperAbsVal {
+    if depth == 0 || *budget == 0 {
+        return WRAPPER_ABS_UNKNOWN;
+    }
+    *budget -= 1;
+    let Some(hot) = pool.get_expr(expr) else {
+        return WRAPPER_ABS_UNKNOWN;
+    };
+    match hot.tag {
+        ExprTag::BVar => bindings
+            .len()
+            .checked_sub(hot.a as usize + 1)
+            .map_or(WRAPPER_ABS_UNKNOWN, |i| bindings[i]),
+        ExprTag::Const => {
+            let name = NameId(hot.a);
+            if env
+                .get_ctor(cutoff, name)
+                .is_some_and(|c| c.num_params == 0 && c.num_fields == 0)
+            {
+                WrapperAbsVal {
+                    used: 0,
+                    ctor: Some(name),
+                }
+            } else {
+                WRAPPER_ABS_UNKNOWN
+            }
+        }
+        ExprTag::MData => {
+            wrapper_abs_eval_expr(env, pool, cutoff, ExprId(hot.a), bindings, budget, depth - 1)
+        }
+        ExprTag::Lam => {
+            let mut extended = [WRAPPER_ABS_LOCAL; 64];
+            extended[..bindings.len()].copy_from_slice(bindings);
+            let mut len = bindings.len();
+            loop {
+                if *budget == 0 || len == extended.len() {
+                    return WRAPPER_ABS_UNKNOWN;
+                }
+                *budget -= 1;
+                let Some(h) = pool.get_expr(expr) else {
+                    return WRAPPER_ABS_UNKNOWN;
+                };
+                match h.tag {
+                    ExprTag::Lam => {
+                        len += 1;
+                        expr = ExprId(h.b);
+                    }
+                    ExprTag::MData => expr = ExprId(h.a),
+                    _ => break,
+                }
+            }
+            wrapper_abs_eval_expr(env, pool, cutoff, expr, &extended[..len], budget, depth - 1)
+        }
+        ExprTag::App => {
+            let mut args = [ExprId(0); 64];
+            let mut len = 0;
+            loop {
+                if *budget == 0 {
+                    return WRAPPER_ABS_UNKNOWN;
+                }
+                *budget -= 1;
+                let Some(h) = pool.get_expr(expr) else {
+                    return WRAPPER_ABS_UNKNOWN;
+                };
+                match h.tag {
+                    ExprTag::App if len < args.len() => {
+                        args[len] = ExprId(h.b);
+                        len += 1;
+                        expr = ExprId(h.a);
+                    }
+                    ExprTag::MData => expr = ExprId(h.a),
+                    ExprTag::App => return WRAPPER_ABS_UNKNOWN,
+                    _ => break,
+                }
+            }
+            args[..len].reverse();
+            let Some(head) = pool.get_expr(expr) else {
+                return WRAPPER_ABS_UNKNOWN;
+            };
+            if head.tag != ExprTag::Const {
+                return wrapper_abs_eval_expr(env, pool, cutoff, expr, bindings, budget, depth - 1);
+            }
+            let name = NameId(head.a);
+            if let Some(rec) = env.get_rec(cutoff, name) {
+                let minors = (rec.num_params as usize) + (rec.num_motives as usize);
+                let end = minors + rec.num_minors as usize;
+                let major = end + rec.num_indices as usize;
+                if major >= len
+                    || rec.all.len() != 1
+                    || rec.num_motives != 1
+                    || !env.get_ind_meta(cutoff, rec.all[0]).is_some_and(|m| !m.is_rec)
+                {
+                    return WRAPPER_ABS_UNKNOWN;
+                }
+                let scrut =
+                    wrapper_abs_eval_expr(env, pool, cutoff, args[major], bindings, budget, depth - 1);
+                if let Some(ctor) = scrut.ctor.and_then(|n| env.get_ctor(cutoff, n)) {
+                    if ctor.indep_ind == rec.all[0] && ctor.cidx < rec.num_minors {
+                        let mut selected = wrapper_abs_eval_expr(
+                            env,
+                            pool,
+                            cutoff,
+                            args[minors + ctor.cidx as usize],
+                            bindings,
+                            budget,
+                            depth - 1,
+                        );
+                        selected.used |= scrut.used;
+                        return selected;
+                    }
+                }
+                let mut result = WrapperAbsVal {
+                    used: scrut.used,
+                    ctor: None,
+                };
+                for (i, &minor) in args[minors..end].iter().enumerate() {
+                    let branch =
+                        wrapper_abs_eval_expr(env, pool, cutoff, minor, bindings, budget, depth - 1);
+                    result.used |= branch.used;
+                    if i == 0 {
+                        result.ctor = branch.ctor;
+                    } else if result.ctor != branch.ctor {
+                        result.ctor = None;
+                    }
+                }
+                result
+            } else {
+                let Some(did) = env.get_registered(cutoff, name) else {
+                    return WRAPPER_ABS_UNKNOWN;
+                };
+                let expandable = match env.arena.get_decl(did) {
+                    Decl::Definition {
+                        hints: ReducibilityHints::Abbrev,
+                        ..
+                    } => true,
+                    Decl::Definition {
+                        hints: ReducibilityHints::Regular(_),
+                        ..
+                    } => matches!(delta_priority_for_const(env, cutoff, name, len), Some((3, _, _))),
+                    _ => false,
+                };
+                if !expandable {
+                    return WRAPPER_ABS_UNKNOWN;
+                }
+                let mut actual = [WRAPPER_ABS_LOCAL; 64];
+                for (i, &arg) in args[..len].iter().enumerate() {
+                    actual[i] =
+                        wrapper_abs_eval_expr(env, pool, cutoff, arg, bindings, budget, depth - 1);
+                }
+                wrapper_abs_eval_def(env, pool, cutoff, did, &actual[..len], budget, depth - 1)
+            }
+        }
+        _ => WRAPPER_ABS_UNKNOWN,
+    }
+}
+
+/// Bounded branch-aware abstract interpretation for positive congruence ordering directly on
+/// `NbeVal` arguments (PR #206). Known enum cases discard dead branches; unknown cases union all
+/// branches so `false && expensive` unfolds immediately without forcing symbolic arguments.
+fn elim_wrapper_used_mask_val(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    did: crate::types::DeclId,
+    args: &[ValId],
+) -> u64 {
+    let mut actual = [WRAPPER_ABS_LOCAL; 64];
+    if args.len() > actual.len() {
+        return u64::MAX;
+    }
+    let cutoff = tc.decl_cutoff;
+    for (i, &arg) in args.iter().enumerate() {
+        let ctor = match *tc.nbe.get_val(arg) {
+            NbeVal::ConstLazy {
+                name,
+                spine: EMPTY_SPINE,
+                ..
+            } => {
+                if env
+                    .get_ctor(cutoff, name)
+                    .is_some_and(|c| c.num_params == 0 && c.num_fields == 0)
+                {
+                    Some(name)
+                } else {
+                    None
+                }
+            }
+            NbeVal::Thunk {
+                expr,
+                env: EMPTY_ENV,
+                ..
+            } => wrapper_abs_eval_expr(env, &tc.pool, cutoff, expr, &[], &mut 64, 16).ctor,
+            _ => None,
+        };
+        actual[i] = WrapperAbsVal {
+            used: 1u64 << i,
+            ctor,
+        };
+    }
+    let tracked = if args.len() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << args.len()) - 1
+    };
+    if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
+        return tracked;
+    }
+    wrapper_abs_eval_def(env, &tc.pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used
+        & tracked
+}
+
+#[cfg(test)]
+fn elim_wrapper_used_mask(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    did: crate::types::DeclId,
+    args: &[ExprId],
+) -> u64 {
+    let mut actual = [WRAPPER_ABS_LOCAL; 64];
+    if args.len() > actual.len() {
+        return u64::MAX;
+    }
+    for (i, &arg) in args.iter().enumerate() {
+        let ctor = wrapper_abs_eval_expr(env, pool, cutoff, arg, &[], &mut 64, 16).ctor;
+        actual[i] = WrapperAbsVal {
+            used: 1u64 << i,
+            ctor,
+        };
+    }
+    let tracked = if args.len() == 64 {
+        u64::MAX
+    } else {
+        (1u64 << args.len()) - 1
+    };
+    if actual[..args.len()].iter().all(|v| v.ctor.is_none()) {
+        return tracked;
+    }
+    wrapper_abs_eval_def(env, pool, cutoff, did, &actual[..args.len()], &mut 512, 24).used
+        & tracked
+}
+
+#[cfg(test)]
+#[inline]
+fn delta_priority(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    cutoff: u32,
+    term: ExprId,
+) -> Option<(u8, u32, u8)> {
+    let mut cur = pool.strip_mdata(term);
+    let mut spine_len = 0usize;
+    let max_steps = pool.arena().expr_hot.len() + pool.scratch_len() + 4;
+    let mut head_hot = None;
+    for _ in 0..max_steps {
+        let hot = pool.get_expr(cur)?;
+        match hot.tag {
+            ExprTag::App => {
+                spine_len += 1;
+                cur = pool.strip_mdata(ExprId(hot.a));
+            }
+            _ => {
+                head_hot = Some(hot);
+                break;
+            }
+        }
+    }
+    let hot = head_hot?;
+    if hot.tag != ExprTag::Const {
+        return None;
+    }
+    delta_priority_for_const(env, cutoff, NameId(hot.a), spine_len)
+}
+
+#[inline]
+fn is_val_ground_value(env: &KernelEnv<'_>, tc: &TcState<'_>, root: ValId) -> bool {
+    match *tc.nbe.get_val(root) {
+        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
+            true
+        }
+        NbeVal::ConstLazy { name, spine, .. } => {
+            if spine == EMPTY_SPINE {
+                return env.has_ctor(tc.decl_cutoff, name);
+            }
+            let Some(ctor) = env.get_ctor(tc.decl_cutoff, name) else {
+                return false;
+            };
+            if !env
+                .get_ind_meta(tc.decl_cutoff, ctor.indep_ind)
+                .is_some_and(|m| !m.structure_eta.eligible)
+            {
+                return false;
+            }
+            let mut stack = [ValId(0); 64];
+            let mut sp = 0usize;
+            let mut budget = 64usize;
+            let mut cur_sp = spine;
+            while cur_sp != EMPTY_SPINE {
+                if budget == 0 || sp >= stack.len() {
+                    return false;
+                }
+                budget -= 1;
+                let node = *tc.nbe.get_spine(cur_sp);
+                stack[sp] = node.arg;
+                sp += 1;
+                cur_sp = node.prev;
+            }
+            while sp > 0 {
+                sp -= 1;
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                match *tc.nbe.get_val(stack[sp]) {
+                    NbeVal::Sort(_)
+                    | NbeVal::LitNatSmall(_)
+                    | NbeVal::LitNatBig(_)
+                    | NbeVal::LitStr(_) => {}
+                    NbeVal::NeutralFVar { fvar, spine: fsp } => {
+                        if !tc.local_ctx.get(fvar).is_none_or(|d| d.val.is_none()) {
+                            return false;
+                        }
+                        let mut c = fsp;
+                        while c != EMPTY_SPINE {
+                            if budget == 0 || sp >= stack.len() {
+                                return false;
+                            }
+                            budget -= 1;
+                            let n = *tc.nbe.get_spine(c);
+                            stack[sp] = n.arg;
+                            sp += 1;
+                            c = n.prev;
+                        }
+                    }
+                    NbeVal::ConstLazy {
+                        name: cn,
+                        spine: csp,
+                        ..
+                    } => {
+                        if csp == EMPTY_SPINE {
+                            if !is_irreducible_const(env, tc.decl_cutoff, cn) {
+                                return false;
+                            }
+                        } else {
+                            if !is_irreducible_app_head_const(env, tc.decl_cutoff, cn) {
+                                return false;
+                            }
+                            let mut c = csp;
+                            while c != EMPTY_SPINE {
+                                if budget == 0 || sp >= stack.len() {
+                                    return false;
+                                }
+                                budget -= 1;
+                                let n = *tc.nbe.get_spine(c);
+                                stack[sp] = n.arg;
+                                sp += 1;
+                                c = n.prev;
+                            }
+                        }
+                    }
+                    NbeVal::Thunk {
+                        expr,
+                        env: EMPTY_ENV,
+                        lsubst: EMPTY_LEVEL_SUBST,
+                    } => {
+                        if !is_ground_value(env, &tc.pool, &tc.local_ctx, tc.decl_cutoff, expr) {
+                            return false;
+                        }
+                    }
+                    _ => return false,
+                }
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+#[inline]
+fn is_val_truly_cheap(env: &KernelEnv<'_>, tc: &TcState<'_>, root: ValId) -> bool {
+    let mut stack = [ValId(0); 32];
+    let mut sp = 1usize;
+    stack[0] = root;
+    let mut budget = 16usize;
+    while sp > 0 {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        sp -= 1;
+        match *tc.nbe.get_val(stack[sp]) {
+            NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::Sort(_) => {}
+            NbeVal::NeutralFVar { spine, .. } | NbeVal::NeutralBVar { spine, .. } => {
+                let mut c = spine;
+                while c != EMPTY_SPINE {
+                    if budget == 0 || sp >= stack.len() {
+                        return false;
+                    }
+                    budget -= 1;
+                    let n = *tc.nbe.get_spine(c);
+                    stack[sp] = n.arg;
+                    sp += 1;
+                    c = n.prev;
+                }
+            }
+            NbeVal::ConstLazy { name, spine, .. } => {
+                if is_unfoldable_def(env, tc.decl_cutoff, name) {
+                    return false;
+                }
+                let mut c = spine;
+                while c != EMPTY_SPINE {
+                    if budget == 0 || sp >= stack.len() {
+                        return false;
+                    }
+                    budget -= 1;
+                    let n = *tc.nbe.get_spine(c);
+                    stack[sp] = n.arg;
+                    sp += 1;
+                    c = n.prev;
+                }
+            }
+            NbeVal::NeutralProj {
+                struct_val, spine, ..
+            } => {
+                if sp >= stack.len() {
+                    return false;
+                }
+                stack[sp] = struct_val;
+                sp += 1;
+                let mut c = spine;
+                while c != EMPTY_SPINE {
+                    if budget == 0 || sp >= stack.len() {
+                        return false;
+                    }
+                    budget -= 1;
+                    let n = *tc.nbe.get_spine(c);
+                    stack[sp] = n.arg;
+                    sp += 1;
+                    c = n.prev;
+                }
+            }
+            NbeVal::Thunk {
+                expr,
+                env: EMPTY_ENV,
+                ..
+            } => {
+                if !is_truly_cheap_expr(&tc.pool, env, tc.decl_cutoff, expr) {
+                    return false;
+                }
+            }
+            NbeVal::Thunk { .. }
+            | NbeVal::MemoConst { .. }
+            | NbeVal::Lam { .. }
+            | NbeVal::Pi { .. } => return false,
+        }
+    }
+    true
+}
+
+#[inline]
+fn is_val_cheap_or_ctor_proj(env: &KernelEnv<'_>, tc: &mut TcState<'_>, root: ValId) -> bool {
+    if is_val_truly_cheap(env, tc, root) {
+        return true;
+    }
+    let root_val = *tc.nbe.get_val(root);
+    match root_val {
+        NbeVal::Thunk {
+            expr,
+            env: EMPTY_ENV,
+            ..
+        } => is_cheap_or_ctor_proj(env, &tc.pool, tc.decl_cutoff, expr, &mut tc.scratch.expr_buf),
+        NbeVal::NeutralProj {
+            struct_name,
+            struct_val,
+            spine,
+            ..
+        } if spine == EMPTY_SPINE
+            && proj_val_may_reduce_to_struct_ctor(env, tc, struct_name, struct_val) =>
+        {
+            let mut inner = struct_val;
+            for _ in 0..4 {
+                match *tc.nbe.get_val(inner) {
+                    NbeVal::NeutralProj {
+                        struct_val: sv,
+                        spine: sp,
+                        ..
+                    } if sp == EMPTY_SPINE => inner = sv,
+                    _ => break,
+                }
+            }
+            match *tc.nbe.get_val(inner) {
+                NbeVal::ConstLazy { mut spine, .. } => {
+                    while spine != EMPTY_SPINE {
+                        let node = *tc.nbe.get_spine(spine);
+                        if !is_val_truly_cheap(env, tc, node.arg) {
+                            return false;
+                        }
+                        spine = node.prev;
+                    }
+                    true
+                }
+                NbeVal::Thunk {
+                    expr,
+                    env: EMPTY_ENV,
+                    ..
+                } => {
+                    let mark = tc.scratch.expr_buf.len();
+                    let res = if unwrap_app_spine_into(&tc.pool, expr, &mut tc.scratch.expr_buf)
+                        .is_ok()
+                    {
+                        let end = tc.scratch.expr_buf.len();
+                        tc.scratch.expr_buf[mark..end]
+                            .iter()
+                            .all(|&a| is_truly_cheap_expr(&tc.pool, env, tc.decl_cutoff, a))
+                    } else {
+                        false
+                    };
+                    tc.scratch.expr_buf.truncate(mark);
+                    res
+                }
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// Value-level analog of `is_pure_nat_lit_expr`: returns `true` for closed numeric/struct literal
+/// values without free variables or recursive function applications.
+fn is_val_pure_nat_lit(env: &KernelEnv<'_>, tc: &mut TcState<'_>, root: ValId) -> bool {
+    match *tc.nbe.get_val(root) {
+        NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => return true,
+        NbeVal::Thunk {
+            expr,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+        } => {
+            return is_pure_nat_lit_expr(
+                env,
+                &tc.pool,
+                tc.decl_cutoff,
+                expr,
+                &mut tc.scratch.expr_buf,
+            );
+        }
+        NbeVal::NeutralFVar { .. }
+        | NbeVal::NeutralBVar { .. }
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::LitStr(_)
+        | NbeVal::Thunk { .. }
+        | NbeVal::MemoConst { .. } => return false,
+        NbeVal::ConstLazy { .. } | NbeVal::NeutralProj { .. } => {}
+    }
+
+    let mut stack = [ValId(0); 64];
+    let mut sp = 1usize;
+    stack[0] = root;
+    let mut budget = 128usize;
+    let mut def_hops = 0usize;
+
+    while sp > 0 {
+        if budget == 0 {
+            return false;
+        }
+        budget -= 1;
+        sp -= 1;
+        let vid = stack[sp];
+        match *tc.nbe.get_val(vid) {
+            NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::Sort(_) => {}
+            NbeVal::NeutralProj {
+                struct_val, spine, ..
+            } => {
+                if sp >= stack.len() {
+                    return false;
+                }
+                stack[sp] = struct_val;
+                sp += 1;
+                let mut c = spine;
+                while c != EMPTY_SPINE {
+                    if sp >= stack.len() {
+                        return false;
+                    }
+                    let n = *tc.nbe.get_spine(c);
+                    stack[sp] = n.arg;
+                    sp += 1;
+                    c = n.prev;
+                }
+            }
+            NbeVal::Thunk {
+                expr,
+                env: EMPTY_ENV,
+                lsubst: EMPTY_LEVEL_SUBST,
+            } => {
+                if !is_pure_nat_lit_expr(
+                    env,
+                    &tc.pool,
+                    tc.decl_cutoff,
+                    expr,
+                    &mut tc.scratch.expr_buf,
+                ) {
+                    return false;
+                }
+            }
+            NbeVal::ConstLazy { name, spine, .. } => {
+                let is_native_nat = Some(name) == env.well_known.nat_succ
+                    || env.well_known.nat_bin_op(name).is_some();
+                if !is_native_nat && !env.has_ctor(tc.decl_cutoff, name) {
+                    let Some(did) = env.get_registered(tc.decl_cutoff, name) else {
+                        return false;
+                    };
+                    match env.arena.get_decl(did) {
+                        Decl::Inductive(_) | Decl::Axiom { .. } | Decl::Opaque { .. } => {}
+                        Decl::Theorem { .. } => {
+                            if spine != EMPTY_SPINE {
+                                continue;
+                            }
+                        }
+                        Decl::Definition {
+                            val,
+                            safety: DefinitionSafety::Safe,
+                            ..
+                        } => {
+                            if def_reaches_rec_ind(
+                                env,
+                                &tc.pool,
+                                tc.decl_cutoff,
+                                name,
+                                &mut tc.scratch.expr_buf,
+                                0,
+                                0,
+                            ) {
+                                return false;
+                            }
+                            if spine == EMPTY_SPINE && env.arena.get_decl_meta(did).lam_arity == 0 {
+                                if def_hops >= 16 {
+                                    return false;
+                                }
+                                def_hops += 1;
+                                if !is_pure_nat_lit_expr(
+                                    env,
+                                    &tc.pool,
+                                    tc.decl_cutoff,
+                                    *val,
+                                    &mut tc.scratch.expr_buf,
+                                ) {
+                                    return false;
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+                let mut c = spine;
+                while c != EMPTY_SPINE {
+                    if sp >= stack.len() {
+                        return false;
+                    }
+                    let n = *tc.nbe.get_spine(c);
+                    stack[sp] = n.arg;
+                    sp += 1;
+                    c = n.prev;
+                }
+            }
+            _ => return false,
+        }
+    }
+    true
+}
+
 /// Cheapness weight for comparing `(a1, a2)` pairs in Constructor / Neutral spines (Defense #5).
 fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: ExprId) -> u8 {
     let clean = pool.strip_mdata(e);
@@ -2966,16 +5563,43 @@ fn expr_cheapness(pool: &ExprPool<'_>, env: &KernelEnv<'_>, cutoff: u32, e: Expr
     }
 }
 
+#[inline]
+fn val_cheapness(tc: &TcState<'_>, env: &KernelEnv<'_>, v: ValId) -> u8 {
+    match *tc.nbe.get_val(v) {
+        NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_)
+        | NbeVal::Sort(_) => 1,
+        NbeVal::NeutralFVar { spine, .. } | NbeVal::NeutralBVar { spine, .. } => {
+            if spine == EMPTY_SPINE {
+                1
+            } else {
+                3
+            }
+        }
+        NbeVal::ConstLazy { name, spine, .. } => {
+            if spine == EMPTY_SPINE {
+                if is_unfoldable_def(env, tc.decl_cutoff, name) {
+                    5
+                } else {
+                    1
+                }
+            } else if env.has_ctor(tc.decl_cutoff, name) {
+                3
+            } else {
+                5
+            }
+        }
+        NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::NeutralProj { .. } => 4,
+        NbeVal::Thunk { expr, .. } => expr_cheapness(&tc.pool, env, tc.decl_cutoff, expr),
+        NbeVal::MemoConst { .. } => 5,
+    }
+}
+
 #[inline(always)]
-fn pair_cheap_weight(
-    pool: &ExprPool<'_>,
-    env: &KernelEnv<'_>,
-    cutoff: u32,
-    s1: ExprId,
-    s2: ExprId,
-) -> u8 {
-    let w1 = expr_cheapness(pool, env, cutoff, s1);
-    let w2 = expr_cheapness(pool, env, cutoff, s2);
+fn val_pair_cheap_weight(tc: &TcState<'_>, env: &KernelEnv<'_>, v1: ValId, v2: ValId) -> u8 {
+    let w1 = val_cheapness(tc, env, v1);
+    let w2 = val_cheapness(tc, env, v2);
     if w1 == 1 && w2 == 1 {
         1
     } else if w1 == 1 || w2 == 1 {
@@ -2985,51 +5609,43 @@ fn pair_cheap_weight(
     }
 }
 
-fn build_pairs_cheap_first_into(
-    pool: &ExprPool<'_>,
+#[allow(clippy::too_many_arguments)]
+fn build_val_pairs_with_prefix_cheap_first_into(
+    tc: &mut TcState<'_>,
     env: &KernelEnv<'_>,
-    cutoff: u32,
-    args1: &[ExprId],
-    args2: &[ExprId],
-    pair_buf: &mut Vec<(ExprId, ExprId)>,
+    prefix: Option<(ValId, ValId)>,
+    a1_start: usize,
+    a1_end: usize,
+    a2_start: usize,
+    a2_end: usize,
 ) -> PairSliceRef {
-    build_pairs_with_prefix_cheap_first_into(pool, env, cutoff, None, args1, args2, pair_buf)
-}
-
-fn build_pairs_with_prefix_cheap_first_into(
-    pool: &ExprPool<'_>,
-    env: &KernelEnv<'_>,
-    cutoff: u32,
-    prefix: Option<(ExprId, ExprId)>,
-    args1: &[ExprId],
-    args2: &[ExprId],
-    pair_buf: &mut Vec<(ExprId, ExprId)>,
-) -> PairSliceRef {
-    debug_assert_eq!(args1.len(), args2.len());
-    let total = args1.len() + usize::from(prefix.is_some());
+    let n = a1_end - a1_start;
+    debug_assert_eq!(n, a2_end - a2_start);
+    let total = n + usize::from(prefix.is_some());
     if total == 0 {
         return EMPTY_PAIR_SLICE;
     }
     if total == 1 && prefix.is_none() {
-        let s1 = pool.strip_mdata(args1[0]);
-        let s2 = pool.strip_mdata(args2[0]);
-        if s1 == s2 {
+        let v1 = tc.scratch.val_buf[a1_start];
+        let v2 = tc.scratch.val_buf[a2_start];
+        if v1 == v2 {
             return EMPTY_PAIR_SLICE;
         }
-        let start = u32::try_from(pair_buf.len()).expect("defeq_pair_buf overflow");
-        pair_buf.push((args1[0], args2[0]));
+        let start =
+            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
+        tc.scratch.defeq_val_pair_buf.push((v1, v2));
         return PairSliceRef { start, len: 1 };
     }
 
-    let get_pair = |idx: usize| -> (ExprId, ExprId) {
+    let get_pair = |buf: &[ValId], idx: usize| -> (ValId, ValId) {
         if let Some(p) = prefix {
             if idx == 0 {
                 p
             } else {
-                (args1[idx - 1], args2[idx - 1])
+                (buf[a1_start + idx - 1], buf[a2_start + idx - 1])
             }
         } else {
-            (args1[idx], args2[idx])
+            (buf[a1_start + idx], buf[a2_start + idx])
         }
     };
 
@@ -3037,13 +5653,11 @@ fn build_pairs_with_prefix_cheap_first_into(
         let mut weighted = [(0u8, 0usize); 64];
         let mut w_len = 0usize;
         for idx in 0..total {
-            let (a1, a2) = get_pair(idx);
-            let s1 = pool.strip_mdata(a1);
-            let s2 = pool.strip_mdata(a2);
-            if s1 == s2 {
+            let (v1, v2) = get_pair(&tc.scratch.val_buf, idx);
+            if v1 == v2 {
                 continue;
             }
-            let w = pair_cheap_weight(pool, env, cutoff, s1, s2);
+            let w = val_pair_cheap_weight(tc, env, v1, v2);
             weighted[w_len] = (w, idx);
             w_len += 1;
         }
@@ -3051,9 +5665,11 @@ fn build_pairs_with_prefix_cheap_first_into(
             return EMPTY_PAIR_SLICE;
         }
         weighted[..w_len].sort_unstable_by_key(|&(w, i)| (w, i));
-        let start = u32::try_from(pair_buf.len()).expect("defeq_pair_buf overflow");
+        let start =
+            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
         for &(_, idx) in &weighted[..w_len] {
-            pair_buf.push(get_pair(idx));
+            let pair = get_pair(&tc.scratch.val_buf, idx);
+            tc.scratch.defeq_val_pair_buf.push(pair);
         }
         PairSliceRef {
             start,
@@ -3062,104 +5678,88 @@ fn build_pairs_with_prefix_cheap_first_into(
     } else {
         let mut weighted = Vec::with_capacity(total);
         for idx in 0..total {
-            let (a1, a2) = get_pair(idx);
-            let s1 = pool.strip_mdata(a1);
-            let s2 = pool.strip_mdata(a2);
-            if s1 == s2 {
+            let (v1, v2) = get_pair(&tc.scratch.val_buf, idx);
+            if v1 == v2 {
                 continue;
             }
-            let w = pair_cheap_weight(pool, env, cutoff, s1, s2);
+            let w = val_pair_cheap_weight(tc, env, v1, v2);
             weighted.push((w, idx));
         }
         if weighted.is_empty() {
             return EMPTY_PAIR_SLICE;
         }
         weighted.sort_unstable_by_key(|&(w, i)| (w, i));
-        let start = u32::try_from(pair_buf.len()).expect("defeq_pair_buf overflow");
+        let start =
+            u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
         let len = u32::try_from(weighted.len()).expect("PairSliceRef length overflow");
         for (_, idx) in weighted {
-            pair_buf.push(get_pair(idx));
+            let pair = get_pair(&tc.scratch.val_buf, idx);
+            tc.scratch.defeq_val_pair_buf.push(pair);
         }
         PairSliceRef { start, len }
     }
 }
 
-fn build_interleaved_pairs_cheap_first_into(
-    pool: &ExprPool<'_>,
+fn build_val_interleaved_pairs_cheap_first_into(
+    tc: &mut TcState<'_>,
     env: &KernelEnv<'_>,
-    cutoff: u32,
-    interleaved: &[ExprId],
-    pair_buf: &mut Vec<(ExprId, ExprId)>,
+    first_fixed: Option<(ValId, ValId)>,
+    inter_start: usize,
+    inter_end: usize,
 ) -> PairSliceRef {
-    build_pairs_with_prefix_cheap_first_interleaved_into(
-        pool,
-        env,
-        cutoff,
-        None,
-        interleaved,
-        pair_buf,
-    )
-}
-
-fn build_pairs_with_prefix_cheap_first_interleaved_into(
-    pool: &ExprPool<'_>,
-    env: &KernelEnv<'_>,
-    cutoff: u32,
-    first_fixed: Option<(ExprId, ExprId)>,
-    interleaved: &[ExprId],
-    pair_buf: &mut Vec<(ExprId, ExprId)>,
-) -> PairSliceRef {
-    debug_assert_eq!(interleaved.len() % 2, 0);
-    let n_rest = interleaved.len() / 2;
+    debug_assert_eq!((inter_end - inter_start) % 2, 0);
+    let n_rest = (inter_end - inter_start) / 2;
     if first_fixed.is_none() && n_rest == 0 {
         return EMPTY_PAIR_SLICE;
     }
-    let start = u32::try_from(pair_buf.len()).expect("defeq_pair_buf overflow");
+    let start =
+        u32::try_from(tc.scratch.defeq_val_pair_buf.len()).expect("defeq_val_pair_buf overflow");
     if let Some(p) = first_fixed {
-        pair_buf.push(p);
+        tc.scratch.defeq_val_pair_buf.push(p);
     }
     if n_rest == 1 {
-        let a1 = interleaved[0];
-        let a2 = interleaved[1];
-        if pool.strip_mdata(a1) != pool.strip_mdata(a2) {
-            pair_buf.push((a1, a2));
+        let v1 = tc.scratch.val_buf[inter_start];
+        let v2 = tc.scratch.val_buf[inter_start + 1];
+        if v1 != v2 {
+            tc.scratch.defeq_val_pair_buf.push((v1, v2));
         }
     } else if n_rest <= 64 {
         let mut weighted = [(0u8, 0usize); 64];
         let mut w_len = 0usize;
         for idx in 0..n_rest {
-            let a1 = interleaved[idx * 2];
-            let a2 = interleaved[idx * 2 + 1];
-            let s1 = pool.strip_mdata(a1);
-            let s2 = pool.strip_mdata(a2);
-            if s1 == s2 {
+            let v1 = tc.scratch.val_buf[inter_start + idx * 2];
+            let v2 = tc.scratch.val_buf[inter_start + idx * 2 + 1];
+            if v1 == v2 {
                 continue;
             }
-            weighted[w_len] = (pair_cheap_weight(pool, env, cutoff, s1, s2), idx);
+            weighted[w_len] = (val_pair_cheap_weight(tc, env, v1, v2), idx);
             w_len += 1;
         }
         weighted[..w_len].sort_unstable_by_key(|&(w, i)| (w, i));
         for &(_, idx) in &weighted[..w_len] {
-            pair_buf.push((interleaved[idx * 2], interleaved[idx * 2 + 1]));
+            let v1 = tc.scratch.val_buf[inter_start + idx * 2];
+            let v2 = tc.scratch.val_buf[inter_start + idx * 2 + 1];
+            tc.scratch.defeq_val_pair_buf.push((v1, v2));
         }
     } else {
         let mut weighted = Vec::with_capacity(n_rest);
         for idx in 0..n_rest {
-            let a1 = interleaved[idx * 2];
-            let a2 = interleaved[idx * 2 + 1];
-            let s1 = pool.strip_mdata(a1);
-            let s2 = pool.strip_mdata(a2);
-            if s1 == s2 {
+            let v1 = tc.scratch.val_buf[inter_start + idx * 2];
+            let v2 = tc.scratch.val_buf[inter_start + idx * 2 + 1];
+            if v1 == v2 {
                 continue;
             }
-            weighted.push((pair_cheap_weight(pool, env, cutoff, s1, s2), idx));
+            weighted.push((val_pair_cheap_weight(tc, env, v1, v2), idx));
         }
         weighted.sort_unstable_by_key(|&(w, i)| (w, i));
         for (_, idx) in weighted {
-            pair_buf.push((interleaved[idx * 2], interleaved[idx * 2 + 1]));
+            let v1 = tc.scratch.val_buf[inter_start + idx * 2];
+            let v2 = tc.scratch.val_buf[inter_start + idx * 2 + 1];
+            tc.scratch.defeq_val_pair_buf.push((v1, v2));
         }
     }
-    let len = u32::try_from(pair_buf.len() - start as usize).expect("PairSliceRef length overflow");
+    let len = u32::try_from(tc.scratch.defeq_val_pair_buf.len() - start as usize)
+        .expect("PairSliceRef length overflow");
     if len == 0 {
         EMPTY_PAIR_SLICE
     } else {
@@ -3167,66 +5767,90 @@ fn build_pairs_with_prefix_cheap_first_interleaved_into(
     }
 }
 
-fn try_lit_nat_vs_expr<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    lit_expr: ExprId,
-    mut other: ExprId,
-) -> Result<Option<DefEqState>, KernelError> {
-    let Some(mut n) = tc.pool.get_nat_val(lit_expr) else {
-        return Ok(None);
-    };
+fn try_lit_nat_val_vs_val(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    nat_val: NbeVal,
+    mut other: ValId,
+) -> Option<DefEqValState> {
+    let mut small: Option<u64> = None;
+    let mut big: Option<BigUint> = None;
+    match nat_val {
+        NbeVal::LitNatSmall(n) => small = Some(n),
+        NbeVal::LitNatBig(idx) => big = Some(tc.scratch.big_nats[idx as usize].clone()),
+        _ => return None,
+    }
     let mut peeled = false;
-    loop {
-        let c = tc.pool.strip_mdata(other);
-        let Some(hot) = tc.pool.get_expr(c) else {
-            break;
-        };
-        if hot.tag == ExprTag::Const {
-            if Some(NameId(hot.a)) == env.well_known.nat_zero {
-                return Ok(Some(DefEqState::Return(n.is_zero())));
-            }
-            break;
+    while let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(other) {
+        if spine == EMPTY_SPINE && Some(name) == env.well_known.nat_zero {
+            let is_zero = match small {
+                Some(n) => n == 0,
+                None => false,
+            };
+            return Some(DefEqValState::Return(is_zero));
         }
-        if hot.tag == ExprTag::App {
-            let fn_clean = tc.pool.strip_mdata(ExprId(hot.a));
-            if let Some(fh) = tc.pool.get_expr(fn_clean) {
-                if fh.tag == ExprTag::Const && Some(NameId(fh.a)) == env.well_known.nat_succ {
-                    if n.is_zero() {
-                        return Ok(Some(DefEqState::Return(false)));
+        if spine != EMPTY_SPINE && Some(name) == env.well_known.nat_succ {
+            let sp0 = *tc.nbe.get_spine(spine);
+            if sp0.prev == EMPTY_SPINE {
+                if let Some(n) = small {
+                    if n == 0 {
+                        return Some(DefEqValState::Return(false));
                     }
-                    n = n.pred();
-                    other = ExprId(hot.b);
-                    peeled = true;
-                    continue;
+                    small = Some(n - 1);
+                } else if let Some(b) = big.take() {
+                    let dec = b - 1u64;
+                    if let Some(s) = dec.to_u64() {
+                        small = Some(s);
+                    } else {
+                        big = Some(dec);
+                    }
                 }
+                other = sp0.arg;
+                peeled = true;
+                continue;
             }
         }
         break;
     }
     if peeled {
-        let pred = tc.pool.mk_nat(n);
-        Ok(Some(DefEqState::CheckPair {
-            t1: pred,
-            t2: other,
-        }))
+        let pred_val = if let Some(n) = small {
+            whnf::intern_val(tc, NbeVal::LitNatSmall(n))
+        } else {
+            let b = big.unwrap();
+            let idx =
+                u32::try_from(tc.scratch.big_nats.len()).expect("ScratchArena::big_nats overflow");
+            tc.scratch.big_nats.push(b);
+            tc.nbe.alloc_val(NbeVal::LitNatBig(idx))
+        };
+        Some(DefEqValState::CheckPair {
+            v1: pred_val,
+            v2: other,
+        })
     } else {
-        Ok(None)
+        None
     }
 }
 
-fn enter_lam_eta<'a>(
+fn enter_lam_eta_val<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    lam_expr: ExprId,
-    other: ExprId,
-    stack: &mut Vec<DefEqFrame>,
-) -> Result<DefEqState, KernelError> {
-    let Some(lhot) = tc.pool.get_expr(lam_expr) else {
-        return Ok(DefEqState::Return(false));
+    lam_copy: NbeVal,
+    other_val: ValId,
+    stack: &mut Vec<DefEqValFrame>,
+) -> Result<DefEqValState, KernelError> {
+    let NbeVal::Lam {
+        expr: lam_expr,
+        body: body1,
+        env: env1,
+        lsubst: ls1,
+    } = lam_copy
+    else {
+        return Ok(DefEqValState::Return(false));
     };
-    let dom1 = ExprId(lhot.a);
-    let body1 = ExprId(lhot.b);
+    let Some(lhot) = tc.pool.get_expr(lam_expr) else {
+        return Ok(DefEqValState::Return(false));
+    };
+    let dom1_raw = ExprId(lhot.a);
     let info1 = tc
         .pool
         .get_binder(lam_expr)
@@ -3235,116 +5859,108 @@ fn enter_lam_eta<'a>(
             info: BinderInfo::Default,
         })
         .info;
+    let env1_len = whnf::compute_env_len(tc, env1);
 
     // Always `whnf(infer_type(other)?)` before Eta (`eta-ctor-alias`!).
-    let other_ty = infer::infer_type(env, tc, other)?;
+    let other_expr = whnf::readback_val_public(env, tc, other_val)?;
+    let other_ty = infer::infer_type_only(env, tc, other_expr)?;
     let other_ty_w = whnf::whnf(env, tc, other_ty)?;
     let other_ty_whnf = tc.pool.strip_mdata(other_ty_w);
     let Some(ohot) = tc.pool.get_expr(other_ty_whnf) else {
-        return Ok(DefEqState::Return(false));
+        return Ok(DefEqValState::Return(false));
     };
     if ohot.tag != ExprTag::ForallE {
-        return Ok(DefEqState::Return(false));
+        return Ok(DefEqValState::Return(false));
     }
-    let dom2 = ExprId(ohot.a);
+    let dom2_expr = ExprId(ohot.a);
+    let dom1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1);
+    let dom2_val = whnf::intern_expr_to_val(env, tc, dom2_expr);
 
-    if tc.pool.strip_mdata(dom1) == tc.pool.strip_mdata(dom2) {
+    if dom1_val == dom2_val {
+        let d1_expr = materialize_dom_expr(env, tc, dom1_raw, env1, ls1, dom1_val)?;
         let saved_len = tc.local_ctx.len();
-        let fv = tc.local_ctx.push_local(dom1, info1);
-        let fv_e = tc.pool.mk_fvar(fv);
-        let lhs = tc.pool.instantiate_bvar0(body1, fv_e);
-        let rhs = tc.pool.mk_app(other, fv_e);
-        stack.push(DefEqFrame::RestoreCtx { saved_len });
-        Ok(DefEqState::CheckPair { t1: lhs, t2: rhs })
+        let fv = tc.local_ctx.push_local(d1_expr, info1);
+        let fv_val = whnf::intern_val(
+            tc,
+            NbeVal::NeutralFVar {
+                fvar: fv,
+                spine: EMPTY_SPINE,
+            },
+        );
+        let next_env = whnf::intern_env(tc, fv_val, env1, env1_len + 1);
+        let lhs = whnf::intern_thunk_with_env(env, tc, body1, next_env, env1_len + 1, ls1);
+        let rhs = match whnf::apply_val_to_arg_intern(tc, other_val, fv_val) {
+            Some(v) => v,
+            None => {
+                let fv_e = tc.pool.mk_fvar(fv);
+                let app = tc.pool.mk_app(other_expr, fv_e);
+                whnf::intern_expr_to_val(env, tc, app)
+            }
+        };
+        stack.push(DefEqValFrame::RestoreCtx { saved_len });
+        Ok(DefEqValState::CheckPair { v1: lhs, v2: rhs })
     } else {
-        stack.push(DefEqFrame::LamEtaDom {
-            dom1,
+        stack.push(DefEqValFrame::LamEtaDomVal {
+            dom1_raw,
+            dom1_val,
             body1,
+            env1,
+            env1_len,
+            ls1,
             info1,
-            other,
+            other_val,
         });
-        Ok(DefEqState::CheckPair { t1: dom1, t2: dom2 })
+        Ok(DefEqValState::CheckPair {
+            v1: dom1_val,
+            v2: dom2_val,
+        })
     }
 }
 
-fn check_struct_ctor_app(
-    pool: &ExprPool<'_>,
+#[inline]
+fn check_struct_ctor_val(
     env: &KernelEnv<'_>,
-    cutoff: u32,
-    e: ExprId,
-    expr_buf: &mut Vec<ExprId>,
-) -> Result<Option<(NameId, usize, usize)>, KernelError> {
-    let Some(cname) = unwrap_spine_head_const(pool, e) else {
-        return Ok(None);
+    tc: &TcState<'_>,
+    val: ValId,
+) -> Option<(NameId, SpineId)> {
+    let NbeVal::ConstLazy { name, spine, .. } = *tc.nbe.get_val(val) else {
+        return None;
     };
-    let Some(ctor) = env.get_ctor(cutoff, cname) else {
-        return Ok(None);
-    };
-    let Some(ind_meta) = env.get_ind_meta(cutoff, ctor.indep_ind) else {
-        return Ok(None);
-    };
+    let ctor = env.get_ctor(tc.decl_cutoff, name)?;
+    let ind_meta = env.get_ind_meta(tc.decl_cutoff, ctor.indep_ind)?;
     if !ind_meta.structure_eta.eligible
         || ind_meta.structure_eta.is_unit_like
-        || ind_meta.structure_eta.ctor_name != Some(cname)
+        || ind_meta.structure_eta.ctor_name != Some(name)
     {
-        return Ok(None);
+        return None;
     }
-    let mark = expr_buf.len();
-    let _ = unwrap_app_spine_into(pool, e, expr_buf)?;
-    let end = expr_buf.len();
-    if (end - mark)
-        != (ind_meta.structure_eta.num_params + ind_meta.structure_eta.num_fields) as usize
+    if whnf::compute_spine_len(tc, spine)
+        != ind_meta.structure_eta.num_params + ind_meta.structure_eta.num_fields
     {
-        expr_buf.truncate(mark);
-        return Ok(None);
+        return None;
     }
-    Ok(Some((ctor.indep_ind, mark, end)))
+    Some((ctor.indep_ind, spine))
 }
 
-fn enter_structure_eta<'a>(
+fn enter_structure_eta_val<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
-    cur1: ExprId,
-    cur2: ExprId,
-    stack: &mut Vec<DefEqFrame>,
-) -> Result<Option<DefEqState>, KernelError> {
-    let expr_mark = tc.scratch.expr_buf.len();
-    let res = enter_structure_eta_inner(env, tc, cur1, cur2, stack, expr_mark);
-    tc.scratch.expr_buf.truncate(expr_mark);
-    res
-}
+    cur1: ValId,
+    cur2: ValId,
+    stack: &mut Vec<DefEqValFrame>,
+) -> Result<Option<DefEqValState>, KernelError> {
+    // Fast-path: check constructor shape directly on `NbeVal` before calling `readback` / `infer_type`!
+    let c1 = check_struct_ctor_val(env, tc, cur1);
+    let c2 = check_struct_ctor_val(env, tc, cur2);
 
-fn enter_structure_eta_inner<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    cur1: ExprId,
-    cur2: ExprId,
-    stack: &mut Vec<DefEqFrame>,
-    _expr_mark: usize,
-) -> Result<Option<DefEqState>, KernelError> {
-    // Fast-path: check constructor shape before calling `infer_type` / `whnf` / `is_prop`!
-    let c1 = check_struct_ctor_app(
-        &tc.pool,
-        env,
-        tc.decl_cutoff,
-        cur1,
-        &mut tc.scratch.expr_buf,
-    )?;
-    let c2 = check_struct_ctor_app(
-        &tc.pool,
-        env,
-        tc.decl_cutoff,
-        cur2,
-        &mut tc.scratch.expr_buf,
-    )?;
-
-    if let Some((ind_name, a_start, _a_end, non_ctor)) = match (c1, c2) {
-        (Some((i1, m1, e1)), None) => Some((i1, m1, e1, cur2)),
-        (None, Some((i2, m2, e2))) => Some((i2, m2, e2, cur1)),
+    if let Some((ind_name, ctor_spine, non_ctor)) = match (c1, c2) {
+        (Some((i1, sp1)), None) => Some((i1, sp1, cur2)),
+        (None, Some((i2, sp2))) => Some((i2, sp2, cur1)),
         (Some(_), Some(_)) => return Ok(None),
         (None, None) => None,
     } {
-        let ty1 = infer::infer_type(env, tc, cur1)?;
+        let cur1_e = whnf::readback_val_public(env, tc, cur1)?;
+        let ty1 = infer::infer_type_only(env, tc, cur1_e)?;
         let ty1_w = whnf::whnf(env, tc, ty1)?;
         let ty1_whnf = tc.pool.strip_mdata(ty1_w);
         let t_mark = tc.scratch.expr_buf.len();
@@ -3363,56 +5979,90 @@ fn enter_structure_eta_inner<'a>(
         if targs_len != ind_meta.num_params as usize {
             return Ok(None);
         }
-        let inst_is_prop = infer::is_prop(env, tc, ty1_whnf)?;
+        let inst_is_prop = infer::is_prop_only(env, tc, ty1_whnf)?;
         if !ind_meta.structure_eta.can_apply_at_runtime(inst_is_prop) {
             return Ok(None);
         }
 
         let np = ind_meta.structure_eta.num_params as usize;
         let nf = ind_meta.structure_eta.num_fields as usize;
-        let rhs_mark = tc.scratch.expr_buf.len();
+        let v_mark = tc.scratch.val_buf.len();
+        let _ = unwrap_val_spine_into(tc, ctor_spine);
+        let rhs_mark = tc.scratch.val_buf.len();
         for i in 0..nf {
-            let p = tc.pool.mk_proj(ind_name, i as u32, non_ctor);
-            tc.scratch.expr_buf.push(p);
+            let p_val = whnf::intern_val(
+                tc,
+                NbeVal::NeutralProj {
+                    struct_name: ind_name,
+                    field_idx: i as u32,
+                    struct_val: non_ctor,
+                    spine: EMPTY_SPINE,
+                },
+            );
+            tc.scratch.val_buf.push(p_val);
         }
-        let pairs = build_pairs_cheap_first_into(
-            &tc.pool,
+        let pairs = build_val_pairs_with_prefix_cheap_first_into(
+            tc,
             env,
-            tc.decl_cutoff,
-            &tc.scratch.expr_buf[a_start + np..a_start + np + nf],
-            &tc.scratch.expr_buf[rhs_mark..rhs_mark + nf],
-            &mut tc.scratch.defeq_pair_buf,
+            None,
+            v_mark + np,
+            v_mark + np + nf,
+            rhs_mark,
+            rhs_mark + nf,
         );
+        tc.scratch.val_buf.truncate(v_mark);
 
-        let ty2 = infer::infer_type(env, tc, cur2)?;
+        let cur2_e = whnf::readback_val_public(env, tc, cur2)?;
+        let ty2 = infer::infer_type_only(env, tc, cur2_e)?;
         let ty2_w = whnf::whnf(env, tc, ty2)?;
         let ty2_whnf = tc.pool.strip_mdata(ty2_w);
         if ty1_whnf == ty2_whnf {
-            return Ok(Some(enter_and_list_buf(
+            return Ok(Some(enter_val_and_list_buf(
                 pairs,
-                &mut tc.scratch.defeq_pair_buf,
+                &mut tc.scratch.defeq_val_pair_buf,
                 stack,
             )));
         } else {
-            stack.push(DefEqFrame::StructEtaType { pairs });
-            return Ok(Some(DefEqState::CheckPair {
-                t1: ty1_whnf,
-                t2: ty2_whnf,
+            let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf);
+            let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf);
+            stack.push(DefEqValFrame::StructEtaType { pairs });
+            return Ok(Some(DefEqValState::CheckPair {
+                v1: ty1_v,
+                v2: ty2_v,
             }));
         }
     }
 
     // Unit-like (`is_unit_like == true`) 0-field structures:
-    // Skip `infer_type` immediately for `Sort`/`Lam`/`ForallE`/`LitNat`/`LitStr`.
-    if let Some(h1) = tc.pool.get_expr(cur1) {
-        if matches!(
-            h1.tag,
-            ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LitNat | ExprTag::LitStr
-        ) {
-            return Ok(None);
+    // Fast skip before `readback_val_public` + `infer_type` for manifestly non-unit-like values.
+    match *tc.nbe.get_val(cur1) {
+        NbeVal::Sort(_)
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_) => return Ok(None),
+        NbeVal::ConstLazy { name, spine, .. } => {
+            if let Some(ctor) = env.get_ctor(tc.decl_cutoff, name) {
+                if whnf::compute_spine_len(tc, spine) == ctor.num_params + ctor.num_fields
+                    && env
+                        .get_ind_meta(tc.decl_cutoff, ctor.indep_ind)
+                        .is_some_and(|m| !m.structure_eta.is_unit_like)
+                {
+                    return Ok(None);
+                }
+            } else if let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, name) {
+                if whnf::compute_spine_len(tc, spine) == ind_meta.num_params + ind_meta.num_indices
+                {
+                    return Ok(None);
+                }
+            }
         }
+        _ => {}
     }
-    let ty1 = infer::infer_type(env, tc, cur1)?;
+
+    let cur1_e = whnf::readback_val_public(env, tc, cur1)?;
+    let ty1 = infer::infer_type_only(env, tc, cur1_e)?;
     let ty1_clean = tc.pool.strip_mdata(ty1);
     let r_mark = tc.scratch.expr_buf.len();
     let raw_th = unwrap_app_spine_into(&tc.pool, ty1_clean, &mut tc.scratch.expr_buf)?;
@@ -3469,16 +6119,19 @@ fn enter_structure_eta_inner<'a>(
     {
         return Ok(None);
     }
-    let inst_is_prop = infer::is_prop(env, tc, ty1_whnf)?;
+    let inst_is_prop = infer::is_prop_only(env, tc, ty1_whnf)?;
     if !ind_meta.structure_eta.can_apply_at_runtime(inst_is_prop) {
         return Ok(None);
     }
-    let ty2 = infer::infer_type(env, tc, cur2)?;
+    let cur2_e = whnf::readback_val_public(env, tc, cur2)?;
+    let ty2 = infer::infer_type_only(env, tc, cur2_e)?;
     let ty2_w = whnf::whnf(env, tc, ty2)?;
     let ty2_whnf = tc.pool.strip_mdata(ty2_w);
-    Ok(Some(DefEqState::CheckPair {
-        t1: ty1_whnf,
-        t2: ty2_whnf,
+    let ty1_v = whnf::intern_expr_to_val(env, tc, ty1_whnf);
+    let ty2_v = whnf::intern_expr_to_val(env, tc, ty2_whnf);
+    Ok(Some(DefEqValState::CheckPair {
+        v1: ty1_v,
+        v2: ty2_v,
     }))
 }
 
@@ -4625,19 +7278,27 @@ mod tests {
         let ax_pair_fn_c = tc.pool.mk_const(n_ax_pair_fn, &[]);
 
         // 1. Positive `ProjShortcutArgs` on `(idPair axPair).0 =?= axPair.0`:
-        //    proves equality without calling `whnf` on either `Proj`.
+        //    proves equality in value space without calling `whnf` on either `Proj`
+        //    and without reading back the intermediate sub-pair `(s1, axPair)`.
         let s1 = tc.pool.mk_app(id_pair_c, ax_pair_c);
         let p1 = tc.pool.mk_proj(n_pair, 0, s1);
         let p2 = tc.pool.mk_proj(n_pair, 0, ax_pair_c);
         assert!(is_def_eq(&env, &mut tc, p1, p2).unwrap());
+        let p_key = if p1.0 <= p2.0 {
+            (p1.0, p2.0)
+        } else {
+            (p2.0, p1.0)
+        };
         let s_key = if s1.0 <= ax_pair_c.0 {
             (s1.0, ax_pair_c.0)
         } else {
             (ax_pair_c.0, s1.0)
         };
-        assert_eq!(tc.scratch.defeq_cache.get(&s_key), Some(&true));
+        assert_eq!(tc.scratch.defeq_cache.get(&p_key), Some(&true));
+        assert!(tc.scratch.defeq_cache.get(&s_key).is_none());
         assert!(tc.scratch.whnf_cache.get(&p1.0).is_none());
         assert!(tc.scratch.whnf_cache.get(&p2.0).is_none());
+        assert!(tc.scratch.whnf_cache.get(&s1.0).is_none());
 
         // 2. Positive `ProjShortcutArgs` with outer `args`:
         //    `((idPairFn axPairFn).0 (idNat 42)) =?= (axPairFn.0 42)`.
@@ -4992,13 +7653,22 @@ mod tests {
         let binary_ty_1 = arena.intern_forall(nx, bool_c, bool_c, BinderInfo::Default);
         let binary_ty = arena.intern_forall(nx, bool_c, binary_ty_1, BinderInfo::Default);
         let mut binary_defs = Vec::new();
-        for (name, body) in [(n_lazy_and, lazy_body), (n_strict_both, strict_body),
-                             (n_nested_strict, nested_body)] {
+        for (name, body) in [
+            (n_lazy_and, lazy_body),
+            (n_strict_both, strict_body),
+            (n_nested_strict, nested_body),
+        ] {
             let inner = arena.intern_lam(nx, bool_c, body, BinderInfo::Default);
             let val = arena.intern_lam(nx, bool_c, inner, BinderInfo::Default);
-            binary_defs.push(Decl::Definition { name, level_params: Box::new([]),
-                ty: binary_ty, val, hints: ReducibilityHints::Regular(1),
-                safety: DefinitionSafety::Safe, all: Box::new([name]) });
+            binary_defs.push(Decl::Definition {
+                name,
+                level_params: Box::new([]),
+                ty: binary_ty,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([name]),
+            });
         }
 
         let mut decls = vec![
@@ -5248,14 +7918,25 @@ mod tests {
             (n_nested_strict, [false_arg, unknown_arg], 3),
         ] {
             let did = env.get_registered(tc.decl_cutoff, name).unwrap();
-            assert_eq!(elim_wrapper_used_mask(&env, &tc.pool, tc.decl_cutoff, did, &args), expected);
+            assert_eq!(
+                elim_wrapper_used_mask(&env, &tc.pool, tc.decl_cutoff, did, &args),
+                expected
+            );
         }
         let and_c = tc.pool.mk_const(n_lazy_and, &[]);
         let nested_0 = tc.pool.mk_app(and_c, false_arg);
         let nested_false = tc.pool.mk_app(nested_0, unknown_arg);
         let did = env.get_registered(tc.decl_cutoff, n_lazy_and).unwrap();
-        assert_eq!(elim_wrapper_used_mask(&env, &tc.pool, tc.decl_cutoff, did,
-            &[nested_false, unknown_arg]), 1);
+        assert_eq!(
+            elim_wrapper_used_mask(
+                &env,
+                &tc.pool,
+                tc.decl_cutoff,
+                did,
+                &[nested_false, unknown_arg]
+            ),
+            1
+        );
         assert!(p_abbrev > p_direct);
         assert!(p_direct > p_reg);
         assert!(p_hop > p_reg);
@@ -5602,5 +8283,235 @@ mod tests {
             (impl_r.0, impl_l.0)
         };
         assert!(tc.scratch.defeq_cache.get(&impl_key).is_none());
+    }
+
+    #[test]
+    fn defeq_val_closure_env_congruence_lparam_and_positive_fallback() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let l2 = arena.intern_level(LevelNode::Succ(l1));
+        let sort1 = arena.intern_sort(l1);
+        let sort2 = arena.intern_sort(l2);
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        let lu1 = arena.intern_level(LevelNode::Succ(lu));
+        let sort_u = arena.intern_sort(lu);
+        let sort_u1 = arena.intern_sort(lu1);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let ny = arena.intern_name_str(NameId::ANONYMOUS, "y");
+
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_mk_poly_lam = arena.intern_name_str(NameId::ANONYMOUS, "mkPolyLam");
+        let n_mk_const_lam = arena.intern_name_str(NameId::ANONYMOUS, "mkConstLam");
+        let n_mk_add_lam = arena.intern_name_str(NameId::ANONYMOUS, "mkAddLam");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let add_c = arena.intern_const(n_add, &[]);
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_bin_ty = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let b0 = arena.intern_bvar(0);
+        let b1 = arena.intern_bvar(1);
+
+        // `mkPolyLam.{u} (x : Nat) := λ (y : Sort u) => y` (inner Lam has `HAS_LEVEL_PARAM`)
+        let poly_inner = arena.intern_lam(ny, sort_u, b0, BinderInfo::Default);
+        let poly_val = arena.intern_lam(nx, nat_c, poly_inner, BinderInfo::Default);
+        let poly_inner_ty = arena.intern_forall(ny, sort_u, sort_u, BinderInfo::Default);
+        let poly_ty = arena.intern_forall(nx, nat_c, poly_inner_ty, BinderInfo::Default);
+
+        // `mkConstLam (x : Nat) := λ (y : Nat) => 42` (ignores `x`; env mismatch must fall back to `true`)
+        let lit42 = arena.intern_nat_u64(42);
+        let const_inner = arena.intern_lam(ny, nat_c, lit42, BinderInfo::Default);
+        let const_val = arena.intern_lam(nx, nat_c, const_inner, BinderInfo::Default);
+        let const_ty = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+
+        // `mkAddLam (x : Nat) := λ (y : Nat) => Nat.add x y`
+        let add_x = arena.intern_app(add_c, b1);
+        let add_xy = arena.intern_app(add_x, b0);
+        let add_inner = arena.intern_lam(ny, nat_c, add_xy, BinderInfo::Default);
+        let add_lam_val = arena.intern_lam(nx, nat_c, add_inner, BinderInfo::Default);
+
+        let _ = (sort2, sort_u1);
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Axiom {
+                    name: n_add,
+                    level_params: Box::new([]),
+                    ty: nat_bin_ty,
+                    is_unsafe: false,
+                },
+                Decl::Definition {
+                    name: n_mk_poly_lam,
+                    level_params: Box::new([n_u]),
+                    ty: poly_ty,
+                    val: poly_val,
+                    hints: ReducibilityHints::Regular(1),
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([n_mk_poly_lam]),
+                },
+                Decl::Definition {
+                    name: n_mk_const_lam,
+                    level_params: Box::new([]),
+                    ty: const_ty,
+                    val: const_val,
+                    hints: ReducibilityHints::Regular(1),
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([n_mk_const_lam]),
+                },
+                Decl::Definition {
+                    name: n_mk_add_lam,
+                    level_params: Box::new([]),
+                    ty: const_ty,
+                    val: add_lam_val,
+                    hints: ReducibilityHints::Regular(1),
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([n_mk_add_lam]),
+                },
+            ],
+        );
+        let (env, mut tc) = setup_env(&arena);
+
+        let lit0 = tc.pool.mk_nat_u64(0);
+        let lit1 = tc.pool.mk_nat_u64(1);
+        let lit2 = tc.pool.mk_nat_u64(2);
+        let lit3 = tc.pool.mk_nat_u64(3);
+        let lit5 = tc.pool.mk_nat_u64(5);
+
+        // 1. Defense #3: same closure `ExprId` + same env `[1]` but distinct `lsubst` (`u↦0` vs `u↦1`)
+        //    MUST NOT false-positive!
+        let poly_c0 = tc.pool.mk_const(n_mk_poly_lam, &[LevelId::ZERO]);
+        let poly_c1 = tc.pool.mk_const(n_mk_poly_lam, &[l1]);
+        let poly_0 = tc.pool.mk_app(poly_c0, lit1);
+        let poly_1 = tc.pool.mk_app(poly_c1, lit1);
+        assert!(!is_def_eq(&env, &mut tc, poly_0, poly_1).unwrap());
+        assert!(is_def_eq(&env, &mut tc, poly_0, poly_0).unwrap());
+
+        // 2. Positive-only fallback: `mkConstLam 0` vs `mkConstLam 1` fail env congruence (`0 ≢ 1`)
+        //    but MUST fall back to opening the lambda body (`42 == 42`) and return `true`!
+        let cl_c = tc.pool.mk_const(n_mk_const_lam, &[]);
+        let cl_0 = tc.pool.mk_app(cl_c, lit0);
+        let cl_1 = tc.pool.mk_app(cl_c, lit1);
+        assert!(is_def_eq(&env, &mut tc, cl_0, cl_1).unwrap());
+
+        // 3. Closure-env congruence shortcut: `mkAddLam (Nat.add 2 3) ≡ mkAddLam 5`,
+        //    and `mkAddLam (Nat.add 2 3) ≢ mkAddLam 1`.
+        let add_e = tc.pool.mk_const(n_add, &[]);
+        let add_2 = tc.pool.mk_app(add_e, lit2);
+        let add_2_3 = tc.pool.mk_app(add_2, lit3);
+        let al_c = tc.pool.mk_const(n_mk_add_lam, &[]);
+        let al_lhs = tc.pool.mk_app(al_c, add_2_3);
+        let al_rhs = tc.pool.mk_app(al_c, lit5);
+        let al_bad = tc.pool.mk_app(al_c, lit1);
+        assert!(is_def_eq(&env, &mut tc, al_lhs, al_rhs).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, al_lhs, al_bad).unwrap());
+    }
+
+    #[test]
+    fn defeq_val_mid_comparison_gc_and_deep_10000_stack() {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let nx = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_pair = arena.intern_name_str(NameId::ANONYMOUS, "NatPair");
+        let n_pair_mk = arena.intern_name_str(n_pair, "mk");
+
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let pair_c = arena.intern_const(n_pair, &[]);
+        let nat_to_nat = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_bin_ty = arena.intern_forall(nx, nat_c, nat_to_nat, BinderInfo::Default);
+        let pair_mk_inner = arena.intern_forall(nx, nat_c, pair_c, BinderInfo::Default);
+        let pair_mk_ty = arena.intern_forall(nx, nat_c, pair_mk_inner, BinderInfo::Default);
+
+        let arena = finalize_arena(
+            arena,
+            vec![
+                Decl::Axiom {
+                    name: n_nat,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    is_unsafe: false,
+                },
+                Decl::Axiom {
+                    name: n_add,
+                    level_params: Box::new([]),
+                    ty: nat_bin_ty,
+                    is_unsafe: false,
+                },
+                Decl::Inductive(InductiveInfo {
+                    name: n_pair,
+                    level_params: Box::new([]),
+                    ty: sort1,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_pair]),
+                    ctors: Box::new([n_pair_mk]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }),
+                Decl::Constructor(ConstructorInfo {
+                    name: n_pair_mk,
+                    level_params: Box::new([]),
+                    ty: pair_mk_ty,
+                    indep_ind: n_pair,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 2,
+                    is_unsafe: false,
+                }),
+            ],
+        );
+        let (env, mut tc) = setup_env(&arena);
+
+        // 1. Trigger nbe_gc mid-`is_def_eq_val` while `defeq_val_pair_buf` and stacks hold live
+        //    pending sibling pairs: left field is a 20,000-node `Nat.add 1 (... + 0)` chain (>65K
+        //    NbE allocations), right field is `Nat.add 2 3` vs `5` (and vs `6`).
+        let add_c = tc.pool.mk_const(n_add, &[]);
+        let pair_mk_c = tc.pool.mk_const(n_pair_mk, &[]);
+        let lit1 = tc.pool.mk_nat_u64(1);
+        let add1 = tc.pool.mk_app(add_c, lit1);
+        let mut chain = tc.pool.mk_nat_u64(0);
+        for _ in 0..20_000 {
+            chain = tc.pool.mk_app(add1, chain);
+        }
+        let lit20k = tc.pool.mk_nat_u64(20_000);
+        let lit2 = tc.pool.mk_nat_u64(2);
+        let lit3 = tc.pool.mk_nat_u64(3);
+        let lit5 = tc.pool.mk_nat_u64(5);
+        let lit6 = tc.pool.mk_nat_u64(6);
+        let add_2 = tc.pool.mk_app(add_c, lit2);
+        let add_2_3 = tc.pool.mk_app(add_2, lit3);
+
+        let lhs_0 = tc.pool.mk_app(pair_mk_c, chain);
+        let lhs = tc.pool.mk_app(lhs_0, add_2_3);
+        let rhs_0 = tc.pool.mk_app(pair_mk_c, lit20k);
+        let rhs_ok = tc.pool.mk_app(rhs_0, lit5);
+        let rhs_bad = tc.pool.mk_app(rhs_0, lit6);
+
+        assert!(is_def_eq(&env, &mut tc, lhs, rhs_ok).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, lhs, rhs_bad).unwrap());
+
+        // 2. Deep 10,000-layer nested Lambda comparison without OS stack overflow.
+        let nat_e = tc.pool.mk_const(n_nat, &[]);
+        let mut deep_a = tc.pool.mk_bvar(0);
+        let mut deep_b = tc.pool.mk_bvar(0);
+        let mut deep_diff = tc.pool.mk_bvar(1);
+        for _ in 0..10_000 {
+            deep_a = tc.pool.mk_lam(nx, nat_e, deep_a, BinderInfo::Default);
+            deep_b = tc.pool.mk_lam(nx, nat_e, deep_b, BinderInfo::Default);
+            deep_diff = tc.pool.mk_lam(nx, nat_e, deep_diff, BinderInfo::Default);
+        }
+        assert!(is_def_eq(&env, &mut tc, deep_a, deep_b).unwrap());
+        assert!(!is_def_eq(&env, &mut tc, deep_a, deep_diff).unwrap());
     }
 }
