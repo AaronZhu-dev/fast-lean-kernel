@@ -5,18 +5,20 @@
 
 ---
 
-## 一、最新检查点快照（Checkpoint 04：M4 基建与数据飞轮全线打通）
+## 一、最新检查点快照（Checkpoint 05：Wave-3 全胜收官、日累计 34/34 并发闭环与 `Init.Data.Char.Basic` OOM 根因定位）
 
-* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建、CI、数据飞轮与 Goldbach KProof 底座` ✅ 全绿合入 `origin/main`**（22/22 并发任务闭环、47/47 脚本自检绿、GitHub Actions CI 连绿、与家用机 `f450b9f` 0 冲突）→ 下一步：**晚间合入家用机 Wave 1 (`f450b9f`) → 一键跑飞轮验速 → 解锁 Wave 2 (`#131`–`#133`) 冲刺 `<2–3s` 与全量 `Init` 668 模块**
+* **当前里程碑**：`M0`–`M3 (Demo 2.0)` ✅ | **`M4 基建、CI、数据飞轮、Goldbach KProof CLI/微基准/红队与 Arena 提交包` ✅ 全绿合入 `origin/main`**（Wave-2 22/22 + Wave-3 12/12 = **当日 34/34 并发任务 0 失败**、`54/54` 脚本自检绿、`0` 文档断链、与家用机 `f450b9f` 及 `#118` 0 冲突）→ 下一步：**晚间合入家用机 Wave 1 (`f450b9f`) → 一键跑飞轮 + 火焰图对比 + 验证 `#158` (`Init.Data.Char.Basic` 5 GiB `Vec<NbeVal>` OOM 消除) → 解锁 Wave 2 (`#131`–`#133`)**
 * **GitHub 主仓**：`https://github.com/goldbach-proofs-resources/fast-lean-kernel`
-* **架构与飞轮权威文档**：`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`
-* **晚间家用机合入 `f450b9f` 一键飞轮验证命令**：
+* **架构、飞轮与 Arena 权威文档**：`docs/ARCHITECTURE_AND_METHODS.md`、`docs/DATA_FLYWHEEL.md`、`docs/BENCHMARK_HISTORY.md`、`bench_data/README.md`、`docs/arena/fast-lean-kernel.yaml`、`docs/arena/SUBMISSION_CHECKLIST.md`
+* **晚间家用机合入 `f450b9f` 一键飞轮 + OOM 回归 + 火焰图对比验收命令**：
   ```bash
   git fetch origin && git rebase origin/main
-  cargo test --release --test redteam_soundness_m4 --test cli_e2e
+  cargo test --release --test redteam_soundness_m4 --test unit_kproof_wire --test unit_kproof_cli --test cli_e2e
+  ./target/release/fast-lean-kernel --olean Init.Data.Char.Basic --lean-path "$LEAN_INIT_LIB" -j 1 --stats
   python3 scripts/flywheel_run.py --bin ./target/release/fast-lean-kernel --tests ~/arena-assets --out-dir /tmp/wave1_flywheel --label M4-Wave1 --commit $(git rev-parse --short HEAD) --jobs 16 --timeout 60 --baseline-arena bench_data/baselines/m3_demo2_48c_arena238.json --budget bench_data/budgets/m4_48c_default.json --history bench_data/history.jsonl --doc docs/BENCHMARK_HISTORY.md
   python3 scripts/compare_wave_profiles.py --stage Base=bench_data/baselines/m4_infra_48c_profile238.json --stage Wave1=/tmp/wave1_flywheel/profile.json
   python3 scripts/compare_arena_leaderboard.py --ours /tmp/wave1_flywheel/profile.json --ref bench_data/baselines/arena_leaderboard_ref.json
+  python3 scripts/diff_flamegraph_summary.py --base bench_data/baselines/m4_infra_perf_proj.json --cand /tmp/wave1_perf_proj.json
   ```
 
 ---

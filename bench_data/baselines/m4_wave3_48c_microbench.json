@@ -1,0 +1,378 @@
+{
+  "schema_version": 1,
+  "suite": "fast-lean-kernel-microbench",
+  "mode": "full",
+  "host_cpus": 12,
+  "benchmarks": {
+    "kproof_parse_and_intern": {
+      "synthetic": {
+        "iterations": 61,
+        "bytes": 141226,
+        "names": 1000,
+        "levels": 7,
+        "exprs": 20000,
+        "constants": 200,
+        "inductive_blocks": 1,
+        "p50_ms": 1.672866,
+        "mean_ms": 1.715936,
+        "min_ms": 1.63029,
+        "ops_per_s": 582.772296,
+        "exprs_per_s": 11655445.911566,
+        "mb_per_s": 78.489876
+      },
+      "real_file": {
+        "path": "/root/AI4S/scratch/agy-psi/blitz/Task8e78ac21647ba04105f97cb2.kproof",
+        "iterations": 45,
+        "bytes": 795412,
+        "names": 6481,
+        "levels": 5,
+        "exprs": 101339,
+        "constants": 487,
+        "inductive_blocks": 0,
+        "p50_ms": 8.777607,
+        "mean_ms": 8.899033,
+        "min_ms": 8.418582,
+        "ops_per_s": 112.37176,
+        "exprs_per_s": 11387641.780854,
+        "mb_per_s": 85.241171
+      }
+    },
+    "dag_from_arena_range": {
+      "total_decls": 20000,
+      "total_exprs": 79941,
+      "incremental_decls": 200,
+      "base_decl_id": 19800,
+      "full_dag": {
+        "iterations": 25,
+        "nodes": 19998,
+        "edges": 39959,
+        "p50_ms": 7.945309,
+        "mean_ms": 8.148101,
+        "min_ms": 7.255791,
+        "ops_per_s": 122.727978,
+        "decls_per_s": 2454559.561122
+      },
+      "incremental_range": {
+        "iterations": 301,
+        "nodes": 200,
+        "edges": 199,
+        "p50_ms": 0.056416,
+        "mean_ms": 0.05715,
+        "min_ms": 0.051642,
+        "ops_per_s": 17497.708004,
+        "decls_per_s": 3499541.600743
+      },
+      "speedup_vs_full": 140.83432
+    },
+    "session_cache_mt_scaling": {
+      "shard_limit": 64,
+      "total_ops_per_run": 1600000,
+      "mixed_scaling": [
+        {
+          "threads": 1,
+          "ops": 1600000,
+          "elapsed_ms": 95.699299,
+          "ops_per_s": 16719035.737137,
+          "speedup": 1.0,
+          "overall_hit_rate": 0.772269,
+          "detailed_stats": {
+            "whnf": {
+              "tls_hits": 164012,
+              "rwlock_hits": 420650,
+              "misses": 135426,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.811931,
+              "tls_hit_rate": 0.227767
+            },
+            "infer_type": {
+              "tls_hits": 85606,
+              "rwlock_hits": 210879,
+              "misses": 63131,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.824449,
+              "tls_hit_rate": 0.238048
+            },
+            "defeq_true": {
+              "tls_hits": 65759,
+              "rwlock_hits": 165161,
+              "misses": 129376,
+              "inserts": 4103,
+              "evictions": 37,
+              "hit_rate": 0.640917,
+              "tls_hit_rate": 0.182514
+            }
+          }
+        },
+        {
+          "threads": 4,
+          "ops": 1600000,
+          "elapsed_ms": 45.483163,
+          "ops_per_s": 35177852.516546,
+          "speedup": 2.10406,
+          "overall_hit_rate": 0.773553,
+          "detailed_stats": {
+            "whnf": {
+              "tls_hits": 163374,
+              "rwlock_hits": 420863,
+              "misses": 135446,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.811798,
+              "tls_hit_rate": 0.227008
+            },
+            "infer_type": {
+              "tls_hits": 84982,
+              "rwlock_hits": 212254,
+              "misses": 62385,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.826526,
+              "tls_hit_rate": 0.23631
+            },
+            "defeq_true": {
+              "tls_hits": 66641,
+              "rwlock_hits": 165802,
+              "misses": 128253,
+              "inserts": 4103,
+              "evictions": 37,
+              "hit_rate": 0.644429,
+              "tls_hit_rate": 0.184757
+            }
+          }
+        },
+        {
+          "threads": 8,
+          "ops": 1600000,
+          "elapsed_ms": 26.562365,
+          "ops_per_s": 60235600.256227,
+          "speedup": 3.602815,
+          "overall_hit_rate": 0.770592,
+          "detailed_stats": {
+            "whnf": {
+              "tls_hits": 163397,
+              "rwlock_hits": 420713,
+              "misses": 136464,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.810618,
+              "tls_hit_rate": 0.22676
+            },
+            "infer_type": {
+              "tls_hits": 83844,
+              "rwlock_hits": 211516,
+              "misses": 64267,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.821295,
+              "tls_hit_rate": 0.233142
+            },
+            "defeq_true": {
+              "tls_hits": 64566,
+              "rwlock_hits": 165616,
+              "misses": 129617,
+              "inserts": 4103,
+              "evictions": 37,
+              "hit_rate": 0.639752,
+              "tls_hit_rate": 0.17945
+            }
+          }
+        },
+        {
+          "threads": 16,
+          "ops": 1600000,
+          "elapsed_ms": 19.786372,
+          "ops_per_s": 80863737.930329,
+          "speedup": 4.836627,
+          "overall_hit_rate": 0.773282,
+          "detailed_stats": {
+            "whnf": {
+              "tls_hits": 163710,
+              "rwlock_hits": 420863,
+              "misses": 136662,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.810517,
+              "tls_hit_rate": 0.226986
+            },
+            "infer_type": {
+              "tls_hits": 83122,
+              "rwlock_hits": 211016,
+              "misses": 65201,
+              "inserts": 4096,
+              "evictions": 6,
+              "hit_rate": 0.818553,
+              "tls_hit_rate": 0.231319
+            },
+            "defeq_true": {
+              "tls_hits": 66825,
+              "rwlock_hits": 167990,
+              "misses": 124611,
+              "inserts": 4103,
+              "evictions": 37,
+              "hit_rate": 0.653306,
+              "tls_hit_rate": 0.185921
+            }
+          }
+        }
+      ],
+      "cold_empty_scaling": [
+        {
+          "threads": 1,
+          "ops": 2400000,
+          "elapsed_ms": 42.483614,
+          "ops_per_s": 56492369.034329,
+          "speedup": 1.0,
+          "misses": 2400000
+        },
+        {
+          "threads": 4,
+          "ops": 2400000,
+          "elapsed_ms": 11.311525,
+          "ops_per_s": 212172982.864822,
+          "speedup": 3.755781,
+          "misses": 2400000
+        },
+        {
+          "threads": 8,
+          "ops": 2400000,
+          "elapsed_ms": 5.688165,
+          "ops_per_s": 421928688.777488,
+          "speedup": 7.468773,
+          "misses": 2400000
+        },
+        {
+          "threads": 16,
+          "ops": 2400000,
+          "elapsed_ms": 5.072197,
+          "ops_per_s": 473167741.710348,
+          "speedup": 8.375782,
+          "misses": 2400000
+        }
+      ],
+      "retain_below": {
+        "threads": 8,
+        "inserted_entries": 6144,
+        "retained_entries": 3072,
+        "evicted_entries": 3072,
+        "iterations": 15,
+        "elapsed_ms": 1.729441,
+        "p50_ms": 0.1147,
+        "ops_per_s": 8673.322767,
+        "evictions_per_s": 26644447.541142,
+        "post_retain_hit_rate": 0.5
+      }
+    },
+    "nat_fast_hotpath": {
+      "aggregate_mops_per_s": 20.800954,
+      "cases": [
+        {
+          "name": "small_add_sub_mul",
+          "category": "small_u64",
+          "ops": 2000000,
+          "elapsed_ms": 19.462354,
+          "mops_per_s": 102.762492
+        },
+        {
+          "name": "small_div_mod",
+          "category": "small_u64",
+          "ops": 2000000,
+          "elapsed_ms": 35.125041,
+          "mops_per_s": 56.939435
+        },
+        {
+          "name": "small_gcd_u64",
+          "category": "small_u64",
+          "ops": 1000000,
+          "elapsed_ms": 99.233709,
+          "mops_per_s": 10.077221
+        },
+        {
+          "name": "small_pow",
+          "category": "small_u64",
+          "ops": 2000000,
+          "elapsed_ms": 22.203468,
+          "mops_per_s": 90.076019
+        },
+        {
+          "name": "overflow_add_mul_to_big",
+          "category": "overflow_to_big",
+          "ops": 500000,
+          "elapsed_ms": 18.195127,
+          "mops_per_s": 27.479885
+        },
+        {
+          "name": "overflow_pow_to_big",
+          "category": "overflow_to_big",
+          "ops": 100000,
+          "elapsed_ms": 11.381253,
+          "mops_per_s": 8.786379
+        },
+        {
+          "name": "big_div_mod",
+          "category": "big_arith",
+          "ops": 500000,
+          "elapsed_ms": 83.576234,
+          "mops_per_s": 5.982562
+        },
+        {
+          "name": "big_gcd_lehmer",
+          "category": "big_arith",
+          "ops": 100000,
+          "elapsed_ms": 110.341978,
+          "mops_per_s": 0.906273
+        },
+        {
+          "name": "decimal_parse_swar_and_big",
+          "category": "decimal_parse",
+          "ops": 500000,
+          "elapsed_ms": 18.730886,
+          "mops_per_s": 26.693879
+        }
+      ]
+    },
+    "ndjson_parse_and_check": {
+      "bytes": 324089,
+      "lines": 6220,
+      "decls": 2002,
+      "exprs": 2210,
+      "parse_only": {
+        "iterations": 41,
+        "threads": 1,
+        "p50_ms": 1.621131,
+        "mean_ms": 1.67916,
+        "min_ms": 1.541853,
+        "ops_per_s": 595.535759,
+        "decls_per_s": 1192262.590251,
+        "mb_per_s": 184.065427,
+        "last_dag_ms": 0.0,
+        "last_check_ms": 0.0
+      },
+      "parse_and_check_1t": {
+        "iterations": 41,
+        "threads": 1,
+        "p50_ms": 6.948693,
+        "mean_ms": 6.91956,
+        "min_ms": 6.638374,
+        "ops_per_s": 144.517865,
+        "decls_per_s": 289324.765971,
+        "mb_per_s": 44.666911,
+        "last_dag_ms": 0.0,
+        "last_check_ms": 4.973818
+      },
+      "parse_and_check_mt": {
+        "iterations": 41,
+        "threads": 4,
+        "p50_ms": 6.241099,
+        "mean_ms": 6.455329,
+        "min_ms": 5.914261,
+        "ops_per_s": 154.910784,
+        "decls_per_s": 310131.389319,
+        "mb_per_s": 47.879106,
+        "last_dag_ms": 0.610381,
+        "last_check_ms": 3.741532
+      }
+    }
+  }
+}

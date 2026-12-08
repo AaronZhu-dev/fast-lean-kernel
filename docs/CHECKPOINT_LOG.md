@@ -1,5 +1,25 @@
 # Checkpoint 留档日志 (CHECKPOINT_LOG.md)
 
+## Checkpoint 05 — Wave-3 12 路全胜合入（日累计 34/34）、Goldbach CLI/微基准/Arena 包齐发与 Init 80GiB OOM 根因定位 @ 2026-12-08 13:26 CST
+- **里程碑**：Wave-3 全部 **12 / 12 路并发任务**（4 名独立 Gemini `pro` + 8 名 Junior Pool `flash`）零失败零冲突合入 `main`（当日累计 **34 / 34 并发任务**，与家用机 Wave-1 `f450b9f` 及 `#118` 100% 零冲突）
+- **Wave-3 12 路交付清单**：
+  - **4 路独立 Gemini (`pro`)**：
+    - `#146`（`200a586`）：`src/main.rs` 接通 `--kproof`（支持单跑与 `--olean` 叠加）及 `--allowed-axioms`，新增 `tests/unit_kproof_cli.rs` **11/11 PASS**、`tests/cli_e2e.rs` **10/10 PASS**
+    - `#147`（`adbfaec`）：`tests/unit_kproof_wire.rs`（2,383 行，**30/30 PASS** in `0.02s`，全字节截断 fuzz + 240× PRNG 变异 + BigNat 64KB 边界 + 互递归乱序归纳块）
+    - `#148`（`2c45a3f`）：`tests/bench_kernel_micro.rs`（2,752 行，零外部依赖、`#![forbid(unsafe_code)]`，常驻冒烟 `0.01s` + 5 维完整微基准 JSON 报表）
+    - `#149`（`16e7438`）：`docs/arena/fast-lean-kernel.yaml`（通过 `verify_arena_yaml.py` 校验）与 `docs/arena/SUBMISSION_CHECKLIST.md`（10 项官方 Arena 提交机械清单）
+  - **8 路 Junior Pool (`flash`，8/8 通过 `check_tier_b_pr.py` ≤200 行白名单)**：
+    - `#150` `scripts/inspect_ndjson.py`、`#151` `scripts/render_demo2_dashboard.py`、`#152` `docs/agents/ROLE_JUNIOR_POOL.md`（实现全仓 **0 missing references**）、`#153` `scripts/inspect_kproof.py`、`#154` `scripts/verify_arena_yaml.py`、`#155` `scripts/gen_dispatch_brief.py`、`#156` `scripts/diff_flamegraph_summary.py`、`#157` `scripts/sync_spot_dynamic.py`
+- **CI 收紧与全量门禁**：
+  - `.github/workflows/ci.yml` 收紧 `scripts/check_repo_docs.py` 为严格门禁（**57 Python scripts / 0 syntax errors / 19 docs / 97 refs / 0 missing**），并新增 `scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml` 门禁
+  - `scripts/run_scripts_selftest.py --strict`：**`54 / 54 PASS`**（`0 failed`, `2 skipped`）
+  - `scripts/audit_repo_hygiene.py --strict`：**4/4 PASS (0 findings)**
+  - `cargo test --offline --release`：全仓单测 + 集成测试（含 160 lib + 39 redteam + 30 kproof_wire + 11 kproof_cli + 10 cli_e2e + microbench smoke）**0 failures**
+- **实盘数据基线归档与两大 P0 发现**：
+  - 归档 3 份标准 `perf` 火焰图基线（`bench_data/baselines/m4_infra_perf_{proj,magma,init}.json`）与 1 份真实 Goldbach 微基准基线（`bench_data/baselines/m4_wave3_48c_microbench.json`：真实 795 KB `.kproof` 解析 **`p50 = 8.78 ms` / `11.39M exprs/s` / `85.24 MB/s`**、`from_arena_range` Delta DAG **`140.8×`**、`SessionCache` 16T 空桶 **`473.2M ops/s`**）
+  - **P0 根因发现 #1（全量 `Init` 668 模块 80 GiB OOM）**：在 `origin/main`（pre-Wave-1）上扫描全部 48 个 `Init.*` 顶层模块并二分沿导入链定位至最小根因模块 **`Init.Data.Char.Basic`**（其全部直接导入 `Init.Data.BitVec.BasicAux` `0.62s`、`Init.Data.UInt.BasicAux` `0.88s`、`Init.Data.Nat.Div.Basic` `0.78s` 均通过，而 `Init.Data.Char.Basic` 在 `7.45s` 内单次 `RawVec<NbeVal>::grow_one` 申请 `5.37 GiB` 触发 OOM；主因 pre-Wave-1 `whnf`/`defeq` 对含自由变量+大字面量 `0x110000`/`2^32` 的原生 `Nat` 算子退化为 `DeltaUnfold` 展开 `Nat.rec`）。已建立 `#158` 作为晚间合入 `f450b9f` 后的头号验收门禁。
+  - **P0 工程发现 #2（`--olean` + `--kproof` 公理审计语义）**：实测联合加载 `Init.Data.Nat.Basic` + 真实 `.kproof` 时，`Init.Prelude` 环境自带 `sorryAx`/`lcAny` 等声明会导致全表扫描误报；已建 Wave-4 任务 `#159` 升级为目标声明的传递公理闭包审计（对齐 Lean `#print axioms` 与 Goldbach `CheckLemma.lean`）。
+
 ## Checkpoint 04 — M4 基建与数据飞轮全线打通 + 22 路并发军团零冲突收官 @ 2026-12-08 12:12 CST
 - **里程碑**：CI 门禁 + 端到端数据飞轮 + Goldbach `KProof (KPRF\x01)` 前端 + `.olean.private` 大闭包扩容 + 单遍融合 DAG/Delta DAG + 无锁 `SessionCache` + 39 项 M4 红队回归套全部合入 `main`（**与家用机 Wave-1 `f450b9f` 及 `#118` 文件 100% 零冲突**）
 - **22 / 22 路并发验收战果**：
