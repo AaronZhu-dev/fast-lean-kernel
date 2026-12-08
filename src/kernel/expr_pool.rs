@@ -272,6 +272,9 @@ pub struct ExprPool<'a> {
     scratch_cold_strings: Vec<Box<str>>,
     scratch_cold_binders: Vec<ColdBinder>,
     scratch_table: ScratchInternTable,
+    // Cache only immutable global results, so entries survive scratch resets.
+    // Full child IDs are checked on every hit; direct-map collisions evict only.
+    global_app_cache: [(u64, ExprId); 256],
 }
 
 impl<'a> ExprStore for ExprPool<'a> {
@@ -369,6 +372,7 @@ impl<'a> ExprPool<'a> {
             scratch_cold_strings: Vec::new(),
             scratch_cold_binders: Vec::new(),
             scratch_table: ScratchInternTable::default(),
+            global_app_cache: [(0, ExprId::INVALID); 256],
         }
     }
 
@@ -642,12 +646,19 @@ impl<'a> ExprPool<'a> {
     }
 
     pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         if ((fn_id.0 | arg_id.0) & SCRATCH_EXPR_BIT) == 0 {
+            let key = ((fn_id.0 as u64) << 32) | arg_id.0 as u64;
+            let slot = h as usize & (self.global_app_cache.len() - 1);
+            let (cached_key, result) = self.global_app_cache[slot];
+            if result != ExprId::INVALID && cached_key == key {
+                return result;
+            }
             if let Some(id) = self.arena.lookup_app(fn_id, arg_id) {
+                self.global_app_cache[slot] = (key, id);
                 return id;
             }
         }
-        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
         let exprs = &self.scratch_exprs;
         if let Some(slot) = self.scratch_table.find(h, |s| {
             let e = exprs[s as usize];
@@ -1660,6 +1671,28 @@ mod tests {
     use super::*;
     use crate::kernel::{KernelEnv, TcState};
     use crate::types::{Decl, DefinitionSafety, ReducibilityHints};
+
+    #[test]
+    fn global_app_cache_checks_full_keys_and_survives_scratch_reset() {
+        let mut arena = GlobalArena::new();
+        let f = arena.intern_bvar(0);
+        let apps: Vec<_> = (0..1024).map(|i| {
+            let arg = arena.intern_nat_u64(i);
+            (arg, arena.intern_app(f, arg))
+        }).collect();
+        let mut pool = ExprPool::new(&arena);
+        // More keys than slots guarantees collisions. Repeated mixed-order
+        // queries must return exact global IDs, including after scratch resets.
+        for round in 0..3 {
+            for i in 0..apps.len() {
+                let (arg, expected) = apps[(i * 173 + round) % apps.len()];
+                assert_eq!(pool.mk_app(f, arg), expected);
+                assert_eq!(pool.mk_app(f, arg), expected);
+            }
+            pool.clear_scratch();
+        }
+        assert_eq!(pool.scratch_len(), 0);
+    }
 
     #[test]
     fn expr_store_dispatch_global_and_scratch() {
