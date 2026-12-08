@@ -779,7 +779,18 @@ fn eval_to_val<'a>(
                             spine: EMPTY_SPINE,
                             spine_len: 0,
                         });
-                    } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj) {
+                    } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj)
+                        || (hot.tag == ExprTag::App
+                            && tc
+                                .pool
+                                .get_expr(tc.pool.strip_mdata(ExprId(hot.a)))
+                                .is_some_and(|ah| {
+                                    matches!(
+                                        ah.tag,
+                                        ExprTag::App | ExprTag::LetE | ExprTag::Lam | ExprTag::Proj
+                                    )
+                                }))
+                    {
                         stack.push(WhnfFrame::MemoClosedExpr {
                             expr,
                             delta_used: delta,

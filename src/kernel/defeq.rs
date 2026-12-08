@@ -6,10 +6,10 @@
 use rustc_hash::FxHashMap;
 
 use crate::kernel::expr_pool::ExprPool;
-use crate::kernel::{infer, whnf, ExprStore, KernelEnv, TcState};
+use crate::kernel::{infer, whnf, ExprStore, KernelEnv, LocalCtx, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
-    BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId,
+    BinderInfo, ColdBinder, Decl, DefinitionSafety, ExprId, ExprTag, FVarId, KernelError, LevelId,
     NameId, QuotKind, ReducibilityHints,
 };
 
@@ -321,14 +321,14 @@ fn is_def_eq_iter<'a>(
                         let struct_name = NameId(hot1.a);
                         let se1 = tc.pool.strip_mdata(ExprId(hot1.c));
                         let se2 = tc.pool.strip_mdata(ExprId(hot2.c));
-                        let skip_shortcut = se1 != se2
-                            && (proj_struct_may_reduce_to_multi_field_ctor(
-                                env,
-                                &tc.pool,
-                                tc.decl_cutoff,
-                                struct_name,
-                                se1,
-                            ) || proj_struct_may_reduce_to_multi_field_ctor(
+                        let skip_shortcut = proj_se_may_reduce_to_struct_ctor(
+                            env,
+                            &tc.pool,
+                            tc.decl_cutoff,
+                            struct_name,
+                            se1,
+                        ) || (se2 != se1
+                            && proj_se_may_reduce_to_struct_ctor(
                                 env,
                                 &tc.pool,
                                 tc.decl_cutoff,
@@ -569,7 +569,7 @@ fn is_def_eq_iter<'a>(
                         }
                     }
                     (Some(_), None) => {
-                        if is_ground_value(env, &tc.pool, tc.decl_cutoff, cur2) {
+                        if is_ground_value(env, &tc.pool, &tc.local_ctx, tc.decl_cutoff, cur2) {
                             let w1_raw = whnf::whnf(env, tc, cur1)?;
                             let w1 = tc.pool.strip_mdata(w1_raw);
                             if w1 == cur1 {
@@ -641,7 +641,7 @@ fn is_def_eq_iter<'a>(
                         }
                     }
                     (None, Some(_)) => {
-                        if is_ground_value(env, &tc.pool, tc.decl_cutoff, cur1) {
+                        if is_ground_value(env, &tc.pool, &tc.local_ctx, tc.decl_cutoff, cur1) {
                             let w2_raw = whnf::whnf(env, tc, cur2)?;
                             let w2 = tc.pool.strip_mdata(w2_raw);
                             if w2 == cur2 {
@@ -1570,29 +1570,6 @@ fn proj_se_may_reduce_to_struct_ctor(
 }
 
 #[inline]
-fn proj_struct_may_reduce_to_multi_field_ctor(
-    env: &KernelEnv<'_>,
-    pool: &ExprPool<'_>,
-    cutoff: u32,
-    struct_name: NameId,
-    se: ExprId,
-) -> bool {
-    let Some(ind_meta) = env.get_ind_meta(cutoff, struct_name) else {
-        return false;
-    };
-    if ind_meta.ctors.len() != 1 {
-        return false;
-    }
-    let Some(ctor_info) = env.get_ctor(cutoff, ind_meta.ctors[0]) else {
-        return false;
-    };
-    if ctor_info.num_fields <= 1 {
-        return false;
-    }
-    proj_se_may_reduce_to_struct_ctor(env, pool, cutoff, struct_name, se)
-}
-
-#[inline]
 fn proj_head_should_reduce_before_delta(
     env: &KernelEnv<'_>,
     pool: &ExprPool<'_>,
@@ -1619,7 +1596,43 @@ fn proj_head_should_reduce_before_delta(
 }
 
 #[inline]
-fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, e: ExprId) -> bool {
+fn is_irreducible_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId) -> bool {
+    if env.has_ctor(cutoff, cname) {
+        return true;
+    }
+    let Some(did) = env.get_registered(cutoff, cname) else {
+        return false;
+    };
+    matches!(
+        env.arena.get_decl(did),
+        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_) | Decl::Quot { .. }
+    )
+}
+
+#[inline]
+fn is_irreducible_app_head_const(env: &KernelEnv<'_>, cutoff: u32, cname: NameId) -> bool {
+    if let Some(ctor) = env.get_ctor(cutoff, cname) {
+        return env
+            .get_ind_meta(cutoff, ctor.indep_ind)
+            .is_some_and(|m| !m.structure_eta.eligible);
+    }
+    let Some(did) = env.get_registered(cutoff, cname) else {
+        return false;
+    };
+    matches!(
+        env.arena.get_decl(did),
+        Decl::Axiom { .. } | Decl::Opaque { .. } | Decl::Inductive(_)
+    )
+}
+
+#[inline]
+fn is_ground_value(
+    env: &KernelEnv<'_>,
+    pool: &ExprPool<'_>,
+    local_ctx: &LocalCtx,
+    cutoff: u32,
+    e: ExprId,
+) -> bool {
     let clean = pool.strip_mdata(e);
     let Some(hot) = pool.get_expr(clean) else {
         return false;
@@ -1628,26 +1641,113 @@ fn is_ground_value(env: &KernelEnv<'_>, pool: &ExprPool<'_>, cutoff: u32, e: Exp
         ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr => true,
         ExprTag::Const => env.has_ctor(cutoff, NameId(hot.a)),
         ExprTag::App => {
-            let mut cur = pool.strip_mdata(ExprId(hot.a));
-            let max_steps = pool.arena.expr_hot.len() + pool.scratch_len() + 4;
-            for _ in 0..max_steps {
+            let mut stack: Vec<ExprId> = Vec::new();
+            let mut cur = ExprId(hot.a);
+            stack.push(ExprId(hot.b));
+            let mut budget = 64usize;
+            loop {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                cur = pool.strip_mdata(cur);
                 let Some(h) = pool.get_expr(cur) else {
                     return false;
                 };
                 match h.tag {
-                    ExprTag::App => cur = pool.strip_mdata(ExprId(h.a)),
+                    ExprTag::App => {
+                        if stack.len() >= budget {
+                            return false;
+                        }
+                        stack.push(ExprId(h.b));
+                        cur = ExprId(h.a);
+                    }
                     ExprTag::Const => {
                         let Some(ctor) = env.get_ctor(cutoff, NameId(h.a)) else {
                             return false;
                         };
-                        return env
+                        if !env
                             .get_ind_meta(cutoff, ctor.indep_ind)
-                            .is_some_and(|m| !m.structure_eta.eligible);
+                            .is_some_and(|m| !m.structure_eta.eligible)
+                        {
+                            return false;
+                        }
+                        break;
                     }
                     _ => return false,
                 }
             }
-            false
+
+            while let Some(node) = stack.pop() {
+                if budget == 0 {
+                    return false;
+                }
+                budget -= 1;
+                let c = pool.strip_mdata(node);
+                let Some(nh) = pool.get_expr(c) else {
+                    return false;
+                };
+                match nh.tag {
+                    ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr => {}
+                    ExprTag::FVar => {
+                        if !local_ctx.get(FVarId(nh.a)).is_none_or(|d| d.val.is_none()) {
+                            return false;
+                        }
+                    }
+                    ExprTag::Const => {
+                        if !is_irreducible_const(env, cutoff, NameId(nh.a)) {
+                            return false;
+                        }
+                    }
+                    ExprTag::App => {
+                        if stack.len() >= budget {
+                            return false;
+                        }
+                        stack.push(ExprId(nh.b));
+                        let mut spine_cur = ExprId(nh.a);
+                        loop {
+                            if budget == 0 {
+                                return false;
+                            }
+                            budget -= 1;
+                            spine_cur = pool.strip_mdata(spine_cur);
+                            let Some(sh) = pool.get_expr(spine_cur) else {
+                                return false;
+                            };
+                            match sh.tag {
+                                ExprTag::App => {
+                                    if stack.len() >= budget {
+                                        return false;
+                                    }
+                                    stack.push(ExprId(sh.b));
+                                    spine_cur = ExprId(sh.a);
+                                }
+                                ExprTag::FVar => {
+                                    if !local_ctx.get(FVarId(sh.a)).is_none_or(|d| d.val.is_none())
+                                    {
+                                        return false;
+                                    }
+                                    break;
+                                }
+                                ExprTag::Const => {
+                                    if !is_irreducible_app_head_const(env, cutoff, NameId(sh.a)) {
+                                        return false;
+                                    }
+                                    break;
+                                }
+                                _ => return false,
+                            }
+                        }
+                    }
+                    ExprTag::Lam
+                    | ExprTag::ForallE
+                    | ExprTag::LetE
+                    | ExprTag::Proj
+                    | ExprTag::BVar
+                    | ExprTag::MData => return false,
+                }
+            }
+            true
         }
         _ => false,
     }
@@ -3512,20 +3612,49 @@ mod tests {
         let zero_c = tc.pool.mk_const(n_zero, &[]);
         let x_c = tc.pool.mk_const(n_x, &[]);
         let succ_x = tc.pool.mk_app(succ_c, x_c);
-        assert!(is_ground_value(&env, &tc.pool, tc.decl_cutoff, zero_c));
-        assert!(is_ground_value(&env, &tc.pool, tc.decl_cutoff, succ_x));
+        assert!(is_ground_value(
+            &env,
+            &tc.pool,
+            &tc.local_ctx,
+            tc.decl_cutoff,
+            zero_c
+        ));
+        assert!(is_ground_value(
+            &env,
+            &tc.pool,
+            &tc.local_ctx,
+            tc.decl_cutoff,
+            succ_x
+        ));
 
         // Structure-eta constructor application (`eligible == true`) is NOT a ground value.
         let pair_mk_c = tc.pool.mk_const(n_pair_mk, &[]);
         let pair_app_0 = tc.pool.mk_app(pair_mk_c, zero_c);
         let pair_app = tc.pool.mk_app(pair_app_0, x_c);
-        assert!(!is_ground_value(&env, &tc.pool, tc.decl_cutoff, pair_app));
+        assert!(!is_ground_value(
+            &env,
+            &tc.pool,
+            &tc.local_ctx,
+            tc.decl_cutoff,
+            pair_app
+        ));
 
         // `allow_shortcut` covers all 14 `nat_bin_op`s (e.g. `Nat.add` with non-cheap `idNat 1`).
         let add_c = tc.pool.mk_const(n_add, &[]);
         let id_nat_c = tc.pool.mk_const(n_id_nat, &[]);
         let lit1 = tc.pool.mk_nat_u64(1);
         let id_1 = tc.pool.mk_app(id_nat_c, lit1);
+
+        // Non-eta constructor application with unfoldable `Definition` argument (`Nat.succ (idNat 1)`)
+        // MUST NOT be treated as a ground value.
+        let succ_def = tc.pool.mk_app(succ_c, id_1);
+        assert!(!is_ground_value(
+            &env,
+            &tc.pool,
+            &tc.local_ctx,
+            tc.decl_cutoff,
+            succ_def
+        ));
         let lhs_0 = tc.pool.mk_app(add_c, id_1);
         let lhs = tc.pool.mk_app(lhs_0, x_c);
         let rhs_0 = tc.pool.mk_app(add_c, lit1);
