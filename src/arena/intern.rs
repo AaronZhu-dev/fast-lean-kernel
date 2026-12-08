@@ -94,6 +94,95 @@ impl InternTable {
         }
         self.slots = new_slots;
     }
+
+    #[inline]
+    fn clear_slots(&mut self) {
+        self.slots.fill(EMPTY_SLOT);
+        self.len = 0;
+    }
+
+    /// Remove `id` (hashed at `hash`) using backward-shift deletion so open-addressing
+    /// probe chains remain intact with zero tombstones.
+    fn remove(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) -> bool {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return false;
+        }
+        let mask = cap - 1;
+        let mut pos = (hash as usize) & mask;
+        loop {
+            let slot = self.slots[pos];
+            if slot == EMPTY_SLOT {
+                return false;
+            }
+            if slot == id {
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+
+        let mut gap = pos;
+        let mut cur = (gap + 1) & mask;
+        loop {
+            let s = self.slots[cur];
+            if s == EMPTY_SLOT {
+                self.slots[gap] = EMPTY_SLOT;
+                break;
+            }
+            let home = (rehash_fn(s) as usize) & mask;
+            if ((gap.wrapping_sub(home)) & mask) < ((cur.wrapping_sub(home)) & mask) {
+                self.slots[gap] = s;
+                gap = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        self.len -= 1;
+        true
+    }
+
+    #[cold]
+    fn maybe_shrink_after_rollback(&mut self, rehash_fn: impl Fn(u32) -> u64) {
+        if self.slots.len() > 65_536 && self.len.saturating_mul(8) < self.slots.len() {
+            let target_cap = if self.len == 0 {
+                64
+            } else {
+                ((self.len * 10) / 7 + 1).max(64).next_power_of_two()
+            };
+            if target_cap < self.slots.len() {
+                self.grow(target_cap, rehash_fn);
+            }
+        }
+    }
+
+    fn rollback_range(
+        &mut self,
+        start_base: usize,
+        ckpt_len: usize,
+        old_len: usize,
+        rehash_fn: impl Fn(u32) -> u64,
+    ) {
+        if old_len <= ckpt_len || self.len == 0 {
+            return;
+        }
+        if ckpt_len <= start_base {
+            self.clear_slots();
+        } else {
+            let delta = old_len - ckpt_len;
+            if delta.saturating_mul(2) >= self.len {
+                self.clear_slots();
+                for id in start_base..ckpt_len {
+                    let h = rehash_fn(id as u32);
+                    self.insert_unique(h, id as u32, &rehash_fn);
+                }
+            } else {
+                for id in ckpt_len..old_len {
+                    let h = rehash_fn(id as u32);
+                    self.remove(h, id as u32, &rehash_fn);
+                }
+            }
+        }
+        self.maybe_shrink_after_rollback(rehash_fn);
+    }
 }
 
 /// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 masking.
@@ -446,6 +535,20 @@ impl WellKnownNames {
             || n == self.lean_of_reduce_nat
             || n == self.lean_trust_compiler
     }
+}
+
+/// Exact watermarks for `GlobalArena::checkpoint` / `GlobalArena::rollback`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ArenaCheckpoint {
+    pub names_len: usize,
+    pub levels_len: usize,
+    pub exprs_len: usize,
+    pub cold_binders_len: usize,
+    pub cold_levels_len: usize,
+    pub cold_bignats_len: usize,
+    pub cold_strings_len: usize,
+    pub decls_len: usize,
+    pub inductive_blocks_len: usize,
 }
 
 /// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
@@ -1736,6 +1839,145 @@ impl GlobalArena {
     pub fn num_decls(&self) -> usize {
         self.decls.len()
     }
+
+    // -------------------------------------------------------------------------
+    // Incremental Checkpoint & Zero-Leak Rollback
+    // -------------------------------------------------------------------------
+
+    /// Capture exact watermarks across all primary tables and cold pools.
+    #[inline]
+    pub fn checkpoint(&self) -> ArenaCheckpoint {
+        ArenaCheckpoint {
+            names_len: self.names.len(),
+            levels_len: self.levels.len(),
+            exprs_len: self.expr_hot.len(),
+            cold_binders_len: self.cold_binders.len(),
+            cold_levels_len: self.cold_levels.len(),
+            cold_bignats_len: self.cold_bignats.len(),
+            cold_strings_len: self.cold_strings.len(),
+            decls_len: self.decls.len(),
+            inductive_blocks_len: self.inductive_blocks.len(),
+        }
+    }
+
+    /// Roll back `GlobalArena` to `ckpt`, purging all interned entries `>= ckpt`
+    /// without tombstones or dangling references.
+    pub fn rollback(&mut self, ckpt: ArenaCheckpoint) {
+        assert!(
+            ckpt.names_len >= 1 && ckpt.names_len <= self.names.len(),
+            "ArenaCheckpoint names_len ({}) out of bounds (1..={})",
+            ckpt.names_len,
+            self.names.len()
+        );
+        assert!(
+            ckpt.levels_len >= 1
+                && ckpt.levels_len <= self.levels.len()
+                && ckpt.levels_len <= self.level_has_param.len(),
+            "ArenaCheckpoint levels_len ({}) out of bounds (1..={})",
+            ckpt.levels_len,
+            self.levels.len()
+        );
+        assert!(
+            ckpt.exprs_len <= self.expr_hot.len(),
+            "ArenaCheckpoint exprs_len ({}) out of bounds (<= {})",
+            ckpt.exprs_len,
+            self.expr_hot.len()
+        );
+        assert!(
+            ckpt.cold_binders_len <= self.cold_binders.len(),
+            "ArenaCheckpoint cold_binders_len ({}) out of bounds (<= {})",
+            ckpt.cold_binders_len,
+            self.cold_binders.len()
+        );
+        assert!(
+            ckpt.cold_levels_len <= self.cold_levels.len(),
+            "ArenaCheckpoint cold_levels_len ({}) out of bounds (<= {})",
+            ckpt.cold_levels_len,
+            self.cold_levels.len()
+        );
+        assert!(
+            ckpt.cold_bignats_len <= self.cold_bignats.len(),
+            "ArenaCheckpoint cold_bignats_len ({}) out of bounds (<= {})",
+            ckpt.cold_bignats_len,
+            self.cold_bignats.len()
+        );
+        assert!(
+            ckpt.cold_strings_len <= self.cold_strings.len(),
+            "ArenaCheckpoint cold_strings_len ({}) out of bounds (<= {})",
+            ckpt.cold_strings_len,
+            self.cold_strings.len()
+        );
+        assert!(
+            ckpt.decls_len <= self.decls.len() && ckpt.decls_len <= self.decl_meta.len(),
+            "ArenaCheckpoint decls_len ({}) out of bounds (<= {})",
+            ckpt.decls_len,
+            self.decls.len()
+        );
+        assert!(
+            ckpt.inductive_blocks_len <= self.inductive_blocks.len(),
+            "ArenaCheckpoint inductive_blocks_len ({}) out of bounds (<= {})",
+            ckpt.inductive_blocks_len,
+            self.inductive_blocks.len()
+        );
+
+        let old_names_len = self.names.len();
+        let names = &self.names;
+        self.name_table
+            .rollback_range(1, ckpt.names_len, old_names_len, |slot| {
+                hash_name_node(&names[slot as usize])
+            });
+
+        let old_levels_len = self.levels.len();
+        let levels = &self.levels;
+        self.level_table
+            .rollback_range(1, ckpt.levels_len, old_levels_len, |slot| {
+                hash_level_node(levels[slot as usize])
+            });
+
+        let old_exprs_len = self.expr_hot.len();
+        let expr_hot = &self.expr_hot;
+        let cold_levels = &self.cold_levels;
+        let cold_bignats = &self.cold_bignats;
+        let cold_strings = &self.cold_strings;
+        self.expr_table
+            .rollback_range(0, ckpt.exprs_len, old_exprs_len, |slot| {
+                Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+            });
+
+        let old_decls_len = self.decls.len();
+        if old_decls_len > ckpt.decls_len {
+            if ckpt.decls_len == 0 {
+                self.decl_by_name.clear();
+            } else {
+                let delta = old_decls_len - ckpt.decls_len;
+                if delta.saturating_mul(2) >= self.decl_by_name.len() {
+                    self.decl_by_name
+                        .retain(|_, did| (did.0 as usize) < ckpt.decls_len);
+                } else {
+                    for idx in ckpt.decls_len..old_decls_len {
+                        let name = self.decls[idx].name();
+                        if let Some(&did) = self.decl_by_name.get(&name) {
+                            if (did.0 as usize) >= ckpt.decls_len {
+                                self.decl_by_name.remove(&name);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        self.names.truncate(ckpt.names_len);
+        self.levels.truncate(ckpt.levels_len);
+        self.level_has_param.truncate(ckpt.levels_len);
+        self.expr_hot.truncate(ckpt.exprs_len);
+        self.cold_binders.truncate(ckpt.cold_binders_len);
+        self.cold_levels.truncate(ckpt.cold_levels_len);
+        self.cold_bignats.truncate(ckpt.cold_bignats_len);
+        self.cold_strings.truncate(ckpt.cold_strings_len);
+        self.decls.truncate(ckpt.decls_len);
+        self.decl_meta.truncate(ckpt.decls_len);
+        self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
+    }
 }
 
 #[cfg(test)]
@@ -2070,5 +2312,247 @@ mod tests {
         });
         assert_eq!(arena.get_decl_meta(d4), DeclMeta::default());
         assert_eq!(DeclMeta::default().body_head, NameId::ANONYMOUS);
+    }
+
+    #[test]
+    fn checkpoint_and_rollback_five_rounds_zero_leak_and_id_reproducibility() {
+        let mut arena = GlobalArena::new();
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_add = arena.intern_name_str(n_nat, "add");
+        let n_base_42 = arena.intern_name_num(n_nat, 42);
+        let n_u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let lu = arena.intern_level(LevelNode::Param(n_u));
+        let lmax = arena.intern_level(LevelNode::Max(l1, lu));
+
+        let b0 = arena.intern_bvar(0);
+        let sort_0 = arena.intern_sort(LevelId::ZERO);
+        let c_nat = arena.intern_const(n_nat, &[l1]);
+        let app_base = arena.intern_app(c_nat, sort_0);
+        let lam_base = arena.intern_lam(n_u, sort_0, b0, BinderInfo::Default);
+        let pi_base = arena.intern_forall(n_u, sort_0, b0, BinderInfo::Implicit);
+        let let_base = arena.intern_let(n_u, sort_0, sort_0, b0, true);
+        let nat_u64_base = arena.intern_nat_u64(77);
+        let big_base_val = BigUint::parse_bytes(b"99999999999999999999999999", 10).unwrap();
+        let nat_big_base = arena.intern_nat_big(&big_base_val);
+        let str_base = arena.intern_str("base_str");
+        let proj_base = arena.intern_proj(n_nat, 0, c_nat);
+        let mdata_base = arena.intern_mdata(app_base);
+        let fvar_base = arena.intern_fvar(FVarId(3));
+
+        let base_decl_id = arena.push_decl(Decl::Definition {
+            name: n_add,
+            level_params: Box::new([]),
+            ty: sort_0,
+            val: lam_base,
+            hints: ReducibilityHints::Abbrev,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_add]),
+        });
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort_0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![],
+        );
+
+        let ckpt = arena.checkpoint();
+        let base_wk = WellKnownNames::from_arena(&arena);
+        let base_decl_by_name_len = arena.decl_by_name.len();
+        assert_eq!(arena.name_table.len, ckpt.names_len - 1);
+        assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
+        assert_eq!(arena.expr_table.len, ckpt.exprs_len);
+        assert_eq!(base_wk.nat, Some(n_nat));
+        assert_eq!(base_wk.nat_add, Some(n_add));
+        assert_eq!(base_wk.lean_trust_compiler, None);
+
+        let big_new_val = BigUint::parse_bytes(b"123456789012345678901234567890", 10).unwrap();
+        let mut first_round_ids: Option<(NameId, NameId, LevelId, ExprId, ExprId, ExprId, ExprId, DeclId)> = None;
+
+        for round in 0..5u32 {
+            // Intern fresh names, including a well-known name and numeric segments.
+            let n_lean = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+            let n_trust = arena.intern_name_str(n_lean, "trustCompiler");
+            let n_tmp = arena.intern_name_str(NameId::ANONYMOUS, "TmpLemma");
+            let n_tmp_num = arena.intern_name_num(n_tmp, 99);
+            let l2 = arena.intern_level(LevelNode::Succ(l1));
+            let l_tmp = arena.intern_level(LevelNode::IMax(l2, lmax));
+
+            let e_const = arena.intern_const(n_tmp_num, &[l_tmp, l2]);
+            let e_lam = arena.intern_lam(n_tmp, sort_0, e_const, BinderInfo::Default);
+            let e_big = arena.intern_nat_big(&big_new_val);
+            let e_str = arena.intern_str("ephemeral_kproof_str");
+            let e_app = arena.intern_app(e_lam, e_str);
+
+            // Duplicate base decl name must NOT overwrite base `decl_by_name` entry.
+            let _dup_did = arena.push_decl(Decl::Axiom {
+                name: n_add,
+                level_params: Box::new([]),
+                ty: sort_0,
+                is_unsafe: false,
+            });
+            let d_tmp = arena.push_decl(Decl::Definition {
+                name: n_tmp_num,
+                level_params: Box::new([]),
+                ty: sort_0,
+                val: e_app,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_tmp_num]),
+            });
+            arena.push_inductive_block(
+                vec![InductiveInfo {
+                    name: n_tmp,
+                    level_params: Box::new([]),
+                    ty: sort_0,
+                    num_params: 0,
+                    num_indices: 0,
+                    all: Box::new([n_tmp]),
+                    ctors: Box::new([]),
+                    num_nested: 0,
+                    is_rec: false,
+                    is_unsafe: false,
+                    is_reflexive: false,
+                }],
+                vec![],
+                vec![],
+            );
+
+            // Also intern extra round-specific symbol on odd rounds to exercise varied probe chains.
+            if round % 2 == 1 {
+                let extra = format!("Extra_{round}");
+                let n_extra = arena.intern_name_str(NameId::ANONYMOUS, &extra);
+                let _ = arena.intern_str(&extra);
+                let _ = arena.intern_const(n_extra, &[l_tmp]);
+            }
+
+            let wk_during = WellKnownNames::from_arena(&arena);
+            assert_eq!(wk_during.lean_trust_compiler, Some(n_trust));
+            assert_eq!(arena.get_decl_id(n_tmp_num), Some(d_tmp));
+            assert_eq!(arena.get_decl_id(n_add), Some(base_decl_id));
+
+            let tuple = (n_trust, n_tmp_num, l_tmp, e_const, e_lam, e_big, e_str, d_tmp);
+            if let Some(expected) = first_round_ids {
+                assert_eq!(tuple, expected, "round {round} must reproduce exact IDs");
+            } else {
+                first_round_ids = Some(tuple);
+            }
+
+            arena.rollback(ckpt);
+
+            // Verify exact watermarks and zero stale table entries.
+            assert_eq!(arena.checkpoint(), ckpt);
+            assert_eq!(arena.names.len(), ckpt.names_len);
+            assert_eq!(arena.levels.len(), ckpt.levels_len);
+            assert_eq!(arena.level_has_param.len(), ckpt.levels_len);
+            assert_eq!(arena.expr_hot.len(), ckpt.exprs_len);
+            assert_eq!(arena.cold_binders.len(), ckpt.cold_binders_len);
+            assert_eq!(arena.cold_levels.len(), ckpt.cold_levels_len);
+            assert_eq!(arena.cold_bignats.len(), ckpt.cold_bignats_len);
+            assert_eq!(arena.cold_strings.len(), ckpt.cold_strings_len);
+            assert_eq!(arena.decls.len(), ckpt.decls_len);
+            assert_eq!(arena.decl_meta.len(), ckpt.decls_len);
+            assert_eq!(arena.inductive_blocks.len(), ckpt.inductive_blocks_len);
+            assert_eq!(arena.name_table.len, ckpt.names_len - 1);
+            assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
+            assert_eq!(arena.expr_table.len, ckpt.exprs_len);
+            assert_eq!(arena.decl_by_name.len(), base_decl_by_name_len);
+
+            // Rolled-back names/exprs/decls must be invisible (no dangling slots).
+            assert_eq!(arena.lookup_name_path(&["Lean", "trustCompiler"]), None);
+            assert_eq!(arena.lookup_name_str(NameId::ANONYMOUS, "TmpLemma"), None);
+            assert_eq!(arena.lookup_str("ephemeral_kproof_str"), None);
+            assert_eq!(arena.lookup_nat_big(&big_new_val), None);
+            assert_eq!(arena.lookup_const(n_tmp_num, &[l_tmp, l2]), None);
+            assert_eq!(arena.get_decl_id(n_tmp_num), None);
+            assert_eq!(arena.get_decl_id(n_add), Some(base_decl_id));
+            let wk_after = WellKnownNames::from_arena(&arena);
+            assert_eq!(wk_after.lean_trust_compiler, None);
+            assert_eq!(wk_after.nat, base_wk.nat);
+            assert_eq!(wk_after.nat_add, base_wk.nat_add);
+
+            // All base entries must remain intact and resolve to their original IDs.
+            assert_eq!(arena.lookup_name_path(&["Nat", "add"]), Some(n_add));
+            assert_eq!(arena.intern_name_num(n_nat, 42), n_base_42);
+            assert_eq!(arena.intern_level(LevelNode::Max(l1, lu)), lmax);
+            assert_eq!(arena.lookup_const(n_nat, &[l1]), Some(c_nat));
+            assert_eq!(arena.lookup_app(c_nat, sort_0), Some(app_base));
+            assert_eq!(arena.lookup_lam(sort_0, b0), Some(lam_base));
+            assert_eq!(arena.lookup_forall(sort_0, b0), Some(pi_base));
+            assert_eq!(arena.lookup_let(sort_0, sort_0, b0, true), Some(let_base));
+            assert_eq!(arena.lookup_nat_u64(77), Some(nat_u64_base));
+            assert_eq!(arena.lookup_nat_big(&big_base_val), Some(nat_big_base));
+            assert_eq!(arena.lookup_str("base_str"), Some(str_base));
+            assert_eq!(arena.lookup_proj(n_nat, 0, c_nat), Some(proj_base));
+            assert_eq!(arena.lookup_mdata(app_base), Some(mdata_base));
+            assert_eq!(arena.get_expr(fvar_base).tag, ExprTag::FVar);
+        }
+
+        // Idempotent rollback when already at checkpoint.
+        arena.rollback(ckpt);
+        assert_eq!(arena.checkpoint(), ckpt);
+    }
+
+    #[test]
+    fn checkpoint_rollback_empty_bulk_shrink_and_probe_chain_integrity() {
+        // 1. Empty checkpoint -> bulk intern (triggers grow + shrink) -> rollback to empty.
+        let mut empty_arena = GlobalArena::new();
+        let empty_ckpt = empty_arena.checkpoint();
+        for i in 0..50_000u32 {
+            let n = empty_arena.intern_name_str(NameId::ANONYMOUS, &format!("bulk_{i}"));
+            let _ = empty_arena.intern_bvar(i);
+            let _ = empty_arena.intern_level(LevelNode::Param(n));
+        }
+        empty_arena.rollback(empty_ckpt);
+        assert_eq!(empty_arena.checkpoint(), empty_ckpt);
+        assert_eq!(empty_arena.name_table.len, 0);
+        assert_eq!(empty_arena.level_table.len, 0);
+        assert_eq!(empty_arena.expr_table.len, 0);
+        assert_eq!(empty_arena.lookup_bvar(0), None);
+        assert_eq!(empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"), None);
+
+        // 2. Dense base + interleaved probes -> partial O(delta) backward-shift rollback.
+        let mut arena = GlobalArena::new();
+        let mut base_names = Vec::new();
+        let mut base_exprs = Vec::new();
+        for i in 0..300u32 {
+            let n = arena.intern_name_str(NameId::ANONYMOUS, &format!("keep_{i}"));
+            let e = arena.intern_nat_u64(i as u64);
+            base_names.push(n);
+            base_exprs.push(e);
+        }
+        let ckpt = arena.checkpoint();
+        for i in 300..360u32 {
+            let _ = arena.intern_name_str(NameId::ANONYMOUS, &format!("drop_{i}"));
+            let _ = arena.intern_nat_u64(i as u64);
+        }
+        arena.rollback(ckpt);
+        assert_eq!(arena.name_table.len, 300);
+        assert_eq!(arena.expr_table.len, 300);
+        for (i, (&n, &e)) in base_names.iter().zip(&base_exprs).enumerate() {
+            assert_eq!(
+                arena.lookup_name_str(NameId::ANONYMOUS, &format!("keep_{i}")),
+                Some(n)
+            );
+            assert_eq!(arena.lookup_nat_u64(i as u64), Some(e));
+        }
+        for i in 300..360u32 {
+            assert_eq!(
+                arena.lookup_name_str(NameId::ANONYMOUS, &format!("drop_{i}")),
+                None
+            );
+            assert_eq!(arena.lookup_nat_u64(i as u64), None);
+        }
     }
 }

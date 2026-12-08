@@ -61,7 +61,7 @@ struct PersistentLevelTable {
 /// worker threads.
 #[derive(Debug)]
 pub struct ParallelEnv {
-    first_decl_by_name: FxHashMap<NameId, DeclId>,
+    first_decl_by_name: Vec<u32>,
     ind_slot_of_decl: Vec<u32>,
     ind_slots: Vec<OnceLock<(InductiveMetadata, ExternalInductiveView)>>,
     quot_eq: OnceLock<(NameId, DeclId)>,
@@ -87,8 +87,11 @@ fn is_decl_unsafe(decl: &Decl) -> bool {
 
 impl ParallelEnv {
     pub fn new(arena: &GlobalArena) -> Self {
-        let mut first_decl_by_name: FxHashMap<NameId, DeclId> =
-            FxHashMap::with_capacity_and_hasher(arena.decls.len(), Default::default());
+        assert!(
+            arena.decls.len() < u32::MAX as usize,
+            "arena decl count exceeds u32::MAX sentinel range"
+        );
+        let mut first_decl_by_name = vec![u32::MAX; arena.num_names()];
         let mut ind_slot_of_decl = vec![u32::MAX; arena.decls.len()];
         let mut num_inds = 0u32;
 
@@ -111,7 +114,14 @@ impl ParallelEnv {
         for (idx, decl) in arena.decls.iter().enumerate() {
             let did = DeclId(idx as u32);
             if !skip_unsafe[idx] {
-                first_decl_by_name.entry(decl.name()).or_insert(did);
+                let name_idx = decl.name().0 as usize;
+                if name_idx >= first_decl_by_name.len() {
+                    let new_len = name_idx.checked_add(1).expect("NameId index overflow");
+                    first_decl_by_name.resize(new_len, u32::MAX);
+                }
+                if first_decl_by_name[name_idx] == u32::MAX {
+                    first_decl_by_name[name_idx] = did.0;
+                }
             }
             if matches!(decl, Decl::Inductive(_)) {
                 ind_slot_of_decl[idx] = num_inds;
@@ -139,6 +149,31 @@ impl ParallelEnv {
                 intern: FxHashMap::default(),
             }),
         }
+    }
+
+    #[inline]
+    fn get_first_decl(&self, cutoff: u32, name: NameId) -> Option<DeclId> {
+        let raw = *self.first_decl_by_name.get(name.0 as usize)?;
+        // Unregistered slots hold `u32::MAX`, which is never `< cutoff` for any `cutoff: u32`.
+        if raw < cutoff {
+            Some(DeclId(raw))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn get_ind_entry(
+        &self,
+        cutoff: u32,
+        name: NameId,
+    ) -> Option<&(InductiveMetadata, ExternalInductiveView)> {
+        let did = self.get_first_decl(cutoff, name)?;
+        let slot_idx = *self.ind_slot_of_decl.get(did.0 as usize)?;
+        if slot_idx == u32::MAX {
+            return None;
+        }
+        self.ind_slots.get(slot_idx as usize)?.get()
     }
 
     pub fn publish_inductive(
@@ -408,16 +443,314 @@ impl LocalCtx {
     }
 }
 
+/// Flat dense-`NameId` array storing `DeclId` directly (`DeclId(u32::MAX)` = unregistered).
+#[derive(Clone, Debug, Default)]
+pub struct DenseNameDeclMap {
+    slots: Vec<DeclId>,
+    len: usize,
+}
+
+pub enum DenseNameDeclEntry<'a> {
+    Occupied(&'a mut DeclId),
+    Vacant {
+        slot: &'a mut DeclId,
+        len: &'a mut usize,
+    },
+}
+
+impl<'a> DenseNameDeclEntry<'a> {
+    #[inline]
+    pub fn or_insert(self, default: DeclId) -> &'a mut DeclId {
+        assert_ne!(
+            default.0,
+            u32::MAX,
+            "DeclId(u32::MAX) is reserved as empty sentinel"
+        );
+        match self {
+            Self::Occupied(slot) => slot,
+            Self::Vacant { slot, len } => {
+                *slot = default;
+                *len += 1;
+                slot
+            }
+        }
+    }
+
+    #[inline]
+    pub fn or_insert_with(self, default: impl FnOnce() -> DeclId) -> &'a mut DeclId {
+        match self {
+            Self::Occupied(slot) => slot,
+            Self::Vacant { slot, len } => {
+                let did = default();
+                assert_ne!(
+                    did.0,
+                    u32::MAX,
+                    "DeclId(u32::MAX) is reserved as empty sentinel"
+                );
+                *slot = did;
+                *len += 1;
+                slot
+            }
+        }
+    }
+}
+
+impl DenseNameDeclMap {
+    pub fn with_num_names(num_names: usize) -> Self {
+        Self {
+            slots: vec![DeclId(u32::MAX); num_names],
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.slots.fill(DeclId(u32::MAX));
+        self.len = 0;
+    }
+
+    #[inline]
+    pub fn get(&self, name: &NameId) -> Option<&DeclId> {
+        let slot = self.slots.get(name.0 as usize)?;
+        if slot.0 != u32::MAX {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn get_decl_id(&self, name: NameId) -> Option<DeclId> {
+        let slot = *self.slots.get(name.0 as usize)?;
+        if slot.0 != u32::MAX {
+            Some(slot)
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn contains_key(&self, name: &NameId) -> bool {
+        self.get(name).is_some()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, name: NameId, decl_id: DeclId) -> Option<DeclId> {
+        assert_ne!(
+            decl_id.0,
+            u32::MAX,
+            "DeclId(u32::MAX) is reserved as empty sentinel"
+        );
+        let idx = name.0 as usize;
+        if idx >= self.slots.len() {
+            let new_len = idx.checked_add(1).expect("NameId index overflow");
+            self.slots.resize(new_len, DeclId(u32::MAX));
+        }
+        let slot = &mut self.slots[idx];
+        if slot.0 == u32::MAX {
+            *slot = decl_id;
+            self.len += 1;
+            None
+        } else {
+            let prev = *slot;
+            *slot = decl_id;
+            Some(prev)
+        }
+    }
+
+    #[inline]
+    pub fn entry(&mut self, name: NameId) -> DenseNameDeclEntry<'_> {
+        let idx = name.0 as usize;
+        if idx >= self.slots.len() {
+            let new_len = idx.checked_add(1).expect("NameId index overflow");
+            self.slots.resize(new_len, DeclId(u32::MAX));
+        }
+        let slot = &mut self.slots[idx];
+        if slot.0 == u32::MAX {
+            DenseNameDeclEntry::Vacant {
+                slot,
+                len: &mut self.len,
+            }
+        } else {
+            DenseNameDeclEntry::Occupied(slot)
+        }
+    }
+}
+
+impl std::ops::Index<&NameId> for DenseNameDeclMap {
+    type Output = DeclId;
+
+    #[inline]
+    fn index(&self, name: &NameId) -> &Self::Output {
+        self.get(name).expect("no entry found for NameId")
+    }
+}
+
+/// Flat dense-`NameId` index table (`u32::MAX` = empty) backed by compact contiguous `Vec<V>`.
+#[derive(Clone, Debug)]
+pub struct DenseNameMap<V> {
+    slots: Vec<u32>,
+    values: Vec<V>,
+}
+
+impl<V> Default for DenseNameMap<V> {
+    fn default() -> Self {
+        Self {
+            slots: Vec::new(),
+            values: Vec::new(),
+        }
+    }
+}
+
+pub enum DenseNameEntry<'a, V> {
+    Occupied(&'a mut V),
+    Vacant {
+        slots: &'a mut Vec<u32>,
+        idx: usize,
+        values: &'a mut Vec<V>,
+    },
+}
+
+impl<'a, V> DenseNameEntry<'a, V> {
+    #[inline]
+    pub fn or_insert(self, default: V) -> &'a mut V {
+        self.or_insert_with(|| default)
+    }
+
+    #[inline]
+    pub fn or_insert_with(self, default: impl FnOnce() -> V) -> &'a mut V {
+        match self {
+            Self::Occupied(val) => val,
+            Self::Vacant { slots, idx, values } => {
+                let val_idx = u32::try_from(values.len())
+                    .expect("DenseNameMap value count exceeds u32::MAX");
+                assert_ne!(
+                    val_idx,
+                    u32::MAX,
+                    "DenseNameMap value index reached u32::MAX sentinel"
+                );
+                values.push(default());
+                slots[idx] = val_idx;
+                &mut values[val_idx as usize]
+            }
+        }
+    }
+}
+
+impl<V> DenseNameMap<V> {
+    pub fn with_num_names(num_names: usize) -> Self {
+        Self {
+            slots: vec![u32::MAX; num_names],
+            values: Vec::new(),
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    #[inline]
+    pub fn clear(&mut self) {
+        self.slots.fill(u32::MAX);
+        self.values.clear();
+    }
+
+    #[inline]
+    pub fn get(&self, name: &NameId) -> Option<&V> {
+        let slot = *self.slots.get(name.0 as usize)?;
+        self.values.get(slot as usize)
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, name: &NameId) -> Option<&mut V> {
+        let slot = *self.slots.get(name.0 as usize)?;
+        self.values.get_mut(slot as usize)
+    }
+
+    #[inline]
+    pub fn contains_key(&self, name: &NameId) -> bool {
+        self.get(name).is_some()
+    }
+
+    #[inline]
+    pub fn insert(&mut self, name: NameId, value: V) -> Option<V> {
+        let idx = name.0 as usize;
+        if idx >= self.slots.len() {
+            let new_len = idx.checked_add(1).expect("NameId index overflow");
+            self.slots.resize(new_len, u32::MAX);
+        }
+        let slot = self.slots[idx];
+        if slot == u32::MAX {
+            let val_idx = u32::try_from(self.values.len())
+                .expect("DenseNameMap value count exceeds u32::MAX");
+            assert_ne!(
+                val_idx,
+                u32::MAX,
+                "DenseNameMap value index reached u32::MAX sentinel"
+            );
+            self.values.push(value);
+            self.slots[idx] = val_idx;
+            None
+        } else {
+            Some(std::mem::replace(&mut self.values[slot as usize], value))
+        }
+    }
+
+    #[inline]
+    pub fn entry(&mut self, name: NameId) -> DenseNameEntry<'_, V> {
+        let idx = name.0 as usize;
+        if idx >= self.slots.len() {
+            let new_len = idx.checked_add(1).expect("NameId index overflow");
+            self.slots.resize(new_len, u32::MAX);
+        }
+        let slot = self.slots[idx];
+        if slot == u32::MAX {
+            DenseNameEntry::Vacant {
+                slots: &mut self.slots,
+                idx,
+                values: &mut self.values,
+            }
+        } else {
+            DenseNameEntry::Occupied(&mut self.values[slot as usize])
+        }
+    }
+}
+
+impl<V> std::ops::Index<&NameId> for DenseNameMap<V> {
+    type Output = V;
+
+    #[inline]
+    fn index(&self, name: &NameId) -> &Self::Output {
+        self.get(name).expect("no entry found for NameId")
+    }
+}
+
 /// Validated environment state shared immutably during `whnf` / `infer` / `defeq`.
 pub struct KernelEnv<'a> {
     pub arena: &'a GlobalArena,
     pub well_known: WellKnownNames,
     /// Only declarations that have passed kernel verification and are safe (sequential mode).
-    pub registered: FxHashMap<NameId, DeclId>,
-    pub ind_metas: FxHashMap<NameId, InductiveMetadata>,
-    pub external_views: FxHashMap<NameId, ExternalInductiveView>,
-    pub ctors: FxHashMap<NameId, ConstructorInfo>,
-    pub recs: FxHashMap<NameId, RecursorInfo>,
+    pub registered: DenseNameDeclMap,
+    pub ind_metas: DenseNameMap<InductiveMetadata>,
+    pub external_views: DenseNameMap<ExternalInductiveView>,
+    pub ctors: DenseNameMap<ConstructorInfo>,
+    pub recs: DenseNameMap<RecursorInfo>,
     pub quot_state: QuotEnvState,
     /// Persistent `LevelNode` table (seeded from `arena.levels`) so `InductiveMetadata.result_level`
     /// remains valid across `TcState::reset_for_decl` scratch clears (sequential mode).
@@ -444,14 +777,15 @@ impl std::fmt::Debug for KernelEnv<'_> {
 
 impl<'a> KernelEnv<'a> {
     pub fn new(arena: &'a GlobalArena) -> Self {
+        let num_names = arena.num_names();
         Self {
             arena,
             well_known: WellKnownNames::from_arena(arena),
-            registered: FxHashMap::default(),
-            ind_metas: FxHashMap::default(),
-            external_views: FxHashMap::default(),
-            ctors: FxHashMap::default(),
-            recs: FxHashMap::default(),
+            registered: DenseNameDeclMap::with_num_names(num_names),
+            ind_metas: DenseNameMap::with_num_names(num_names),
+            external_views: DenseNameMap::with_num_names(num_names),
+            ctors: DenseNameMap::with_num_names(num_names),
+            recs: DenseNameMap::with_num_names(num_names),
             quot_state: QuotEnvState::new(),
             persistent_levels: arena.levels.clone(),
             persistent_level_intern: FxHashMap::default(),
@@ -470,11 +804,11 @@ impl<'a> KernelEnv<'a> {
         Self {
             arena,
             well_known: WellKnownNames::from_arena(arena),
-            registered: FxHashMap::default(),
-            ind_metas: FxHashMap::default(),
-            external_views: FxHashMap::default(),
-            ctors: FxHashMap::default(),
-            recs: FxHashMap::default(),
+            registered: DenseNameDeclMap::default(),
+            ind_metas: DenseNameMap::default(),
+            external_views: DenseNameMap::default(),
+            ctors: DenseNameMap::default(),
+            recs: DenseNameMap::default(),
             quot_state: QuotEnvState::new(),
             persistent_levels: Vec::new(),
             persistent_level_intern: FxHashMap::default(),
@@ -487,12 +821,9 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     pub fn get_registered(&self, cutoff: u32, name: NameId) -> Option<DeclId> {
         if let Some(p) = self.parallel {
-            p.first_decl_by_name
-                .get(&name)
-                .copied()
-                .filter(|&did| did.0 < cutoff)
+            p.get_first_decl(cutoff, name)
         } else {
-            self.registered.get(&name).copied()
+            self.registered.get_decl_id(name)
         }
     }
 
@@ -504,11 +835,7 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     pub fn get_ctor(&self, cutoff: u32, name: NameId) -> Option<&ConstructorInfo> {
         if let Some(p) = self.parallel {
-            let did = p
-                .first_decl_by_name
-                .get(&name)
-                .copied()
-                .filter(|&d| d.0 < cutoff)?;
+            let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Constructor(c) => Some(c),
                 _ => None,
@@ -526,11 +853,7 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     pub fn get_rec(&self, cutoff: u32, name: NameId) -> Option<&RecursorInfo> {
         if let Some(p) = self.parallel {
-            let did = p
-                .first_decl_by_name
-                .get(&name)
-                .copied()
-                .filter(|&d| d.0 < cutoff)?;
+            let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Recursor(r) => Some(r),
                 _ => None,
@@ -543,16 +866,7 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     pub fn get_ind_meta(&self, cutoff: u32, name: NameId) -> Option<&InductiveMetadata> {
         if let Some(p) = self.parallel {
-            let did = p
-                .first_decl_by_name
-                .get(&name)
-                .copied()
-                .filter(|&d| d.0 < cutoff)?;
-            let slot_idx = *p.ind_slot_of_decl.get(did.0 as usize)?;
-            if slot_idx == u32::MAX {
-                return None;
-            }
-            p.ind_slots[slot_idx as usize].get().map(|(m, _)| m)
+            p.get_ind_entry(cutoff, name).map(|(m, _)| m)
         } else {
             self.ind_metas.get(&name)
         }
@@ -561,16 +875,7 @@ impl<'a> KernelEnv<'a> {
     #[inline]
     pub fn get_external_view(&self, cutoff: u32, name: NameId) -> Option<&ExternalInductiveView> {
         if let Some(p) = self.parallel {
-            let did = p
-                .first_decl_by_name
-                .get(&name)
-                .copied()
-                .filter(|&d| d.0 < cutoff)?;
-            let slot_idx = *p.ind_slot_of_decl.get(did.0 as usize)?;
-            if slot_idx == u32::MAX {
-                return None;
-            }
-            p.ind_slots[slot_idx as usize].get().map(|(_, v)| v)
+            p.get_ind_entry(cutoff, name).map(|(_, v)| v)
         } else {
             self.external_views.get(&name)
         }
@@ -720,5 +1025,289 @@ impl<'a> TcState<'a> {
         self.allowed_level_params.clear();
         self.allowed_level_params
             .extend_from_slice(allowed_level_params);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::kernel::inductive::StructureEtaInfo;
+
+    fn dummy_ind_meta(name: NameId) -> InductiveMetadata {
+        InductiveMetadata {
+            name,
+            level_params: Box::new([]),
+            all: Box::new([name]),
+            ctors: Box::new([]),
+            num_params: 0,
+            num_indices: 0,
+            num_nested: 0,
+            result_level: LevelId::ZERO,
+            is_rec: false,
+            is_reflexive: false,
+            is_prop: true,
+            can_elim_to_type: true,
+            is_k: false,
+            is_unsafe: false,
+            structure_eta: StructureEtaInfo {
+                eligible: false,
+                ctor_name: None,
+                num_params: 0,
+                num_fields: 0,
+                is_unit_like: false,
+            },
+        }
+    }
+
+    fn dummy_ext_view(name: NameId) -> ExternalInductiveView {
+        ExternalInductiveView {
+            name,
+            level_params: Box::new([]),
+            num_params: 0,
+            num_indices: 0,
+            is_unsafe: false,
+            positive_params: None,
+        }
+    }
+
+    #[test]
+    fn sequential_dense_kernel_env_handles_oob_resize_and_duplicates() {
+        let mut arena = GlobalArena::new();
+        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let n_b = arena.intern_name_str(NameId::ANONYMOUS, "B");
+        let n_ctor = arena.intern_name_str(n_a, "mk");
+        let n_rec = arena.intern_name_str(n_a, "rec");
+        let prop = arena.intern_sort(LevelId::ZERO);
+
+        let mut env = KernelEnv::new(&arena);
+        assert!(!env.is_registered(u32::MAX, n_a));
+        assert_eq!(env.get_registered(u32::MAX, NameId(u32::MAX)), None);
+        assert_eq!(env.get_registered(u32::MAX, NameId(999_999)), None);
+        assert!(!env.has_ctor(u32::MAX, NameId(u32::MAX)));
+        assert!(env.get_rec(u32::MAX, NameId(u32::MAX)).is_none());
+        assert!(env.get_ind_meta(u32::MAX, NameId(u32::MAX)).is_none());
+        assert!(env.get_external_view(u32::MAX, NameId(u32::MAX)).is_none());
+
+        // Dynamic registration past `arena.num_names()` must resize cleanly with `u32::MAX` sentinel gaps.
+        let n_far = NameId(arena.num_names() as u32 + 37);
+        let n_gap = NameId(arena.num_names() as u32 + 12);
+        assert_eq!(env.registered.insert(n_a, DeclId(0)), None);
+        assert_eq!(env.registered.insert(n_far, DeclId(9)), None);
+        assert_eq!(env.registered.len(), 2);
+        assert_eq!(env.get_registered(u32::MAX, n_a), Some(DeclId(0)));
+        assert_eq!(env.get_registered(u32::MAX, n_far), Some(DeclId(9)));
+        assert_eq!(env.get_registered(u32::MAX, n_gap), None);
+        assert_eq!(env.get_registered(u32::MAX, n_b), None);
+
+        // `entry().or_insert()` keeps first value; `insert()` overwrites without inflating `len`.
+        assert_eq!(*env.registered.entry(n_a).or_insert(DeclId(42)), DeclId(0));
+        assert_eq!(*env.registered.entry(n_b).or_insert(DeclId(1)), DeclId(1));
+        assert_eq!(env.registered.len(), 3);
+        assert_eq!(env.registered.insert(n_b, DeclId(2)), Some(DeclId(1)));
+        assert_eq!(env.registered.len(), 3);
+        assert_eq!(env.get_registered(u32::MAX, n_b), Some(DeclId(2)));
+
+        let ctor_info = ConstructorInfo {
+            name: n_ctor,
+            level_params: Box::new([]),
+            ty: prop,
+            indep_ind: n_a,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        };
+        let rec_info = RecursorInfo {
+            name: n_rec,
+            level_params: Box::new([]),
+            ty: prop,
+            all: Box::new([n_a]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([]),
+            k: false,
+            is_unsafe: false,
+        };
+        env.ctors.insert(n_ctor, ctor_info);
+        env.recs.insert(n_rec, rec_info);
+        env.ind_metas.insert(n_far, dummy_ind_meta(n_far));
+        env.external_views.insert(n_far, dummy_ext_view(n_far));
+
+        assert!(env.has_ctor(u32::MAX, n_ctor));
+        assert!(env.get_rec(u32::MAX, n_rec).is_some());
+        assert_eq!(env.get_ind_meta(u32::MAX, n_far).unwrap().name, n_far);
+        assert_eq!(env.get_external_view(u32::MAX, n_far).unwrap().name, n_far);
+        assert!(env.get_ind_meta(u32::MAX, n_gap).is_none());
+        assert!(env.get_external_view(u32::MAX, NameId(u32::MAX)).is_none());
+    }
+
+    #[test]
+    fn parallel_env_dense_index_cutoff_unsafe_skip_dup_and_oob() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let n_shadowed = arena.intern_name_str(NameId::ANONYMOUS, "Shadowed");
+        let n_dup = arena.intern_name_str(NameId::ANONYMOUS, "DupSafe");
+        let n_unsafe_ind = arena.intern_name_str(NameId::ANONYMOUS, "UnsafeInd");
+        let n_unsafe_ctor = arena.intern_name_str(n_unsafe_ind, "mk");
+        let n_safe_ind = arena.intern_name_str(NameId::ANONYMOUS, "SafeInd");
+        let n_safe_ctor = arena.intern_name_str(n_safe_ind, "mk");
+        let n_safe_rec = arena.intern_name_str(n_safe_ind, "rec");
+        let n_unregistered = arena.intern_name_str(NameId::ANONYMOUS, "NeverDeclared");
+
+        // Decl 0: unsafe axiom with name `Shadowed` -> skipped by `ParallelEnv`.
+        let _d0_unsafe = arena.push_decl(Decl::Axiom {
+            name: n_shadowed,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: true,
+        });
+        // Decl 1: safe axiom with name `Shadowed` -> must NOT be blocked by unsafe decl 0!
+        let d1_safe = arena.push_decl(Decl::Axiom {
+            name: n_shadowed,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Decls 2..5: safe inductive type containing an unsafe constructor -> entire block skipped!
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_unsafe_ind,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_unsafe_ind]),
+                ctors: Box::new([n_unsafe_ctor]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_unsafe_ctor,
+                level_params: Box::new([]),
+                ty: prop,
+                indep_ind: n_unsafe_ind,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: true,
+            }],
+            vec![],
+        );
+        // Decls 4, 5: two safe declarations with the same name -> first occurrence wins (`DeclId(4)`).
+        let d_dup_first = arena.push_decl(Decl::Axiom {
+            name: n_dup,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let _d_dup_second = arena.push_decl(Decl::Axiom {
+            name: n_dup,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Decls 6, 7, 8: safe inductive block (`SafeInd`, `SafeInd.mk`, `SafeInd.rec`).
+        let safe_span = arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_safe_ind,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_safe_ind]),
+                ctors: Box::new([n_safe_ctor]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_safe_ctor,
+                level_params: Box::new([]),
+                ty: prop,
+                indep_ind: n_safe_ind,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_safe_rec,
+                level_params: Box::new([]),
+                ty: prop,
+                all: Box::new([n_safe_ind]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        // Synthetic decl whose `NameId` exceeds `arena.num_names()` -> must resize cleanly.
+        let n_beyond = NameId(arena.num_names() as u32 + 17);
+        let d_beyond = arena.push_decl(Decl::Axiom {
+            name: n_beyond,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let parallel_env = ParallelEnv::new(&arena);
+        let safe_ind_did = DeclId(safe_span.types_start);
+        parallel_env.publish_inductive(
+            safe_ind_did,
+            dummy_ind_meta(n_safe_ind),
+            dummy_ext_view(n_safe_ind),
+        );
+
+        let env = KernelEnv::new_parallel(&arena, &parallel_env, None, CheckPolicy::OleanLibrary);
+
+        // `OleanLibrary` skip_unsafe + first_decl_by_name semantics.
+        assert_eq!(env.get_registered(0, n_shadowed), None);
+        assert_eq!(env.get_registered(d1_safe.0, n_shadowed), None);
+        assert_eq!(env.get_registered(d1_safe.0 + 1, n_shadowed), Some(d1_safe));
+        assert_eq!(env.get_registered(u32::MAX, n_shadowed), Some(d1_safe));
+
+        assert_eq!(env.get_registered(u32::MAX, n_unsafe_ind), None);
+        assert_eq!(env.get_registered(u32::MAX, n_unsafe_ctor), None);
+
+        assert_eq!(env.get_registered(d_dup_first.0, n_dup), None);
+        assert_eq!(env.get_registered(d_dup_first.0 + 1, n_dup), Some(d_dup_first));
+        assert_eq!(env.get_registered(u32::MAX, n_dup), Some(d_dup_first));
+
+        // Cutoff boundaries on ctor/rec/inductive metadata.
+        let ctor_did = DeclId(safe_span.ctors_start);
+        let rec_did = DeclId(safe_span.recs_start);
+        assert!(!env.has_ctor(ctor_did.0, n_safe_ctor));
+        assert!(env.has_ctor(ctor_did.0 + 1, n_safe_ctor));
+        assert!(env.get_rec(rec_did.0, n_safe_rec).is_none());
+        assert!(env.get_rec(rec_did.0 + 1, n_safe_rec).is_some());
+        assert!(env.get_ind_meta(safe_ind_did.0, n_safe_ind).is_none());
+        assert_eq!(
+            env.get_ind_meta(safe_ind_did.0 + 1, n_safe_ind).unwrap().name,
+            n_safe_ind
+        );
+        assert_eq!(
+            env.get_external_view(safe_ind_did.0 + 1, n_safe_ind)
+                .unwrap()
+                .name,
+            n_safe_ind
+        );
+
+        // Beyond-arena `NameId` and `u32::MAX` bounds checks (even at `cutoff == u32::MAX`).
+        assert_eq!(env.get_registered(u32::MAX, n_beyond), Some(d_beyond));
+        assert_eq!(env.get_registered(u32::MAX, n_unregistered), None);
+        assert_eq!(env.get_registered(u32::MAX, NameId(u32::MAX)), None);
+        assert_eq!(env.get_registered(u32::MAX, NameId(u32::MAX - 1)), None);
+        assert!(env.get_ctor(u32::MAX, NameId(u32::MAX)).is_none());
+        assert!(env.get_rec(u32::MAX, NameId(u32::MAX)).is_none());
+        assert!(env.get_ind_meta(u32::MAX, NameId(u32::MAX)).is_none());
+        assert!(env.get_external_view(u32::MAX, NameId(u32::MAX)).is_none());
     }
 }
