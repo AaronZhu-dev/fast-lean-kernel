@@ -303,7 +303,7 @@ impl OleanBuilder {
         p
     }
 
-    fn build_axiom_module(imports: &[&str], axiom_name: &str) -> Vec<u8> {
+    fn build_axioms_module(imports: &[&str], axiom_names: &[&str]) -> Vec<u8> {
         let mut b = Self::new();
         let mut items = Vec::new();
         for imp in imports {
@@ -311,13 +311,19 @@ impl OleanBuilder {
             items.push(b.ctor(0, &[n], &[0, 1, 0]));
         }
         let imports = b.array(&items);
-        let name = b.name(axiom_name.split('.'));
         let sort = b.ctor(3, &[1], &[0; 8]); // Sort 0 (Prop)
-        let common = b.ctor(0, &[name, 1, sort], &[]);
-        let val = b.ctor(0, &[common], &[0]); // AxiomVal { is_unsafe: false }
-        let wrapper = b.ctor(0, &[val], &[]);
-        let names = b.array(&[name]);
-        let constants = b.array(&[wrapper]);
+        let mut names_vec = Vec::with_capacity(axiom_names.len());
+        let mut consts_vec = Vec::with_capacity(axiom_names.len());
+        for ax in axiom_names {
+            let name = b.name(ax.split('.'));
+            let common = b.ctor(0, &[name, 1, sort], &[]);
+            let val = b.ctor(0, &[common], &[0]); // AxiomVal { is_unsafe: false }
+            let wrapper = b.ctor(0, &[val], &[]);
+            names_vec.push(name);
+            consts_vec.push(wrapper);
+        }
+        let names = b.array(&names_vec);
+        let constants = b.array(&consts_vec);
         let empty = b.array(&[]);
         let root = b.ctor(0, &[imports, names, constants, empty, empty], &[1]);
         b.0[88..96].copy_from_slice(&root.to_le_bytes());
@@ -326,13 +332,21 @@ impl OleanBuilder {
 }
 
 fn write_olean(root: &Path, module: &str, imports: &[&str], axiom_name: &str) {
+    write_olean_axioms(root, module, imports, &[axiom_name]);
+}
+
+fn write_olean_axioms(root: &Path, module: &str, imports: &[&str], axiom_names: &[&str]) {
     let mut path = root.to_path_buf();
     for seg in module.split('.') {
         path.push(seg);
     }
     path.set_extension("olean");
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, OleanBuilder::build_axiom_module(imports, axiom_name)).unwrap();
+    fs::write(
+        path,
+        OleanBuilder::build_axioms_module(imports, axiom_names),
+    )
+    .unwrap();
 }
 
 // -----------------------------------------------------------------------------
@@ -756,6 +770,7 @@ fn help_documents_kproof_and_allowed_axioms() {
         let stdout = String::from_utf8_lossy(&out.stdout);
         assert!(stdout.contains("--kproof"), "stdout={stdout}");
         assert!(stdout.contains("--allowed-axioms"), "stdout={stdout}");
+        assert!(stdout.contains("--check-axioms-of"), "stdout={stdout}");
     }
 }
 
@@ -1219,6 +1234,7 @@ fn cli_conflict_and_bad_flag_errors_exit_two() {
         vec!["--olean", "Init.Core", "--kproof", kp_s, ndjson_s],
         vec!["--kproof"],
         vec!["--allowed-axioms"],
+        vec!["--check-axioms-of"],
     ] {
         let out = run_bin(&bad_args, None);
         assert_eq!(out.status.code(), Some(2), "args={bad_args:?}");
@@ -1343,5 +1359,468 @@ fn kproof_default_policy_is_strict_arena_unless_allow_unsafe() {
     assert_eq!(
         run3.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.trustCompiler"])
+    );
+}
+
+#[test]
+fn olean_plus_kproof_ignores_unused_base_sorry_and_audits_used_propext() {
+    let dir = TempDir::new("olean-unused-sorry");
+    let lean_root = dir.path().join("lib");
+    write_olean_axioms(
+        &lean_root,
+        "FakePrelude",
+        &[],
+        &["propext", "sorryAx", "lcAny"],
+    );
+
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["TargetMod"]);
+    let n_propext = b.name_path(&["propext"]);
+    let n_x = b.name_path(&["x"]);
+    let n_thm = b.name_path(&["Target", "clean_thm"]);
+    let e_b0 = b.expr_bvar(0);
+    let e_propext = b.expr_const(n_propext, &[]);
+    let e_ty = b.expr_forall(n_x, e_propext, e_propext, 0);
+    let e_val = b.expr_lam(n_x, e_propext, e_b0, 0);
+    b.decl_thm(n_thm, &[], e_ty, e_val, &[n_thm]);
+    let target = dir.write_file("target.kproof", &b.finish(n_mod, &[n_thm]));
+
+    let out = run_bin(
+        &[
+            "--olean",
+            "FakePrelude",
+            "--lean-path",
+            lean_root.to_str().unwrap(),
+            "--kproof",
+            target.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--stats",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("used=[propext]"), "stderr={stderr}");
+
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(
+        run.get("mode").and_then(JsonVal::as_str),
+        Some("olean+kproof")
+    );
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        run.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+    assert_eq!(
+        run.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn olean_plus_kproof_catches_two_hop_transitive_sorry_dependency() {
+    let dir = TempDir::new("olean-transitive-sorry");
+    let lean_root = dir.path().join("lib");
+    write_olean_axioms(
+        &lean_root,
+        "FakePrelude",
+        &[],
+        &["propext", "sorryAx", "lcAny"],
+    );
+
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["TransitiveSorry"]);
+    let n_propext = b.name_path(&["propext"]);
+    let n_sorry = b.name_path(&["sorryAx"]);
+    let n_x = b.name_path(&["x"]);
+    let n_y = b.name_path(&["y"]);
+    let n_helper1 = b.name_path(&["Target", "helper1"]);
+    let n_helper2 = b.name_path(&["Target", "helper2"]);
+    let n_main = b.name_path(&["Target", "main_thm"]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_propext = b.expr_const(n_propext, &[]);
+    let e_sorry = b.expr_const(n_sorry, &[]);
+
+    // def Target.helper1 : sorryAx → sorryAx := λ x, x
+    let e_h1_ty = b.expr_forall(n_x, e_sorry, e_sorry, 0);
+    let e_h1_val = b.expr_lam(n_x, e_sorry, e_b0, 0);
+    b.decl_defn_abbrev(n_helper1, &[], e_h1_ty, e_h1_val);
+
+    // def Target.helper2 : sorryAx → sorryAx := λ x, Target.helper1 x
+    let e_h1_const = b.expr_const(n_helper1, &[]);
+    let e_h1_app = b.expr_app(e_h1_const, e_b0);
+    let e_h2_val = b.expr_lam(n_x, e_sorry, e_h1_app, 0);
+    b.decl_defn_abbrev(n_helper2, &[], e_h1_ty, e_h2_val);
+
+    // thm Target.main_thm : ∀ (_ : propext) (y : sorryAx), sorryAx := λ _ y, Target.helper2 y
+    let e_h2_const = b.expr_const(n_helper2, &[]);
+    let e_h2_app = b.expr_app(e_h2_const, e_b0);
+    let e_main_inner_ty = b.expr_forall(n_y, e_sorry, e_sorry, 0);
+    let e_main_ty = b.expr_forall(n_x, e_propext, e_main_inner_ty, 0);
+    let e_main_inner_lam = b.expr_lam(n_y, e_sorry, e_h2_app, 0);
+    let e_main_val = b.expr_lam(n_x, e_propext, e_main_inner_lam, 0);
+    b.decl_thm(n_main, &[], e_main_ty, e_main_val, &[n_main]);
+
+    let target = dir.write_file("transitive.kproof", &b.finish(n_mod, &[n_main]));
+
+    let out = run_bin(
+        &[
+            "--olean",
+            "FakePrelude",
+            "--lean-path",
+            lean_root.to_str().unwrap(),
+            "--kproof",
+            target.to_str().unwrap(),
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(
+        run.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext", "sorryAx"])
+    );
+    assert_eq!(
+        run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"])
+    );
+    assert_eq!(
+        run.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(3.0)
+    );
+
+    // Auditing only Target.main_thm still finds `sorryAx` via helper2 -> helper1 -> sorryAx.
+    let targeted = run_bin(
+        &[
+            "--olean",
+            "FakePrelude",
+            "--lean-path",
+            lean_root.to_str().unwrap(),
+            "--kproof",
+            target.to_str().unwrap(),
+            "--check-axioms-of",
+            "Target.main_thm",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(targeted.status.code(), Some(1));
+    let (_root_t, run_t) = parse_first_run(&targeted);
+    assert_eq!(
+        run_t.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext", "sorryAx"])
+    );
+    assert_eq!(
+        run_t.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["sorryAx"])
+    );
+    assert_eq!(
+        run_t.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+}
+
+#[test]
+fn check_axioms_of_isolates_single_theorem_from_dirty_sibling() {
+    let dir = TempDir::new("check-axioms-of");
+    let mut b = KProofBuilder::new();
+    let n_mod = b.name_path(&["MixedMod"]);
+    let n_propext = b.name_path(&["propext"]);
+    let n_evil = b.name_path(&["Evil", "axiom"]);
+    let n_x = b.name_path(&["x"]);
+    let n_clean_helper = b.name_path(&["MixedMod", "clean_helper"]);
+    let n_clean_thm = b.name_path(&["MixedMod", "clean_thm"]);
+    let n_dirty_thm = b.name_path(&["MixedMod", "dirty_thm"]);
+
+    let e_b0 = b.expr_bvar(0);
+    let e_prop = b.expr_sort(0);
+    let e_propext = b.expr_const(n_propext, &[]);
+    let e_evil = b.expr_const(n_evil, &[]);
+
+    let e_clean_ty = b.expr_forall(n_x, e_propext, e_propext, 0);
+    let e_clean_lam = b.expr_lam(n_x, e_propext, e_b0, 0);
+    let e_clean_helper = b.expr_const(n_clean_helper, &[]);
+    let e_clean_app = b.expr_app(e_clean_helper, e_b0);
+    let e_clean_proof = b.expr_lam(n_x, e_propext, e_clean_app, 0);
+
+    let e_dirty_ty = b.expr_forall(n_x, e_evil, e_evil, 0);
+    let e_dirty_val = b.expr_lam(n_x, e_evil, e_b0, 0);
+
+    b.decl_axiom(n_propext, &[], e_prop, false);
+    b.decl_axiom(n_evil, &[], e_prop, false);
+    b.decl_defn_abbrev(n_clean_helper, &[], e_clean_ty, e_clean_lam);
+    b.decl_thm(n_clean_thm, &[], e_clean_ty, e_clean_proof, &[n_clean_thm]);
+    b.decl_thm(n_dirty_thm, &[], e_dirty_ty, e_dirty_val, &[n_dirty_thm]);
+
+    let kp = dir.write_file(
+        "mixed.kproof",
+        &b.finish(n_mod, &[n_clean_thm, n_dirty_thm]),
+    );
+    let kp_s = kp.to_str().unwrap();
+
+    // Clean theorem passes when targeted, even though `Evil.axiom` & `dirty_thm` are in the same file.
+    let clean_ok = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "MixedMod.clean_thm",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(
+        clean_ok.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&clean_ok.stderr)
+    );
+    let (_r1, run1) = parse_first_run(&clean_ok);
+    assert_eq!(
+        run1.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+    assert_eq!(
+        run1.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+    assert_eq!(
+        run1.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+
+    // Without `--allowed-axioms`, `--check-axioms-of` prints used_axioms & checked_axiom_roots (like `#print axioms`).
+    let print_only = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of=MixedMod.clean_thm",
+            "--stats",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(print_only.status.code(), Some(0));
+    let stderr_po = String::from_utf8_lossy(&print_only.stderr);
+    assert!(stderr_po.contains("used=[propext]"), "stderr={stderr_po}");
+    let (_r_po, run_po) = parse_first_run(&print_only);
+    assert_eq!(
+        run_po.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["propext"])
+    );
+    assert_eq!(
+        run_po.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+    assert!(run_po.get("allowed_axioms").is_none());
+    assert!(run_po.get("disallowed_axioms").is_none());
+
+    // Dirty theorem is rejected when targeted.
+    let dirty_rej = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of=MixedMod.dirty_thm",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(dirty_rej.status.code(), Some(1));
+    let (_r2, run2) = parse_first_run(&dirty_rej);
+    assert_eq!(
+        run2.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Evil.axiom"])
+    );
+    assert_eq!(
+        run2.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Evil.axiom"])
+    );
+    assert_eq!(
+        run2.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
+
+    // Multiple `--check-axioms-of` flags aggregate both closures.
+    let both = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "MixedMod.clean_thm",
+            "--check-axioms-of=MixedMod.dirty_thm",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(both.status.code(), Some(1));
+    let (_r3, run3) = parse_first_run(&both);
+    assert_eq!(
+        run3.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Evil.axiom", "propext"])
+    );
+    assert_eq!(
+        run3.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["Evil.axiom"])
+    );
+    assert_eq!(
+        run3.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(2.0)
+    );
+}
+
+#[test]
+fn check_axioms_of_missing_decl_returns_clean_reject_exit_one() {
+    let dir = TempDir::new("missing-root");
+    let kp = dir.write_file("ok.kproof", &build_propext_id_kproof());
+    let kp_s = kp.to_str().unwrap();
+
+    let out = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "Missing.Decl",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("REJECTED:"), "stderr={stderr}");
+    assert!(stderr.contains("Missing.Decl"), "stderr={stderr}");
+    assert!(!stderr.contains("panicked"), "stderr={stderr}");
+
+    let (_root, run) = parse_first_run(&out);
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(false));
+    assert_eq!(
+        run.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
+    assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(1.0));
+    assert_eq!(
+        run.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(0.0)
+    );
+    let err = run.get("error").and_then(JsonVal::as_str).unwrap();
+    assert!(err.contains("Missing.Decl"), "err={err}");
+
+    // Mixing one valid root and one missing root still fails cleanly with exit 1.
+    let mixed = run_bin(
+        &[
+            "--kproof",
+            kp_s,
+            "--check-axioms-of",
+            "Test.GoldbachProp.main_thm",
+            "--check-axioms-of=Missing.Decl",
+            "--allowed-axioms",
+            "propext",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(mixed.status.code(), Some(1));
+    let (_root_m, run_m) = parse_first_run(&mixed);
+    let err_m = run_m.get("error").and_then(JsonVal::as_str).unwrap();
+    assert!(err_m.contains("Missing.Decl"), "err={err_m}");
+}
+
+#[test]
+fn ndjson_check_axioms_of_isolates_target_declaration() {
+    let dir = TempDir::new("ndjson-target");
+    let ndjson = dir.write_file(
+        "mixed.ndjson",
+        br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"ax1"}}
+{"in":2,"str":{"pre":0,"str":"ax2"}}
+{"in":3,"str":{"pre":0,"str":"x"}}
+{"in":4,"str":{"pre":0,"str":"clean"}}
+{"in":5,"str":{"pre":0,"str":"dirty"}}
+{"ie":0,"sort":0}
+{"ie":1,"const":{"name":1,"us":[]}}
+{"ie":2,"const":{"name":2,"us":[]}}
+{"ie":3,"bvar":0}
+{"ie":4,"forallE":{"name":3,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":5,"lam":{"name":3,"type":1,"body":3,"binderInfo":"default"}}
+{"ie":6,"forallE":{"name":3,"type":2,"body":2,"binderInfo":"default"}}
+{"ie":7,"lam":{"name":3,"type":2,"body":3,"binderInfo":"default"}}
+{"axiom":{"name":1,"levelParams":[],"type":0,"isUnsafe":false}}
+{"axiom":{"name":2,"levelParams":[],"type":0,"isUnsafe":false}}
+{"thm":{"name":4,"levelParams":[],"type":4,"value":5,"all":[4]}}
+{"thm":{"name":5,"levelParams":[],"type":6,"value":7,"all":[5]}}
+"#,
+    );
+    let ndjson_s = ndjson.to_str().unwrap();
+
+    let clean = run_bin(
+        &[
+            ndjson_s,
+            "--check-axioms-of",
+            "clean",
+            "--allowed-axioms",
+            "ax1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(clean.status.code(), Some(0));
+    let (_r1, run1) = parse_first_run(&clean);
+    assert_eq!(run1.get("mode").and_then(JsonVal::as_str), Some("ndjson"));
+    assert_eq!(
+        run1.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["ax1"])
+    );
+    assert_eq!(
+        run1.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec![])
+    );
+
+    let dirty = run_bin(
+        &[
+            ndjson_s,
+            "--check-axioms-of",
+            "dirty",
+            "--allowed-axioms",
+            "ax1",
+            "--json",
+        ],
+        None,
+    );
+    assert_eq!(dirty.status.code(), Some(1));
+    let (_r2, run2) = parse_first_run(&dirty);
+    assert_eq!(
+        run2.get("used_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["ax2"])
+    );
+    assert_eq!(
+        run2.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        Some(vec!["ax2"])
     );
 }

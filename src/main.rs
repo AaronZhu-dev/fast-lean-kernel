@@ -9,7 +9,8 @@ use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel;
 use fast_lean_kernel::parse::olean_loader::{LoadOptions, ModuleClosureSummary, OleanSearchPath};
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
-use fast_lean_kernel::types::{Decl, KernelError, KernelOutcome};
+use fast_lean_kernel::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
+use rustc_hash::FxHashMap;
 use std::collections::HashSet;
 use std::env;
 use std::fs::File;
@@ -24,6 +25,7 @@ struct CliArgs {
     kproof_files: Vec<String>,
     lean_paths: Vec<String>,
     allowed_axioms: Option<Vec<String>>,
+    check_axioms_of: Vec<String>,
     threads: Option<usize>,
     policy: Option<CheckPolicy>,
     public_only: bool,
@@ -67,6 +69,7 @@ fn print_usage() {
          \x20 --strict-arena           Enforce strict Arena policy (reject unsafe/partial, decline trustCompiler)\n\
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
          \x20 --allowed-axioms <List>  Comma-separated axiom whitelist (repeatable; empty string forbids all axioms)\n\
+         \x20 --check-axioms-of <Decl> Audit transitive axioms of target declaration(s) only (repeatable)\n\
          \x20 --stats                  Print verification statistics to stderr\n\
          \x20 --json                   Print benchmark JSON summary to stdout\n\
          \x20 -h, --help               Show this help message"
@@ -88,6 +91,13 @@ fn push_allowed_axioms(slot: &mut Option<Vec<String>>, raw: &str) {
     }
 }
 
+fn push_check_axioms_of(list: &mut Vec<String>, raw: &str) {
+    let trimmed = raw.trim();
+    if !list.iter().any(|existing| existing == trimmed) {
+        list.push(trimmed.to_string());
+    }
+}
+
 fn parse_args() -> Result<CliArgs, String> {
     parse_args_from(env::args().skip(1))
 }
@@ -99,6 +109,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         kproof_files: Vec::new(),
         lean_paths: Vec::new(),
         allowed_axioms: None,
+        check_axioms_of: Vec::new(),
         threads: None,
         policy: None,
         public_only: false,
@@ -169,6 +180,12 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                 })?;
                 push_allowed_axioms(&mut cli.allowed_axioms, &val);
             }
+            "--check-axioms-of" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--check-axioms-of requires a declaration name".to_string())?;
+                push_check_axioms_of(&mut cli.check_axioms_of, &val);
+            }
             s if s.starts_with("--threads=") => {
                 let val = &s["--threads=".len()..];
                 cli.threads = Some(parse_threads_value(val)?);
@@ -188,6 +205,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             s if s.starts_with("--allowed-axioms=") => {
                 push_allowed_axioms(&mut cli.allowed_axioms, &s["--allowed-axioms=".len()..]);
+            }
+            s if s.starts_with("--check-axioms-of=") => {
+                push_check_axioms_of(&mut cli.check_axioms_of, &s["--check-axioms-of=".len()..]);
             }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(format!("unknown option: {s}"));
@@ -338,7 +358,9 @@ struct RunReport<'a> {
     rss_mib: f64,
     outcome: &'a KernelOutcome,
     allowed_axioms: Option<&'a [String]>,
+    used_axioms: Option<&'a [String]>,
     disallowed_axioms: Option<&'a [String]>,
+    checked_axiom_roots: Option<usize>,
 }
 
 fn policy_name(policy: CheckPolicy) -> &'static str {
@@ -416,9 +438,17 @@ fn print_stats_stderr(r: &RunReport<'_>) {
     }
     if let Some(allowed) = r.allowed_axioms {
         eprintln!(
-            "  axioms: allowed=[{}] disallowed=[{}]",
+            "  axioms: roots={} used=[{}] allowed=[{}] disallowed=[{}]",
+            r.checked_axiom_roots.unwrap_or(0),
+            r.used_axioms.unwrap_or(&[]).join(","),
             allowed.join(","),
             r.disallowed_axioms.unwrap_or(&[]).join(","),
+        );
+    } else if let Some(used) = r.used_axioms {
+        eprintln!(
+            "  axioms: roots={} used=[{}]",
+            r.checked_axiom_roots.unwrap_or(0),
+            used.join(","),
         );
     }
 }
@@ -458,6 +488,13 @@ fn format_json_report(r: &RunReport<'_>) -> String {
             "disallowed_axioms",
             r.disallowed_axioms.unwrap_or(&[]),
         );
+    }
+    if let Some(used) = r.used_axioms {
+        append_json_str_array_field(&mut extra_fields, "used_axioms", used);
+        extra_fields.push_str(&format!(
+            ", \"checked_axiom_roots\": {}",
+            r.checked_axiom_roots.unwrap_or(0)
+        ));
     }
     let (outcome_str, err_field) = match r.outcome {
         KernelOutcome::Accepted => ("accepted", String::new()),
@@ -515,20 +552,200 @@ fn finish_run(cli: &CliArgs, report: &RunReport<'_>) -> ! {
     exit_for_outcome(report.outcome);
 }
 
-fn collect_disallowed_axioms(arena: &GlobalArena, allowed: &[String]) -> Vec<String> {
-    let allowed_set: HashSet<&str> = allowed.iter().map(String::as_str).collect();
-    let mut disallowed = Vec::new();
-    let mut seen = HashSet::new();
-    for decl in &arena.decls {
-        if let Decl::Axiom { name, .. } = decl {
-            let formatted = arena.format_name(*name);
-            if !allowed_set.contains(formatted.as_str()) && seen.insert(formatted.clone()) {
-                disallowed.push(formatted);
+struct AxiomAuditReport {
+    used_axioms: Vec<String>,
+    disallowed_axioms: Option<Vec<String>>,
+    checked_axiom_roots: usize,
+}
+
+fn build_name_to_decls(arena: &GlobalArena) -> FxHashMap<NameId, Vec<usize>> {
+    let mut map: FxHashMap<NameId, Vec<usize>> =
+        FxHashMap::with_capacity_and_hasher(arena.decls.len(), Default::default());
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        map.entry(decl.name()).or_default().push(idx);
+    }
+    map
+}
+
+fn resolve_explicit_roots(
+    arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    targets: &[String],
+) -> (Vec<usize>, Vec<String>) {
+    let mut roots = Vec::new();
+    let mut missing = Vec::new();
+    let mut unresolved_indices = Vec::new();
+
+    for (t_idx, target) in targets.iter().enumerate() {
+        if !target.is_empty() && target != "[anonymous]" {
+            let parts: Vec<&str> = target.split('.').collect();
+            if let Some(nid) = arena.lookup_name_path(&parts) {
+                if arena.format_name(nid) == *target {
+                    if let Some(indices) = name_to_decls.get(&nid) {
+                        roots.extend_from_slice(indices);
+                        continue;
+                    }
+                }
+            }
+        }
+        unresolved_indices.push(t_idx);
+    }
+
+    if !unresolved_indices.is_empty() {
+        let mut by_formatted: FxHashMap<String, Vec<usize>> = FxHashMap::default();
+        let target_set: HashSet<&str> = unresolved_indices
+            .iter()
+            .map(|&i| targets[i].as_str())
+            .collect();
+        for (idx, decl) in arena.decls.iter().enumerate() {
+            let formatted = arena.format_name(decl.name());
+            if target_set.contains(formatted.as_str()) {
+                by_formatted.entry(formatted).or_default().push(idx);
+            }
+        }
+        for t_idx in unresolved_indices {
+            let target = &targets[t_idx];
+            if let Some(indices) = by_formatted.get(target.as_str()) {
+                roots.extend_from_slice(indices);
+            } else {
+                missing.push(target.clone());
             }
         }
     }
-    disallowed.sort();
-    disallowed
+
+    (roots, missing)
+}
+
+fn push_decl_if_unvisited(idx: usize, visited_decl: &mut [bool], decl_stack: &mut Vec<usize>) {
+    if let Some(seen) = visited_decl.get_mut(idx) {
+        if !*seen {
+            *seen = true;
+            decl_stack.push(idx);
+        }
+    }
+}
+
+fn enqueue_decls_by_name(
+    name: NameId,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    visited_decl: &mut [bool],
+    decl_stack: &mut Vec<usize>,
+) {
+    if let Some(indices) = name_to_decls.get(&name) {
+        for &idx in indices {
+            push_decl_if_unvisited(idx, visited_decl, decl_stack);
+        }
+    }
+}
+
+fn push_expr_if_unvisited(eid: ExprId, visited_expr: &mut [bool], expr_stack: &mut Vec<ExprId>) {
+    if let Some(seen) = visited_expr.get_mut(eid.0 as usize) {
+        if !*seen {
+            *seen = true;
+            expr_stack.push(eid);
+        }
+    }
+}
+
+fn collect_transitive_axioms(
+    arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    roots: &[usize],
+) -> Vec<String> {
+    let mut visited_decl = vec![false; arena.decls.len()];
+    let mut visited_expr = vec![false; arena.expr_hot.len()];
+    let mut decl_stack: Vec<usize> = Vec::with_capacity(roots.len());
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+    let mut used_axioms = Vec::new();
+    let mut seen_axiom_names = HashSet::new();
+
+    for &root in roots {
+        push_decl_if_unvisited(root, &mut visited_decl, &mut decl_stack);
+    }
+
+    while let Some(decl_idx) = decl_stack.pop() {
+        match &arena.decls[decl_idx] {
+            Decl::Axiom { name, ty, .. } => {
+                let formatted = arena.format_name(*name);
+                if seen_axiom_names.insert(formatted.clone()) {
+                    used_axioms.push(formatted);
+                }
+                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+            }
+            Decl::Definition { ty, val, .. }
+            | Decl::Theorem { ty, val, .. }
+            | Decl::Opaque { ty, val, .. } => {
+                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+                push_expr_if_unvisited(*val, &mut visited_expr, &mut expr_stack);
+            }
+            Decl::Quot { ty, .. } => {
+                push_expr_if_unvisited(*ty, &mut visited_expr, &mut expr_stack);
+            }
+            Decl::Inductive(info) => {
+                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
+                for &ctor_name in &info.ctors {
+                    enqueue_decls_by_name(
+                        ctor_name,
+                        name_to_decls,
+                        &mut visited_decl,
+                        &mut decl_stack,
+                    );
+                }
+            }
+            Decl::Constructor(info) => {
+                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
+            }
+            Decl::Recursor(info) => {
+                push_expr_if_unvisited(info.ty, &mut visited_expr, &mut expr_stack);
+                for rule in &info.rules {
+                    push_expr_if_unvisited(rule.rhs, &mut visited_expr, &mut expr_stack);
+                }
+            }
+        }
+
+        while let Some(eid) = expr_stack.pop() {
+            let hot = arena.get_expr(eid);
+            match hot.tag {
+                ExprTag::Const => {
+                    enqueue_decls_by_name(
+                        NameId(hot.a),
+                        name_to_decls,
+                        &mut visited_decl,
+                        &mut decl_stack,
+                    );
+                }
+                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
+                    push_expr_if_unvisited(ExprId(hot.b), &mut visited_expr, &mut expr_stack);
+                }
+                ExprTag::LetE => {
+                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
+                    push_expr_if_unvisited(ExprId(hot.b), &mut visited_expr, &mut expr_stack);
+                    push_expr_if_unvisited(ExprId(hot.c), &mut visited_expr, &mut expr_stack);
+                }
+                ExprTag::Proj => {
+                    enqueue_decls_by_name(
+                        NameId(hot.a),
+                        name_to_decls,
+                        &mut visited_decl,
+                        &mut decl_stack,
+                    );
+                    push_expr_if_unvisited(ExprId(hot.c), &mut visited_expr, &mut expr_stack);
+                }
+                ExprTag::MData => {
+                    push_expr_if_unvisited(ExprId(hot.a), &mut visited_expr, &mut expr_stack);
+                }
+                ExprTag::BVar
+                | ExprTag::Sort
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::FVar => {}
+            }
+        }
+    }
+
+    used_axioms.sort();
+    used_axioms
 }
 
 fn disallowed_axioms_error(disallowed: &[String]) -> KernelOutcome {
@@ -538,17 +755,85 @@ fn disallowed_axioms_error(disallowed: &[String]) -> KernelOutcome {
     ))
 }
 
-fn audit_allowed_axioms(
+fn unknown_decl_roots_error(missing: &[String]) -> KernelOutcome {
+    KernelOutcome::Rejected(KernelError::new(
+        "UNKNOWN_DECL",
+        format!(
+            "declaration(s) not found for --check-axioms-of: {}",
+            missing.join(", ")
+        ),
+    ))
+}
+
+fn audit_axioms(
     arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
     allowed: Option<&[String]>,
+    check_axioms_of: &[String],
     outcome: &mut KernelOutcome,
-) -> Option<Vec<String>> {
-    let allowed_list = allowed?;
-    let disallowed = collect_disallowed_axioms(arena, allowed_list);
-    if !disallowed.is_empty() && matches!(outcome, KernelOutcome::Accepted) {
-        *outcome = disallowed_axioms_error(&disallowed);
+) -> Option<AxiomAuditReport> {
+    if allowed.is_none() && check_axioms_of.is_empty() {
+        return None;
     }
-    Some(disallowed)
+
+    let name_to_decls = build_name_to_decls(arena);
+    let (mut roots, missing_roots) = if !check_axioms_of.is_empty() {
+        resolve_explicit_roots(arena, &name_to_decls, check_axioms_of)
+    } else if mode == RunMode::OleanAndKProof {
+        let mut r = Vec::new();
+        for &name in kproof_root_names {
+            if let Some(indices) = name_to_decls.get(&name) {
+                r.extend_from_slice(indices);
+            }
+        }
+        (r, Vec::new())
+    } else {
+        ((0..arena.decls.len()).collect(), Vec::new())
+    };
+    roots.sort_unstable();
+    roots.dedup();
+    let checked_axiom_roots = roots.len();
+
+    let used_axioms = collect_transitive_axioms(arena, &name_to_decls, &roots);
+    let disallowed_axioms = allowed.map(|allowed_list| {
+        let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
+        used_axioms
+            .iter()
+            .filter(|ax| !allowed_set.contains(ax.as_str()))
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+
+    if matches!(outcome, KernelOutcome::Accepted) {
+        if !missing_roots.is_empty() {
+            *outcome = unknown_decl_roots_error(&missing_roots);
+        } else if let Some(disallowed) = disallowed_axioms.as_deref() {
+            if !disallowed.is_empty() {
+                *outcome = disallowed_axioms_error(disallowed);
+            }
+        }
+    }
+
+    Some(AxiomAuditReport {
+        used_axioms,
+        disallowed_axioms,
+        checked_axiom_roots,
+    })
+}
+
+fn empty_audit_report(
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> Option<AxiomAuditReport> {
+    if allowed.is_none() && check_axioms_of.is_empty() {
+        return None;
+    }
+    Some(AxiomAuditReport {
+        used_axioms: Vec::new(),
+        disallowed_axioms: allowed.map(|_| Vec::new()),
+        checked_axiom_roots: 0,
+    })
 }
 
 fn build_run_label(
@@ -581,15 +866,26 @@ fn build_run_label(
 
 fn fail_loaded_arena(
     arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
     allowed: Option<&[String]>,
+    check_axioms_of: &[String],
     err: KernelError,
-) -> (KernelOutcome, CheckStats, Option<Vec<String>>) {
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
     let stats = CheckStats {
         total_decls: arena.num_decls(),
         ..CheckStats::default()
     };
-    let disallowed = allowed.map(|list| collect_disallowed_axioms(arena, list));
-    (KernelOutcome::Rejected(err), stats, disallowed)
+    let mut outcome = KernelOutcome::Rejected(err);
+    let audit = audit_axioms(
+        arena,
+        mode,
+        kproof_root_names,
+        allowed,
+        check_axioms_of,
+        &mut outcome,
+    );
+    (outcome, stats, audit)
 }
 
 fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
@@ -613,7 +909,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
 
-    let (outcome, stats, disallowed_axioms) = (|| {
+    let (outcome, stats, audit) = (|| {
         if !cli.olean_modules.is_empty() {
             let search = build_search_path(&cli.lean_paths);
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
@@ -639,16 +935,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     load_summary = Some(summary);
                 }
                 Err(err) => {
-                    let disallowed = cli.allowed_axioms.as_ref().map(|_| Vec::new());
                     return (
                         KernelOutcome::Rejected(err),
                         CheckStats::default(),
-                        disallowed,
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
                     );
                 }
             }
         }
 
+        let base_decl_len = arena.decls.len();
         for path in &cli.kproof_files {
             match load_kproof_file(Path::new(path), &mut arena) {
                 Ok(kp_stats) => {
@@ -656,13 +952,44 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     kproof_parse_ms += kp_stats.parse_ms;
                 }
                 Err(err) => {
-                    return fail_loaded_arena(&arena, cli.allowed_axioms.as_deref(), err);
+                    let kproof_root_names: Vec<NameId> = if mode == RunMode::OleanAndKProof {
+                        arena.decls[base_decl_len..]
+                            .iter()
+                            .map(Decl::name)
+                            .collect()
+                    } else {
+                        Vec::new()
+                    };
+                    return fail_loaded_arena(
+                        &arena,
+                        mode,
+                        &kproof_root_names,
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        err,
+                    );
                 }
             }
         }
 
+        let kproof_root_names: Vec<NameId> = if mode == RunMode::OleanAndKProof {
+            arena.decls[base_decl_len..]
+                .iter()
+                .map(Decl::name)
+                .collect()
+        } else {
+            Vec::new()
+        };
+
         if let Err(err) = topo_sort_olean_arena(&mut arena) {
-            return fail_loaded_arena(&arena, cli.allowed_axioms.as_deref(), err);
+            return fail_loaded_arena(
+                &arena,
+                mode,
+                &kproof_root_names,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                err,
+            );
         }
 
         let config = CheckConfig {
@@ -671,8 +998,15 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             ..CheckConfig::default()
         };
         let (mut outcome, stats) = check_arena_with_config(&arena, config);
-        let disallowed = audit_allowed_axioms(&arena, cli.allowed_axioms.as_deref(), &mut outcome);
-        (outcome, stats, disallowed)
+        let audit = audit_axioms(
+            &arena,
+            mode,
+            &kproof_root_names,
+            cli.allowed_axioms.as_deref(),
+            &cli.check_axioms_of,
+            &mut outcome,
+        );
+        (outcome, stats, audit)
     })();
 
     let label = build_run_label(mode, &cli.olean_modules, &cli.kproof_files, &kproof_modules);
@@ -691,7 +1025,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
-        disallowed_axioms: disallowed_axioms.as_deref(),
+        used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
+        disallowed_axioms: audit.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
+        checked_axiom_roots: audit.as_ref().map(|a| a.checked_axiom_roots),
     };
     finish_run(cli, &report);
 }
@@ -699,8 +1035,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 fn check_ndjson_bytes_for_audit(
     bytes: &[u8],
     config: CheckConfig,
-    allowed: &[String],
-) -> (KernelOutcome, CheckStats, Vec<String>) {
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
     if bytes
         .iter()
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -708,27 +1045,31 @@ fn check_ndjson_bytes_for_audit(
         return (
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
             CheckStats::default(),
-            Vec::new(),
+            empty_audit_report(allowed, check_axioms_of),
         );
     }
     match parse_ndjson(bytes) {
         Ok(arena) => {
             let (mut outcome, stats) = check_arena_with_config(&arena, config);
-            let disallowed = collect_disallowed_axioms(&arena, allowed);
-            if !disallowed.is_empty() && matches!(outcome, KernelOutcome::Accepted) {
-                outcome = disallowed_axioms_error(&disallowed);
-            }
-            (outcome, stats, disallowed)
+            let audit = audit_axioms(
+                &arena,
+                RunMode::Ndjson,
+                &[],
+                allowed,
+                check_axioms_of,
+                &mut outcome,
+            );
+            (outcome, stats, audit)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             KernelOutcome::Declined(e.detail),
             CheckStats::default(),
-            Vec::new(),
+            empty_audit_report(allowed, check_axioms_of),
         ),
         Err(e) => (
             KernelOutcome::Rejected(e),
             CheckStats::default(),
-            Vec::new(),
+            empty_audit_report(allowed, check_axioms_of),
         ),
     }
 }
@@ -736,15 +1077,16 @@ fn check_ndjson_bytes_for_audit(
 fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
-    allowed: &[String],
-) -> (KernelOutcome, CheckStats, Vec<String>) {
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
             return (
                 KernelOutcome::Declined(format!("cannot open {path}: {e}")),
                 CheckStats::default(),
-                Vec::new(),
+                empty_audit_report(allowed, check_axioms_of),
             );
         }
     };
@@ -754,7 +1096,7 @@ fn check_ndjson_file_for_audit(
             return (
                 KernelOutcome::Declined(format!("metadata error {path}: {e}")),
                 CheckStats::default(),
-                Vec::new(),
+                empty_audit_report(allowed, check_axioms_of),
             );
         }
     };
@@ -762,7 +1104,7 @@ fn check_ndjson_file_for_audit(
         return (
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
             CheckStats::default(),
-            Vec::new(),
+            empty_audit_report(allowed, check_axioms_of),
         );
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
@@ -770,10 +1112,10 @@ fn check_ndjson_file_for_audit(
         return (
             KernelOutcome::Declined(format!("read error {path}: {e}")),
             CheckStats::default(),
-            Vec::new(),
+            empty_audit_report(allowed, check_axioms_of),
         );
     }
-    check_ndjson_bytes_for_audit(&bytes, config, allowed)
+    check_ndjson_bytes_for_audit(&bytes, config, allowed, check_axioms_of)
 }
 
 fn main() {
@@ -805,20 +1147,30 @@ fn main() {
         ..CheckConfig::default()
     };
 
+    let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
     let wall_start = Instant::now();
-    let (label, outcome, stats, disallowed_axioms) = if let Some(path) = cli.input_file.as_deref() {
-        if let Some(allowed) = cli.allowed_axioms.as_deref() {
-            let (outcome, stats, disallowed) = check_ndjson_file_for_audit(path, config, allowed);
-            (path.to_string(), outcome, stats, Some(disallowed))
+    let (label, outcome, stats, audit) = if let Some(path) = cli.input_file.as_deref() {
+        if audit_needed {
+            let (outcome, stats, audit) = check_ndjson_file_for_audit(
+                path,
+                config,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+            );
+            (path.to_string(), outcome, stats, audit)
         } else {
             let (outcome, stats) = check_file_with_config(path, config);
             (path.to_string(), outcome, stats, None)
         }
     } else if let Ok(in_path) = env::var("IN") {
-        if let Some(allowed) = cli.allowed_axioms.as_deref() {
-            let (outcome, stats, disallowed) =
-                check_ndjson_file_for_audit(&in_path, config, allowed);
-            (in_path, outcome, stats, Some(disallowed))
+        if audit_needed {
+            let (outcome, stats, audit) = check_ndjson_file_for_audit(
+                &in_path,
+                config,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+            );
+            (in_path, outcome, stats, audit)
         } else {
             let (outcome, stats) = check_file_with_config(&in_path, config);
             (in_path, outcome, stats, None)
@@ -829,9 +1181,14 @@ fn main() {
             eprintln!("I/O error reading stdin: {e}");
             process::abort();
         }
-        if let Some(allowed) = cli.allowed_axioms.as_deref() {
-            let (outcome, stats, disallowed) = check_ndjson_bytes_for_audit(&buf, config, allowed);
-            ("<stdin>".to_string(), outcome, stats, Some(disallowed))
+        if audit_needed {
+            let (outcome, stats, audit) = check_ndjson_bytes_for_audit(
+                &buf,
+                config,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+            );
+            ("<stdin>".to_string(), outcome, stats, audit)
         } else {
             let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
             ("<stdin>".to_string(), outcome, stats, None)
@@ -852,7 +1209,9 @@ fn main() {
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
-        disallowed_axioms: disallowed_axioms.as_deref(),
+        used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
+        disallowed_axioms: audit.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
+        checked_axiom_roots: audit.as_ref().map(|a| a.checked_axiom_roots),
     };
 
     finish_run(&cli, &report);
@@ -910,6 +1269,11 @@ mod tests {
             "--allowed-axioms",
             "propext, Classical.choice",
             "--allowed-axioms=Quot.sound,propext",
+            "--check-axioms-of",
+            "Nat.add_comm",
+            "--check-axioms-of=Nat.mul_comm",
+            "--check-axioms-of",
+            "Nat.add_comm",
             "--json",
         ]
         .into_iter()
@@ -924,6 +1288,10 @@ mod tests {
                 "Classical.choice".to_string(),
                 "Quot.sound".to_string(),
             ])
+        );
+        assert_eq!(
+            parsed.check_axioms_of,
+            vec!["Nat.add_comm".to_string(), "Nat.mul_comm".to_string()]
         );
         assert!(parsed.json);
 
@@ -941,6 +1309,13 @@ mod tests {
                 .map(String::from),
         );
         assert!(conflict.is_err());
+
+        let missing_check_target = parse_args_from(
+            ["--kproof", "a.kproof", "--check-axioms-of"]
+                .into_iter()
+                .map(String::from),
+        );
+        assert!(missing_check_target.is_err());
     }
 
     #[test]
@@ -967,7 +1342,9 @@ mod tests {
             rss_mib: f64::NEG_INFINITY,
             outcome: &outcome,
             allowed_axioms: None,
+            used_axioms: None,
             disallowed_axioms: None,
+            checked_axiom_roots: None,
         };
         let json = format_json_report(&report);
         assert!(json.contains("\"kernel\": \"fast-lean-kernel\""));
@@ -980,11 +1357,14 @@ mod tests {
         assert!(json.contains("\"peak_rss_mib\": 0.000"));
         assert!(json.contains("\"ideal_weighted_speedup\": 0.000"));
         assert!(json.contains("\"ok\": true"));
+        assert!(!json.contains("\"used_axioms\""));
+        assert!(!json.contains("\"checked_axiom_roots\""));
 
         let err_outcome = KernelOutcome::Rejected(KernelError::new("TEST", "bad"));
         let kfiles = vec!["a\"b.kproof".to_string()];
         let kmods = vec!["Mod.A".to_string()];
         let allowed = vec!["propext".to_string()];
+        let used = vec!["propext".to_string(), "sorryAx".to_string()];
         let disallowed = vec!["sorryAx".to_string()];
         let err_report = RunReport {
             mode: RunMode::OleanAndKProof,
@@ -1001,7 +1381,9 @@ mod tests {
             rss_mib: -1.0,
             outcome: &err_outcome,
             allowed_axioms: Some(&allowed),
+            used_axioms: Some(&used),
             disallowed_axioms: Some(&disallowed),
+            checked_axiom_roots: Some(2),
         };
         let err_json = format_json_report(&err_report);
         assert!(err_json.contains("\"mode\": \"olean+kproof\""));
@@ -1011,9 +1393,199 @@ mod tests {
         assert!(err_json.contains("\"kproof_modules\": [\"Mod.A\"]"));
         assert!(err_json.contains("\"kproof_parse_ms\": 1.250"));
         assert!(err_json.contains("\"allowed_axioms\": [\"propext\"]"));
+        assert!(err_json.contains("\"used_axioms\": [\"propext\", \"sorryAx\"]"));
         assert!(err_json.contains("\"disallowed_axioms\": [\"sorryAx\"]"));
+        assert!(err_json.contains("\"checked_axiom_roots\": 2"));
         assert!(err_json.contains("\"exit_code\": 1"));
         assert!(err_json.contains("\"ok\": false"));
         assert!(err_json.contains("\"peak_rss_mib\": 0.000"));
+    }
+
+    #[test]
+    fn transitive_axiom_closure_handles_cycles_proj_let_mdata_and_recursor_rules() {
+        use fast_lean_kernel::arena::intern::ExprInput;
+        use fast_lean_kernel::types::{
+            BinderInfo, ConstructorInfo, InductiveInfo, LevelId, RecursorInfo, RecursorRule,
+        };
+
+        let mut arena = GlobalArena::new();
+        let n_ax_rec = arena.intern_name_str(NameId::ANONYMOUS, "Ax.Rec");
+        let n_ax_proj = arena.intern_name_str(NameId::ANONYMOUS, "Ax.Proj");
+        let n_ax_let = arena.intern_name_str(NameId::ANONYMOUS, "Ax.Let");
+        let n_ax_unused = arena.intern_name_str(NameId::ANONYMOUS, "Ax.Unused");
+        let n_ind = arena.intern_name_str(NameId::ANONYMOUS, "MyInd");
+        let n_ctor = arena.intern_name_str(n_ind, "mk");
+        let n_rec = arena.intern_name_str(n_ind, "rec");
+        let n_cyc_a = arena.intern_name_str(NameId::ANONYMOUS, "CycA");
+        let n_cyc_b = arena.intern_name_str(NameId::ANONYMOUS, "CycB");
+        let n_root = arena.intern_name_str(NameId::ANONYMOUS, "Root");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+
+        let e_prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let e_ax_rec = arena.intern_expr(ExprInput::Const {
+            name: n_ax_rec,
+            levels: &[],
+        });
+        let e_ax_proj = arena.intern_expr(ExprInput::Const {
+            name: n_ax_proj,
+            levels: &[],
+        });
+        let e_ax_let = arena.intern_expr(ExprInput::Const {
+            name: n_ax_let,
+            levels: &[],
+        });
+        let e_cyc_a = arena.intern_expr(ExprInput::Const {
+            name: n_cyc_a,
+            levels: &[],
+        });
+        let e_cyc_b = arena.intern_expr(ExprInput::Const {
+            name: n_cyc_b,
+            levels: &[],
+        });
+        let e_rec = arena.intern_expr(ExprInput::Const {
+            name: n_rec,
+            levels: &[],
+        });
+        let e_b0 = arena.intern_expr(ExprInput::BVar(0));
+        let e_proj = arena.intern_expr(ExprInput::Proj {
+            struct_name: n_ind,
+            field_idx: 0,
+            struct_expr: e_b0,
+        });
+        let e_mdata_proj = arena.intern_expr(ExprInput::MData { inner: e_proj });
+        let e_let = arena.intern_expr(ExprInput::LetE {
+            binder_name: n_x,
+            ty: e_prop,
+            value: e_ax_let,
+            body: e_mdata_proj,
+            non_dep: false,
+        });
+        let e_lam = arena.intern_expr(ExprInput::Lam {
+            binder_name: n_x,
+            domain_ty: e_cyc_a,
+            body: e_let,
+            binder_info: BinderInfo::Default,
+        });
+        let e_app = arena.intern_expr(ExprInput::App {
+            fn_id: e_lam,
+            arg_id: e_rec,
+        });
+
+        arena.push_decl(Decl::Axiom {
+            name: n_ax_rec,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_ax_proj,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_ax_let,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_ax_unused,
+            level_params: Box::default(),
+            ty: e_prop,
+            is_unsafe: false,
+        });
+        arena.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_ind,
+                level_params: Box::default(),
+                ty: e_prop,
+                num_params: 0,
+                num_indices: 0,
+                all: vec![n_ind].into(),
+                ctors: vec![n_ctor].into(),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_ctor,
+                level_params: Box::default(),
+                ty: e_ax_proj,
+                indep_ind: n_ind,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_rec,
+                level_params: Box::default(),
+                ty: e_prop,
+                all: vec![n_ind].into(),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: vec![RecursorRule {
+                    ctor: n_ctor,
+                    nfields: 0,
+                    rhs: e_ax_rec,
+                }]
+                .into(),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        arena.push_decl(Decl::Theorem {
+            name: n_cyc_a,
+            level_params: Box::default(),
+            ty: e_prop,
+            val: e_cyc_b,
+            all: vec![n_cyc_a].into(),
+        });
+        arena.push_decl(Decl::Theorem {
+            name: n_cyc_b,
+            level_params: Box::default(),
+            ty: e_prop,
+            val: e_cyc_a,
+            all: vec![n_cyc_b].into(),
+        });
+        arena.push_decl(Decl::Theorem {
+            name: n_root,
+            level_params: Box::default(),
+            ty: e_prop,
+            val: e_app,
+            all: vec![n_root].into(),
+        });
+
+        let mut outcome = KernelOutcome::Accepted;
+        let targets = vec!["Root".to_string()];
+        let allowed = vec!["Ax.Let".to_string()];
+        let report = audit_axioms(
+            &arena,
+            RunMode::KProof,
+            &[],
+            Some(&allowed),
+            &targets,
+            &mut outcome,
+        )
+        .expect("audit report");
+
+        assert_eq!(report.checked_axiom_roots, 1);
+        assert_eq!(
+            report.used_axioms,
+            vec![
+                "Ax.Let".to_string(),
+                "Ax.Proj".to_string(),
+                "Ax.Rec".to_string()
+            ]
+        );
+        assert_eq!(
+            report.disallowed_axioms,
+            Some(vec!["Ax.Proj".to_string(), "Ax.Rec".to_string()])
+        );
+        assert!(matches!(outcome, KernelOutcome::Rejected(_)));
     }
 }
