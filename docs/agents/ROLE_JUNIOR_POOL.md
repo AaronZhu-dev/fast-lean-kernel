@@ -10,7 +10,7 @@
 * **3 次修不过立刻举手**：连续 3 轮改完仍过不了 `VERIFY_CMD`，立刻停手，把报错粘到 Issue 评论并标 `status:blocked`，绝不死循环烧 Token！
 
 ## 3. 首批准备好的 J 号池安全任务（M0–M1 即可开领）
-* `[#J1]` `tests/unit/test_arena_manifest.py`：扫描 `~/arena-tests` 生成全部 140 good + 98 bad 用例的文件大小与元数据索引表；
+* `[#J1]` `scripts/arena_manifest.py`：扫描 `~/arena-tests` 生成全部 140 good + 98 bad 用例的文件大小与元数据索引表；
 * `[#J2]` `scripts/render_bench_report.py`：读取 `bench_results.json` 自动渲染 Markdown 对比榜与相对官方加速倍数表；
-* `[#J3]` `tests/unit/test_nat_fast.rs`：按 `src/kernel/nat_fast.rs` 给定签名补齐 50+ 组 `u64` 边界/溢出/大数运算单元测试；
-* `[#J4]` `tests/fuzz_corpus/mutator.py`：对合法 NDJSON 做字段截断/越界索引/非法标签单点变异，经官方内核验证后产出额外红队语料。
+* `[#J3]` `tests/unit_nat_fast.rs`：按 `src/kernel/nat_fast.rs` 给定签名补齐 50+ 组 `u64` 边界/溢出/大数运算单元测试；
+* `[#J4]` `scripts/mutate_ndjson.py`：对合法 NDJSON 做字段截断/越界索引/非法标签单点变异，经官方内核验证后产出额外红队语料。
