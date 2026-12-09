@@ -45,6 +45,35 @@ impl MarkBits {
             })
         })
     }
+
+    #[cold]
+    #[inline(never)]
+    fn write_free_handles(&self, floor: usize, free: &mut Vec<u32>) {
+        free.clear();
+        let count = self.words.iter().map(|word| (!word).count_ones() as usize).sum();
+        // The first collection already knows its exact number of holes.
+        // Avoid repeated growth and a power-of-two over-allocation, while
+        // retaining geometric growth for later collections in this scope.
+        if free.capacity() == 0 { free.reserve_exact(count); } else { free.reserve(count); }
+        let mut partial = [0u32; 64];
+        for (index, &word) in self.words.iter().enumerate() {
+            let mut dead = !word;
+            if dead == 0 { continue; }
+            let base = floor + index * 64;
+            if dead == u64::MAX {
+                // Range + map has an exact length: Vec reserves once and
+                // fills a whole word without a capacity check per free ID.
+                free.extend((0..64).map(|bit| (base + bit) as u32));
+            } else {
+                let n = dead.count_ones() as usize;
+                for id in &mut partial[..n] {
+                    *id = (base + dead.trailing_zeros() as usize) as u32;
+                    dead &= dead - 1;
+                }
+                free.extend_from_slice(&partial[..n]);
+            }
+        }
+    }
 }
 
 // Mark before enqueueing: sentinels, protected prefixes and repeated graph
@@ -264,18 +293,10 @@ impl Collector {
         // the entire slot before publishing a recycled handle. Leaving obsolete
         // handles in unreachable slots avoids writes across the much larger node
         // arenas. Cold BigUint slots below still need their heap limbs released.
-        tc.nbe.reuse_slots().vals.clear();
-        tc.nbe.reuse_slots().envs.clear();
-        tc.nbe.reuse_slots().spines.clear();
-        for i in vals.dead_indices() {
-            tc.nbe.reuse_slots().vals.push((i + self.floor.vals) as u32);
-        }
-        for i in envs.dead_indices() {
-            tc.nbe.reuse_slots().envs.push((i + self.floor.envs) as u32);
-        }
-        for i in spines.dead_indices() {
-            tc.nbe.reuse_slots().spines.push((i + self.floor.spines) as u32);
-        }
+        let free = tc.nbe.reuse_slots();
+        vals.write_free_handles(self.floor.vals, &mut free.vals);
+        envs.write_free_handles(self.floor.envs, &mut free.envs);
+        spines.write_free_handles(self.floor.spines, &mut free.spines);
         tc.scratch.big_nat_free.clear();
         for i in bigs.dead_indices() {
             let i = i + self.big_floor;
@@ -346,11 +367,23 @@ mod tests {
             }
             assert_eq!(marks.dead_indices().collect::<Vec<_>>(),
                 (0..len).filter(|i| i % 3 != 0).collect::<Vec<_>>());
+            for floor in [0, 37, u32::MAX as usize - len.saturating_sub(1)] {
+                let expected: Vec<u32> = (0..len).filter(|i| i % 3 != 0).map(|i| (floor + i) as u32).collect();
+                let mut free = vec![u32::MAX; 19];
+                marks.write_free_handles(floor, &mut free);
+                assert_eq!(free, expected);
+                // Rebuilding replaces stale holes rather than appending.
+                marks.write_free_handles(floor, &mut free);
+                assert_eq!(free, expected);
+            }
             for i in 0..len { marks.claim(i); }
             assert_eq!(marks.dead_indices().next(), None);
         }
         let marks = MarkBits::new(1_048_576);
         assert_eq!(marks.words.len() * std::mem::size_of::<u64>(), 131_072);
+        let mut free = Vec::new();
+        marks.write_free_handles(37, &mut free);
+        assert_eq!(free, (37..37 + 1_048_576).collect::<Vec<_>>());
     }
 
     #[test]
