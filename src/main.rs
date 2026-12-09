@@ -18,13 +18,19 @@ use fast_lean_kernel::parse::olean_loader::{
     LoadOptions, ModuleClosureSummary, OleanSearchPath, ReexportMergeDelta,
 };
 use fast_lean_kernel::parse::olean_private::load_module_closure_with_private;
+use fast_lean_kernel::receipt::{
+    diff_receipts, hash_file_handle, hash_file_streaming, is_compiler_trust_axiom,
+    is_standard_lean_axiom, pre_clean_output_path, sha256_hex, write_atomic, CanonicalExprHasher,
+    FailureKind, ReceiptInput, ReceiptTarget, ReceiptV1, TaintSet, TimingSidecarV1,
+    VerificationTaint, Verdict, VerifierInfo,
+};
 use fast_lean_kernel::types::{
     Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashSet;
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{self, BufReader, Read};
 use std::path::{Component, Path, PathBuf};
 use std::process;
@@ -46,6 +52,10 @@ struct CliArgs {
     public_only: bool,
     lazy_proofs: bool,
     wave_budget_mib: Option<u64>,
+    receipt_out: Option<String>,
+    timing_sidecar_out: Option<String>,
+    diff_receipt: Option<(String, String)>,
+    no_regressions: bool,
     stats: bool,
     json: bool,
     help: bool,
@@ -79,6 +89,7 @@ fn print_usage() {
          \x20 --olean <Module>         Verify Lean 4 .olean module closure (repeatable)\n\
          \x20 --kproof <File>          Verify Goldbach \"KPRF\\x01\" binary proof bundle (repeatable; combinable with --olean)\n\
          \x20 --serve-kproof           Run persistent JSONL daemon over stdin/stdout (combinable with --olean)\n\
+         \x20 --diff-receipt <B> <H>   Compare two Receipt v1 JSON files (offline regression gate)\n\
          \n\
          Options:\n\
          \x20 -j, --threads <N>        Worker threads (0 = all cores; default 1 for NDJSON, 0 for --olean/--kproof)\n\
@@ -91,8 +102,11 @@ fn print_usage() {
          \x20 --allow-unsafe           Use OleanLibrary policy (skip unsafe, typecheck partial & trust axioms)\n\
          \x20 --allowed-axioms <List>  Comma-separated axiom whitelist (repeatable; empty string forbids all axioms)\n\
          \x20 --check-axioms-of <Decl> Audit transitive axioms of target declaration(s) only (repeatable)\n\
+         \x20 --receipt-out <Path>     Write deterministic Receipt v1 JSON (no timing noise; pre-cleaned & atomic)\n\
+         \x20 --timing-sidecar-out <P> Write timing/RSS telemetry JSON sidecar separately from receipt\n\
+         \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
          \x20 --stats                  Print verification statistics to stderr\n\
-         \x20 --json                   Print benchmark JSON summary to stdout\n\
+         \x20 --json                   Print benchmark + Receipt v1 JSON summary to stdout\n\
          \x20 -h, --help               Show this help message"
     );
 }
@@ -151,6 +165,10 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         public_only: false,
         lazy_proofs: false,
         wave_budget_mib: None,
+        receipt_out: None,
+        timing_sidecar_out: None,
+        diff_receipt: None,
+        no_regressions: false,
         stats: false,
         json: false,
         help: false,
@@ -187,6 +205,42 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             "--lazy-proofs" => {
                 cli.lazy_proofs = true;
+            }
+            "--no-regressions" => {
+                cli.no_regressions = true;
+            }
+            "--diff-receipt" => {
+                if cli.diff_receipt.is_some() {
+                    return Err("--diff-receipt can only be specified once".to_string());
+                }
+                let base = it
+                    .next()
+                    .ok_or_else(|| "--diff-receipt requires <BASE> and <HEAD> paths".to_string())?;
+                let head = it
+                    .next()
+                    .ok_or_else(|| "--diff-receipt requires <BASE> and <HEAD> paths".to_string())?;
+                if base.is_empty() || head.is_empty() {
+                    return Err("--diff-receipt paths must be non-empty".to_string());
+                }
+                cli.diff_receipt = Some((base, head));
+            }
+            "--receipt-out" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--receipt-out requires a file path".to_string())?;
+                if val.is_empty() {
+                    return Err("--receipt-out path must be non-empty".to_string());
+                }
+                cli.receipt_out = Some(val);
+            }
+            "--timing-sidecar-out" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--timing-sidecar-out requires a file path".to_string())?;
+                if val.is_empty() {
+                    return Err("--timing-sidecar-out path must be non-empty".to_string());
+                }
+                cli.timing_sidecar_out = Some(val);
             }
             "--wave-budget-mib" => {
                 let val = it.next().ok_or_else(|| {
@@ -279,6 +333,20 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                 let val = &s["--wave-budget-mib=".len()..];
                 cli.wave_budget_mib = Some(parse_wave_budget_mib(val)?);
             }
+            s if s.starts_with("--receipt-out=") => {
+                let val = &s["--receipt-out=".len()..];
+                if val.is_empty() {
+                    return Err("--receipt-out path must be non-empty".to_string());
+                }
+                cli.receipt_out = Some(val.to_string());
+            }
+            s if s.starts_with("--timing-sidecar-out=") => {
+                let val = &s["--timing-sidecar-out=".len()..];
+                if val.is_empty() {
+                    return Err("--timing-sidecar-out path must be non-empty".to_string());
+                }
+                cli.timing_sidecar_out = Some(val.to_string());
+            }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(format!("unknown option: {s}"));
             }
@@ -291,6 +359,31 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         }
     }
 
+    if cli.no_regressions && cli.diff_receipt.is_none() {
+        return Err("--no-regressions requires --diff-receipt".to_string());
+    }
+    if cli.diff_receipt.is_some()
+        && (!cli.olean_modules.is_empty()
+            || !cli.kproof_files.is_empty()
+            || !cli.kproof_roots.is_empty()
+            || cli.input_file.is_some()
+            || cli.serve_kproof
+            || cli.public_only
+            || cli.lazy_proofs
+            || cli.policy.is_some()
+            || cli.allowed_axioms.is_some()
+            || !cli.check_axioms_of.is_empty()
+            || cli.receipt_out.is_some()
+            || cli.timing_sidecar_out.is_some())
+    {
+        return Err("--diff-receipt cannot be combined with verification options".to_string());
+    }
+    if cli.serve_kproof && (cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some()) {
+        return Err(
+            "--receipt-out and --timing-sidecar-out are not supported in --serve-kproof mode"
+                .to_string(),
+        );
+    }
     if !cli.olean_modules.is_empty() && cli.input_file.is_some() {
         return Err("cannot combine --olean with a positional NDJSON file".to_string());
     }
@@ -462,6 +555,9 @@ struct RunReport<'a> {
     kproof_parse_ms: f64,
     threads: usize,
     policy: CheckPolicy,
+    public_only: bool,
+    lazy_proofs: bool,
+    verifier_flags: &'a [String],
     load_summary: Option<&'a ModuleClosureSummary>,
     lazy_stats: Option<&'a LazyRunStats>,
     stats: &'a CheckStats,
@@ -472,6 +568,10 @@ struct RunReport<'a> {
     used_axioms: Option<&'a [String]>,
     disallowed_axioms: Option<&'a [String]>,
     checked_axiom_roots: Option<usize>,
+    receipt_inputs: &'a [ReceiptInput],
+    receipt_targets: &'a [ReceiptTarget],
+    receipt_axioms: &'a [String],
+    receipt_sorry_declarations: &'a [String],
 }
 
 fn policy_name(policy: CheckPolicy) -> &'static str {
@@ -487,6 +587,207 @@ fn outcome_exit_code(outcome: &KernelOutcome) -> i32 {
         KernelOutcome::Rejected(_) => 1,
         KernelOutcome::Declined(_) => 2,
     }
+}
+
+fn verifier_git_rev() -> &'static str {
+    option_env!("FLK_GIT_REV")
+        .or(option_env!("GIT_REV"))
+        .unwrap_or("unknown")
+}
+
+fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> {
+    let mut flags = vec![format!("mode={}", mode.as_str())];
+    match cli.policy {
+        Some(CheckPolicy::StrictArena) => flags.push("--strict-arena".to_string()),
+        Some(CheckPolicy::OleanLibrary) => flags.push("--allow-unsafe".to_string()),
+        None => {}
+    }
+    if cli.public_only {
+        flags.push("--public-only".to_string());
+    }
+    if cli.lazy_proofs {
+        flags.push("--lazy-proofs".to_string());
+    }
+    if let Some(allowed) = cli.allowed_axioms.as_deref() {
+        let mut sorted = allowed.to_vec();
+        sorted.sort();
+        sorted.dedup();
+        flags.push(format!("--allowed-axioms={}", sorted.join(",")));
+    }
+    if !cli.check_axioms_of.is_empty() {
+        let mut sorted = cli.check_axioms_of.clone();
+        sorted.sort();
+        sorted.dedup();
+        flags.push(format!("--check-axioms-of={}", sorted.join(",")));
+    }
+    flags.sort();
+    flags.dedup();
+    flags
+}
+
+fn classify_outcome_for_receipt(
+    outcome: &KernelOutcome,
+    taint: &TaintSet,
+) -> (Verdict, Option<FailureKind>, Option<String>) {
+    match outcome {
+        KernelOutcome::Accepted => (taint.verdict_for_accepted(), None, None),
+        KernelOutcome::Declined(reason) => {
+            let is_io = reason.starts_with("[kproof_io]")
+                || reason.starts_with("[olean_io]")
+                || reason.starts_with("cannot open ")
+                || reason.starts_with("metadata error ")
+                || reason.starts_with("read error ")
+                || reason.starts_with("mmap error ")
+                || reason.starts_with("I/O error");
+            if is_io {
+                (
+                    Verdict::ToolError,
+                    Some(FailureKind::IoError),
+                    Some(reason.clone()),
+                )
+            } else {
+                (
+                    Verdict::Declined,
+                    Some(FailureKind::UnsupportedFeature),
+                    Some(reason.clone()),
+                )
+            }
+        }
+        KernelOutcome::Rejected(err) => {
+            if err.code == "kproof_io" || err.code == "olean_io" {
+                (
+                    Verdict::ToolError,
+                    Some(FailureKind::IoError),
+                    Some(err.to_string()),
+                )
+            } else if matches!(
+                err.code,
+                "DISALLOWED_AXIOM" | "UNKNOWN_DECL" | "INVALID_AXIOM_ROOTS"
+            ) {
+                (
+                    Verdict::Rejected,
+                    Some(FailureKind::AxiomPolicyViolation),
+                    Some(err.to_string()),
+                )
+            } else if err.code == "PARSE_ERROR"
+                || err.code == "EMPTY_INPUT"
+                || err.code.starts_with("kproof_")
+                || err.code.starts_with("olean_")
+            {
+                (
+                    Verdict::Rejected,
+                    Some(FailureKind::ParseError),
+                    Some(err.to_string()),
+                )
+            } else {
+                (
+                    Verdict::Rejected,
+                    Some(FailureKind::TypeError),
+                    Some(err.to_string()),
+                )
+            }
+        }
+    }
+}
+
+fn build_receipt_and_sidecar(r: &RunReport<'_>) -> (ReceiptV1, TimingSidecarV1) {
+    let mut taint = TaintSet::empty();
+    if r.policy == CheckPolicy::OleanLibrary || r.stats.unsafe_skipped > 0 {
+        taint.insert(VerificationTaint::OleanLibraryUnsafeSkipped);
+    }
+    if r.public_only {
+        taint.insert(VerificationTaint::PublicOnlySkippedPrivate);
+    }
+    if r.lazy_proofs {
+        taint.insert(VerificationTaint::LazyProofsPartial);
+    }
+    if r.stats.trust_axioms > 0
+        || r.receipt_axioms
+            .iter()
+            .any(|a| is_compiler_trust_axiom(a))
+    {
+        taint.insert(VerificationTaint::TrustCompilerAxiomsPresent);
+    }
+    if !r.receipt_sorry_declarations.is_empty()
+        || r.receipt_axioms.iter().any(|a| a == "sorryAx")
+    {
+        taint.insert(VerificationTaint::SorryAxiomsPresent);
+    }
+    let allowed_permits_extra = r.allowed_axioms.is_some_and(|list| {
+        list.iter().any(|ax| {
+            !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx"
+        })
+    });
+    let used_has_extra = r.receipt_axioms.iter().any(|ax| {
+        !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx"
+    });
+    if allowed_permits_extra || used_has_extra {
+        taint.insert(VerificationTaint::PermittedExtraAxioms);
+    }
+
+    let (verdict, failure_kind, failure_reason) = classify_outcome_for_receipt(r.outcome, &taint);
+
+    let mut inputs = r.receipt_inputs.to_vec();
+    inputs.sort();
+    inputs.dedup();
+    let mut targets = r.receipt_targets.to_vec();
+    targets.sort();
+    targets.dedup();
+    let mut axioms = r.receipt_axioms.to_vec();
+    axioms.sort();
+    axioms.dedup();
+    let mut sorry_declarations = r.receipt_sorry_declarations.to_vec();
+    sorry_declarations.sort();
+    sorry_declarations.dedup();
+
+    let mut flags = r.verifier_flags.to_vec();
+    flags.sort();
+    flags.dedup();
+
+    let receipt = ReceiptV1 {
+        schema_version: 1,
+        verifier: VerifierInfo {
+            git_rev: verifier_git_rev().to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            policy: r.policy,
+            flags,
+        },
+        inputs,
+        targets,
+        verdict,
+        axioms,
+        sorry_declarations,
+        unsafe_skipped: r.stats.unsafe_skipped,
+        trust_axioms: r.stats.trust_axioms,
+        failure_kind,
+        failure_reason,
+        taint_reasons: taint.to_vec(),
+    };
+    debug_assert_eq!(receipt.validate_invariants(), Ok(()));
+
+    let kproof_parse_ms = json_non_neg_f64(r.kproof_parse_ms);
+    let load_s = json_non_neg_f64(
+        r.load_summary.map_or(0.0, |l| l.elapsed.as_secs_f64())
+            + r.lazy_stats.map_or(0.0, |l| l.loading_time.as_secs_f64())
+            + kproof_parse_ms / 1000.0,
+    );
+    let sidecar = TimingSidecarV1 {
+        threads: r.threads,
+        wall_s: json_non_neg_f64(r.total_wall.as_secs_f64()).max(1e-9),
+        elapsed_ms: json_non_neg_f64(r.total_wall.as_secs_f64() * 1000.0),
+        peak_rss_mib: json_non_neg_f64(r.rss_mib),
+        load_s,
+        dag_s: json_non_neg_f64(r.stats.dag_time.as_secs_f64()),
+        check_s: json_non_neg_f64(r.stats.check_time.as_secs_f64()),
+        kproof_parse_ms,
+        dag_nodes: r.stats.dag_nodes,
+        dag_edges: r.stats.dag_edges,
+        ideal_weighted_speedup: json_non_neg_f64(r.stats.ideal_weighted_speedup),
+        cache_hits: r.stats.cache_stats.hits,
+        cache_misses: r.stats.cache_stats.misses,
+    };
+
+    (receipt, sidecar)
 }
 
 fn print_stats_stderr(r: &RunReport<'_>) {
@@ -587,7 +888,7 @@ fn print_stats_stderr(r: &RunReport<'_>) {
     }
 }
 
-fn format_json_report(r: &RunReport<'_>) -> String {
+fn format_json_report_with_receipt(r: &RunReport<'_>, receipt: &ReceiptV1) -> String {
     let ok = matches!(r.outcome, KernelOutcome::Accepted);
     let exit_code = outcome_exit_code(r.outcome);
     let wall_s = json_non_neg_f64(r.total_wall.as_secs_f64()).max(1e-9);
@@ -647,6 +948,34 @@ fn format_json_report(r: &RunReport<'_>) -> String {
             r.checked_axiom_roots.unwrap_or(0)
         ));
     }
+    let taint_strs: Vec<String> = receipt
+        .taint_reasons
+        .iter()
+        .map(|t| t.as_str().to_string())
+        .collect();
+    extra_fields.push_str(&format!(
+        ", \"verdict\": {}, \"tainted\": {}",
+        json_escape(receipt.verdict.as_str()),
+        receipt.is_tainted()
+    ));
+    append_json_str_array_field(&mut extra_fields, "taint_reasons", &taint_strs);
+    append_json_str_array_field(&mut extra_fields, "axioms", &receipt.axioms);
+    append_json_str_array_field(
+        &mut extra_fields,
+        "sorry_declarations",
+        &receipt.sorry_declarations,
+    );
+    let fk_json = receipt
+        .failure_kind
+        .map_or_else(|| "null".to_string(), |k| json_escape(k.as_str()));
+    let fr_json = receipt
+        .failure_reason
+        .as_deref()
+        .map_or_else(|| "null".to_string(), json_escape);
+    extra_fields.push_str(&format!(
+        ", \"failure_kind\": {fk_json}, \"failure_reason\": {fr_json}"
+    ));
+
     let (outcome_str, err_field) = match r.outcome {
         KernelOutcome::Accepted => ("accepted", String::new()),
         KernelOutcome::Rejected(e) => (
@@ -658,7 +987,7 @@ fn format_json_report(r: &RunReport<'_>) -> String {
         }
     };
     format!(
-        "{{\"kernel\": \"fast-lean-kernel\", \"runs\": [{{\"module\": {}, \"mode\": {}, \"constants\": {}, \"decls\": {}, \"wall_s\": {:.6}, \"elapsed_ms\": {:.3}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"exit_code\": {}, \"policy\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}{}}}]}}",
+        "{{\"kernel\": \"fast-lean-kernel\", \"schema_version\": 1, \"runs\": [{{\"module\": {}, \"mode\": {}, \"constants\": {}, \"decls\": {}, \"wall_s\": {:.6}, \"elapsed_ms\": {:.3}, \"peak_rss_mib\": {:.3}, \"ok\": {}, \"outcome\": {}, \"exit_code\": {}, \"policy\": {}, \"threads\": {}, \"modules_loaded\": {}, \"load_s\": {:.6}, \"dag_s\": {:.6}, \"check_s\": {:.6}, \"safe_checked\": {}, \"inductive_blocks\": {}, \"unsafe_skipped\": {}, \"trust_axioms\": {}, \"dag_nodes\": {}, \"dag_edges\": {}, \"ideal_weighted_speedup\": {:.3}, \"cache_hits\": {}, \"cache_misses\": {}{}{}}}], \"receipt\": {}}}",
         json_escape(r.label),
         json_escape(r.mode.as_str()),
         r.stats.total_decls,
@@ -686,21 +1015,72 @@ fn format_json_report(r: &RunReport<'_>) -> String {
         r.stats.cache_stats.misses,
         extra_fields,
         err_field,
+        receipt.to_json_compact(),
     )
 }
 
-fn print_json_stdout(r: &RunReport<'_>) {
-    println!("{}", format_json_report(r));
+#[cfg(test)]
+fn format_json_report(r: &RunReport<'_>) -> String {
+    let (receipt, _) = build_receipt_and_sidecar(r);
+    format_json_report_with_receipt(r, &receipt)
 }
 
 fn finish_run(cli: &CliArgs, report: &RunReport<'_>) -> ! {
+    let need_artifacts =
+        cli.json || cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some();
+    let artifacts = need_artifacts.then(|| build_receipt_and_sidecar(report));
+
+    if let (Some(path), Some((receipt, _))) = (cli.receipt_out.as_deref(), artifacts.as_ref()) {
+        if let Err(err) = write_atomic(Path::new(path), receipt.to_json_pretty().as_bytes()) {
+            eprintln!("error: {err}");
+            process::exit(2);
+        }
+    }
+    if let (Some(path), Some((_, sidecar))) =
+        (cli.timing_sidecar_out.as_deref(), artifacts.as_ref())
+    {
+        if let Err(err) = write_atomic(Path::new(path), sidecar.to_json_pretty().as_bytes()) {
+            eprintln!("error: {err}");
+            process::exit(2);
+        }
+    }
+
     if cli.stats {
         print_stats_stderr(report);
     }
     if cli.json {
-        print_json_stdout(report);
+        if let Some((receipt, _)) = artifacts.as_ref() {
+            println!("{}", format_json_report_with_receipt(report, receipt));
+        }
     }
     exit_for_outcome(report.outcome);
+}
+
+fn run_diff_receipt_mode(base_path: &str, head_path: &str, cli: &CliArgs) -> ! {
+    let base = match ReceiptV1::from_file(Path::new(base_path)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error loading base receipt {base_path}: {err}");
+            process::exit(2);
+        }
+    };
+    let head = match ReceiptV1::from_file(Path::new(head_path)) {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("error loading head receipt {head_path}: {err}");
+            process::exit(2);
+        }
+    };
+    let diff = diff_receipts(&base, &head);
+    if cli.json {
+        println!("{}", diff.to_json());
+    } else {
+        print!("{}", diff.format_text());
+    }
+    if cli.no_regressions && diff.has_regressions() {
+        process::exit(1);
+    }
+    process::exit(0);
 }
 
 struct AxiomAuditReport {
@@ -1131,10 +1511,494 @@ fn collect_transitive_axioms_with_lazy(
 }
 
 fn is_compiler_trust_axiom_name(name: &str) -> bool {
-    matches!(
-        name,
-        "Lean.trustCompiler" | "Lean.ofReduceBool" | "Lean.ofReduceNat"
-    )
+    is_compiler_trust_axiom(name)
+}
+
+#[derive(Default)]
+struct ReceiptData {
+    targets: Vec<ReceiptTarget>,
+    axioms: Vec<String>,
+    sorry_declarations: Vec<String>,
+}
+
+#[derive(Copy, Clone, Default)]
+struct ReceiptCollectOpts {
+    include_targets: bool,
+    skip_sorry_scan: bool,
+}
+
+fn collect_all_arena_axioms(
+    arena: &GlobalArena,
+    lazy_axioms: Option<&LazyAxiomTracker>,
+) -> Vec<String> {
+    let mut used = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+        if !is_demoted {
+            if let Decl::Axiom { name, .. } = decl {
+                let formatted = arena.format_name(*name);
+                if seen.insert(formatted.clone()) {
+                    used.push(formatted);
+                }
+            }
+        }
+    }
+    used.sort();
+    used
+}
+
+fn resolve_scope_roots(
+    arena: &GlobalArena,
+    mode: RunMode,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
+    check_axioms_of: &[String],
+) -> (Vec<usize>, Vec<String>) {
+    let (mut roots, missing_roots) = if !check_axioms_of.is_empty() {
+        resolve_explicit_roots(arena, name_to_decls, check_axioms_of)
+    } else if mode == RunMode::OleanAndKProof {
+        let mut r = Vec::new();
+        for &name in kproof_root_names {
+            if let Some(indices) = name_to_decls.get(&name) {
+                r.extend_from_slice(indices);
+            }
+        }
+        if let Some(start) = delta_decl_start {
+            r.extend(start..arena.decls.len());
+        }
+        r.extend_from_slice(upgraded_indices);
+        (r, Vec::new())
+    } else {
+        ((0..arena.decls.len()).collect(), Vec::new())
+    };
+    roots.sort_unstable();
+    roots.dedup();
+    (roots, missing_roots)
+}
+
+fn collect_sorry_declarations_with_lazy(
+    arena: &GlobalArena,
+    name_to_decls: &FxHashMap<NameId, Vec<usize>>,
+    scope_roots: &[usize],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+) -> Vec<String> {
+    if arena.decls.is_empty()
+        || scope_roots.is_empty()
+        || arena.lookup_name_path(&["sorryAx"]).is_none()
+    {
+        return Vec::new();
+    }
+
+    let mut sorry_ax_indices = Vec::new();
+    let mut is_sorry_ax = vec![false; arena.decls.len()];
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+        if !is_demoted {
+            if let Decl::Axiom { name, .. } = decl {
+                if arena.format_name(*name) == "sorryAx" {
+                    is_sorry_ax[idx] = true;
+                    sorry_ax_indices.push(idx);
+                }
+            }
+        }
+    }
+    if sorry_ax_indices.is_empty() {
+        return Vec::new();
+    }
+
+    let mut extra_theorems_by_name: FxHashMap<NameId, Vec<(ExprId, ExprId)>> = FxHashMap::default();
+    for extra in arena.extra_theorems.iter().chain(extra_theorems.iter()) {
+        if let Decl::Theorem { name, ty, val, .. } = extra {
+            extra_theorems_by_name
+                .entry(*name)
+                .or_default()
+                .push((*ty, *val));
+        }
+    }
+
+    let wk = WellKnownNames::from_arena(arena);
+    let mut rev_adj: Vec<Vec<usize>> = vec![Vec::new(); arena.decls.len()];
+    let mut expr_stamp = vec![0u32; arena.expr_hot.len()];
+    let mut dep_stamp = vec![0u32; arena.decls.len()];
+    let mut expr_stack: Vec<ExprId> = Vec::new();
+
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        let stamp = (idx as u32).saturating_add(1);
+        expr_stack.clear();
+
+        let push_expr = |eid: ExprId, stamps: &mut [u32], stack: &mut Vec<ExprId>| {
+            if let Some(slot) = stamps.get_mut(eid.0 as usize) {
+                if *slot != stamp {
+                    *slot = stamp;
+                    stack.push(eid);
+                }
+            }
+        };
+        let add_name_deps = |target: NameId, rev: &mut [Vec<usize>], dstamp: &mut [u32]| {
+            if let Some(indices) = name_to_decls.get(&target) {
+                for &dep_idx in indices {
+                    if dep_idx != idx && dep_idx < rev.len() && dstamp[dep_idx] != stamp {
+                        dstamp[dep_idx] = stamp;
+                        rev[dep_idx].push(idx);
+                    }
+                }
+            }
+        };
+
+        match decl {
+            Decl::Axiom { name, ty, .. } => {
+                let is_demoted =
+                    lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
+                if is_demoted {
+                    if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&idx)) {
+                        for &dep_idx in deps {
+                            if dep_idx != idx
+                                && dep_idx < rev_adj.len()
+                                && dep_stamp[dep_idx] != stamp
+                            {
+                                dep_stamp[dep_idx] = stamp;
+                                rev_adj[dep_idx].push(idx);
+                            }
+                        }
+                    }
+                    if let Some(extras) = extra_theorems_by_name.get(name) {
+                        for &(ety, eval) in extras {
+                            push_expr(ety, &mut expr_stamp, &mut expr_stack);
+                            push_expr(eval, &mut expr_stamp, &mut expr_stack);
+                        }
+                    }
+                }
+            }
+            Decl::Theorem { name, ty, val, .. } => {
+                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
+                push_expr(*val, &mut expr_stamp, &mut expr_stack);
+                if let Some(extras) = extra_theorems_by_name.get(name) {
+                    for &(ety, eval) in extras {
+                        push_expr(ety, &mut expr_stamp, &mut expr_stack);
+                        push_expr(eval, &mut expr_stamp, &mut expr_stack);
+                    }
+                }
+            }
+            Decl::Definition { ty, val, .. } | Decl::Opaque { ty, val, .. } => {
+                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
+                push_expr(*val, &mut expr_stamp, &mut expr_stack);
+            }
+            Decl::Quot { ty, .. } => {
+                push_expr(*ty, &mut expr_stamp, &mut expr_stack);
+            }
+            Decl::Inductive(info) => {
+                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
+                for &sib in &info.all {
+                    add_name_deps(sib, &mut rev_adj, &mut dep_stamp);
+                }
+                for &ctor in &info.ctors {
+                    add_name_deps(ctor, &mut rev_adj, &mut dep_stamp);
+                }
+            }
+            Decl::Constructor(info) => {
+                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
+                add_name_deps(info.indep_ind, &mut rev_adj, &mut dep_stamp);
+            }
+            Decl::Recursor(info) => {
+                push_expr(info.ty, &mut expr_stamp, &mut expr_stack);
+                for &ind_n in &info.all {
+                    add_name_deps(ind_n, &mut rev_adj, &mut dep_stamp);
+                }
+                for rule in &info.rules {
+                    push_expr(rule.rhs, &mut expr_stamp, &mut expr_stack);
+                }
+            }
+        }
+
+        let mut implicit_seen = ImplicitDepFlags::default();
+        drain_expr_stack(
+            arena,
+            &wk,
+            &mut expr_stack,
+            &mut implicit_seen,
+            |eid| match expr_stamp.get_mut(eid.0 as usize) {
+                Some(slot) if *slot != stamp => {
+                    *slot = stamp;
+                    true
+                }
+                _ => false,
+            },
+            |target_name| {
+                add_name_deps(target_name, &mut rev_adj, &mut dep_stamp);
+            },
+        );
+    }
+
+    let mut reaches_sorry = vec![false; arena.decls.len()];
+    let mut queue = Vec::new();
+    for &s_idx in &sorry_ax_indices {
+        reaches_sorry[s_idx] = true;
+        queue.push(s_idx);
+    }
+    while let Some(cur) = queue.pop() {
+        for &parent in &rev_adj[cur] {
+            if !reaches_sorry[parent] {
+                reaches_sorry[parent] = true;
+                queue.push(parent);
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for &root in scope_roots {
+        if root < reaches_sorry.len() && reaches_sorry[root] && !is_sorry_ax[root] {
+            let formatted = arena.format_name(arena.decls[root].name());
+            if seen.insert(formatted.clone()) {
+                out.push(formatted);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_receipt_data(
+    arena: &GlobalArena,
+    mode: RunMode,
+    kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
+    check_axioms_of: &[String],
+    lazy_axioms: Option<&LazyAxiomTracker>,
+    extra_theorems: &[Decl],
+    audit: Option<&AxiomAuditReport>,
+    opts: ReceiptCollectOpts,
+) -> ReceiptData {
+    if arena.decls.is_empty() {
+        return ReceiptData::default();
+    }
+
+    // Fast path for plain `--json` without `--receipt-out` or `--check-axioms-of`:
+    // skip target hashing (`CanonicalExprHasher`) and skip building `name_to_decls`
+    // unless `sorryAx` actually exists in non-lazy / tracked scope.
+    if !opts.include_targets && check_axioms_of.is_empty() && mode != RunMode::OleanAndKProof {
+        let axioms = if let Some(a) = audit {
+            a.used_axioms.clone()
+        } else {
+            collect_all_arena_axioms(arena, lazy_axioms)
+        };
+        let sorry_declarations = if opts.skip_sorry_scan
+            || arena.lookup_name_path(&["sorryAx"]).is_none()
+        {
+            Vec::new()
+        } else {
+            let name_to_decls = build_name_to_decls(arena);
+            let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
+            collect_sorry_declarations_with_lazy(
+                arena,
+                &name_to_decls,
+                &scope_roots,
+                lazy_axioms,
+                extra_theorems,
+            )
+        };
+        return ReceiptData {
+            targets: Vec::new(),
+            axioms,
+            sorry_declarations,
+        };
+    }
+
+    let name_to_decls = build_name_to_decls(arena);
+    let (axiom_roots, _) = resolve_scope_roots(
+        arena,
+        mode,
+        &name_to_decls,
+        kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
+        check_axioms_of,
+    );
+
+    let axioms = if let Some(a) = audit.filter(|a| {
+        mode != RunMode::OleanAndKProof && a.checked_axiom_roots == axiom_roots.len()
+    }) {
+        a.used_axioms.clone()
+    } else {
+        collect_transitive_axioms_with_lazy(
+            arena,
+            &name_to_decls,
+            &axiom_roots,
+            lazy_axioms,
+            extra_theorems,
+        )
+    };
+    let sorry_declarations = if opts.skip_sorry_scan {
+        Vec::new()
+    } else {
+        collect_sorry_declarations_with_lazy(
+            arena,
+            &name_to_decls,
+            &axiom_roots,
+            lazy_axioms,
+            extra_theorems,
+        )
+    };
+
+    let targets = if opts.include_targets {
+        // Soundness invariant: `target_roots ⊆ axiom_roots` in every mode so no
+        // target can be attested in `receipt.targets` without full axiom/sorry auditing.
+        let target_roots = &axiom_roots;
+        let mut hasher = CanonicalExprHasher::new();
+        let mut out = Vec::with_capacity(target_roots.len());
+        for &idx in target_roots {
+            if let Some(decl) = arena.decls.get(idx) {
+                out.push(ReceiptTarget {
+                    name: arena.format_name(decl.name()),
+                    type_sha256: hasher.decl_type_sha256(arena, decl),
+                });
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    } else {
+        Vec::new()
+    };
+
+    ReceiptData {
+        targets,
+        axioms,
+        sorry_declarations,
+    }
+}
+
+fn canonical_olean_input_path(mod_name: &str, ext: &str) -> String {
+    format!("{}.{ext}", mod_name.replace('.', "/"))
+}
+
+fn normalize_slash_path(path: &Path) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut is_abs = false;
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => {
+                let s = p.as_os_str().to_string_lossy();
+                let stripped = s
+                    .strip_prefix(r"\\?\UNC\")
+                    .map(|rest| format!("//{rest}"))
+                    .or_else(|| s.strip_prefix(r"\\?\").map(str::to_string))
+                    .unwrap_or_else(|| s.into_owned());
+                parts.push(stripped.replace('\\', "/"));
+            }
+            Component::RootDir => is_abs = true,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|p| p != "..") {
+                    parts.pop();
+                } else if !is_abs {
+                    parts.push("..".to_string());
+                }
+            }
+            Component::Normal(seg) => {
+                parts.push(seg.to_string_lossy().into_owned());
+            }
+        }
+    }
+    let mut out = if is_abs {
+        if parts.first().is_some_and(|p| p.ends_with(':')) {
+            format!("{}/{}", parts[0], parts[1..].join("/"))
+        } else {
+            format!("/{}", parts.join("/"))
+        }
+    } else {
+        parts.join("/")
+    };
+    if out.is_empty() {
+        out.push('.');
+    }
+    out
+}
+
+fn canonical_input_file_path(raw: &str) -> String {
+    let p = Path::new(raw);
+    if let (Ok(cwd), Ok(canon)) = (
+        env::current_dir().and_then(fs::canonicalize),
+        fs::canonicalize(p),
+    ) {
+        if let Ok(rel) = canon.strip_prefix(&cwd) {
+            let norm = normalize_slash_path(rel);
+            if !norm.is_empty() && norm != "." {
+                return norm;
+            }
+        }
+    }
+    normalize_slash_path(p)
+}
+
+fn collect_olean_inputs(
+    search: &OleanSearchPath,
+    modules: &[String],
+    include_private: bool,
+    out: &mut Vec<ReceiptInput>,
+) {
+    let mut seen = HashSet::new();
+    for mod_name in modules {
+        if !seen.insert(mod_name.as_str()) {
+            continue;
+        }
+        let Ok(pub_path) = search.resolve(mod_name) else {
+            continue;
+        };
+        if let Ok(file) = File::open(&pub_path) {
+            if let Ok((bytes, sha256)) = hash_file_handle(file) {
+                out.push(ReceiptInput {
+                    kind: "olean".to_string(),
+                    path: canonical_olean_input_path(mod_name, "olean"),
+                    bytes,
+                    sha256,
+                });
+            }
+        }
+        if include_private {
+            let pub_parent = pub_path.parent().and_then(|p| fs::canonicalize(p).ok());
+            for (ext, kind) in [
+                ("olean.private", "olean_private"),
+                ("olean.server", "olean_server"),
+            ] {
+                let sib = pub_path.with_extension(ext);
+                let Ok(canon) = fs::canonicalize(&sib) else {
+                    continue;
+                };
+                if pub_parent.is_none() || canon.parent().map(Path::to_path_buf) != pub_parent {
+                    continue;
+                }
+                if let Ok(file) = File::open(&canon) {
+                    if let Ok((bytes, sha256)) = hash_file_handle(file) {
+                        out.push(ReceiptInput {
+                            kind: kind.to_string(),
+                            path: canonical_olean_input_path(mod_name, ext),
+                            bytes,
+                            sha256,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn record_kproof_input(path: &str, out: &mut Vec<ReceiptInput>) {
+    if let Ok((bytes, sha256)) = hash_file_streaming(Path::new(path)) {
+        out.push(ReceiptInput {
+            kind: "kproof".to_string(),
+            path: canonical_input_file_path(path),
+            bytes,
+            sha256,
+        });
+    }
 }
 
 fn loader_error_outcome(err: KernelError) -> KernelOutcome {
@@ -1145,15 +2009,22 @@ fn loader_error_outcome(err: KernelError) -> KernelOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn enforce_kproof_compiler_axiom_gate(
     arena: &GlobalArena,
     name_to_decls: &FxHashMap<NameId, Vec<usize>>,
     kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
     lazy_axioms: Option<&LazyAxiomTracker>,
     extra_theorems: &[Decl],
     outcome: &mut KernelOutcome,
 ) {
-    if !matches!(outcome, KernelOutcome::Accepted) || kproof_root_names.is_empty() {
+    if !matches!(outcome, KernelOutcome::Accepted)
+        || (kproof_root_names.is_empty()
+            && delta_decl_start.is_none_or(|start| start >= arena.decls.len())
+            && upgraded_indices.is_empty())
+    {
         return;
     }
     let mut roots = Vec::new();
@@ -1162,8 +2033,15 @@ fn enforce_kproof_compiler_axiom_gate(
             roots.extend_from_slice(indices);
         }
     }
+    if let Some(start) = delta_decl_start {
+        roots.extend(start..arena.decls.len());
+    }
+    roots.extend_from_slice(upgraded_indices);
     roots.sort_unstable();
     roots.dedup();
+    if roots.is_empty() {
+        return;
+    }
     let used = collect_transitive_axioms_with_lazy(
         arena,
         name_to_decls,
@@ -1205,6 +2083,8 @@ fn audit_axioms(
         arena,
         mode,
         kproof_root_names,
+        None,
+        &[],
         allowed,
         check_axioms_of,
         None,
@@ -1219,6 +2099,8 @@ fn audit_axioms_with_lazy(
     arena: &GlobalArena,
     mode: RunMode,
     kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
     lazy_axioms: Option<&LazyAxiomTracker>,
@@ -1238,21 +2120,15 @@ fn audit_axioms_with_lazy(
             &owned_map
         }
     };
-    let (mut roots, missing_roots) = if !check_axioms_of.is_empty() {
-        resolve_explicit_roots(arena, name_to_decls, check_axioms_of)
-    } else if mode == RunMode::OleanAndKProof {
-        let mut r = Vec::new();
-        for &name in kproof_root_names {
-            if let Some(indices) = name_to_decls.get(&name) {
-                r.extend_from_slice(indices);
-            }
-        }
-        (r, Vec::new())
-    } else {
-        ((0..arena.decls.len()).collect(), Vec::new())
-    };
-    roots.sort_unstable();
-    roots.dedup();
+    let (roots, missing_roots) = resolve_scope_roots(
+        arena,
+        mode,
+        name_to_decls,
+        kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
+        check_axioms_of,
+    );
     let checked_axiom_roots = roots.len();
 
     let used_axioms = collect_transitive_axioms_with_lazy(
@@ -1330,28 +2206,55 @@ fn build_run_label(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fail_loaded_arena(
     arena: &GlobalArena,
     mode: RunMode,
     kproof_root_names: &[NameId],
+    delta_decl_start: Option<usize>,
+    upgraded_indices: &[usize],
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
+    extra_theorems: &[Decl],
+    receipt_summary_needed: bool,
+    receipt_opts: ReceiptCollectOpts,
     err: KernelError,
-) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>, ReceiptData) {
     let stats = CheckStats {
         total_decls: arena.num_decls(),
         ..CheckStats::default()
     };
     let mut outcome = loader_error_outcome(err);
-    let audit = audit_axioms(
+    let audit = audit_axioms_with_lazy(
         arena,
         mode,
         kproof_root_names,
+        delta_decl_start,
+        upgraded_indices,
         allowed,
         check_axioms_of,
+        None,
+        extra_theorems,
+        None,
         &mut outcome,
     );
-    (outcome, stats, audit)
+    let receipt_data = if receipt_summary_needed {
+        collect_receipt_data(
+            arena,
+            mode,
+            kproof_root_names,
+            delta_decl_start,
+            upgraded_indices,
+            check_axioms_of,
+            None,
+            extra_theorems,
+            audit.as_ref(),
+            receipt_opts,
+        )
+    } else {
+        ReceiptData::default()
+    };
+    (outcome, stats, audit, receipt_data)
 }
 
 fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
@@ -1368,6 +2271,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     } else {
         CheckPolicy::OleanLibrary
     });
+    let full_receipt = cli.receipt_out.is_some();
+    let receipt_summary_needed = full_receipt || cli.json;
+    let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
+    let track_theorem_val_deps =
+        full_receipt || !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
+    let receipt_opts = ReceiptCollectOpts {
+        include_targets: target_hashing_needed,
+        skip_sorry_scan: cli.lazy_proofs && !track_theorem_val_deps,
+    };
+    let verifier_flags = build_verifier_flags(cli, mode);
     let wall_start = Instant::now();
 
     let mut arena = GlobalArena::new();
@@ -1375,10 +2288,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut lazy_stats: Option<LazyRunStats> = None;
     let mut kproof_modules = Vec::with_capacity(cli.kproof_files.len());
     let mut kproof_parse_ms = 0.0f64;
+    let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
+    let olean_search = (!cli.olean_modules.is_empty()).then(|| build_search_path(&cli.lean_paths));
+    let mut olean_modules_for_receipt: Vec<String> = Vec::new();
+    let mut attempted_kproof_paths: Vec<&str> = Vec::new();
 
-    let (outcome, stats, audit) = (|| {
+    let (outcome, stats, audit, receipt_data, total_wall) = (|| {
         if cli.lazy_proofs {
-            let search = build_search_path(&cli.lean_paths);
+            let search = olean_search
+                .as_ref()
+                .expect("lazy_proofs requires --olean");
             let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
             let lazy_opts = LazyLoadOptions {
                 base: LoadOptions::default(),
@@ -1392,11 +2311,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             };
             let mut session = StreamingOleanSession::new(config);
             let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
-            let track_theorem_val_deps =
-                !cli.check_axioms_of.is_empty() || !cli.kproof_files.is_empty();
-            let mut axiom_tracker = (audit_needed || !cli.kproof_files.is_empty())
-                .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
+            let mut axiom_tracker =
+                (receipt_summary_needed || audit_needed || !cli.kproof_files.is_empty())
+                    .then(|| LazyAxiomTracker::new(track_theorem_val_deps));
             let mut hook_outcome: Option<KernelOutcome> = None;
+            let mut loaded_modules: Vec<String> = Vec::new();
             let mut partial_waves = 0usize;
             let mut partial_modules = 0usize;
             let mut partial_thms_stripped = 0usize;
@@ -1405,7 +2324,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut partial_reclaimed_exprs = 0usize;
 
             let lazy_res = load_closure_lazy_with_two_phase_hooks(
-                &search,
+                search,
                 &cli.olean_modules,
                 &lazy_opts,
                 req_threads,
@@ -1413,6 +2332,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     LazyWaveStage::Durable(dctx) => {
                         partial_waves = dctx.wave_index + 1;
                         partial_modules += dctx.module_names.len();
+                        if full_receipt {
+                            loaded_modules.extend(dctx.module_names.iter().cloned());
+                        }
                         partial_retained_exprs = wave_arena.num_exprs();
                         partial_peak_exprs = partial_peak_exprs.max(partial_retained_exprs);
 
@@ -1472,6 +2394,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     });
                 }
                 Err(err) => {
+                    let total_wall = wall_start.elapsed();
                     let stats = session.stats();
                     lazy_stats = Some(LazyRunStats {
                         modules: partial_modules,
@@ -1483,23 +2406,34 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         retained_exprs: partial_retained_exprs,
                         peak_exprs: partial_peak_exprs,
                         discovery_time: Duration::ZERO,
-                        loading_time: wall_start
-                            .elapsed()
+                        loading_time: total_wall
                             .saturating_sub(stats.dag_time + stats.check_time),
                     });
+                    if full_receipt {
+                        olean_modules_for_receipt = loaded_modules;
+                    }
                     let outcome = hook_outcome.unwrap_or_else(|| loader_error_outcome(err));
                     return (
                         outcome,
                         stats,
                         empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
                     );
                 }
             }
 
+            if full_receipt {
+                olean_modules_for_receipt = loaded_modules;
+            }
+
+            let delta_decl_start = arena.num_decls();
+            let mut all_upgraded_indices = Vec::new();
             let mut kproof_root_names = Vec::new();
             let mut extra_theorems = Vec::new();
             let mut outcome = KernelOutcome::Accepted;
             for path in &cli.kproof_files {
+                attempted_kproof_paths.push(path.as_str());
                 let kproof_start = arena.num_decls();
                 let (kp_stats, merge_delta) = match load_kproof_overlay_daemon(
                     Path::new(path),
@@ -1519,6 +2453,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     .iter()
                     .map(|(idx, _, _)| *idx)
                     .collect();
+                for &u in &upgraded_indices {
+                    if u < delta_decl_start && !all_upgraded_indices.contains(&u) {
+                        all_upgraded_indices.push(u);
+                    }
+                }
                 if let Err(err) =
                     topo_sort_arena_range_with_upgrades(&mut arena, kproof_start, &upgraded_indices)
                 {
@@ -1540,6 +2479,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
 
             let need_name_map = !kproof_root_names.is_empty()
+                || delta_decl_start < arena.num_decls()
+                || !all_upgraded_indices.is_empty()
                 || cli.allowed_axioms.is_some()
                 || !cli.check_axioms_of.is_empty();
             let name_to_decls = need_name_map.then(|| build_name_to_decls(&arena));
@@ -1548,6 +2489,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     &arena,
                     map,
                     &kproof_root_names,
+                    Some(delta_decl_start),
+                    &all_upgraded_indices,
                     axiom_tracker.as_ref(),
                     &extra_theorems,
                     &mut outcome,
@@ -1557,6 +2500,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &arena,
                 mode,
                 &kproof_root_names,
+                Some(delta_decl_start),
+                &all_upgraded_indices,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 axiom_tracker.as_ref(),
@@ -1564,22 +2509,38 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 name_to_decls.as_ref(),
                 &mut outcome,
             );
-            return (outcome, session.stats(), audit);
+            let total_wall = wall_start.elapsed();
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    Some(delta_decl_start),
+                    &all_upgraded_indices,
+                    &cli.check_axioms_of,
+                    axiom_tracker.as_ref(),
+                    &extra_theorems,
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            return (outcome, session.stats(), audit, receipt_data, total_wall);
         }
 
-        if !cli.olean_modules.is_empty() {
-            let search = build_search_path(&cli.lean_paths);
+        if let Some(search) = olean_search.as_ref() {
             let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
                 if cli.public_only {
                     load_module_closure_parallel(
-                        &search,
+                        search,
                         &cli.olean_modules,
                         LoadOptions::default(),
                         req_threads,
                     )
                 } else {
                     load_module_closure_with_private(
-                        &search,
+                        search,
                         &cli.olean_modules,
                         LoadOptions::default(),
                         req_threads,
@@ -1588,14 +2549,20 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 };
             match load_res {
                 Ok((loaded, summary)) => {
+                    if full_receipt {
+                        olean_modules_for_receipt = summary.load_order.clone();
+                    }
                     arena = loaded;
                     load_summary = Some(summary);
                 }
                 Err(err) => {
+                    let total_wall = wall_start.elapsed();
                     return (
                         loader_error_outcome(err),
                         CheckStats::default(),
                         empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
                     );
                 }
             }
@@ -1607,14 +2574,21 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             // then strictly verify every untrusted `.kproof` delta declaration and upgraded base
             // theorem under `CheckPolicy::StrictArena`.
             if let Err(err) = topo_sort_olean_arena(&mut arena) {
-                return fail_loaded_arena(
+                let total_wall = wall_start.elapsed();
+                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                     &arena,
                     mode,
                     &kproof_root_names,
+                    None,
+                    &[],
                     cli.allowed_axioms.as_deref(),
                     &cli.check_axioms_of,
+                    &[],
+                    receipt_summary_needed,
+                    receipt_opts,
                     err,
                 );
+                return (outcome, stats, audit, receipt_data, total_wall);
             }
             let base_config = CheckConfig {
                 num_threads: req_threads,
@@ -1633,7 +2607,24 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &cli.check_axioms_of,
                         &mut base_outcome,
                     );
-                    return (base_outcome, base_stats, audit);
+                    let total_wall = wall_start.elapsed();
+                    let receipt_data = if receipt_summary_needed {
+                        collect_receipt_data(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            None,
+                            &[],
+                            &cli.check_axioms_of,
+                            None,
+                            &[],
+                            audit.as_ref(),
+                            receipt_opts,
+                        )
+                    } else {
+                        ReceiptData::default()
+                    };
+                    return (base_outcome, base_stats, audit, receipt_data, total_wall);
                 }
             };
 
@@ -1641,6 +2632,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
             let mut all_extra_theorems: Vec<Decl> = Vec::new();
             for path in &cli.kproof_files {
+                attempted_kproof_paths.push(path.as_str());
                 match load_kproof_overlay_daemon(
                     Path::new(path),
                     &mut arena,
@@ -1657,14 +2649,21 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         all_extra_theorems.extend(merge_delta.extra_theorems);
                     }
                     Err(err) => {
-                        return fail_loaded_arena(
+                        let total_wall = wall_start.elapsed();
+                        let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                             &arena,
                             mode,
                             &kproof_root_names,
+                            Some(base_decl_len),
+                            &all_upgraded_indices,
                             cli.allowed_axioms.as_deref(),
                             &cli.check_axioms_of,
+                            &all_extra_theorems,
+                            receipt_summary_needed,
+                            receipt_opts,
                             err,
                         );
+                        return (outcome, stats, audit, receipt_data, total_wall);
                     }
                 }
             }
@@ -1674,14 +2673,21 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 base_decl_len,
                 &all_upgraded_indices,
             ) {
-                return fail_loaded_arena(
+                let total_wall = wall_start.elapsed();
+                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                     &arena,
                     mode,
                     &kproof_root_names,
+                    Some(base_decl_len),
+                    &all_upgraded_indices,
                     cli.allowed_axioms.as_deref(),
                     &cli.check_axioms_of,
+                    &all_extra_theorems,
+                    receipt_summary_needed,
+                    receipt_opts,
                     err,
                 );
+                return (outcome, stats, audit, receipt_data, total_wall);
             }
 
             let (mut outcome, delta_stats) = session.check_delta_with_policy(
@@ -1711,6 +2717,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &arena,
                 &name_to_decls,
                 &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
                 None,
                 &all_extra_theorems,
                 &mut outcome,
@@ -1719,6 +2727,8 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &arena,
                 mode,
                 &kproof_root_names,
+                Some(base_decl_len),
+                &all_upgraded_indices,
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
                 None,
@@ -1726,37 +2736,69 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 Some(&name_to_decls),
                 &mut outcome,
             );
-            return (outcome, stats, audit);
+            let total_wall = wall_start.elapsed();
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    Some(base_decl_len),
+                    &all_upgraded_indices,
+                    &cli.check_axioms_of,
+                    None,
+                    &all_extra_theorems,
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            return (outcome, stats, audit, receipt_data, total_wall);
         }
 
         for path in &cli.kproof_files {
+            attempted_kproof_paths.push(path.as_str());
             match load_kproof_overlay(Path::new(path), &mut arena, &mut kproof_root_names) {
                 Ok(kp_stats) => {
                     kproof_modules.push(kp_stats.header.module_name);
                     kproof_parse_ms += kp_stats.parse_ms;
                 }
                 Err(err) => {
-                    return fail_loaded_arena(
+                    let total_wall = wall_start.elapsed();
+                    let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                         &arena,
                         mode,
                         &kproof_root_names,
+                        None,
+                        &[],
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
+                        &[],
+                        receipt_summary_needed,
+                        receipt_opts,
                         err,
                     );
+                    return (outcome, stats, audit, receipt_data, total_wall);
                 }
             }
         }
 
         if let Err(err) = topo_sort_olean_arena(&mut arena) {
-            return fail_loaded_arena(
+            let total_wall = wall_start.elapsed();
+            let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
                 &arena,
                 mode,
                 &kproof_root_names,
+                None,
+                &[],
                 cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
+                &[],
+                receipt_summary_needed,
+                receipt_opts,
                 err,
             );
+            return (outcome, stats, audit, receipt_data, total_wall);
         }
 
         let config = CheckConfig {
@@ -1773,8 +2815,39 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             &cli.check_axioms_of,
             &mut outcome,
         );
-        (outcome, stats, audit)
+        let total_wall = wall_start.elapsed();
+        let receipt_data = if receipt_summary_needed {
+            collect_receipt_data(
+                &arena,
+                mode,
+                &kproof_root_names,
+                None,
+                &[],
+                &cli.check_axioms_of,
+                None,
+                &[],
+                audit.as_ref(),
+                receipt_opts,
+            )
+        } else {
+            ReceiptData::default()
+        };
+        (outcome, stats, audit, receipt_data, total_wall)
     })();
+
+    if full_receipt {
+        if let Some(search) = olean_search.as_ref() {
+            collect_olean_inputs(
+                search,
+                &olean_modules_for_receipt,
+                cli.lazy_proofs || !cli.public_only,
+                &mut receipt_inputs,
+            );
+        }
+        for path in attempted_kproof_paths {
+            record_kproof_input(path, &mut receipt_inputs);
+        }
+    }
 
     let label = build_run_label(mode, &cli.olean_modules, &cli.kproof_files, &kproof_modules);
     let report = RunReport {
@@ -1786,16 +2859,23 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         kproof_parse_ms,
         threads: eff_threads,
         policy,
+        public_only: cli.public_only,
+        lazy_proofs: cli.lazy_proofs,
+        verifier_flags: &verifier_flags,
         load_summary: load_summary.as_ref(),
         lazy_stats: lazy_stats.as_ref(),
         stats: &stats,
-        total_wall: wall_start.elapsed(),
+        total_wall,
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
         used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
         disallowed_axioms: audit.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
         checked_axiom_roots: audit.as_ref().map(|a| a.checked_axiom_roots),
+        receipt_inputs: &receipt_inputs,
+        receipt_targets: &receipt_data.targets,
+        receipt_axioms: &receipt_data.axioms,
+        receipt_sorry_declarations: &receipt_data.sorry_declarations,
     };
     finish_run(cli, &report);
 }
@@ -1805,7 +2885,16 @@ fn check_ndjson_bytes_for_audit(
     config: CheckConfig,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
-) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+    receipt_summary_needed: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Option<Instant>,
+) -> (
+    KernelOutcome,
+    CheckStats,
+    Option<AxiomAuditReport>,
+    ReceiptData,
+    Duration,
+) {
     if bytes
         .iter()
         .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
@@ -1814,6 +2903,8 @@ fn check_ndjson_bytes_for_audit(
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
+            ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         );
     }
     match parse_ndjson(bytes) {
@@ -1827,27 +2918,60 @@ fn check_ndjson_bytes_for_audit(
                 check_axioms_of,
                 &mut outcome,
             );
-            (outcome, stats, audit)
+            let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    RunMode::Ndjson,
+                    &[],
+                    None,
+                    &[],
+                    check_axioms_of,
+                    None,
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            (outcome, stats, audit, receipt_data, total_wall)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             KernelOutcome::Declined(e.detail),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
+            ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         ),
         Err(e) => (
             KernelOutcome::Rejected(e),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
+            ReceiptData::default(),
+            wall_start.map_or(Duration::ZERO, |t| t.elapsed()),
         ),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
-) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
+) -> (
+    KernelOutcome,
+    CheckStats,
+    Option<AxiomAuditReport>,
+    Vec<ReceiptInput>,
+    ReceiptData,
+    Duration,
+) {
     let file = match File::open(path) {
         Ok(f) => f,
         Err(e) => {
@@ -1855,6 +2979,9 @@ fn check_ndjson_file_for_audit(
                 KernelOutcome::Declined(format!("cannot open {path}: {e}")),
                 CheckStats::default(),
                 empty_audit_report(allowed, check_axioms_of),
+                Vec::new(),
+                ReceiptData::default(),
+                wall_start.elapsed(),
             );
         }
     };
@@ -1865,14 +2992,31 @@ fn check_ndjson_file_for_audit(
                 KernelOutcome::Declined(format!("metadata error {path}: {e}")),
                 CheckStats::default(),
                 empty_audit_report(allowed, check_axioms_of),
+                Vec::new(),
+                ReceiptData::default(),
+                wall_start.elapsed(),
             );
         }
     };
     if meta.len() == 0 {
+        let total_wall = wall_start.elapsed();
+        let inputs = if include_inputs {
+            vec![ReceiptInput {
+                kind: "ndjson".to_string(),
+                path: canonical_input_file_path(path),
+                bytes: 0,
+                sha256: sha256_hex(b""),
+            }]
+        } else {
+            Vec::new()
+        };
         return (
             KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty file")),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
+            inputs,
+            ReceiptData::default(),
+            total_wall,
         );
     }
     let mut bytes = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
@@ -1881,9 +3025,31 @@ fn check_ndjson_file_for_audit(
             KernelOutcome::Declined(format!("read error {path}: {e}")),
             CheckStats::default(),
             empty_audit_report(allowed, check_axioms_of),
+            Vec::new(),
+            ReceiptData::default(),
+            wall_start.elapsed(),
         );
     }
-    check_ndjson_bytes_for_audit(&bytes, config, allowed, check_axioms_of)
+    let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_bytes_for_audit(
+        &bytes,
+        config,
+        allowed,
+        check_axioms_of,
+        receipt_summary_needed,
+        receipt_opts,
+        Some(wall_start),
+    );
+    let inputs = if include_inputs {
+        vec![ReceiptInput {
+            kind: "ndjson".to_string(),
+            path: canonical_input_file_path(path),
+            bytes: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+        }]
+    } else {
+        Vec::new()
+    };
+    (outcome, stats, audit, inputs, receipt_data, total_wall)
 }
 
 fn name_needs_formatted_fallback(arena: &GlobalArena, mut nid: NameId) -> bool {
@@ -2686,6 +3852,15 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     }
 }
 
+struct NdjsonReadOutcome {
+    outcome: KernelOutcome,
+    stats: CheckStats,
+    audit: Option<AxiomAuditReport>,
+    inputs: Vec<ReceiptInput>,
+    receipt_data: ReceiptData,
+    total_wall: Duration,
+}
+
 fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
@@ -2702,10 +3877,94 @@ fn read_ndjson_from_reader<R: Read>(
         );
     }
     if audit_needed {
-        check_ndjson_bytes_for_audit(&buf, config, allowed, check_axioms_of)
+        let (outcome, stats, audit, _, _) = check_ndjson_bytes_for_audit(
+            &buf,
+            config,
+            allowed,
+            check_axioms_of,
+            false,
+            ReceiptCollectOpts::default(),
+            None,
+        );
+        (outcome, stats, audit)
     } else {
         let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
         (outcome, stats, None)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_for_receipt<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    audit_needed: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
+) -> NdjsonReadOutcome {
+    if !receipt_summary_needed && !include_inputs {
+        let (outcome, stats, audit) =
+            read_ndjson_from_reader(reader, config, audit_needed, allowed, check_axioms_of);
+        return NdjsonReadOutcome {
+            outcome,
+            stats,
+            audit,
+            inputs: Vec::new(),
+            receipt_data: ReceiptData::default(),
+            total_wall: wall_start.elapsed(),
+        };
+    }
+    let mut buf = Vec::new();
+    if let Err(e) = reader.read_to_end(&mut buf) {
+        return NdjsonReadOutcome {
+            outcome: KernelOutcome::Declined(format!("I/O error reading stdin: {e}")),
+            stats: CheckStats::default(),
+            audit: empty_audit_report(allowed, check_axioms_of),
+            inputs: Vec::new(),
+            receipt_data: ReceiptData::default(),
+            total_wall: wall_start.elapsed(),
+        };
+    }
+    let (outcome, stats, audit, receipt_data, total_wall) =
+        if audit_needed || receipt_summary_needed {
+            check_ndjson_bytes_for_audit(
+                &buf,
+                config,
+                allowed,
+                check_axioms_of,
+                receipt_summary_needed,
+                receipt_opts,
+                Some(wall_start),
+            )
+        } else {
+            let (outcome, stats) = check_ndjson_bytes_with_config(&buf, config);
+            (
+                outcome,
+                stats,
+                None,
+                ReceiptData::default(),
+                wall_start.elapsed(),
+            )
+        };
+    let mut inputs = Vec::new();
+    if include_inputs {
+        inputs.push(ReceiptInput {
+            kind: "ndjson_stdin".to_string(),
+            path: "<stdin>".to_string(),
+            bytes: buf.len() as u64,
+            sha256: sha256_hex(&buf),
+        });
+    }
+    NdjsonReadOutcome {
+        outcome,
+        stats,
+        audit,
+        inputs,
+        receipt_data,
+        total_wall,
     }
 }
 
@@ -2722,6 +3981,23 @@ fn main() {
     if cli.help {
         print_usage();
         process::exit(0);
+    }
+
+    if let Some((base, head)) = cli.diff_receipt.as_ref() {
+        run_diff_receipt_mode(base, head, &cli);
+    }
+
+    if let Some(path) = cli.receipt_out.as_deref() {
+        if let Err(e) = pre_clean_output_path(std::path::Path::new(path)) {
+            eprintln!("error: cannot prepare --receipt-out `{path}`: {e}");
+            process::exit(2);
+        }
+    }
+    if let Some(path) = cli.timing_sidecar_out.as_deref() {
+        if let Err(e) = pre_clean_output_path(std::path::Path::new(path)) {
+            eprintln!("error: cannot prepare --timing-sidecar-out `{path}`: {e}");
+            process::exit(2);
+        }
     }
 
     if cli.serve_kproof {
@@ -2743,44 +4019,107 @@ fn main() {
     };
 
     let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
-    let wall_start = Instant::now();
-    let (label, outcome, stats, audit) = if let Some(path) = cli.input_file.as_deref() {
-        if audit_needed {
-            let (outcome, stats, audit) = check_ndjson_file_for_audit(
-                path,
-                config,
-                cli.allowed_axioms.as_deref(),
-                &cli.check_axioms_of,
-            );
-            (path.to_string(), outcome, stats, audit)
-        } else {
-            let (outcome, stats) = check_file_with_config(path, config);
-            (path.to_string(), outcome, stats, None)
-        }
-    } else if let Ok(in_path) = env::var("IN") {
-        if audit_needed {
-            let (outcome, stats, audit) = check_ndjson_file_for_audit(
-                &in_path,
-                config,
-                cli.allowed_axioms.as_deref(),
-                &cli.check_axioms_of,
-            );
-            (in_path, outcome, stats, audit)
-        } else {
-            let (outcome, stats) = check_file_with_config(&in_path, config);
-            (in_path, outcome, stats, None)
-        }
-    } else {
-        let mut stdin = io::stdin();
-        let (outcome, stats, audit) = read_ndjson_from_reader(
-            &mut stdin,
-            config,
-            audit_needed,
-            cli.allowed_axioms.as_deref(),
-            &cli.check_axioms_of,
-        );
-        ("<stdin>".to_string(), outcome, stats, audit)
+    let full_receipt = cli.receipt_out.is_some();
+    let receipt_summary_needed = cli.json || full_receipt;
+    let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
+    let receipt_opts = ReceiptCollectOpts {
+        include_targets: target_hashing_needed,
+        skip_sorry_scan: !receipt_summary_needed,
     };
+    let verifier_flags = build_verifier_flags(&cli, RunMode::Ndjson);
+    let wall_start = Instant::now();
+    let (label, outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
+        if let Some(path) = cli.input_file.as_deref() {
+            if audit_needed || receipt_summary_needed {
+                let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
+                    check_ndjson_file_for_audit(
+                        path,
+                        config,
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        receipt_summary_needed,
+                        full_receipt,
+                        receipt_opts,
+                        wall_start,
+                    );
+                (
+                    path.to_string(),
+                    outcome,
+                    stats,
+                    audit,
+                    receipt_inputs,
+                    receipt_data,
+                    total_wall,
+                )
+            } else {
+                let (outcome, stats) = check_file_with_config(path, config);
+                (
+                    path.to_string(),
+                    outcome,
+                    stats,
+                    None,
+                    Vec::new(),
+                    ReceiptData::default(),
+                    wall_start.elapsed(),
+                )
+            }
+        } else if let Ok(in_path) = env::var("IN") {
+            if audit_needed || receipt_summary_needed {
+                let (outcome, stats, audit, receipt_inputs, receipt_data, total_wall) =
+                    check_ndjson_file_for_audit(
+                        &in_path,
+                        config,
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        receipt_summary_needed,
+                        full_receipt,
+                        receipt_opts,
+                        wall_start,
+                    );
+                (
+                    in_path,
+                    outcome,
+                    stats,
+                    audit,
+                    receipt_inputs,
+                    receipt_data,
+                    total_wall,
+                )
+            } else {
+                let (outcome, stats) = check_file_with_config(&in_path, config);
+                (
+                    in_path,
+                    outcome,
+                    stats,
+                    None,
+                    Vec::new(),
+                    ReceiptData::default(),
+                    wall_start.elapsed(),
+                )
+            }
+        } else {
+            let mut stdin = io::stdin();
+            let res = read_ndjson_from_reader_for_receipt(
+                &mut stdin,
+                config,
+                audit_needed,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                receipt_summary_needed,
+                full_receipt,
+                receipt_opts,
+                wall_start,
+            );
+            (
+                "<stdin>".to_string(),
+                res.outcome,
+                res.stats,
+                res.audit,
+                res.inputs,
+                res.receipt_data,
+                res.total_wall,
+            )
+        };
     let report = RunReport {
         mode: RunMode::Ndjson,
         label: &label,
@@ -2790,16 +4129,23 @@ fn main() {
         kproof_parse_ms: 0.0,
         threads: eff_threads,
         policy,
+        public_only: cli.public_only,
+        lazy_proofs: cli.lazy_proofs,
+        verifier_flags: &verifier_flags,
         load_summary: None,
         lazy_stats: None,
         stats: &stats,
-        total_wall: wall_start.elapsed(),
+        total_wall,
         rss_mib: peak_rss_mib(),
         outcome: &outcome,
         allowed_axioms: cli.allowed_axioms.as_deref(),
         used_axioms: audit.as_ref().map(|a| a.used_axioms.as_slice()),
         disallowed_axioms: audit.as_ref().and_then(|a| a.disallowed_axioms.as_deref()),
         checked_axiom_roots: audit.as_ref().map(|a| a.checked_axiom_roots),
+        receipt_inputs: &receipt_inputs,
+        receipt_targets: &receipt_data.targets,
+        receipt_axioms: &receipt_data.axioms,
+        receipt_sorry_declarations: &receipt_data.sorry_declarations,
     };
 
     finish_run(&cli, &report);
@@ -3025,6 +4371,9 @@ mod tests {
             kproof_parse_ms: 0.0,
             threads: 4,
             policy: CheckPolicy::OleanLibrary,
+            public_only: false,
+            lazy_proofs: false,
+            verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
             stats: &stats,
@@ -3035,12 +4384,21 @@ mod tests {
             used_axioms: None,
             disallowed_axioms: None,
             checked_axiom_roots: None,
+            receipt_inputs: &[],
+            receipt_targets: &[],
+            receipt_axioms: &[],
+            receipt_sorry_declarations: &[],
         };
         let json = format_json_report(&report);
         assert!(json.contains("\"kernel\": \"fast-lean-kernel\""));
+        assert!(json.contains("\"schema_version\": 1"));
         assert!(json.contains("\"mode\": \"olean\""));
         assert!(json.contains("\"module\": \"Init.Prelude,Init.Core\""));
         assert!(json.contains("\"policy\": \"olean_library\""));
+        assert!(json.contains("\"verdict\": \"tainted_verified\""));
+        assert!(json.contains("\"tainted\": true"));
+        assert!(json.contains("\"taint_reasons\": [\"olean_library_unsafe_skipped\"]"));
+        assert!(json.contains("\"receipt\": {"));
         assert!(json.contains("\"modules\": [\"Init.Prelude\", \"Init.Core\"]"));
         assert!(json.contains("\"decls\": 12"));
         assert!(json.contains("\"exit_code\": 0"));
@@ -3065,6 +4423,9 @@ mod tests {
             kproof_parse_ms: 1.25,
             threads: 1,
             policy: CheckPolicy::StrictArena,
+            public_only: false,
+            lazy_proofs: false,
+            verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
             stats: &stats,
@@ -3075,10 +4436,15 @@ mod tests {
             used_axioms: Some(&used),
             disallowed_axioms: Some(&disallowed),
             checked_axiom_roots: Some(2),
+            receipt_inputs: &[],
+            receipt_targets: &[],
+            receipt_axioms: &[],
+            receipt_sorry_declarations: &[],
         };
         let err_json = format_json_report(&err_report);
         assert!(err_json.contains("\"mode\": \"olean+kproof\""));
         assert!(err_json.contains("\"policy\": \"strict_arena\""));
+        assert!(err_json.contains("\"verdict\": \"rejected\""));
         assert!(err_json.contains("\"modules\": [\"Missing\"]"));
         assert!(err_json.contains("\"kproof_files\": [\"a\\\"b.kproof\"]"));
         assert!(err_json.contains("\"kproof_modules\": [\"Mod.A\"]"));
@@ -3112,6 +4478,9 @@ mod tests {
             kproof_parse_ms: 0.0,
             threads: 4,
             policy: CheckPolicy::OleanLibrary,
+            public_only: false,
+            lazy_proofs: true,
+            verifier_flags: &[],
             load_summary: None,
             lazy_stats: Some(&lazy_meta),
             stats: &stats,
@@ -3122,9 +4491,14 @@ mod tests {
             used_axioms: None,
             disallowed_axioms: None,
             checked_axiom_roots: None,
+            receipt_inputs: &[],
+            receipt_targets: &[],
+            receipt_axioms: &[],
+            receipt_sorry_declarations: &[],
         };
         let lazy_json = format_json_report(&lazy_report);
         assert!(lazy_json.contains("\"lazy_proofs\": true"));
+        assert!(lazy_json.contains("\"lazy_proofs_partial\""));
         assert!(lazy_json.contains("\"wave_budget_mib\": 24"));
         assert!(lazy_json.contains("\"waves\": 3"));
         assert!(lazy_json.contains("\"theorems_stripped\": 42"));
@@ -3324,6 +4698,60 @@ mod tests {
     }
 
     #[test]
+    fn parse_args_supports_receipt_timing_sidecar_and_diff_flags() {
+        let parsed = parse_args_from(
+            [
+                "--receipt-out",
+                "out/receipt.json",
+                "--timing-sidecar-out=out/timing.json",
+                "proof.ndjson",
+            ]
+            .into_iter()
+            .map(String::from),
+        )
+        .expect("valid receipt args");
+        assert_eq!(parsed.receipt_out.as_deref(), Some("out/receipt.json"));
+        assert_eq!(
+            parsed.timing_sidecar_out.as_deref(),
+            Some("out/timing.json")
+        );
+        assert_eq!(parsed.input_file.as_deref(), Some("proof.ndjson"));
+
+        let diff_args = parse_args_from(
+            ["--diff-receipt", "base.json", "head.json", "--no-regressions"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid diff-receipt args");
+        assert_eq!(
+            diff_args.diff_receipt,
+            Some(("base.json".to_string(), "head.json".to_string()))
+        );
+        assert!(diff_args.no_regressions);
+
+        for bad in [
+            vec!["--no-regressions"],
+            vec!["--diff-receipt", "a.json"],
+            vec!["--diff-receipt", "", "b.json"],
+            vec!["--diff-receipt", "a.json", "b.json", "--diff-receipt", "c.json", "d.json"],
+            vec!["--diff-receipt", "a.json", "b.json", "--receipt-out", "r.json"],
+            vec!["--diff-receipt", "a.json", "b.json", "--timing-sidecar-out", "t.json"],
+            vec!["--diff-receipt", "a.json", "b.json", "--olean", "Init"],
+            vec!["--diff-receipt", "a.json", "b.json", "--kproof-root", "/srv"],
+            vec!["--diff-receipt", "a.json", "b.json", "file.ndjson"],
+            vec!["--serve-kproof", "--receipt-out", "r.json"],
+            vec!["--serve-kproof", "--timing-sidecar-out", "t.json"],
+            vec!["--receipt-out="],
+            vec!["--timing-sidecar-out", ""],
+        ] {
+            assert!(
+                parse_args_from(bad.iter().map(|s| s.to_string())).is_err(),
+                "expected invalid receipt CLI combination to fail: {bad:?}"
+            );
+        }
+    }
+
+    #[test]
     fn parse_args_validates_kproof_root_options() {
         let ok = parse_args_from(
             [
@@ -3352,6 +4780,131 @@ mod tests {
                 "expected invalid --kproof-root args to fail: {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn build_receipt_taint_rules_cover_all_sources_and_clean_verified() {
+        let accepted = KernelOutcome::Accepted;
+        let clean_stats = CheckStats::default();
+        let std_axioms = vec![
+            "propext".to_string(),
+            "Classical.choice".to_string(),
+            "Quot.sound".to_string(),
+        ];
+        let clean_report = RunReport {
+            mode: RunMode::Ndjson,
+            label: "clean.ndjson",
+            modules: &[],
+            kproof_files: &[],
+            kproof_modules: &[],
+            kproof_parse_ms: 0.0,
+            threads: 1,
+            policy: CheckPolicy::StrictArena,
+            public_only: false,
+            lazy_proofs: false,
+            verifier_flags: &[],
+            load_summary: None,
+            lazy_stats: None,
+            stats: &clean_stats,
+            total_wall: Duration::from_millis(12),
+            rss_mib: 4.0,
+            outcome: &accepted,
+            allowed_axioms: Some(&std_axioms),
+            used_axioms: Some(&std_axioms),
+            disallowed_axioms: Some(&[]),
+            checked_axiom_roots: Some(1),
+            receipt_inputs: &[],
+            receipt_targets: &[],
+            receipt_axioms: &std_axioms,
+            receipt_sorry_declarations: &[],
+        };
+        let (clean_receipt, sidecar) = build_receipt_and_sidecar(&clean_report);
+        assert_eq!(clean_receipt.verdict, Verdict::Verified);
+        assert!(!clean_receipt.is_tainted());
+        assert!(clean_receipt.taint_reasons.is_empty());
+        assert_eq!(clean_receipt.axioms, vec!["Classical.choice", "Quot.sound", "propext"]);
+        assert_eq!(sidecar.threads, 1);
+
+        // unsafe_skipped > 0 even under StrictArena must taint as OleanLibraryUnsafeSkipped.
+        let unsafe_stats = CheckStats {
+            unsafe_skipped: 1,
+            trust_axioms: 1,
+            ..CheckStats::default()
+        };
+        let extra_axioms = vec![
+            "propext".to_string(),
+            "Lean.ofReduceBool".to_string(),
+            "sorryAx".to_string(),
+            "Custom.ExtraAxiom".to_string(),
+        ];
+        let sorry_decls = vec!["Mod.stub".to_string()];
+        let tainted_report = RunReport {
+            policy: CheckPolicy::StrictArena,
+            public_only: true,
+            lazy_proofs: true,
+            stats: &unsafe_stats,
+            receipt_axioms: &extra_axioms,
+            receipt_sorry_declarations: &sorry_decls,
+            ..clean_report
+        };
+        let (tainted_receipt, _) = build_receipt_and_sidecar(&tainted_report);
+        assert_eq!(tainted_receipt.verdict, Verdict::TaintedVerified);
+        assert!(tainted_receipt.is_tainted());
+        for expected in [
+            VerificationTaint::OleanLibraryUnsafeSkipped,
+            VerificationTaint::PublicOnlySkippedPrivate,
+            VerificationTaint::TrustCompilerAxiomsPresent,
+            VerificationTaint::SorryAxiomsPresent,
+            VerificationTaint::PermittedExtraAxioms,
+            VerificationTaint::LazyProofsPartial,
+        ] {
+            assert!(
+                tainted_receipt.taint_reasons.contains(&expected),
+                "missing taint reason {expected:?} in {:?}",
+                tainted_receipt.taint_reasons
+            );
+        }
+
+        let io_err = KernelOutcome::Rejected(KernelError::new("olean_io", "missing file"));
+        let io_report = RunReport {
+            outcome: &io_err,
+            ..clean_report
+        };
+        let (io_receipt, _) = build_receipt_and_sidecar(&io_report);
+        assert_eq!(io_receipt.verdict, Verdict::ToolError);
+        assert_eq!(io_receipt.failure_kind, Some(FailureKind::IoError));
+
+        for msg in [
+            "cannot open proof.ndjson: not found",
+            "[kproof_io] missing overlay",
+            "[olean_io] failed to open .olean",
+        ] {
+            let declined = KernelOutcome::Declined(msg.to_string());
+            let declined_io_report = RunReport {
+                outcome: &declined,
+                ..clean_report
+            };
+            let (declined_io_receipt, _) = build_receipt_and_sidecar(&declined_io_report);
+            assert_eq!(
+                declined_io_receipt.verdict,
+                Verdict::ToolError,
+                "expected ToolError for {msg}"
+            );
+            assert_eq!(
+                declined_io_receipt.failure_kind,
+                Some(FailureKind::IoError),
+                "expected IoError for {msg}"
+            );
+        }
+
+        let parse_err = KernelOutcome::Rejected(KernelError::new("PARSE_ERROR", "bad json"));
+        let parse_report = RunReport {
+            outcome: &parse_err,
+            ..clean_report
+        };
+        let (parse_receipt, _) = build_receipt_and_sidecar(&parse_report);
+        assert_eq!(parse_receipt.verdict, Verdict::Rejected);
+        assert_eq!(parse_receipt.failure_kind, Some(FailureKind::ParseError));
     }
 
     #[test]
@@ -3439,6 +4992,26 @@ mod tests {
         assert_eq!(outcome_exit_code(&outcome), 2);
         assert!(matches!(outcome, KernelOutcome::Declined(ref msg) if msg.contains("stdin")));
         assert!(audit.is_some());
+
+        let mut reader2 = FailingReader;
+        let res = read_ndjson_from_reader_for_receipt(
+            &mut reader2,
+            CheckConfig::default(),
+            true,
+            Some(&["propext".to_string()]),
+            &[],
+            true,
+            true,
+            ReceiptCollectOpts {
+                include_targets: true,
+                skip_sorry_scan: false,
+            },
+            Instant::now(),
+        );
+        assert_eq!(outcome_exit_code(&res.outcome), 2);
+        assert!(matches!(res.outcome, KernelOutcome::Declined(ref msg) if msg.contains("stdin")));
+        assert!(res.audit.is_some());
+        assert!(res.inputs.is_empty());
     }
 
     #[test]
