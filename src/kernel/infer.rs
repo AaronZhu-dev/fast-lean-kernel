@@ -72,11 +72,40 @@ pub fn is_prop<'a>(
     Ok(tc.pool.levels.is_zero(lvl))
 }
 
+/// Unchecked-argument `is_prop` for internal `defeq` / `whnf` proof-irrelevance queries on
+/// already-checked terms (mirrors Lean 4 `type_checker::infer_type_core(e, /* infer_only */ true)`).
+/// Strictly preserves Defense #2 (`ensure_sort` rejecting stuck `#14807` sorts with `TYPE_EXPECTED`).
+pub(crate) fn is_prop_only<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    ty: ExprId,
+) -> Result<bool, KernelError> {
+    let fast_clean = tc.pool.strip_mdata(ty);
+    if let Some(hot) = tc.pool.get_expr(fast_clean) {
+        if hot.tag == ExprTag::Sort {
+            return Ok(false);
+        }
+    }
+    if let Some(&cached) = tc
+        .scratch
+        .infer_cache
+        .get(&ty.0)
+        .or_else(|| (fast_clean != ty).then(|| tc.scratch.infer_cache.get(&fast_clean.0)).flatten())
+    {
+        let lvl = ensure_sort(env, tc, ExprId(cached))?;
+        return Ok(tc.pool.levels.is_zero(lvl));
+    }
+    let sort_ty = infer_type_only(env, tc, ty)?;
+    let lvl = ensure_sort(env, tc, sort_ty)?;
+    Ok(tc.pool.levels.is_zero(lvl))
+}
+
 /// Concrete `inductive::ProjOracle` implementation backed by `KernelEnv` + `TcState`.
 struct EnvProjOracle<'a, 'b, 'c> {
     env: &'a KernelEnv<'c>,
     tc: &'b mut TcState<'c>,
     error: Option<KernelError>,
+    infer_only: bool,
 }
 
 impl<'a, 'b, 'c> ProjOracle for EnvProjOracle<'a, 'b, 'c> {
@@ -93,7 +122,11 @@ impl<'a, 'b, 'c> ProjOracle for EnvProjOracle<'a, 'b, 'c> {
     }
 
     fn is_prop_type(&mut self, ty: ExprId) -> Result<bool, KernelError> {
-        is_prop(self.env, self.tc, ty)
+        if self.infer_only {
+            is_prop_only(self.env, self.tc, ty)
+        } else {
+            is_prop(self.env, self.tc, ty)
+        }
     }
 
     fn instantiate_ctor_fields(
@@ -336,7 +369,7 @@ pub fn infer_type<'a>(
     e: ExprId,
 ) -> Result<ExprId, KernelError> {
     let entry_ctx_len = tc.local_ctx.len();
-    let res = infer_type_iter(env, tc, e);
+    let res = infer_type_iter::<false>(env, tc, e);
     if res.is_err() {
         tc.local_ctx.pop_to(entry_ctx_len);
     } else if let Ok(ty) = res {
@@ -352,6 +385,22 @@ pub fn infer_type<'a>(
                 }
             }
         }
+    }
+    res
+}
+
+/// Unchecked-argument type inference (mirrors Lean 4 `infer_type_core(e, /* infer_only */ true)`).
+/// Skips redundant `App` argument `is_def_eq` checks, `Lam` domain sort checks, and `Let` value
+/// checks, and NEVER writes unchecked results into `tc.scratch.infer_cache` or `SessionCache`.
+pub(crate) fn infer_type_only<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    e: ExprId,
+) -> Result<ExprId, KernelError> {
+    let entry_ctx_len = tc.local_ctx.len();
+    let res = infer_type_iter::<true>(env, tc, e);
+    if res.is_err() {
+        tc.local_ctx.pop_to(entry_ctx_len);
     }
     res
 }
@@ -690,7 +739,7 @@ fn finish_binder_telescope_body(
 }
 
 #[inline]
-fn cache_inferred(
+fn cache_inferred<const INFER_ONLY: bool>(
     tc: &mut TcState<'_>,
     open_cache: &mut FxHashMap<(u32, u32), ExprId>,
     bvar_env: &[ExprId],
@@ -698,7 +747,9 @@ fn cache_inferred(
     ty: ExprId,
 ) {
     if tc.pool.get_expr(e).is_some_and(|h| h.loose_bvar_range == 0) {
-        tc.scratch.infer_cache.insert(e.0, ty.0);
+        if !INFER_ONLY {
+            tc.scratch.infer_cache.insert(e.0, ty.0);
+        }
     } else if let Some(&top_fv) = bvar_env.last() {
         open_cache.insert((e.0, top_fv.0), ty);
     }
@@ -843,7 +894,7 @@ fn return_spine_vec(spine_pool: &mut Vec<Vec<AppArgEntry>>, mut v: Vec<AppArgEnt
 }
 
 #[allow(clippy::too_many_arguments)]
-fn step_app_spine<'a>(
+fn step_app_spine<'a, const INFER_ONLY: bool>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     stack: &mut Vec<InferFrame>,
@@ -856,46 +907,12 @@ fn step_app_spine<'a>(
     mut spine_rev: Vec<AppArgEntry>,
     mut pending_args: Vec<(ExprId, Option<ExprId>)>,
     mut cur_ty: ExprId,
-    last_orig_e: Option<ExprId>,
+    mut last_orig_e: Option<ExprId>,
 ) -> Result<InferState, KernelError> {
-    let Some(entry) = spine_rev.pop() else {
-        return_spine_vec(spine_pool, spine_rev);
-        let res_ty = instantiate_pending(
-            &mut tc.pool,
-            cur_ty,
-            &mut pending_args,
-            bvar_env,
-            open_inst_cache,
-            rev_buf,
-        );
-        return_pending_vec(pending_pool, pending_args);
-        if let Some(orig) = last_orig_e {
-            cache_inferred(tc, open_cache, bvar_env, orig, res_ty);
-        }
-        return Ok(InferState::Return(res_ty));
-    };
-
-    if !pending_args.is_empty()
-        && tc
-            .pool
-            .get_expr(cur_ty)
-            .is_some_and(|h| h.loose_bvar_range == 0)
-    {
-        pending_args.clear();
-        if let Some(orig) = last_orig_e {
-            cache_inferred(tc, open_cache, bvar_env, orig, cur_ty);
-        }
-    }
-
-    let mut clean_ty = tc.pool.strip_mdata(cur_ty);
-    let mut fn_hot = tc
-        .pool
-        .get_expr(clean_ty)
-        .ok_or_else(|| KernelError::new("INVALID_EXPR", "App fn_ty out of bounds"))?;
-
-    if fn_hot.tag != ExprTag::ForallE {
-        if !pending_args.is_empty() {
-            cur_ty = instantiate_pending(
+    loop {
+        let Some(entry) = spine_rev.pop() else {
+            return_spine_vec(spine_pool, spine_rev);
+            let res_ty = instantiate_pending(
                 &mut tc.pool,
                 cur_ty,
                 &mut pending_args,
@@ -903,52 +920,103 @@ fn step_app_spine<'a>(
                 open_inst_cache,
                 rev_buf,
             );
+            return_pending_vec(pending_pool, pending_args);
+            if let Some(orig) = last_orig_e {
+                cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig, res_ty);
+            }
+            return Ok(InferState::Return(res_ty));
+        };
+
+        if !pending_args.is_empty()
+            && tc
+                .pool
+                .get_expr(cur_ty)
+                .is_some_and(|h| h.loose_bvar_range == 0)
+        {
             pending_args.clear();
             if let Some(orig) = last_orig_e {
-                cache_inferred(tc, open_cache, bvar_env, orig, cur_ty);
+                cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig, cur_ty);
             }
         }
-        let fn_ty_w = whnf::whnf(env, tc, cur_ty)?;
-        clean_ty = tc.pool.strip_mdata(fn_ty_w);
-        fn_hot = tc
+
+        let mut clean_ty = tc.pool.strip_mdata(cur_ty);
+        let mut fn_hot = tc
             .pool
             .get_expr(clean_ty)
             .ok_or_else(|| KernelError::new("INVALID_EXPR", "App fn_ty out of bounds"))?;
+
         if fn_hot.tag != ExprTag::ForallE {
-            return_spine_vec(spine_pool, spine_rev);
-            return_pending_vec(pending_pool, pending_args);
-            return Err(KernelError::new(
-                "FUNCTION_EXPECTED",
-                format!(
-                    "expected ForallE in App, got {} (app={}, arg={})",
-                    fmt_expr_summary(env, &tc.pool, clean_ty),
-                    fmt_expr_summary(env, &tc.pool, entry.orig_e),
-                    fmt_expr_summary(env, &tc.pool, entry.arg),
-                ),
-            ));
+            if !pending_args.is_empty() {
+                cur_ty = instantiate_pending(
+                    &mut tc.pool,
+                    cur_ty,
+                    &mut pending_args,
+                    bvar_env,
+                    open_inst_cache,
+                    rev_buf,
+                );
+                pending_args.clear();
+                if let Some(orig) = last_orig_e {
+                    cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig, cur_ty);
+                }
+            }
+            let fn_ty_w = whnf::whnf(env, tc, cur_ty)?;
+            clean_ty = tc.pool.strip_mdata(fn_ty_w);
+            fn_hot = tc
+                .pool
+                .get_expr(clean_ty)
+                .ok_or_else(|| KernelError::new("INVALID_EXPR", "App fn_ty out of bounds"))?;
+            if fn_hot.tag != ExprTag::ForallE {
+                return_spine_vec(spine_pool, spine_rev);
+                return_pending_vec(pending_pool, pending_args);
+                return Err(KernelError::new(
+                    "FUNCTION_EXPECTED",
+                    format!(
+                        "expected ForallE in App, got {} (app={}, arg={})",
+                        fmt_expr_summary(env, &tc.pool, clean_ty),
+                        fmt_expr_summary(env, &tc.pool, entry.orig_e),
+                        fmt_expr_summary(env, &tc.pool, entry.arg),
+                    ),
+                ));
+            }
         }
+
+        let dom = ExprId(fn_hot.a);
+        let body = ExprId(fn_hot.b);
+        if INFER_ONLY {
+            let body_closed = tc
+                .pool
+                .get_expr(body)
+                .is_some_and(|h| h.loose_bvar_range == 0);
+            if body_closed {
+                pending_args.clear();
+            } else {
+                pending_args.push((entry.arg, None));
+            }
+            cur_ty = body;
+            last_orig_e = Some(entry.orig_e);
+            continue;
+        }
+
+        let inst_dom = instantiate_pending(
+            &mut tc.pool,
+            dom,
+            &mut pending_args,
+            bvar_env,
+            open_inst_cache,
+            rev_buf,
+        );
+
+        stack.push(InferFrame::AppArgCheck {
+            spine_rev,
+            pending_args,
+            orig_e: entry.orig_e,
+            arg: entry.arg,
+            inst_dom,
+            body,
+        });
+        return Ok(InferState::Enter(entry.arg));
     }
-
-    let dom = ExprId(fn_hot.a);
-    let body = ExprId(fn_hot.b);
-    let inst_dom = instantiate_pending(
-        &mut tc.pool,
-        dom,
-        &mut pending_args,
-        bvar_env,
-        open_inst_cache,
-        rev_buf,
-    );
-
-    stack.push(InferFrame::AppArgCheck {
-        spine_rev,
-        pending_args,
-        orig_e: entry.orig_e,
-        arg: entry.arg,
-        inst_dom,
-        body,
-    });
-    Ok(InferState::Enter(entry.arg))
 }
 
 #[inline]
@@ -1401,7 +1469,7 @@ fn infer_leaf_closed<'a>(
     }
 }
 
-fn infer_type_iter<'a>(
+fn infer_type_iter<'a, const INFER_ONLY: bool>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     root_e: ExprId,
@@ -1419,7 +1487,7 @@ fn infer_type_iter<'a>(
         if let Some(&cached) = tc.scratch.infer_cache.get(&root_e.0) {
             return Ok(ExprId(cached));
         }
-        if let Some(sc) = env.session_cache {
+        if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
             if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
                 if let Some(ce) = ClosedExprId::try_from_arena(env.arena, root_e) {
                     if let Some(hit) = sc.get_infer_type(ce, tc.current_decl_id) {
@@ -1449,12 +1517,12 @@ fn infer_type_iter<'a>(
     }
 
     let mut is = tc.scratch.take_infer_scratch();
-    let res = infer_type_iter_inner(env, tc, root_e, &mut is);
+    let res = infer_type_iter_inner::<INFER_ONLY>(env, tc, root_e, &mut is);
     tc.scratch.return_infer_scratch(is);
     res
 }
 
-fn infer_type_iter_inner<'a>(
+fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
     root_e: ExprId,
@@ -1684,17 +1752,78 @@ fn infer_type_iter_inner<'a>(
                         let body = ExprId(chot.b);
                         let saved_ctx_len = tc.local_ctx.len();
                         let saved_bvar_len = bvar_env.len();
-                        stack.push(InferFrame::LamDomain {
-                            orig_e: e,
-                            saved_ctx_len,
-                            saved_bvar_len,
-                            binders: lam_binders_pool.pop().unwrap_or_default(),
-                            cur_name: cb.name,
-                            cur_info: cb.info,
-                            cur_raw_dom: dom,
-                            cur_body: body,
-                        });
-                        state = InferState::Enter(dom);
+                        let mut binders = lam_binders_pool.pop().unwrap_or_default();
+                        if INFER_ONLY {
+                            let mut cur_name = cb.name;
+                            let mut cur_info = cb.info;
+                            let mut cur_raw_dom = dom;
+                            let mut cur_body = body;
+                            loop {
+                                let cur_inst_dom = instantiate_with_fwd_fvars_buf(
+                                    &mut tc.pool,
+                                    cur_raw_dom,
+                                    bvar_env,
+                                    open_inst_cache,
+                                    rev_buf,
+                                );
+                                let fv = tc.local_ctx.push_local(cur_inst_dom, cur_info);
+                                let fv_expr = tc.pool.mk_fvar(fv);
+                                bvar_env.push(fv_expr);
+                                binders.push(LamBinderRec {
+                                    name: cur_name,
+                                    info: cur_info,
+                                    raw_dom: cur_raw_dom,
+                                    inst_dom: cur_inst_dom,
+                                    fv,
+                                });
+                                let next_clean = tc.pool.strip_mdata(cur_body);
+                                let next_hot = tc.pool.get_expr(next_clean).ok_or_else(|| {
+                                    KernelError::new("INVALID_EXPR", "Lam body out of bounds")
+                                })?;
+                                if next_hot.tag == ExprTag::Lam {
+                                    let ncb =
+                                        tc.pool.get_binder(next_clean).unwrap_or(ColdBinder {
+                                            name: NameId::ANONYMOUS,
+                                            info: BinderInfo::Default,
+                                        });
+                                    cur_name = ncb.name;
+                                    cur_info = ncb.info;
+                                    cur_raw_dom = ExprId(next_hot.a);
+                                    cur_body = ExprId(next_hot.b);
+                                } else {
+                                    break;
+                                }
+                            }
+                            let (next_body, saved_streak) = finish_binder_telescope_body(
+                                &mut tc.pool,
+                                bvar_env,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                &mut eager_ladder_streak,
+                                rev_buf,
+                                cur_body,
+                            )?;
+                            stack.push(InferFrame::LamBody {
+                                orig_e: e,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                saved_streak,
+                                binders,
+                            });
+                            state = InferState::Enter(next_body);
+                        } else {
+                            stack.push(InferFrame::LamDomain {
+                                orig_e: e,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                binders,
+                                cur_name: cb.name,
+                                cur_info: cb.info,
+                                cur_raw_dom: dom,
+                                cur_body: body,
+                            });
+                            state = InferState::Enter(dom);
+                        }
                     }
                     ExprTag::ForallE => {
                         let cb = tc.pool.get_binder(clean).unwrap_or(ColdBinder {
@@ -1723,18 +1852,84 @@ fn infer_type_iter_inner<'a>(
                         let non_dep = (chot.flags & expr_flags::NON_DEP_LET) != 0;
                         let saved_ctx_len = tc.local_ctx.len();
                         let saved_bvar_len = bvar_env.len();
-                        stack.push(InferFrame::LetTy {
-                            orig_e: e,
-                            saved_ctx_len,
-                            saved_bvar_len,
-                            binders: let_binders_pool.pop().unwrap_or_default(),
-                            cur_name: NameId::ANONYMOUS,
-                            cur_raw_ty: ty,
-                            cur_raw_val: val,
-                            cur_raw_body: body,
-                            cur_non_dep: non_dep,
-                        });
-                        state = InferState::Enter(ty);
+                        let mut binders = let_binders_pool.pop().unwrap_or_default();
+                        if INFER_ONLY {
+                            let mut cur_raw_ty = ty;
+                            let mut cur_raw_val = val;
+                            let mut cur_raw_body = body;
+                            let mut cur_non_dep = non_dep;
+                            loop {
+                                let cur_inst_ty = instantiate_with_fwd_fvars_buf(
+                                    &mut tc.pool,
+                                    cur_raw_ty,
+                                    bvar_env,
+                                    open_inst_cache,
+                                    rev_buf,
+                                );
+                                let cur_inst_val = instantiate_with_fwd_fvars_buf(
+                                    &mut tc.pool,
+                                    cur_raw_val,
+                                    bvar_env,
+                                    open_inst_cache,
+                                    rev_buf,
+                                );
+                                let fv = tc.local_ctx.push_let(
+                                    cur_inst_ty,
+                                    cur_inst_val,
+                                    BinderInfo::Default,
+                                );
+                                binders.push(LetBinderRec {
+                                    name: NameId::ANONYMOUS,
+                                    inst_ty: cur_inst_ty,
+                                    inst_val: cur_inst_val,
+                                    non_dep: cur_non_dep,
+                                    fv,
+                                });
+                                bvar_env.push(tc.pool.mk_fvar(fv));
+                                let next_clean = tc.pool.strip_mdata(cur_raw_body);
+                                let next_hot = tc.pool.get_expr(next_clean).ok_or_else(|| {
+                                    KernelError::new("INVALID_EXPR", "LetE body out of bounds")
+                                })?;
+                                if next_hot.tag == ExprTag::LetE {
+                                    cur_raw_ty = ExprId(next_hot.a);
+                                    cur_raw_val = ExprId(next_hot.b);
+                                    cur_raw_body = ExprId(next_hot.c);
+                                    cur_non_dep = (next_hot.flags & expr_flags::NON_DEP_LET) != 0;
+                                } else {
+                                    break;
+                                }
+                            }
+                            let (next_body, saved_streak) = finish_binder_telescope_body(
+                                &mut tc.pool,
+                                bvar_env,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                &mut eager_ladder_streak,
+                                rev_buf,
+                                cur_raw_body,
+                            )?;
+                            stack.push(InferFrame::LetBody {
+                                orig_e: e,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                saved_streak,
+                                binders,
+                            });
+                            state = InferState::Enter(next_body);
+                        } else {
+                            stack.push(InferFrame::LetTy {
+                                orig_e: e,
+                                saved_ctx_len,
+                                saved_bvar_len,
+                                binders,
+                                cur_name: NameId::ANONYMOUS,
+                                cur_raw_ty: ty,
+                                cur_raw_val: val,
+                                cur_raw_body: body,
+                                cur_non_dep: non_dep,
+                            });
+                            state = InferState::Enter(ty);
+                        }
                     }
                 }
             }
@@ -1746,7 +1941,7 @@ fn infer_type_iter_inner<'a>(
                 match frame {
                     InferFrame::AppHeadDone { spine_rev } => {
                         let pending_args = pending_pool.pop().unwrap_or_default();
-                        state = step_app_spine(
+                        state = step_app_spine::<INFER_ONLY>(
                             env,
                             tc,
                             stack,
@@ -1812,7 +2007,7 @@ fn infer_type_iter_inner<'a>(
                                 )
                             };
                             return_pending_vec(pending_pool, pending_args);
-                            cache_inferred(tc, open_cache, bvar_env, orig_e, res_ty);
+                            cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, res_ty);
                             state = InferState::Return(res_ty);
                         } else {
                             let body_closed = tc
@@ -1821,7 +2016,7 @@ fn infer_type_iter_inner<'a>(
                                 .is_some_and(|h| h.loose_bvar_range == 0);
                             let (next_ty, next_last_orig) = if body_closed {
                                 pending_args.clear();
-                                cache_inferred(tc, open_cache, bvar_env, orig_e, body);
+                                cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, body);
                                 (body, Some(orig_e))
                             } else {
                                 let already_seen = if tc
@@ -1846,14 +2041,16 @@ fn infer_type_iter_inner<'a>(
                                         rev_buf,
                                     );
                                     pending_args.clear();
-                                    cache_inferred(tc, open_cache, bvar_env, orig_e, res_ty);
+                                    cache_inferred::<INFER_ONLY>(
+                                        tc, open_cache, bvar_env, orig_e, res_ty,
+                                    );
                                     (res_ty, None)
                                 } else {
                                     pending_args.push((arg, None));
                                     (body, Some(orig_e))
                                 }
                             };
-                            state = step_app_spine(
+                            state = step_app_spine::<INFER_ONLY>(
                                 env,
                                 tc,
                                 stack,
@@ -1913,6 +2110,7 @@ fn infer_type_iter_inner<'a>(
                             env,
                             tc,
                             error: None,
+                            infer_only: INFER_ONLY,
                         };
                         let check = inductive::validate_proj_safety(
                             env.arena,
@@ -1929,7 +2127,13 @@ fn infer_type_iter_inner<'a>(
                             return Err(err);
                         }
                         let check = check.map_err(KernelError::from)?;
-                        cache_inferred(tc, open_cache, bvar_env, orig_e, check.field_type);
+                        cache_inferred::<INFER_ONLY>(
+                            tc,
+                            open_cache,
+                            bvar_env,
+                            orig_e,
+                            check.field_type,
+                        );
                         state = InferState::Return(check.field_type);
                     }
 
@@ -2076,7 +2280,7 @@ fn infer_type_iter_inner<'a>(
                         if binders.capacity() <= 1_024 && lam_binders_pool.len() < 16 {
                             lam_binders_pool.push(binders);
                         }
-                        cache_inferred(tc, open_cache, bvar_env, orig_e, acc);
+                        cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, acc);
                         state = InferState::Return(acc);
                     }
 
@@ -2164,7 +2368,7 @@ fn infer_type_iter_inner<'a>(
                             ulevel_pool.push(u_levels);
                         }
                         let res = tc.pool.mk_sort(acc);
-                        cache_inferred(tc, open_cache, bvar_env, orig_e, res);
+                        cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, res);
                         state = InferState::Return(res);
                     }
 
@@ -2322,7 +2526,7 @@ fn infer_type_iter_inner<'a>(
                         if binders.capacity() <= 1_024 && let_binders_pool.len() < 16 {
                             let_binders_pool.push(binders);
                         }
-                        cache_inferred(tc, open_cache, bvar_env, orig_e, acc);
+                        cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, acc);
                         state = InferState::Return(acc);
                     }
                 }
@@ -3378,6 +3582,113 @@ mod tests {
             cache.get_infer_type(ce, DeclId(1)).is_none(),
             "infer_type must NOT publish into MonotonicSessionCache while tc.temp_inds is non-empty"
         );
+    }
+
+    #[test]
+    fn infer_type_only_matches_valid_terms_and_never_poisons_caches() {
+        use crate::sched::session_cache::{ClosedExprId, MonotonicSessionCache};
+        use crate::types::DeclId;
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = arena.intern_sort(l1);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = arena.intern_name_str(n_nat, "zero");
+        let n_id = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+        let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let nat_c = arena.intern_const(n_nat, &[]);
+        let zero_c = arena.intern_const(n_zero, &[]);
+        let id_ty = arena.intern_forall(n_x, nat_c, nat_c, BinderInfo::Default);
+        let b0 = arena.intern_bvar(0);
+        let id_lam = arena.intern_lam(n_x, nat_c, b0, BinderInfo::Default);
+
+        // Well-typed expressions & ill-typed closed expressions that `infer_type_only` skips checks on.
+        let valid_let = arena.intern_let(n_x, nat_c, zero_c, b0, false);
+        let valid_app = arena.intern_app(id_lam, zero_c);
+        let bad_lam_dom = arena.intern_lam(n_x, zero_c, zero_c, BinderInfo::Default);
+        let bad_app_arg = arena.intern_app(id_lam, prop);
+        let bad_let_val = arena.intern_let(n_x, nat_c, prop, b0, false);
+        let non_fn_app = arena.intern_app(zero_c, zero_c);
+
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::new([]),
+            ty: sort1,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_zero,
+            level_params: Box::new([]),
+            ty: nat_c,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_id,
+            level_params: Box::new([]),
+            ty: id_ty,
+            is_unsafe: false,
+        });
+
+        let cache = MonotonicSessionCache::new(&arena, 1024);
+        let mut env = KernelEnv::new(&arena);
+        env.session_cache = Some(&cache);
+        env.registered.insert(n_nat, DeclId(0));
+        env.registered.insert(n_zero, DeclId(1));
+        env.registered.insert(n_id, DeclId(2));
+
+        let mut tc = TcState::new(&arena);
+        tc.set_decl_context(3, DeclId(3));
+
+        // 1. `infer_type_only` NEVER writes into `tc.scratch.infer_cache` or `MonotonicSessionCache`.
+        let only_results: Vec<(ExprId, ExprId)> = [valid_let, valid_app, id_lam, id_ty]
+            .into_iter()
+            .map(|valid| {
+                let t_only = infer_type_only(&env, &mut tc, valid).unwrap();
+                assert!(
+                    tc.scratch.infer_cache.get(&valid.0).is_none(),
+                    "infer_type_only must not write into tc.scratch.infer_cache"
+                );
+                if let Some(ce) = ClosedExprId::try_from_arena(&arena, valid) {
+                    assert!(
+                        cache.get_infer_type(ce, DeclId(3)).is_none(),
+                        "infer_type_only must not publish into MonotonicSessionCache"
+                    );
+                }
+                (valid, t_only)
+            })
+            .collect();
+        for (valid, t_only) in only_results {
+            let t_full = infer_type(&env, &mut tc, valid).unwrap();
+            assert!(defeq::is_def_eq(&env, &mut tc, t_only, t_full).unwrap());
+        }
+
+        // Reset `tc` cleanly, then call `infer_type_only` on ill-typed closed expressions BEFORE
+        // calling `infer_type`: `infer_type` must STILL strictly reject every single one!
+        tc.reset_for_decl(&env, &[]);
+        tc.set_decl_context(3, DeclId(4));
+        for (bad_expr, expected_err) in [
+            (bad_lam_dom, "TYPE_EXPECTED"),
+            (bad_app_arg, "APP_TYPE_MISMATCH"),
+            (bad_let_val, "LET_TYPE_MISMATCH"),
+        ] {
+            let _ = infer_type_only(&env, &mut tc, bad_expr);
+            assert!(tc.scratch.infer_cache.get(&bad_expr.0).is_none());
+            if let Some(ce) = ClosedExprId::try_from_arena(&arena, bad_expr) {
+                assert!(cache.get_infer_type(ce, DeclId(4)).is_none());
+            }
+            let err = infer_type(&env, &mut tc, bad_expr)
+                .expect_err("full infer_type must still reject bad expression after infer_type_only");
+            assert_eq!(err.code, expected_err, "bad_expr error mismatch: {err:?}");
+        }
+
+        // 3. Hard error inside `infer_type_only` restores `local_ctx.len()`.
+        let ctx_before = tc.local_ctx.len();
+        let bad_lam_nonfn = tc.pool.mk_lam(n_x, nat_c, non_fn_app, BinderInfo::Default);
+        let err_nonfn = infer_type_only(&env, &mut tc, bad_lam_nonfn)
+            .expect_err("non-function application must still fail under infer_type_only");
+        assert_eq!(err_nonfn.code, "FUNCTION_EXPECTED");
+        assert_eq!(tc.local_ctx.len(), ctx_before);
     }
 
     #[test]

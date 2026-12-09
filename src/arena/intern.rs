@@ -631,6 +631,8 @@ pub struct GlobalArena {
     expr_table: InternTable,
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
+    /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
+    mutation_epoch: u64,
 }
 
 impl Default for GlobalArena {
@@ -678,6 +680,7 @@ impl GlobalArena {
             level_table: InternTable::with_capacity(levels_cap),
             expr_table: InternTable::with_capacity(exprs_cap),
             arena_id: alloc_arena_id(),
+            mutation_epoch: 0,
         }
     }
 
@@ -687,10 +690,17 @@ impl GlobalArena {
         self.arena_id
     }
 
+    /// Monotonic mutation epoch (incremented on rollback or staged replacement).
+    #[inline]
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
     /// Preserve the logical arena identity when replacing an empty staged arena in place.
     #[inline]
     pub(crate) fn copy_arena_id_from(&mut self, other: &GlobalArena) {
         self.arena_id = other.arena_id;
+        self.mutation_epoch = other.mutation_epoch.wrapping_add(1);
     }
 
     // -------------------------------------------------------------------------
@@ -2065,7 +2075,6 @@ impl GlobalArena {
         self.decl_meta.truncate(ckpt.decls_len);
         self.inductive_blocks.truncate(ckpt.inductive_blocks_len);
         self.extra_theorems.truncate(ckpt.extra_theorems_len);
-
         #[inline]
         fn maybe_shrink_vec<T>(v: &mut Vec<T>, base_len: usize, slack: usize) {
             let target = base_len.saturating_mul(2).saturating_add(slack);
@@ -2091,6 +2100,8 @@ impl GlobalArena {
         if self.decl_by_name.capacity() > decl_map_target {
             self.decl_by_name.shrink_to(decl_map_target);
         }
+
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 }
 

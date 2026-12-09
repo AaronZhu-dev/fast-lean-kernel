@@ -4,15 +4,13 @@
 //! unregistered handles. Nodes predating the invocation are protected without
 //! rescanning them. A write journal traces mutated prefix thunks, the only way
 //! an old node can acquire references to nodes allocated by this invocation.
-//! Universe slices allocated above the invocation's `level_floor` are compacted
-//! during collection (remapping all live `LevelSliceRef`s while preserving the
-//! suspended caller's prefix). Expression IDs are not reclaimed. Cold BigUint
-//! slots follow the same invocation boundary and are traced through values/frames.
+//! Universe slices and expression IDs are not reclaimed. Cold BigUint slots
+//! follow the same invocation boundary and are traced through values/frames.
 
 use super::*;
 use crate::arena::scratch::TypedBumpMark;
 
-enum Root {
+pub(crate) enum Root {
     Val(ValId),
     Env(EnvId),
     Spine(SpineId),
@@ -40,9 +38,6 @@ pub(super) fn node_only_reference(enabled: bool) {
 }
 
 const MIN_BIG_BUDGET: u64 = 8 * 1024 * 1024;
-const MIN_LEVEL_BUDGET: usize = 65_536;
-const MAX_LEVEL_LIVE_SCALE: usize = 4_194_304;
-const LEVEL_COMPACT_SKIP_THRESHOLD: usize = 1_024;
 
 #[cfg(test)]
 pub(super) fn take_samples() -> Vec<CollectionSample> {
@@ -50,65 +45,100 @@ pub(super) fn take_samples() -> Vec<CollectionSample> {
 }
 
 #[inline(always)]
-fn prepare_bitset(bits: &mut Vec<u64>, len: usize) {
-    let words = len.div_ceil(64);
+fn bitset_reset(bits: &mut Vec<u64>, n: usize) {
+    let words = n.div_ceil(64);
     bits.clear();
     bits.resize(words, 0);
 }
 
 #[inline(always)]
-fn set_bit(bits: &mut [u64], idx: usize) -> bool {
-    let w = idx >> 6;
-    let mask = 1u64 << (idx & 63);
-    let old = bits[w];
-    if (old & mask) != 0 {
-        true
-    } else {
-        bits[w] = old | mask;
-        false
-    }
+fn bitset_test(bits: &[u64], idx: usize) -> bool {
+    (bits[idx >> 6] & (1u64 << (idx & 63))) != 0
 }
 
 #[inline(always)]
-fn sweep_bitset_into_free(bits: &[u64], len: usize, floor: usize, free: &mut Vec<u32>) {
-    free.clear();
-    let full_words = len >> 6;
-    for (w_idx, &word) in bits[..full_words].iter().enumerate() {
-        let mut dead = !word;
-        if dead == 0 {
-            continue;
-        }
-        let base = floor + (w_idx << 6);
+fn bitset_test_and_set(bits: &mut [u64], idx: usize) -> bool {
+    let w = idx >> 6;
+    let mask = 1u64 << (idx & 63);
+    let was = (bits[w] & mask) != 0;
+    bits[w] |= mask;
+    was
+}
+
+#[inline(always)]
+fn bitset_set(bits: &mut [u64], idx: usize) {
+    bits[idx >> 6] |= 1u64 << (idx & 63);
+}
+
+#[inline(always)]
+fn bitset_count_ones(bits: &[u64]) -> usize {
+    bits.iter().map(|w| w.count_ones() as usize).sum()
+}
+
+#[inline(always)]
+fn for_each_dead_bit(bits: &[u64], n: usize, mut f: impl FnMut(usize)) {
+    for (w, &word) in bits.iter().enumerate() {
+        let base = w << 6;
+        let rem = n - base;
+        let valid_mask = if rem >= 64 {
+            u64::MAX
+        } else {
+            (1u64 << rem) - 1
+        };
+        let mut dead = (!word) & valid_mask;
         while dead != 0 {
             let tz = dead.trailing_zeros() as usize;
-            free.push((base + tz) as u32);
-            dead &= dead - 1;
-        }
-    }
-    let rem = len & 63;
-    if rem != 0 {
-        let mask = (1u64 << rem) - 1;
-        let mut dead = (!bits[full_words]) & mask;
-        let base = floor + (full_words << 6);
-        while dead != 0 {
-            let tz = dead.trailing_zeros() as usize;
-            free.push((base + tz) as u32);
+            f(base + tz);
             dead &= dead - 1;
         }
     }
 }
 
-pub(super) struct Collector {
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn drain_mark_queue(
+    tc: &TcState<'_>,
     floor: TypedBumpMark,
     big_floor: usize,
-    level_floor: usize,
+    vals: &mut [u64],
+    envs: &mut [u64],
+    spines: &mut [u64],
+    bigs: &mut [u64],
+    pending: &mut Vec<Root>,
+) {
+    while let Some(root) = pending.pop() {
+        match root {
+            Root::Val(id) => {
+                if (id.0 as usize) < floor.vals { continue; }
+                if bitset_test_and_set(vals, id.0 as usize - floor.vals) { continue; }
+                trace_value(tc.nbe.get_val(id), pending, bigs, big_floor);
+            }
+            Root::Env(id) => {
+                if id == EMPTY_ENV || (id.0 as usize) < floor.envs { continue; }
+                if bitset_test_and_set(envs, id.0 as usize - floor.envs) { continue; }
+                let frame = tc.nbe.get_env(id);
+                pending.push(Root::Val(frame.val));
+                pending.push(Root::Env(frame.prev));
+            }
+            Root::Spine(id) => {
+                if id == EMPTY_SPINE || (id.0 as usize) < floor.spines { continue; }
+                if bitset_test_and_set(spines, id.0 as usize - floor.spines) { continue; }
+                let frame = tc.nbe.get_spine(id);
+                pending.push(Root::Val(frame.arg));
+                pending.push(Root::Spine(frame.prev));
+            }
+        }
+    }
+}
+
+pub(crate) struct Collector {
+    floor: TypedBumpMark,
+    big_floor: usize,
     last: u64,
     budget: u64,
     mutation_start: usize,
     last_big_bytes: u64,
     big_budget: u64,
-    last_level_len: usize,
-    level_budget: usize,
     vals_bits: Vec<u64>,
     envs_bits: Vec<u64>,
     spines_bits: Vec<u64>,
@@ -117,19 +147,15 @@ pub(super) struct Collector {
 }
 
 impl Collector {
-    pub(super) fn new(tc: &TcState<'_>) -> Self {
-        let level_len = tc.scratch.level_buf.len();
+    pub(crate) fn new(tc: &TcState<'_>) -> Self {
         Self {
             floor: tc.nbe.mark(),
             big_floor: tc.scratch.big_nats.len(),
-            level_floor: level_len,
             last: tc.nbe.allocations(),
             budget: 65_536,
             mutation_start: tc.nbe.mutation_mark(),
             last_big_bytes: tc.scratch.big_nat_allocated_bytes,
             big_budget: MIN_BIG_BUDGET,
-            last_level_len: level_len,
-            level_budget: MIN_LEVEL_BUDGET,
             vals_bits: Vec::new(),
             envs_bits: Vec::new(),
             spines_bits: Vec::new(),
@@ -142,48 +168,64 @@ impl Collector {
     pub(super) fn due(&self, tc: &TcState<'_>) -> bool {
         let nodes_due = tc.nbe.allocations().wrapping_sub(self.last) >= self.budget;
         let bytes_due = tc.scratch.big_nat_allocated_bytes.wrapping_sub(self.last_big_bytes) >= self.big_budget;
-        let levels_due = tc.scratch.level_buf.len().saturating_sub(self.last_level_len) >= self.level_budget;
         #[cfg(test)]
         let bytes_due = bytes_due && !NODE_ONLY_REFERENCE.with(|v| v.get());
-        #[cfg(test)]
-        let levels_due = levels_due && !NODE_ONLY_REFERENCE.with(|v| v.get());
-        nodes_due || bytes_due || levels_due
+        nodes_due || bytes_due
     }
 
+    #[cfg(test)]
     #[cold]
     #[inline(never)]
     pub(super) fn collect(
         &mut self,
         tc: &mut TcState<'_>,
-        state: &mut EvalState,
-        frames: &mut [WhnfFrame],
+        state: &EvalState,
+        frames: &[WhnfFrame],
         fvars: &GenMap<u64, ValId>,
         closed: &GenMap<u64, ValId>,
-    ) -> bool {
-        let vals_len = tc.nbe.vals.len() - self.floor.vals;
-        let envs_len = tc.nbe.envs.len() - self.floor.envs;
-        let spines_len = tc.nbe.spines.len() - self.floor.spines;
-        let bigs_len = tc.scratch.big_nats.len() - self.big_floor;
-        prepare_bitset(&mut self.vals_bits, vals_len);
-        prepare_bitset(&mut self.envs_bits, envs_len);
-        prepare_bitset(&mut self.spines_bits, spines_len);
-        prepare_bitset(&mut self.bigs_bits, bigs_len);
+    ) {
+        self.collect_with_roots(tc, state, frames, fvars, closed, None, None, &[], None, None);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn collect_with_roots(
+        &mut self,
+        tc: &mut TcState<'_>,
+        state: &EvalState,
+        frames: &[WhnfFrame],
+        fvars: &GenMap<u64, ValId>,
+        closed: &GenMap<u64, ValId>,
+        thunk_delta: Option<&mut GenMap<u64, ValId>>,
+        val_app_memo: Option<&mut GenMap<ValAppMemoKey, ValId>>,
+        memo_app_keys: &[ValAppMemoKey],
+        lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
+        defeq_gc: Option<&mut DefEqGcRoots<'_>>,
+    ) {
+        let n_vals = tc.nbe.vals.len() - self.floor.vals;
+        let n_envs = tc.nbe.envs.len() - self.floor.envs;
+        let n_spines = tc.nbe.spines.len() - self.floor.spines;
+        let n_bigs = tc.scratch.big_nats.len() - self.big_floor;
+        bitset_reset(&mut self.vals_bits, n_vals);
+        bitset_reset(&mut self.envs_bits, n_envs);
+        bitset_reset(&mut self.spines_bits, n_spines);
+        bitset_reset(&mut self.bigs_bits, n_bigs);
+        self.pending.clear();
         #[cfg(test)]
         let limb_bytes_before = tc.scratch.big_nats.iter().map(|n| n.bits().div_ceil(64) * 8).sum();
-        self.pending.clear();
+        let vals = &mut self.vals_bits;
+        let envs = &mut self.envs_bits;
+        let spines = &mut self.spines_bits;
+        let bigs = &mut self.bigs_bits;
         let pending = &mut self.pending;
-        let bigs_bits = &mut self.bigs_bits;
-        let floor_vals = self.floor.vals;
-        let floor_envs = self.floor.envs;
-        let floor_spines = self.floor.spines;
-        let big_floor = self.big_floor;
         // An unchanged prefix can only refer to older prefix nodes. Trace the
         // current payload of every old value written since this invocation,
         // including writes propagated by nested evaluators. Prefix links are
         // not followed: each changed prefix value is an independent root.
         for &id in tc.nbe.prefix_writes_since(self.mutation_start) {
-            if (id.0 as usize) < floor_vals {
-                trace_value(tc.nbe.get_val(id), pending, bigs_bits, big_floor);
+            if (id.0 as usize) < self.floor.vals {
+                trace_value(tc.nbe.get_val(id), pending, bigs, self.big_floor);
             }
         }
         match state {
@@ -200,14 +242,18 @@ impl Collector {
             }
             EvalState::ReturnVal(val) => pending.push(Root::Val(*val)),
         }
-        for frame in frames.iter() {
+        for frame in frames {
             match frame {
                 WhnfFrame::MemoThunk { thunk_val, spine, .. } => {
                     pending.push(Root::Val(*thunk_val));
                     pending.push(Root::Spine(*spine));
                 }
+                WhnfFrame::MemoLamNat { lam_val, .. } => {
+                    pending.push(Root::Val(*lam_val));
+                }
                 WhnfFrame::MemoFVar { spine, .. }
                 | WhnfFrame::MemoClosedExpr { spine, .. }
+                | WhnfFrame::MemoApp { spine, .. }
                 | WhnfFrame::ReduceProj { spine, .. }
                 | WhnfFrame::StringExpandProj { spine, .. } => {
                     pending.push(Root::Spine(*spine));
@@ -219,7 +265,7 @@ impl Collector {
                 WhnfFrame::NatBinOp2 { first_val, first_nat, .. } => {
                     pending.push(Root::Val(*first_val));
                     if let NatArg::Big(id) = first_nat {
-                        mark_big(bigs_bits, big_floor, *id);
+                        mark_big(bigs, self.big_floor, *id);
                     }
                 }
                 WhnfFrame::QuotReduce { .. }
@@ -227,171 +273,150 @@ impl Collector {
                 | WhnfFrame::StringExpandRec { .. } => {}
             }
         }
+        for key in memo_app_keys {
+            key.for_each_val(|v| pending.push(Root::Val(v)));
+        }
         // Frames borrow ValSliceRefs from this stack buffer. Include the whole
         // live buffer, including any slices owned by suspended outer evaluators.
         pending.extend(tc.scratch.val_buf.iter().copied().map(Root::Val));
         pending.extend(fvars.values_current().copied().map(Root::Val));
         pending.extend(closed.values_current().copied().map(Root::Val));
-        let mut live: usize = 0;
-        let vals_bits = &mut self.vals_bits;
-        let envs_bits = &mut self.envs_bits;
-        let spines_bits = &mut self.spines_bits;
-        while let Some(root) = pending.pop() {
-            match root {
-                Root::Val(id) => {
-                    let idx = id.0 as usize;
-                    if idx < floor_vals || set_bit(vals_bits, idx - floor_vals) {
-                        continue;
-                    }
-                    live += 1;
-                    trace_value(tc.nbe.get_val(id), pending, bigs_bits, big_floor);
-                }
-                Root::Env(mut id) => {
-                    while id != EMPTY_ENV {
-                        let idx = id.0 as usize;
-                        if idx < floor_envs || set_bit(envs_bits, idx - floor_envs) {
-                            break;
+        if let Some(dgc) = defeq_gc.as_deref() {
+            pending.push(Root::Val(dgc.cur_v1));
+            pending.push(Root::Val(dgc.cur_v2));
+            for &(a, b) in &tc.scratch.defeq_val_pair_buf {
+                pending.push(Root::Val(a));
+                pending.push(Root::Val(b));
+            }
+            dgc.ds.for_each_stack_root(|r| pending.push(r));
+        }
+        drain_mark_queue(tc, self.floor, self.big_floor, vals, envs, spines, bigs, pending);
+        // Ephemeron pass for `val_app_memo` and `lam_nat_memo`: retain entries whose key ValIds
+        // are already live (so cached recursive results such as `List.brecOn` and `(V_1, idx)`
+        // survive GC), while dropping entries whose keys are dead (no dead pinning or ABA).
+        let has_ephemerons = val_app_memo.as_deref().is_some_and(|m| !m.is_empty())
+            || lam_nat_memo.as_deref().is_some_and(|m| !m.is_empty());
+        if has_ephemerons {
+            let floor_vals = self.floor.vals;
+            loop {
+                let mut newly_marked = false;
+                if let Some(vam) = val_app_memo.as_deref() {
+                    for (k, &v) in vam.entries_current() {
+                        if k.all_vals_live(|id| {
+                            let idx = id.0 as usize;
+                            idx < floor_vals || bitset_test(vals, idx - floor_vals)
+                        }) {
+                            let vi = v.0 as usize;
+                            if vi >= floor_vals && !bitset_test(vals, vi - floor_vals) {
+                                pending.push(Root::Val(v));
+                                newly_marked = true;
+                            }
                         }
-                        live += 1;
-                        let frame = tc.nbe.get_env(id);
-                        pending.push(Root::Val(frame.val));
-                        id = frame.prev;
                     }
                 }
-                Root::Spine(mut id) => {
-                    while id != EMPTY_SPINE {
-                        let idx = id.0 as usize;
-                        if idx < floor_spines || set_bit(spines_bits, idx - floor_spines) {
-                            break;
+                if let Some(lnm) = lam_nat_memo.as_deref() {
+                    for (&(lam_val, _), &v) in lnm.entries_current() {
+                        let li = lam_val.0 as usize;
+                        if li < floor_vals || bitset_test(vals, li - floor_vals) {
+                            let vi = v.0 as usize;
+                            if vi >= floor_vals && !bitset_test(vals, vi - floor_vals) {
+                                pending.push(Root::Val(v));
+                                newly_marked = true;
+                            }
                         }
-                        live += 1;
-                        let frame = tc.nbe.get_spine(id);
-                        pending.push(Root::Val(frame.arg));
-                        id = frame.prev;
                     }
                 }
+                if !newly_marked {
+                    break;
+                }
+                drain_mark_queue(tc, self.floor, self.big_floor, vals, envs, spines, bigs, pending);
+            }
+            if let Some(vam) = val_app_memo {
+                vam.retain_current(|k, _| {
+                    k.all_vals_live(|id| {
+                        let idx = id.0 as usize;
+                        idx < floor_vals || bitset_test(vals, idx - floor_vals)
+                    })
+                });
+            }
+            if let Some(lnm) = lam_nat_memo {
+                lnm.retain_current(|&(lam_val, _), _| {
+                    let li = lam_val.0 as usize;
+                    li < floor_vals || bitset_test(vals, li - floor_vals)
+                });
             }
         }
-        // Rebuild each free set via word-level bitset scanning, including holes
-        // left from a previous collection. Handles of live nodes never change,
-        // preserving thunk and cache identity. Dead Copy slots (NbeVal/NbeEnvFrame/
-        // NbeSpine) are always overwritten on reuse and do not need zero-filling.
-        {
-            let reuse = tc.nbe.reuse_slots();
-            sweep_bitset_into_free(&self.vals_bits, vals_len, floor_vals, &mut reuse.vals);
-            sweep_bitset_into_free(&self.envs_bits, envs_len, floor_envs, &mut reuse.envs);
-            sweep_bitset_into_free(&self.spines_bits, spines_len, floor_spines, &mut reuse.spines);
+        // Rebuild each free set, including holes left from a previous collection.
+        // Handles of live nodes never change, preserving thunk and cache identity.
+        tc.nbe.reuse_slots().vals.clear();
+        tc.nbe.reuse_slots().envs.clear();
+        tc.nbe.reuse_slots().spines.clear();
+        for_each_dead_bit(vals, n_vals, |i| {
+            let i = i + self.floor.vals;
+            *tc.nbe.vals.get_mut(i as u32) = NbeVal::Sort(LevelId::ZERO);
+            tc.nbe.reuse_slots().vals.push(i as u32);
+        });
+        for_each_dead_bit(envs, n_envs, |i| {
+            let i = i + self.floor.envs;
+            *tc.nbe.envs.get_mut(i as u32) = NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
+            tc.nbe.reuse_slots().envs.push(i as u32);
+        });
+        for_each_dead_bit(spines, n_spines, |i| {
+            let i = i + self.floor.spines;
+            *tc.nbe.spines.get_mut(i as u32) = NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
+            tc.nbe.reuse_slots().spines.push(i as u32);
+        });
+        let recycled_any = !tc.nbe.reuse_slots().vals.is_empty()
+            || !tc.nbe.reuse_slots().envs.is_empty()
+            || !tc.nbe.reuse_slots().spines.is_empty();
+        let mut defeq_gc_epoch = 0u32;
+        if recycled_any {
+            // Prevent ABA aliasing: any cache keyed by untraced ValId/EnvId/SpineId must be
+            // invalidated before recycled handles are handed out to new nodes.
+            // (`val_app_memo` and `lam_nat_memo` are ephemeron-retained above, so surviving handles are live.)
+            tc.scratch.nbe_intern.clear_o1();
+            if let Some(td) = thunk_delta {
+                td.clear_o1();
+            }
+            if let Some(dgc) = defeq_gc {
+                dgc.ds.invalidate_after_gc();
+                defeq_gc_epoch = dgc.ds.gc_epoch;
+            }
         }
         tc.scratch.big_nat_free.clear();
-        if bigs_len > 0 {
-            let full_words = bigs_len >> 6;
-            for (w_idx, &word) in self.bigs_bits[..full_words].iter().enumerate() {
-                let mut dead = !word;
-                let base = big_floor + (w_idx << 6);
-                while dead != 0 {
-                    let tz = dead.trailing_zeros() as usize;
-                    let i = base + tz;
-                    // Release the limbs as well as recycling the cold handle.
-                    tc.scratch.big_nats[i] = BigUint::default();
-                    tc.scratch.big_nat_free.push(i as u32);
-                    dead &= dead - 1;
-                }
-            }
-            let rem = bigs_len & 63;
-            if rem != 0 {
-                let mask = (1u64 << rem) - 1;
-                let mut dead = (!self.bigs_bits[full_words]) & mask;
-                let base = big_floor + (full_words << 6);
-                while dead != 0 {
-                    let tz = dead.trailing_zeros() as usize;
-                    let i = base + tz;
-                    tc.scratch.big_nats[i] = BigUint::default();
-                    tc.scratch.big_nat_free.push(i as u32);
-                    dead &= dead - 1;
-                }
-            }
-        }
-        // Compact and content-deduplicate invocation-local `level_buf[self.level_floor..]` slices
-        // only when the suffix exceeds `LEVEL_COMPACT_SKIP_THRESHOLD`, keeping the suspended
-        // caller's `0..self.level_floor` prefix completely untouched.
-        let level_suffix = tc.scratch.level_buf.len().saturating_sub(self.level_floor);
-        let mut compacted_levels = false;
-        let mut compacted_len = level_suffix;
-        if level_suffix > LEVEL_COMPACT_SKIP_THRESHOLD {
-            let level_floor = self.level_floor;
-            // Deduplicate mutated prefix ValIds so no prefix value is remapped twice.
-            let mut mutated_prefix: Vec<ValId> = tc
-                .nbe
-                .prefix_writes_since(self.mutation_start)
-                .iter()
-                .copied()
-                .filter(|id| (id.0 as usize) < floor_vals)
-                .collect();
-            mutated_prefix.sort_unstable_by_key(|id| id.0);
-            mutated_prefix.dedup();
-
-            let compacted = {
-                let level_buf = &tc.scratch.level_buf;
-                let mut compacted: Vec<LevelId> = Vec::new();
-                let mut dedup: FxHashMap<&[LevelId], LevelSliceRef> = FxHashMap::default();
-                remap_state_levels(state, level_floor, level_buf, &mut compacted, &mut dedup);
-                for frame in frames.iter_mut() {
-                    remap_frame_levels(frame, level_floor, level_buf, &mut compacted, &mut dedup);
-                }
-                for id in mutated_prefix {
-                    // Use `vals.get_mut` directly to avoid re-recording GC compaction in `prefix_writes`.
-                    remap_val_levels(
-                        tc.nbe.vals.get_mut(id.0),
-                        level_floor,
-                        level_buf,
-                        &mut compacted,
-                        &mut dedup,
-                    );
-                }
-                for (w_idx, &word) in self.vals_bits.iter().enumerate() {
-                    let mut live_bits = word;
-                    let base = floor_vals + (w_idx << 6);
-                    while live_bits != 0 {
-                        let tz = live_bits.trailing_zeros() as usize;
-                        let idx = (base + tz) as u32;
-                        debug_assert!((idx as usize) < floor_vals + vals_len);
-                        remap_val_levels(
-                            tc.nbe.vals.get_mut(idx),
-                            level_floor,
-                            level_buf,
-                            &mut compacted,
-                            &mut dedup,
-                        );
-                        live_bits &= live_bits - 1;
-                    }
-                }
-                compacted
-            };
-            compacted_len = compacted.len();
-            tc.scratch.level_buf.truncate(level_floor);
-            tc.scratch.level_buf.extend_from_slice(&compacted);
-            compacted_levels = true;
-        }
-        self.last_level_len = tc.scratch.level_buf.len();
-        // Scale `level_budget` with live NbE heap work (capped at `MAX_LEVEL_LIVE_SCALE` = 16 MiB
-        // of `LevelId`s) so large live graphs do not thrash into O(N^2) `levels_due` collections
-        // when tiny duplicate level slices die on every cycle, while still bounding `level_buf`.
-        self.level_budget = MIN_LEVEL_BUDGET
-            .max(compacted_len.saturating_mul(2))
-            .max(live.saturating_mul(2).min(MAX_LEVEL_LIVE_SCALE));
+        for_each_dead_bit(bigs, n_bigs, |i| {
+            let i = i + self.big_floor;
+            // Release the limbs as well as recycling the cold handle.
+            tc.scratch.big_nats[i] = BigUint::default();
+            tc.scratch.big_nat_free.push(i as u32);
+        });
+        let live = bitset_count_ones(vals)
+            + bitset_count_ones(envs)
+            + bitset_count_ones(spines);
+        #[cfg(test)]
+        let suffix_slots = n_vals + n_envs + n_spines;
         #[cfg(test)]
         SAMPLES.with(|s| s.borrow_mut().push(CollectionSample {
-            prefix_protected: floor_vals + floor_envs + floor_spines,
+            prefix_protected: self.floor.vals + self.floor.envs + self.floor.spines,
             prefix_scanned: tc.nbe.prefix_writes_since(self.mutation_start).iter()
-                .filter(|id| (id.0 as usize) < floor_vals).count(),
-            suffix_slots: vals_len + envs_len + spines_len,
+                .filter(|id| (id.0 as usize) < self.floor.vals).count(),
+            suffix_slots,
             live_slots: live,
             used_limb_bytes_before: limb_bytes_before,
         }));
+        // Avoid GC thrashing on legitimately live-growing proof trees or cached recursive tables
+        // while keeping small low-survival loops (and unit-test collection budgets) tightly bounded.
+        // Combines PR #289's tapered node GC pacing (`min(live * 24, live + 3M)`) with
+        // defeq-session epoch backoff so long value-level defeq loops do not wipe caches repeatedly.
+        let min_budget: u64 = if defeq_gc_epoch >= 4 {
+            2_097_152
+        } else if defeq_gc_epoch >= 2 {
+            1_048_576
+        } else {
+            65_536
+        };
         let live_u64 = live as u64;
-        // Tapered node GC pacing: avoid thousands of micro-collections at medium live sizes
-        // while keeping large live heaps bounded to `live + 3M` (~50-70 MiB slack).
-        self.budget = 65_536u64.max(
+        self.budget = min_budget.max(
             live_u64
                 .saturating_mul(24)
                 .min(live_u64.saturating_add(3_000_000)),
@@ -399,138 +424,26 @@ impl Collector {
         // Live cold values can be large even when there are very few nodes.
         // Account for their payload in allocation pressure, independently of
         // the node budget. Do not count the suspended caller's protected data.
-        let live_big_bytes = tc.scratch.big_nats[big_floor..].iter()
+        let live_big_bytes = tc.scratch.big_nats[self.big_floor..].iter()
             .map(|n| n.bits().div_ceil(64).saturating_mul(8)).sum::<u64>();
         self.big_budget = MIN_BIG_BUDGET.max(live_big_bytes.saturating_mul(2));
         self.last_big_bytes = tc.scratch.big_nat_allocated_bytes;
         self.last = tc.nbe.allocations();
-        compacted_levels
     }
 }
 
 #[inline(always)]
 fn mark_big(bigs: &mut [u64], floor: usize, id: u32) {
-    if (id as usize) >= floor {
-        let idx = id as usize - floor;
-        bigs[idx >> 6] |= 1u64 << (idx & 63);
-    }
+    if (id as usize) >= floor { bitset_set(bigs, id as usize - floor); }
 }
 
-fn remap_level_slice<'a>(
-    slice: &mut LevelSliceRef,
-    level_floor: usize,
-    level_buf: &'a [LevelId],
-    compacted: &mut Vec<LevelId>,
-    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
-) {
-    if slice.len == 0 || (slice.start as usize) < level_floor {
-        return;
-    }
-    let s = slice.start as usize;
-    let content = &level_buf[s..s + slice.len as usize];
-    if let Some(&existing) = dedup.get(content) {
-        *slice = existing;
-        return;
-    }
-    let new_start = u32::try_from(level_floor + compacted.len())
-        .expect("ScratchArena::level_buf overflow during GC compaction");
-    let new_ref = LevelSliceRef {
-        start: new_start,
-        len: slice.len,
-    };
-    compacted.extend_from_slice(content);
-    dedup.insert(content, new_ref);
-    *slice = new_ref;
-}
-
-fn remap_val_levels<'a>(
-    value: &mut NbeVal,
-    level_floor: usize,
-    level_buf: &'a [LevelId],
-    compacted: &mut Vec<LevelId>,
-    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
-) {
-    match value {
-        NbeVal::Lam {
-            level_params,
-            level_args,
-            ..
-        }
-        | NbeVal::Pi {
-            level_params,
-            level_args,
-            ..
-        }
-        | NbeVal::Thunk {
-            level_params,
-            level_args,
-            ..
-        } => {
-            remap_level_slice(level_params, level_floor, level_buf, compacted, dedup);
-            remap_level_slice(level_args, level_floor, level_buf, compacted, dedup);
-        }
-        NbeVal::ConstLazy { levels, .. } => {
-            remap_level_slice(levels, level_floor, level_buf, compacted, dedup);
-        }
-        NbeVal::Sort(_)
-        | NbeVal::NeutralFVar { .. }
-        | NbeVal::NeutralBVar { .. }
-        | NbeVal::NeutralProj { .. }
-        | NbeVal::LitNatSmall(_)
-        | NbeVal::LitNatBig(_)
-        | NbeVal::LitStr(_) => {}
-    }
-}
-
-fn remap_state_levels<'a>(
-    state: &mut EvalState,
-    level_floor: usize,
-    level_buf: &'a [LevelId],
-    compacted: &mut Vec<LevelId>,
-    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
-) {
-    match state {
-        EvalState::EvalExpr { lp, la, .. } => {
-            remap_level_slice(lp, level_floor, level_buf, compacted, dedup);
-            remap_level_slice(la, level_floor, level_buf, compacted, dedup);
-        }
-        EvalState::ApplyConst { const_ls, .. } | EvalState::DeltaUnfold { const_ls, .. } => {
-            remap_level_slice(const_ls, level_floor, level_buf, compacted, dedup);
-        }
-        EvalState::ApplySpine { .. } | EvalState::ReturnVal(_) => {}
-    }
-}
-
-fn remap_frame_levels<'a>(
-    frame: &mut WhnfFrame,
-    level_floor: usize,
-    level_buf: &'a [LevelId],
-    compacted: &mut Vec<LevelId>,
-    dedup: &mut FxHashMap<&'a [LevelId], LevelSliceRef>,
-) {
-    match frame {
-        WhnfFrame::NatSucc { const_ls, .. }
-        | WhnfFrame::NatBinOp1 { const_ls, .. }
-        | WhnfFrame::NatBinOp2 { const_ls, .. }
-        | WhnfFrame::QuotReduce { const_ls, .. }
-        | WhnfFrame::RecursorMajor { const_ls, .. }
-        | WhnfFrame::StringExpandRec { const_ls, .. } => {
-            remap_level_slice(const_ls, level_floor, level_buf, compacted, dedup);
-        }
-        WhnfFrame::MemoThunk { .. }
-        | WhnfFrame::MemoFVar { .. }
-        | WhnfFrame::MemoClosedExpr { .. }
-        | WhnfFrame::ReduceProj { .. }
-        | WhnfFrame::StringExpandProj { .. } => {}
-    }
-}
-
-#[inline(always)]
 fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_floor: usize) {
     match value {
         NbeVal::Lam { env, .. } | NbeVal::Pi { env, .. }
         | NbeVal::Thunk { env, .. } => pending.push(Root::Env(*env)),
-        NbeVal::ConstLazy { spine, .. } | NbeVal::NeutralFVar { spine, .. }
+        NbeVal::ConstLazy { spine, .. }
+        | NbeVal::MemoConst { spine, .. }
+        | NbeVal::NeutralFVar { spine, .. }
         | NbeVal::NeutralBVar { spine, .. } => pending.push(Root::Spine(*spine)),
         NbeVal::NeutralProj { struct_val, spine, .. } => {
             pending.push(Root::Val(*struct_val));
@@ -559,8 +472,7 @@ mod tests {
         for _ in 0..4 {
             for _ in 0..65_536 { tc.nbe.alloc_val(NbeVal::LitNatSmall(99)); }
             assert!(gc.due(&tc));
-            let mut st = EvalState::ReturnVal(root);
-            gc.collect(&mut tc, &mut st, &mut [], &cache, &cache);
+            gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &cache, &cache);
             assert!(matches!(tc.nbe.get_val(root), NbeVal::LitNatSmall(7)));
         }
         let samples = take_samples();
@@ -588,15 +500,14 @@ mod tests {
         let value = tc.nbe.alloc_val(NbeVal::LitNatSmall(23));
         let frame = tc.nbe.alloc_env(NbeEnvFrame { val: value, prev: EMPTY_ENV, len: 1 });
         *tc.nbe.get_val_mut(prefix) = NbeVal::Thunk {
-            expr: ExprId(0), env: frame, level_params: EMPTY_LEVEL_SLICE, level_args: EMPTY_LEVEL_SLICE,
+            expr: ExprId(0), env: frame, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         };
         let cache = GenMap::with_capacity_pow2(16);
-        let mut st = EvalState::ReturnVal(outer_local);
-        inner.collect(&mut tc, &mut st, &mut [], &cache, &cache);
+        inner.collect(&mut tc, &EvalState::ReturnVal(outer_local), &[], &cache, &cache);
         assert!(!tc.nbe.reuse_slots().vals.contains(&value.0));
         tc.nbe.end_reuse_scope(inner_scope);
         for _ in 0..2 {
-            outer.collect(&mut tc, &mut st, &mut [], &cache, &cache);
+            outer.collect(&mut tc, &EvalState::ReturnVal(outer_local), &[], &cache, &cache);
             assert!(!tc.nbe.reuse_slots().vals.contains(&value.0));
             assert!(!tc.nbe.reuse_slots().envs.contains(&frame.0));
         }
@@ -616,7 +527,7 @@ mod tests {
         let env = tc.nbe.alloc_env(NbeEnvFrame { val: env_value, prev: EMPTY_ENV, len: 1 });
         // A suspended caller's thunk can be forced to reference newer nodes.
         *tc.nbe.get_val_mut(prefix) = NbeVal::Thunk {
-            expr: ExprId(0), env, level_params: EMPTY_LEVEL_SLICE, level_args: EMPTY_LEVEL_SLICE,
+            expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         };
         let arg = tc.nbe.alloc_val(NbeVal::Sort(LevelId(2)));
         let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
@@ -630,7 +541,7 @@ mod tests {
         let dead_env = tc.nbe.alloc_env(NbeEnvFrame { val: dead, prev: EMPTY_ENV, len: 1 });
         let dead_spine = tc.nbe.alloc_spine(NbeSpine { arg: dead, prev: EMPTY_SPINE });
         tc.scratch.val_buf.push(buffered);
-        let mut frames = vec![WhnfFrame::NatBinOp1 {
+        let frames = vec![WhnfFrame::NatBinOp1 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS, const_ls: EMPTY_LEVEL_SLICE,
             other_arg: in_frame, arg1_first: false, trailing: ValSliceRef { start: 0, len: 1 }, prev_delta: DeltaMode::Off,
         }];
@@ -638,8 +549,8 @@ mod tests {
         closed.insert(closed_memo_key(ExprId(1), DeltaMode::Off), dead);
         closed.clear_o1();
         closed.insert(closed_memo_key(ExprId(0), DeltaMode::Off), cached);
-        let mut state = EvalState::ReturnVal(projected);
-        gc.collect(&mut tc, &mut state, &mut frames, &GenMap::with_capacity_pow2(16), &closed);
+        let state = EvalState::ReturnVal(projected);
+        gc.collect(&mut tc, &state, &frames, &GenMap::with_capacity_pow2(16), &closed);
         assert_eq!(tc.nbe.reuse_slots().vals, vec![dead.0]);
         assert_eq!(tc.nbe.reuse_slots().envs, vec![dead_env.0]);
         assert_eq!(tc.nbe.reuse_slots().spines, vec![dead_spine.0]);
@@ -665,14 +576,13 @@ mod tests {
         let framed = tc.scratch.alloc_big_nat(large.clone() + 2u64);
         let unused = tc.scratch.alloc_big_nat(large.clone() + 3u64);
         let first_val = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
-        let mut frames = [WhnfFrame::NatBinOp2 {
+        let frames = [WhnfFrame::NatBinOp2 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS,
             const_ls: EMPTY_LEVEL_SLICE, first_nat: NatArg::Big(framed),
             first_val, arg1_first: true, trailing: EMPTY_VAL_SLICE,
             prev_delta: DeltaMode::Off,
         }];
-        let mut state = EvalState::ReturnVal(value);
-        gc.collect(&mut tc, &mut state, &mut frames,
+        gc.collect(&mut tc, &EvalState::ReturnVal(value), &frames,
             &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
         assert_eq!(tc.scratch.big_nat_free, vec![unused]);
         assert_eq!(tc.scratch.big_nats[prefix as usize], large);
@@ -698,8 +608,7 @@ mod tests {
         let mut gc = Collector::new(&tc);
         let root = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
         let dead = tc.nbe.alloc_val(NbeVal::Sort(LevelId(1)));
-        let mut st = EvalState::ReturnVal(root);
-        gc.collect(&mut tc, &mut st, &mut [], &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
         let mark = tc.nbe.mark();
         let inner = tc.nbe.begin_reuse_scope();
         let inside = tc.nbe.alloc_val(NbeVal::Sort(LevelId(2)));
@@ -711,232 +620,95 @@ mod tests {
     }
 
     #[test]
-    fn issue270_level_buf_compacts_suffix_and_preserves_prefix_across_nested_scopes() {
-        let arena = GlobalArena::new();
-        let mut tc = TcState::new(&arena);
-        // Outer prefix level slices owned by a suspended caller (must never be overwritten).
-        let outer_levels = [LevelId(101), LevelId(102), LevelId(103)];
-        let prefix_ls = push_level_slice(&mut tc.scratch.level_buf, &outer_levels);
-        let prefix_len = tc.scratch.level_buf.len();
-        let prefix_val = tc.nbe.alloc_val(NbeVal::ConstLazy {
-            name: NameId(1),
-            levels: prefix_ls,
-            spine: EMPTY_SPINE,
-        });
-        let mutated_prefix = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
-
-        let outer_scope = tc.nbe.begin_reuse_scope();
-        let mut gc = Collector::new(&tc);
-
-        // Allocate live suffix level slices across NbeVal, EvalState, WhnfFrame, and mutated prefix.
-        let live_c_ls = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(201), LevelId(202)]);
-        let live_const = tc.nbe.alloc_val(NbeVal::ConstLazy {
-            name: NameId(2),
-            levels: live_c_ls,
-            spine: EMPTY_SPINE,
-        });
-        let live_lp = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(301)]);
-        let live_la = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(302), LevelId(303)]);
-        // Share the exact same `live_lp`/`live_la` across a suffix Lam and a mutated prefix Thunk!
-        let live_lam = tc.nbe.alloc_val(NbeVal::Lam {
-            binder_name: NameId::ANONYMOUS,
-            binder_info: BinderInfo::Default,
-            domain_ty: ExprId(0),
-            body: ExprId(0),
-            env: EMPTY_ENV,
-            level_params: live_lp,
-            level_args: live_la,
-        });
-        // Mutate `mutated_prefix` TWICE before GC to also test prefix_writes deduplication!
-        *tc.nbe.get_val_mut(mutated_prefix) = NbeVal::Sort(LevelId::ZERO);
-        *tc.nbe.get_val_mut(mutated_prefix) = NbeVal::Thunk {
-            expr: ExprId(0),
-            env: EMPTY_ENV,
-            level_params: live_lp,
-            level_args: live_la,
-        };
-        let frame_ls = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(401), LevelId(402)]);
-        let mut frames = [WhnfFrame::NatSucc {
-            const_ls: frame_ls,
-            trailing: EMPTY_VAL_SLICE,
-            prev_delta: DeltaMode::Off,
-        }];
-        let mut closed = GenMap::with_capacity_pow2(16);
-        closed.insert(closed_memo_key(ExprId(7), DeltaMode::Full), live_lam);
-        let state_ls = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(501), LevelId(502)]);
-        let mut state = EvalState::EvalExpr {
-            expr: ExprId(0),
-            env: EMPTY_ENV,
-            env_len: 0,
-            lp: live_lp,
-            la: state_ls,
-            spine: EMPTY_SPINE,
-            spine_len: 0,
-        };
-        let mut fvars = GenMap::with_capacity_pow2(16);
-        fvars.insert(fvar_memo_key(FVarId(1), DeltaMode::Full), live_const);
-
-        // Repeatedly push thousands of dead level slices and trigger GC.
-        for round in 0..4u32 {
-            for k in 0..10_000u32 {
-                let dead_ls = push_level_slice(
-                    &mut tc.scratch.level_buf,
-                    &[LevelId(10_000 + round * 10_000 + k), LevelId(99_999)],
-                );
-                let _ = tc.nbe.alloc_val(NbeVal::ConstLazy {
-                    name: NameId(9),
-                    levels: dead_ls,
-                    spine: EMPTY_SPINE,
-                });
-            }
-            gc.collect(&mut tc, &mut state, &mut frames, &fvars, &closed);
-            // Prefix must remain untouched byte-for-byte.
-            assert_eq!(&tc.scratch.level_buf[..prefix_len], &outer_levels);
-            // Suffix must compact back to ONLY the live unique slices (2 + 1 + 2 + 2 + 2 = 9 levels).
-            assert_eq!(
-                tc.scratch.level_buf.len(),
-                prefix_len + 9,
-                "level_buf must compact exactly to live unique suffix slices, got len={}",
-                tc.scratch.level_buf.len()
-            );
-        }
-
-        // Nested inner scope: must protect outer's compacted slices and compact only its own tail.
-        let inner_floor = tc.scratch.level_buf.len();
-        let outer_snapshot = tc.scratch.level_buf.clone();
-        let inner_scope = tc.nbe.begin_reuse_scope();
-        let mut inner_gc = Collector::new(&tc);
-        let inner_live_ls = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(601), LevelId(602)]);
-        let mut inner_state = EvalState::ApplyConst {
-            name: NameId(3),
-            const_ls: inner_live_ls,
-            spine: EMPTY_SPINE,
-            spine_len: 0,
-        };
-        for k in 0..5_000u32 {
-            let _ = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(70_000 + k)]);
-        }
-        let empty_cache = GenMap::with_capacity_pow2(16);
-        inner_gc.collect(&mut tc, &mut inner_state, &mut [], &empty_cache, &empty_cache);
-        assert_eq!(&tc.scratch.level_buf[..inner_floor], outer_snapshot.as_slice());
-        assert_eq!(tc.scratch.level_buf.len(), inner_floor + 2);
-        let EvalState::ApplyConst { const_ls: remapped_inner_ls, .. } = inner_state else {
-            panic!("expected ApplyConst");
-        };
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, remapped_inner_ls),
-            &[LevelId(601), LevelId(602)]
-        );
-        tc.nbe.end_reuse_scope(inner_scope);
-        tc.scratch.level_buf.truncate(inner_floor);
-
-        // Verify EvalState `lp` / `la` also remapped cleanly.
-        let EvalState::EvalExpr { lp: st_lp, la: st_la, .. } = state else {
-            panic!("expected EvalExpr");
-        };
-        assert_eq!(get_level_slice(&tc.scratch.level_buf, st_lp), &[LevelId(301)]);
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, st_la),
-            &[LevelId(501), LevelId(502)]
-        );
-
-        // Verify all live references still resolve to the exact original LevelId sequences.
-        let NbeVal::ConstLazy { levels: p_ls, .. } = *tc.nbe.get_val(prefix_val) else {
-            panic!("expected ConstLazy");
-        };
-        assert_eq!(get_level_slice(&tc.scratch.level_buf, p_ls), &outer_levels);
-        let NbeVal::ConstLazy { levels: c_ls, .. } = *tc.nbe.get_val(live_const) else {
-            panic!("expected ConstLazy");
-        };
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, c_ls),
-            &[LevelId(201), LevelId(202)]
-        );
-        let NbeVal::Lam {
-            level_params: lam_lp,
-            level_args: lam_la,
-            ..
-        } = *tc.nbe.get_val(live_lam)
-        else {
-            panic!("expected Lam");
-        };
-        assert_eq!(get_level_slice(&tc.scratch.level_buf, lam_lp), &[LevelId(301)]);
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, lam_la),
-            &[LevelId(302), LevelId(303)]
-        );
-        let NbeVal::Thunk {
-            level_params: mp_lp,
-            level_args: mp_la,
-            ..
-        } = *tc.nbe.get_val(mutated_prefix)
-        else {
-            panic!("expected Thunk");
-        };
-        assert_eq!(get_level_slice(&tc.scratch.level_buf, mp_lp), &[LevelId(301)]);
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, mp_la),
-            &[LevelId(302), LevelId(303)]
-        );
-        let WhnfFrame::NatSucc { const_ls: f_ls, .. } = frames[0] else {
-            panic!("expected NatSucc");
-        };
-        assert_eq!(
-            get_level_slice(&tc.scratch.level_buf, f_ls),
-            &[LevelId(401), LevelId(402)]
-        );
-
-        tc.nbe.end_reuse_scope(outer_scope);
-    }
-
-    #[test]
-    fn level_budget_scales_with_large_live_heap_and_caps_adversarial_level_growth() {
+    fn ephemeron_val_app_memo_and_lam_nat_memo_gc() {
         let arena = GlobalArena::new();
         let mut tc = TcState::new(&arena);
         let scope = tc.nbe.begin_reuse_scope();
         let mut gc = Collector::new(&tc);
 
-        // Build a large live spine of 200_000 nodes (100_000 vals + 100_000 spines).
-        let mut spine = EMPTY_SPINE;
-        for i in 0..100_000u64 {
-            let v = tc.nbe.alloc_val(NbeVal::LitNatSmall(i));
-            spine = tc.nbe.alloc_spine(NbeSpine { arg: v, prev: spine });
-        }
-        let mut state = EvalState::ApplyConst {
-            name: NameId(1),
-            const_ls: EMPTY_LEVEL_SLICE,
-            spine,
-            spine_len: 100_000,
+        let live_key_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(10));
+        let dead_key_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(11));
+        let live_app_res = tc.nbe.alloc_val(NbeVal::LitNatSmall(100));
+        let dead_app_res = tc.nbe.alloc_val(NbeVal::LitNatSmall(101));
+
+        let live_lam_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(20));
+        let dead_lam_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(21));
+        let live_lam_res = tc.nbe.alloc_val(NbeVal::LitNatSmall(200));
+        let dead_lam_res = tc.nbe.alloc_val(NbeVal::LitNatSmall(201));
+
+        let frame_app_key_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(30));
+        let frame_lam_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(31));
+
+        let mk_app_key = |v: ValId| ValAppMemoKey {
+            name: NameId::ANONYMOUS,
+            levels: EMPTY_LEVEL_SLICE,
+            arity: 1,
+            args: [
+                SmallValKey::Leaf(SmallValLeaf::Val(v)),
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+            ],
         };
+        let live_app_key = mk_app_key(live_key_val);
+        let dead_app_key = mk_app_key(dead_key_val);
+        let active_frame_key = mk_app_key(frame_app_key_val);
+
+        let mut val_app_memo = GenMap::with_capacity_pow2(16);
+        val_app_memo.insert(live_app_key, live_app_res);
+        val_app_memo.insert(dead_app_key, dead_app_res);
+
+        let mut lam_nat_memo = GenMap::with_capacity_pow2(16);
+        lam_nat_memo.insert((live_lam_val, 7), live_lam_res);
+        lam_nat_memo.insert((dead_lam_val, 7), dead_lam_res);
+
+        let root_spine = tc.nbe.alloc_spine(NbeSpine {
+            arg: live_key_val,
+            prev: EMPTY_SPINE,
+        });
+        let state = EvalState::ApplySpine {
+            val: live_lam_val,
+            spine: root_spine,
+            spine_len: 1,
+        };
+        let frames = [WhnfFrame::MemoLamNat {
+            lam_val: frame_lam_val,
+            arg_nat: 5,
+            prev_expr: ExprId(u32::MAX),
+        }];
         let empty = GenMap::with_capacity_pow2(16);
-        let compacted = gc.collect(&mut tc, &mut state, &mut [], &empty, &empty);
-        assert!(!compacted, "empty level suffix must skip compaction");
-        assert!(
-            gc.level_budget >= 400_000 && gc.level_budget <= MAX_LEVEL_LIVE_SCALE,
-            "level_budget must scale with live heap without exceeding cap, got {}",
-            gc.level_budget
+        gc.collect_with_roots(
+            &mut tc,
+            &state,
+            &frames,
+            &empty,
+            &empty,
+            None,
+            Some(&mut val_app_memo),
+            &[active_frame_key],
+            Some(&mut lam_nat_memo),
+            None,
         );
 
-        // Pushing 65_536 dead levels (the old fixed MIN_LEVEL_BUDGET) must NOT trigger a
-        // redundant full-heap collection on a 200_000-node live graph.
-        for k in 0..MIN_LEVEL_BUDGET as u32 {
-            let _ = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(k)]);
-        }
-        assert!(
-            !gc.due(&tc),
-            "65_536 dead levels must not trigger O(N^2) levels_due thrashing on large live heap"
-        );
+        assert_eq!(val_app_memo.get(&live_app_key), Some(&live_app_res));
+        assert_eq!(val_app_memo.get(&dead_app_key), None);
+        assert_eq!(lam_nat_memo.get(&(live_lam_val, 7)), Some(&live_lam_res));
+        assert_eq!(lam_nat_memo.get(&(dead_lam_val, 7)), None);
 
-        // Pushing beyond `gc.level_budget` MUST trigger `due()` and compact `level_buf` back to 0.
-        let remaining = gc.level_budget - MIN_LEVEL_BUDGET;
-        for k in 0..remaining as u32 {
-            let _ = push_level_slice(&mut tc.scratch.level_buf, &[LevelId(100_000 + k)]);
+        let recycled = &tc.nbe.reuse_slots().vals;
+        for kept in [
+            live_key_val,
+            live_app_res,
+            live_lam_val,
+            live_lam_res,
+            frame_app_key_val,
+            frame_lam_val,
+        ] {
+            assert!(!recycled.contains(&kept.0), "live handle {:?} was recycled", kept);
         }
-        assert!(gc.due(&tc), "exceeding scaled level_budget must trigger collection");
-        let compacted_after = gc.collect(&mut tc, &mut state, &mut [], &empty, &empty);
-        assert!(compacted_after, "large dead level suffix must compact");
-        assert_eq!(tc.scratch.level_buf.len(), 0);
-
+        for dropped in [dead_key_val, dead_app_res, dead_lam_val, dead_lam_res] {
+            assert!(recycled.contains(&dropped.0), "dead handle {:?} was not recycled", dropped);
+        }
         tc.nbe.end_reuse_scope(scope);
     }
 }

@@ -2,9 +2,11 @@
 //!
 //! Designed for zero-lock, zero-reallocation reuse across declarations on each worker thread.
 
-use crate::kernel::defeq::DefEqScratch;
+use crate::kernel::defeq::DefEqValScratch;
 use crate::kernel::infer::InferScratch;
-use crate::kernel::whnf::{ReadbackScratch, WhnfEvalScratch};
+use crate::kernel::whnf::{
+    NbeFastCache, NbeInternTables, NbeLevelStore, ReadbackScratch, WhnfEvalScratch,
+};
 use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
 use num_bigint::BigUint;
 use rustc_hash::FxHasher;
@@ -141,6 +143,42 @@ impl<K: Eq, V> GenMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
+    /// Retain only current-generation entries satisfying `pred`, rebuilding open-addressing probe
+    /// chains only if at least one entry is removed.
+    pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
+        if self.len == 0 {
+            return;
+        }
+        let cur_gen = self.gen;
+        let mut any_dropped = false;
+        for (g, k, v) in self.slots.iter().flatten() {
+            if *g == cur_gen && !pred(k, v) {
+                any_dropped = true;
+                break;
+            }
+        }
+        if !any_dropped {
+            return;
+        }
+        let mask = self.mask;
+        let mut survivors = Vec::with_capacity(self.len);
+        for slot in &mut self.slots {
+            if let Some((g, k, v)) = slot.take() {
+                if g == cur_gen && pred(&k, &v) {
+                    survivors.push((k, v));
+                }
+            }
+        }
+        self.len = survivors.len();
+        for (k, v) in survivors {
+            let mut idx = hash_key(&k) & mask;
+            while self.slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = Some((cur_gen, k, v));
+        }
+    }
+
     /// Look up `key` in the current generation.
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -207,12 +245,11 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
                 while new_slots[idx].is_some() {
                     idx = (idx + 1) & new_mask;
                 }
-                new_slots[idx] = Some((1, k, v));
+                new_slots[idx] = Some((cur_gen, k, v));
             }
         }
         self.slots = new_slots;
         self.mask = new_mask;
-        self.gen = 1;
     }
 
     /// Insert `(key, val)` into the current generation, returning the previous value if `key`
@@ -627,18 +664,22 @@ pub struct ScratchArena {
     pub infer_cache: GenMap<u32, u32>,
     /// O(1)-clearable per-declaration closed `is_prop` cache.
     pub(crate) prop_cache: GenMap<u32, bool>,
-    /// Reusable pair buffer for `defeq` iterative congruence frames.
-    pub(crate) defeq_pair_buf: Vec<(ExprId, ExprId)>,
-    /// Pool of reusable `ExprId` vectors for `defeq` binder telescopes.
-    pub(crate) expr_vec_pool: Vec<Vec<ExprId>>,
+    /// Reusable pair buffer for value-level `defeq` iterative congruence frames.
+    pub(crate) defeq_val_pair_buf: Vec<(ValId, ValId)>,
     /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
     pub(crate) whnf_eval_pool: Vec<WhnfEvalScratch>,
     /// Pool of reusable NbE readback scratch workspaces (re-entrancy safe).
     pub(crate) rb_pool: Vec<ReadbackScratch>,
-    /// Pool of reusable DefEq scratch workspaces (re-entrancy safe).
-    pub(crate) defeq_pool: Vec<DefEqScratch>,
+    /// Pool of reusable value-level DefEq scratch workspaces (re-entrancy safe).
+    pub(crate) defeq_val_pool: Vec<DefEqValScratch>,
     /// Pool of reusable type-inference scratch workspaces (re-entrancy safe).
     pub(crate) infer_pool: Vec<InferScratch>,
+    /// Compact inline/interned universe level slice & substitution store for NbE.
+    pub(crate) nbe_levels: NbeLevelStore,
+    /// Worker-local pre-analyzed fast-dispatch cache for safe definitions and recursor rules.
+    pub(crate) nbe_fast_cache: NbeFastCache,
+    /// O(1)-clearable local structural hash-consing tables for NbE `Val`/`Env`/`Spine` nodes.
+    pub(crate) nbe_intern: NbeInternTables,
     reset_count: u64,
 }
 
@@ -666,12 +707,14 @@ impl ScratchArena {
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             prop_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
-            defeq_pair_buf: Vec::with_capacity(64),
-            expr_vec_pool: Vec::new(),
+            defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
-            defeq_pool: Vec::new(),
+            defeq_val_pool: Vec::new(),
             infer_pool: Vec::new(),
+            nbe_levels: NbeLevelStore::new(),
+            nbe_fast_cache: NbeFastCache::new(),
+            nbe_intern: NbeInternTables::new(),
             reset_count: 0,
         }
     }
@@ -689,12 +732,14 @@ impl ScratchArena {
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
             prop_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
-            defeq_pair_buf: Vec::with_capacity(64),
-            expr_vec_pool: Vec::new(),
+            defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
-            defeq_pool: Vec::new(),
+            defeq_val_pool: Vec::new(),
             infer_pool: Vec::new(),
+            nbe_levels: NbeLevelStore::new(),
+            nbe_fast_cache: NbeFastCache::new(),
+            nbe_intern: NbeInternTables::new(),
             reset_count: 0,
         }
     }
@@ -755,7 +800,10 @@ impl ScratchArena {
         self.bytes.clear();
         self.big_nats.clear();
         self.big_nat_free.clear();
-        self.defeq_pair_buf.clear();
+        self.defeq_val_pair_buf.clear();
+        self.nbe_levels.clear();
+        self.nbe_intern.clear_o1();
+        self.nbe_intern.enabled = true;
         self.clear_caches_o1();
         self.reset_count += 1;
     }
@@ -787,23 +835,17 @@ impl ScratchArena {
         if self.big_nat_free.capacity() > 4_096 {
             self.big_nat_free.shrink_to(1_024);
         }
-        if self.defeq_pair_buf.capacity() > 65_536 {
-            self.defeq_pair_buf.clear();
-            self.defeq_pair_buf.shrink_to(16_384);
+        if self.defeq_val_pair_buf.capacity() > 65_536 {
+            self.defeq_val_pair_buf.clear();
+            self.defeq_val_pair_buf.shrink_to(16_384);
         }
+        self.nbe_levels.shrink_if_bloated();
+        self.nbe_intern.shrink_if_bloated();
+        self.nbe_fast_cache.shrink_if_bloated();
         self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
         self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.prop_cache.shrink_to_if_gt(1 << 16, 1 << 8);
-        if self.expr_vec_pool.len() > 4 {
-            self.expr_vec_pool.truncate(4);
-        }
-        for v in &mut self.expr_vec_pool {
-            if v.capacity() > 1_024 {
-                v.clear();
-                v.shrink_to(256);
-            }
-        }
         if self.whnf_eval_pool.len() > 2 {
             self.whnf_eval_pool.truncate(2);
         }
@@ -816,10 +858,10 @@ impl ScratchArena {
         for s in &mut self.rb_pool {
             s.shrink_if_bloated();
         }
-        if self.defeq_pool.len() > 2 {
-            self.defeq_pool.truncate(2);
+        if self.defeq_val_pool.len() > 2 {
+            self.defeq_val_pool.truncate(2);
         }
-        for s in &mut self.defeq_pool {
+        for s in &mut self.defeq_val_pool {
             s.shrink_if_bloated();
         }
         if self.infer_pool.len() > 2 {
@@ -827,19 +869,6 @@ impl ScratchArena {
         }
         for s in &mut self.infer_pool {
             s.shrink_if_bloated();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn take_expr_vec(&mut self) -> Vec<ExprId> {
-        self.expr_vec_pool.pop().unwrap_or_default()
-    }
-
-    #[inline]
-    pub(crate) fn return_expr_vec(&mut self, mut v: Vec<ExprId>) {
-        v.clear();
-        if v.capacity() <= 1_024 && self.expr_vec_pool.len() < 8 {
-            self.expr_vec_pool.push(v);
         }
     }
 
@@ -870,15 +899,15 @@ impl ScratchArena {
     }
 
     #[inline]
-    pub(crate) fn take_defeq_scratch(&mut self) -> DefEqScratch {
-        self.defeq_pool.pop().unwrap_or_else(DefEqScratch::new)
+    pub(crate) fn take_defeq_val_scratch(&mut self) -> DefEqValScratch {
+        self.defeq_val_pool.pop().unwrap_or_else(DefEqValScratch::new)
     }
 
     #[inline]
-    pub(crate) fn return_defeq_scratch(&mut self, mut ds: DefEqScratch) {
+    pub(crate) fn return_defeq_val_scratch(&mut self, mut ds: DefEqValScratch) {
         ds.clear_o1();
-        if self.defeq_pool.len() < 8 {
-            self.defeq_pool.push(ds);
+        if self.defeq_val_pool.len() < 8 {
+            self.defeq_val_pool.push(ds);
         }
     }
 
@@ -1003,13 +1032,13 @@ mod tests {
         scratch.infer_cache.insert(1, 5);
         scratch.prop_cache.insert(7, true);
         scratch.big_nats.push(BigUint::from(99u64));
-        scratch.defeq_pair_buf.push((ExprId(1), ExprId(2)));
+        scratch.defeq_val_pair_buf.push((ValId(1), ValId(2)));
 
         scratch.reset_o1();
         assert_eq!(scratch.reset_count(), 1);
         assert!(scratch.expr_buf.is_empty());
         assert!(scratch.big_nats.is_empty());
-        assert!(scratch.defeq_pair_buf.is_empty());
+        assert!(scratch.defeq_val_pair_buf.is_empty());
         assert!(scratch.defeq_cache.is_empty());
         assert_eq!(scratch.defeq_cache.get(&(1, 2)), None);
         assert_eq!(scratch.whnf_cache.get(&1), None);
