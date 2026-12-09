@@ -3958,25 +3958,22 @@ fn check_compiler_partials_from(
         prefix_decl_name(&mut err, &quot::name_to_string(arena, name));
         KernelOutcome::Rejected(err)
     };
-    let mut tc = TcState::new(arena);
-    let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
-    for &(_, decl) in &partials {
-        let Decl::Definition {
-            name, level_params, ty, val, ..
-        } = decl else {
-            unreachable!();
-        };
-        check_common_header(arena, &env, u32::MAX, *name, level_params, &[*ty, *val])
-            .map_err(|err| map_error(*name, err))?;
-        tc.reset_for_decl(&env, level_params);
-        infer_and_ensure_sort(&env, &mut tc, *ty).map_err(|err| map_error(*name, err))?;
+    // Duplicate-name and structural header checks must precede temporary insertion.
+    {
+        let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
+        for &(_, decl) in &partials {
+            let Decl::Definition { name, level_params, ty, val, .. } = decl else {
+                unreachable!();
+            };
+            check_common_header(arena, &env, u32::MAX, *name, level_params, &[*ty, *val])
+                .map_err(|err| map_error(*name, err))?;
+        }
     }
-
     // Recursive implementation signatures are available only after logical checking is complete.
     // Expose both verified base compiler partials and current delta compiler partials during
-    // body verification, then restore `first_decl_by_name` afterwards so logical declarations
-    // never observe `_unsafe_rec` implementations.
-    drop(tc);
+    // signature AND body verification: compiler-generated csimp equality signatures can
+    // mention other recursive implementations (Mathlib.Util.CompileInductive).
+    // Restore visibility on every Result exit so logical declarations never observe them.
     let mut saved_prev = Vec::with_capacity(base_compiler_partials.len() + partials.len());
     for &(name, did) in base_compiler_partials {
         let prev = parallel_env.insert_compiler_partial(name, did);
@@ -3986,10 +3983,18 @@ fn check_compiler_partials_from(
         let prev = parallel_env.insert_compiler_partial(decl.name(), DeclId(idx as u32));
         saved_prev.push((decl.name(), prev));
     }
-    let check_res = {
+    let check_res: Result<(), KernelOutcome> = (|| {
         let env = KernelEnv::new_parallel(arena, parallel_env, None, CheckPolicy::OleanLibrary);
         let mut tc = TcState::new(arena);
-        let mut res = Ok(());
+        for &(_, decl) in &partials {
+            let Decl::Definition {
+                name, level_params, ty, ..
+            } = decl else {
+                unreachable!();
+            };
+            tc.reset_for_decl(&env, level_params);
+            infer_and_ensure_sort(&env, &mut tc, *ty).map_err(|err| map_error(*name, err))?;
+        }
         for &(_, decl) in &partials {
             let Decl::Definition {
                 name, level_params, ty, val, ..
@@ -3997,13 +4002,11 @@ fn check_compiler_partials_from(
                 unreachable!();
             };
             tc.reset_for_decl(&env, level_params);
-            if let Err(err) = check_typed_value(&env, &mut tc, *name, *ty, *val, false) {
-                res = Err(map_error(*name, err));
-                break;
-            }
+            check_typed_value(&env, &mut tc, *name, *ty, *val, false)
+                .map_err(|err| map_error(*name, err))?;
         }
-        res
-    };
+        Ok(())
+    })();
     for (name, prev) in saved_prev.into_iter().rev() {
         parallel_env.restore_compiler_partial(name, prev);
     }
@@ -4649,6 +4652,53 @@ mod tests {
             matches!(outcome, KernelOutcome::Rejected(ref err) if err.code == "TYPE_MISMATCH"),
             "{outcome:?}"
         );
+    }
+
+    #[test]
+    fn compiler_partial_signatures_can_reference_other_implementations_without_leaking() {
+        let mut arena = GlobalArena::new();
+        let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(one);
+        let a = arena.intern_name_str(NameId::ANONYMOUS, "compilerType");
+        let b_parent = arena.intern_name_str(NameId::ANONYMOUS, "compilerValue");
+        let b = arena.intern_name_str(b_parent, "_unsafe_rec");
+        let a_ref = arena.intern_const(a, &[]);
+        let b_ref = arena.intern_const(b, &[]);
+        for (name, ty, val) in [(a, type0, a_ref), (b, a_ref, b_ref)] {
+            arena.push_decl(Decl::Definition {
+                name, level_params: Box::new([]), ty, val,
+                hints: ReducibilityHints::Opaque, safety: DefinitionSafety::Partial,
+                all: Box::new([name]),
+            });
+        }
+        let mut parallel = ParallelEnv::new(&arena);
+        // Both same-wave and verified-base references need temporary visibility.
+        assert_eq!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).unwrap(), 2);
+        assert_eq!(check_compiler_partials_from(&arena, &mut parallel, 1, &[(a, DeclId(0))]).unwrap(), 1);
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+        let config = CheckConfig { policy: CheckPolicy::OleanLibrary, num_threads: 2, ..CheckConfig::default() };
+        assert!(matches!(check_arena_with_config(&arena, config).0, KernelOutcome::Accepted));
+
+        // A malformed compiler signature must still reject and restore visibility.
+        if let Decl::Definition { ty, .. } = &mut arena.decls[1] { *ty = b_ref; }
+        let mut parallel = ParallelEnv::new(&arena);
+        assert!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).is_err());
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+        if let Decl::Definition { ty, val, .. } = &mut arena.decls[1] { *ty = a_ref; *val = type0; }
+        let mut parallel = ParallelEnv::new(&arena);
+        assert!(check_compiler_partials_from(&arena, &mut parallel, 0, &[]).is_err());
+        for name in [a, b] { assert!(parallel.get_first_decl(u32::MAX, name).is_none()); }
+
+        // Logical declarations cannot use a compiler-only type or proof term.
+        if let Decl::Definition { val, .. } = &mut arena.decls[1] { *val = b_ref; }
+        let use_name = arena.intern_name_str(NameId::ANONYMOUS, "useCompilerType");
+        arena.push_decl(Decl::Definition {
+            name: use_name, level_params: Box::new([]), ty: type0, val: a_ref,
+            hints: ReducibilityHints::Opaque, safety: DefinitionSafety::Safe,
+            all: Box::new([use_name]),
+        });
+        assert!(matches!(check_arena_with_config(&arena, config).0,
+            KernelOutcome::Rejected(err) if err.code == "UNKNOWN_CONST"));
     }
 
     #[test]
