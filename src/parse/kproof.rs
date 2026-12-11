@@ -5,15 +5,48 @@
 //! declarations encoded with LEB128 varints.
 
 use crate::arena::intern::GlobalArena;
-use crate::parse::olean_loader::{merge_reexports, merge_reexports_daemon, ReexportMergeDelta};
+#[cfg(feature = "native-io")]
+use crate::parse::olean_loader::{
+    merge_reexports, merge_reexports_daemon_with_demoted, ReexportMergeDelta,
+};
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelError,
     LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
 };
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap, FxHashSet};
+#[cfg(feature = "native-io")]
 use std::path::Path;
+#[cfg(feature = "native-io")]
 use std::time::Instant;
+
+#[derive(Clone, Copy)]
+struct ParseClock {
+    #[cfg(feature = "native-io")]
+    start: Instant,
+}
+
+impl ParseClock {
+    #[inline]
+    fn now() -> Self {
+        Self {
+            #[cfg(feature = "native-io")]
+            start: Instant::now(),
+        }
+    }
+
+    #[inline]
+    fn elapsed_ms(self) -> f64 {
+        #[cfg(feature = "native-io")]
+        {
+            self.start.elapsed().as_secs_f64() * 1000.0
+        }
+        #[cfg(not(feature = "native-io"))]
+        {
+            0.0
+        }
+    }
+}
 
 /// Exact 5-byte magic prefix for KProof v1 binary modules.
 pub const KPROOF_MAGIC: &[u8; 5] = b"KPRF\x01";
@@ -29,7 +62,10 @@ pub const MAX_CONSTANTS: usize = 200_000;
 pub const MAX_LIST_LEN: usize = 100_000;
 /// Maximum allowed byte length for UTF-8 strings (`Name::Str` and `Expr::LitStr`).
 pub const MAX_STR_BYTES: usize = 4 * 1024 * 1024;
+/// Default maximum byte length allowed when loading a `.kproof` file from disk (256 MiB).
+pub const DEFAULT_MAX_KPROOF_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
+const MAX_PREALLOC_ELEMS: usize = 65_536;
 const MAX_BIGNAT_BYTES: usize = 65_536;
 const MAX_GLOBAL_EXPR_SPACE: usize = 0x8000_0000;
 
@@ -86,6 +122,15 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn remaining(&self) -> usize {
         self.buf.len().saturating_sub(self.pos)
+    }
+
+    /// Cap preallocation to what the remaining unread bytes can plausibly hold (and
+    /// `MAX_PREALLOC_ELEMS` for progressive growth) so a tiny truncated header declaring
+    /// `MAX_EXPRS` / `MAX_CONSTANTS` never spikes memory before EOF is hit.
+    #[inline]
+    fn capped_prealloc(&self, requested: usize, min_bytes_per_elem: usize) -> usize {
+        let by_stream = self.remaining() / min_bytes_per_elem.max(1);
+        requested.min(by_stream.saturating_add(1)).min(MAX_PREALLOC_ELEMS)
     }
 
     #[inline]
@@ -277,8 +322,9 @@ impl<'a> Cursor<'a> {
     ) -> Result<(), KernelError> {
         let len = self.read_count(MAX_LIST_LEN, label)?;
         out.clear();
-        if out.capacity() < len {
-            out.reserve(len - out.capacity());
+        let pre = self.capped_prealloc(len, 1);
+        if out.capacity() < pre {
+            out.reserve(pre - out.capacity());
         }
         for _ in 0..len {
             let idx = self.read_var_u64()?;
@@ -306,46 +352,162 @@ struct InductiveBlockAcc {
     recs: Vec<RecursorInfo>,
 }
 
-/// Load a `.kproof` binary bundle from `path` into `arena`.
+/// Read a `.kproof` file safely into memory, rejecting leaf symlinks (`O_NOFOLLOW`), non-regular
+/// files (FIFOs, sockets, devices, directories), and files exceeding `max_bytes`.
+#[cfg(feature = "native-io")]
+pub fn read_kproof_file_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, KernelError> {
+    crate::parse::olean_loader::read_regular_file_bounded(
+        path,
+        max_bytes,
+        "kproof_io",
+        "kproof_limit",
+    )
+}
+
+/// Load a `.kproof` binary bundle from `path` into `arena`, enforcing that `path` is a
+/// regular file within `DEFAULT_MAX_KPROOF_FILE_BYTES`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_file(path: &Path, arena: &mut GlobalArena) -> Result<KProofStats, KernelError> {
-    let bytes = std::fs::read(path)
-        .map_err(|e| KernelError::new("kproof_io", format!("{}: {e}", path.display())))?;
+    load_kproof_file_with_max_bytes(path, DEFAULT_MAX_KPROOF_FILE_BYTES, arena)
+}
+
+/// Load a `.kproof` binary bundle from `path` into `arena`, rejecting symlinks (`O_NOFOLLOW`),
+/// non-regular files (such as `/dev/zero`, FIFOs, sockets, or directories), and files exceeding
+/// `max_bytes`.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_file_with_max_bytes(
+    path: &Path,
+    max_bytes: u64,
+    arena: &mut GlobalArena,
+) -> Result<KProofStats, KernelError> {
+    let bytes = read_kproof_file_bounded(path, max_bytes)?;
     load_kproof_bytes(&bytes, arena)
 }
 
+/// Append an in-memory `.kproof` bundle, retaining its declaration names for axiom auditing across
+/// re-export merges. Any load or re-export merge failure atomically rolls back `arena` and
+/// `root_names`.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_bytes(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+) -> Result<KProofStats, KernelError> {
+    let ckpt = arena.checkpoint();
+    let root_names_before = root_names.len();
+    let before = arena.num_decls();
+    let first_block = arena.inductive_blocks.len();
+    let stats = match load_kproof_bytes(bytes, arena) {
+        Ok(stats) => stats,
+        Err(err) => {
+            arena.rollback(ckpt);
+            root_names.truncate(root_names_before);
+            return Err(err);
+        }
+    };
+    root_names.extend(arena.decls[before..].iter().map(Decl::name));
+    if before > 0 {
+        if let Err(err) = merge_reexports(arena, before, first_block) {
+            arena.rollback(ckpt);
+            root_names.truncate(root_names_before);
+            return Err(err);
+        }
+    }
+    Ok(stats)
+}
+
 /// Append a bundle, retaining its declaration names for axiom auditing across re-export merges.
+/// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay(
     path: &Path,
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<KProofStats, KernelError> {
+    let bytes = read_kproof_file_bounded(path, DEFAULT_MAX_KPROOF_FILE_BYTES)?;
+    load_kproof_overlay_bytes(&bytes, arena, root_names)
+}
+
+/// Append an in-memory `.kproof` bundle onto a pre-verified base arena without permanently mutating
+/// base declarations, returning any extra re-exported theorems or base-axiom upgrade undo records
+/// for daemon rollback. Any load or re-export merge failure atomically rolls back `arena` and
+/// `root_names`.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_bytes(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    load_kproof_overlay_daemon_with_demoted_bytes(bytes, arena, root_names, None)
+}
+
+/// Like `load_kproof_overlay_daemon_bytes`, passing `demoted_theorem_slots` from `--lazy-proofs`
+/// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
+/// demoted base theorem slots.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_with_demoted_bytes(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    let ckpt = arena.checkpoint();
+    let root_names_before = root_names.len();
     let before = arena.num_decls();
     let first_block = arena.inductive_blocks.len();
-    let stats = load_kproof_file(path, arena)?;
+    let stats = match load_kproof_bytes(bytes, arena) {
+        Ok(stats) => stats,
+        Err(err) => {
+            arena.rollback(ckpt);
+            root_names.truncate(root_names_before);
+            return Err(err);
+        }
+    };
     root_names.extend(arena.decls[before..].iter().map(Decl::name));
-    if before > 0 {
-        merge_reexports(arena, before, first_block)?;
-    }
-    Ok(stats)
+    let delta = if before > 0 {
+        match merge_reexports_daemon_with_demoted(
+            arena,
+            before,
+            first_block,
+            demoted_theorem_slots,
+        ) {
+            Ok(delta) => delta,
+            Err(err) => {
+                arena.rollback(ckpt);
+                root_names.truncate(root_names_before);
+                return Err(err);
+            }
+        }
+    } else {
+        ReexportMergeDelta::default()
+    };
+    Ok((stats, delta))
+}
+
+/// Like `load_kproof_overlay_daemon`, passing `demoted_theorem_slots` from `--lazy-proofs`
+/// so re-exported `.kproof` theorems/axioms match non-lazy semantics without overwriting
+/// demoted base theorem slots.
+#[cfg(feature = "native-io")]
+pub fn load_kproof_overlay_daemon_with_demoted(
+    path: &Path,
+    arena: &mut GlobalArena,
+    root_names: &mut Vec<NameId>,
+    demoted_theorem_slots: Option<&rustc_hash::FxHashSet<usize>>,
+) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
+    let bytes = read_kproof_file_bounded(path, DEFAULT_MAX_KPROOF_FILE_BYTES)?;
+    load_kproof_overlay_daemon_with_demoted_bytes(&bytes, arena, root_names, demoted_theorem_slots)
 }
 
 /// Append a bundle onto a pre-verified base arena without permanently mutating base declarations,
 /// returning any extra re-exported theorems or base-axiom upgrade undo records for daemon rollback.
+/// Any load or re-export merge failure atomically rolls back `arena` and `root_names`.
+#[cfg(feature = "native-io")]
 pub fn load_kproof_overlay_daemon(
     path: &Path,
     arena: &mut GlobalArena,
     root_names: &mut Vec<NameId>,
 ) -> Result<(KProofStats, ReexportMergeDelta), KernelError> {
-    let before = arena.num_decls();
-    let first_block = arena.inductive_blocks.len();
-    let stats = load_kproof_file(path, arena)?;
-    root_names.extend(arena.decls[before..].iter().map(Decl::name));
-    let delta = if before > 0 {
-        merge_reexports_daemon(arena, before, first_block)?
-    } else {
-        ReexportMergeDelta::default()
-    };
-    Ok((stats, delta))
+    load_kproof_overlay_daemon_with_demoted(path, arena, root_names, None)
 }
 
 /// Load a `"KPRF\x01"` binary bundle from in-memory `bytes` into `arena`.
@@ -354,7 +516,7 @@ pub fn load_kproof_overlay_daemon(
 /// `Name`, `Level`, and `Expr` DAG nodes via structural hash-consing, and
 /// registers `InductiveBlockSpan`s for inductive/constructor/recursor groups.
 pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProofStats, KernelError> {
-    let start = Instant::now();
+    let start = ParseClock::now();
     if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
         return Err(KernelError::new(
             "kproof_magic",
@@ -377,17 +539,25 @@ pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProof
         && arena.num_decls() == 0;
 
     if is_fresh_arena {
+        let est_names = cursor.capped_prealloc(n_names, 2).max(1);
         let est_exprs = (bytes.len() / 8).clamp(16, 1 << 22);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 18);
-        let mut staged = GlobalArena::with_capacity(n_names, est_levels, est_exprs, est_decls);
+        let mut staged = GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls);
         staged.copy_arena_id_from(arena);
         let stats = load_kproof_into(&mut cursor, n_names, bytes.len(), &mut staged, start)?;
         staged.format_version = arena.format_version.take();
         *arena = staged;
         Ok(stats)
     } else {
-        load_kproof_into(&mut cursor, n_names, bytes.len(), arena, start)
+        let ckpt = arena.checkpoint();
+        match load_kproof_into(&mut cursor, n_names, bytes.len(), arena, start) {
+            Ok(stats) => Ok(stats),
+            Err(err) => {
+                arena.rollback(ckpt);
+                Err(err)
+            }
+        }
     }
 }
 
@@ -396,14 +566,14 @@ fn load_kproof_into(
     n_names: usize,
     total_bytes: usize,
     arena: &mut GlobalArena,
-    start: Instant,
+    start: ParseClock,
 ) -> Result<KProofStats, KernelError> {
     if arena.num_names().checked_add(n_names).is_none_or(|n| n > u32::MAX as usize) {
         return Err(cursor.err("kproof_limit", "GlobalArena NameId space exhausted"));
     }
 
     // 1. Name DAG table (index 0 is always Anonymous).
-    let mut names = Vec::with_capacity(n_names);
+    let mut names = Vec::with_capacity(cursor.capped_prealloc(n_names, 2).max(1));
     names.push(NameId::ANONYMOUS);
     for _ in 1..n_names {
         let tag = cursor.read_byte()?;
@@ -436,7 +606,7 @@ fn load_kproof_into(
     {
         return Err(cursor.err("kproof_limit", "GlobalArena LevelId space exhausted"));
     }
-    let mut levels = Vec::with_capacity(n_levels);
+    let mut levels = Vec::with_capacity(cursor.capped_prealloc(n_levels, 2).max(1));
     levels.push(LevelId::ZERO);
     for _ in 1..n_levels {
         let tag = cursor.read_byte()?;
@@ -469,7 +639,7 @@ fn load_kproof_into(
     {
         return Err(cursor.err("kproof_limit", "GlobalArena ExprId space exhausted"));
     }
-    let mut exprs = Vec::with_capacity(n_exprs);
+    let mut exprs = Vec::with_capacity(cursor.capped_prealloc(n_exprs, 2));
     let mut levels_scratch: Vec<LevelId> = Vec::with_capacity(16);
     for _ in 0..n_exprs {
         let tag = cursor.read_byte()?;
@@ -545,8 +715,9 @@ fn load_kproof_into(
         return Err(cursor.err("kproof_limit", "GlobalArena DeclId space exhausted"));
     }
 
-    let mut decls = Vec::with_capacity(n_consts);
-    let mut seen_names = FxHashSet::with_capacity_and_hasher(n_consts, Default::default());
+    let decl_pre = cursor.capped_prealloc(n_consts, 5);
+    let mut decls = Vec::with_capacity(decl_pre);
+    let mut seen_names = FxHashSet::with_capacity_and_hasher(decl_pre, Default::default());
     let mut has_inductive_decls = false;
     let mut rules_scratch: Vec<RecursorRule> = Vec::new();
 
@@ -696,8 +867,9 @@ fn load_kproof_into(
                 let num_minors = cursor.read_var_u32()?;
                 let n_rules = cursor.read_count(MAX_LIST_LEN, "recursor rules")?;
                 rules_scratch.clear();
-                if rules_scratch.capacity() < n_rules {
-                    rules_scratch.reserve(n_rules - rules_scratch.capacity());
+                let pre = cursor.capped_prealloc(n_rules, 3);
+                if rules_scratch.capacity() < pre {
+                    rules_scratch.reserve(pre - rules_scratch.capacity());
                 }
                 for _ in 0..n_rules {
                     let ctor = cursor.read_name_idx(&names, "rec rule ctor")?;
@@ -757,7 +929,7 @@ fn load_kproof_into(
     let inductive_blocks = arena.inductive_blocks.len() - blocks_before;
 
     let module_name = arena.format_name(module);
-    let parse_ms = start.elapsed().as_secs_f64() * 1000.0;
+    let parse_ms = start.elapsed_ms();
     Ok(KProofStats {
         header: KProofHeader {
             version: KPROOF_MAGIC[4],
@@ -821,7 +993,7 @@ fn append_decls_with_inductive_blocks(
                     format!("empty recursor group for {}", arena.format_name(rec.name)),
                 )
             })?,
-            _ => {
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {
                 order.push(Ok(decl));
                 continue;
             }
@@ -844,7 +1016,7 @@ fn append_decls_with_inductive_blocks(
             Decl::Inductive(ind) => block.types.push(ind),
             Decl::Constructor(ctor) => block.ctors.push(ctor),
             Decl::Recursor(rec) => block.recs.push(rec),
-            _ => unreachable!("non-inductive decl already pushed to order"),
+            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => unreachable!("non-inductive decl already pushed to order"),
         }
     }
 

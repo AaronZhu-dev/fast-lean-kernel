@@ -1,0 +1,641 @@
+{
+  "summary": {
+    "total": 266,
+    "arena_266_t1": {
+      "total": 266,
+      "bad_pass": 98,
+      "bad_total": 98,
+      "good_pass": 140,
+      "good_total": 140,
+      "unsound_false_accept": 0,
+      "declined": 0,
+      "timeouts": 0,
+      "crashes": 0,
+      "wall_s": 20.56,
+      "ok": true
+    },
+    "arena_266_t4": {
+      "total": 266,
+      "bad_pass": 98,
+      "bad_total": 98,
+      "good_pass": 140,
+      "good_total": 140,
+      "unsound_false_accept": 0,
+      "declined": 0,
+      "timeouts": 0,
+      "crashes": 0,
+      "wall_s": 18.243,
+      "ok": true
+    },
+    "main_arena_266_t1_wall_s": 88.505,
+    "arena_266_t1_speedup": 4.3,
+    "arena_238_profile_t1": {
+      "jobs": 1,
+      "threads": 1,
+      "main_total_wall_s": 87.2523,
+      "pr_total_wall_s": 21.4717,
+      "speedup_total": 4.09,
+      "geomean_speedup": 1.0501,
+      "pr_p50_ms": 6.05,
+      "pr_p90_ms": 23.42,
+      "pr_p99_ms": 2074.9,
+      "pr_max_ms": 6022.96
+    },
+    "arena_238_profile_t4": {
+      "jobs": 1,
+      "threads": 4,
+      "main_total_wall_s": 84.623,
+      "pr_total_wall_s": 19.4097,
+      "speedup_total": 4.4,
+      "geomean_speedup": 1.0276,
+      "pr_p50_ms": 7.34,
+      "pr_p90_ms": 21.18,
+      "pr_p99_ms": 2164.69,
+      "pr_max_ms": 3766.64
+    },
+    "leaderboard_45_common": {
+      "t1": {
+        "common_cases": 45,
+        "ours_metric": "wall_seconds",
+        "reference_metric": "arena_virtual_seconds",
+        "heavy": {
+          "common": 18,
+          "summary": [
+            {
+              "checker": "official",
+              "cases": 18,
+              "wins": 18,
+              "geomean_speedup": 7.766,
+              "total_speedup": 8.544
+            },
+            {
+              "checker": "con-ron",
+              "cases": 18,
+              "wins": 18,
+              "geomean_speedup": 4.806,
+              "total_speedup": 5.755
+            },
+            {
+              "checker": "nanoda",
+              "cases": 18,
+              "wins": 16,
+              "geomean_speedup": 4.733,
+              "total_speedup": 6.924
+            },
+            {
+              "checker": "alien",
+              "cases": 18,
+              "wins": 8,
+              "geomean_speedup": 1.365,
+              "total_speedup": 5.815
+            },
+            {
+              "checker": "pestka",
+              "cases": 18,
+              "wins": 6,
+              "geomean_speedup": 1.11,
+              "total_speedup": 1.998
+            },
+            {
+              "checker": "mathgraph",
+              "cases": 18,
+              "wins": 10,
+              "geomean_speedup": 1.104,
+              "total_speedup": 1.294
+            },
+            {
+              "checker": "kefir",
+              "cases": 18,
+              "wins": 3,
+              "geomean_speedup": 0.682,
+              "total_speedup": 0.721
+            },
+            {
+              "checker": "gruszka",
+              "cases": 18,
+              "wins": 4,
+              "geomean_speedup": 0.459,
+              "total_speedup": 0.632
+            },
+            {
+              "checker": "rpylean",
+              "cases": 18,
+              "wins": 4,
+              "geomean_speedup": 0.405,
+              "total_speedup": 1.622
+            },
+            {
+              "checker": "nano-lean",
+              "cases": 18,
+              "wins": 2,
+              "geomean_speedup": 0.402,
+              "total_speedup": 0.581
+            }
+          ]
+        },
+        "tiny": {
+          "common": 13,
+          "summary": [
+            {
+              "checker": "official",
+              "cases": 13,
+              "wins": 13,
+              "geomean_speedup": 10.933,
+              "total_speedup": 154.359
+            },
+            {
+              "checker": "con-ron",
+              "cases": 13,
+              "wins": 13,
+              "geomean_speedup": 6.646,
+              "total_speedup": 106.121
+            },
+            {
+              "checker": "alien",
+              "cases": 13,
+              "wins": 13,
+              "geomean_speedup": 6.259,
+              "total_speedup": 239.93
+            },
+            {
+              "checker": "nanoda",
+              "cases": 13,
+              "wins": 4,
+              "geomean_speedup": 0.693,
+              "total_speedup": 129.208
+            },
+            {
+              "checker": "pestka",
+              "cases": 13,
+              "wins": 2,
+              "geomean_speedup": 0.482,
+              "total_speedup": 0.634
+            },
+            {
+              "checker": "mathgraph",
+              "cases": 13,
+              "wins": 1,
+              "geomean_speedup": 0.359,
+              "total_speedup": 25.393
+            },
+            {
+              "checker": "gruszka",
+              "cases": 13,
+              "wins": 0,
+              "geomean_speedup": 0.355,
+              "total_speedup": 0.371
+            },
+            {
+              "checker": "rpylean",
+              "cases": 13,
+              "wins": 0,
+              "geomean_speedup": 0.225,
+              "total_speedup": 0.281
+            },
+            {
+              "checker": "nano-lean",
+              "cases": 13,
+              "wins": 1,
+              "geomean_speedup": 0.213,
+              "total_speedup": 26.664
+            },
+            {
+              "checker": "kefir",
+              "cases": 13,
+              "wins": 0,
+              "geomean_speedup": 0.195,
+              "total_speedup": 0.229
+            }
+          ]
+        }
+      },
+      "t4": {
+        "common_cases": 45,
+        "ours_metric": "wall_seconds",
+        "reference_metric": "arena_virtual_seconds",
+        "heavy": {
+          "common": 18,
+          "summary": [
+            {
+              "checker": "official",
+              "cases": 18,
+              "wins": 18,
+              "geomean_speedup": 8.642,
+              "total_speedup": 9.663
+            },
+            {
+              "checker": "con-ron",
+              "cases": 18,
+              "wins": 17,
+              "geomean_speedup": 5.348,
+              "total_speedup": 6.508
+            },
+            {
+              "checker": "nanoda",
+              "cases": 18,
+              "wins": 17,
+              "geomean_speedup": 5.266,
+              "total_speedup": 7.83
+            },
+            {
+              "checker": "alien",
+              "cases": 18,
+              "wins": 8,
+              "geomean_speedup": 1.519,
+              "total_speedup": 6.576
+            },
+            {
+              "checker": "pestka",
+              "cases": 18,
+              "wins": 9,
+              "geomean_speedup": 1.235,
+              "total_speedup": 2.259
+            },
+            {
+              "checker": "mathgraph",
+              "cases": 18,
+              "wins": 9,
+              "geomean_speedup": 1.228,
+              "total_speedup": 1.463
+            },
+            {
+              "checker": "kefir",
+              "cases": 18,
+              "wins": 5,
+              "geomean_speedup": 0.759,
+              "total_speedup": 0.816
+            },
+            {
+              "checker": "gruszka",
+              "cases": 18,
+              "wins": 3,
+              "geomean_speedup": 0.511,
+              "total_speedup": 0.715
+            },
+            {
+              "checker": "rpylean",
+              "cases": 18,
+              "wins": 3,
+              "geomean_speedup": 0.45,
+              "total_speedup": 1.834
+            },
+            {
+              "checker": "nano-lean",
+              "cases": 18,
+              "wins": 2,
+              "geomean_speedup": 0.447,
+              "total_speedup": 0.657
+            }
+          ]
+        },
+        "tiny": {
+          "common": 6,
+          "summary": [
+            {
+              "checker": "official",
+              "cases": 6,
+              "wins": 6,
+              "geomean_speedup": 8.85,
+              "total_speedup": 11.611
+            },
+            {
+              "checker": "con-ron",
+              "cases": 6,
+              "wins": 6,
+              "geomean_speedup": 3.874,
+              "total_speedup": 3.915
+            },
+            {
+              "checker": "alien",
+              "cases": 6,
+              "wins": 6,
+              "geomean_speedup": 3.187,
+              "total_speedup": 3.177
+            },
+            {
+              "checker": "nanoda",
+              "cases": 6,
+              "wins": 3,
+              "geomean_speedup": 0.415,
+              "total_speedup": 1.075
+            },
+            {
+              "checker": "pestka",
+              "cases": 6,
+              "wins": 1,
+              "geomean_speedup": 0.356,
+              "total_speedup": 0.446
+            },
+            {
+              "checker": "rpylean",
+              "cases": 6,
+              "wins": 0,
+              "geomean_speedup": 0.272,
+              "total_speedup": 0.358
+            },
+            {
+              "checker": "gruszka",
+              "cases": 6,
+              "wins": 0,
+              "geomean_speedup": 0.266,
+              "total_speedup": 0.269
+            },
+            {
+              "checker": "mathgraph",
+              "cases": 6,
+              "wins": 0,
+              "geomean_speedup": 0.139,
+              "total_speedup": 0.146
+            },
+            {
+              "checker": "kefir",
+              "cases": 6,
+              "wins": 0,
+              "geomean_speedup": 0.111,
+              "total_speedup": 0.113
+            },
+            {
+              "checker": "nano-lean",
+              "cases": 6,
+              "wins": 0,
+              "geomean_speedup": 0.089,
+              "total_speedup": 0.1
+            }
+          ]
+        }
+      }
+    },
+    "ab_corpora": 14
+  },
+  "unsound": [],
+  "meta": {
+    "timestamp": "2026-12-09T09:31:59Z",
+    "host": "2c-linux-x86_64",
+    "cpu": "Intel(R) Xeon(R) CPU @ 2.30GHz (2 vCPU)",
+    "base_commit": "b4d801d",
+    "branch": "perf/171-value-level-defeq",
+    "pr": 252,
+    "issue": 171,
+    "limitations": [
+      "No local Lean 4.36.0 .olean library installed on 2C VM (LEAN_INIT_LIB checks skipped)",
+      "Measured on 2-vCPU x86_64 VM via profile_slowest.py (jobs=1) and interleaved os.wait4 + --json peak_rss_mib (not 32C CP08)",
+      "leaderboard_45_common compares local 2-vCPU wall seconds against reference arena_virtual_seconds on 45 common small cases (10 reference cases missing local .olean/.ndjson)"
+    ]
+  },
+  "ab_j1": [
+    {
+      "case": "good/perf/church-numerals.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.02,
+      "base_rss_mib": 6.18,
+      "new_wall_s": 0.0294,
+      "new_rss_mib": 11.42,
+      "speedup": 0.68
+    },
+    {
+      "case": "good/perf/magma-list-pair-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 41.7628,
+      "base_rss_mib": 395.04,
+      "new_wall_s": 3.6843,
+      "new_rss_mib": 413.48,
+      "speedup": 11.34
+    },
+    {
+      "case": "good/perf/magma-list-deep-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 2.3127,
+      "base_rss_mib": 9.46,
+      "new_wall_s": 0.2266,
+      "new_rss_mib": 12.8,
+      "speedup": 10.2
+    },
+    {
+      "case": "good/perf/magma-list-deep-n36.ndjson",
+      "reps": 3,
+      "base_wall_s": 20.6284,
+      "base_rss_mib": 17.3,
+      "new_wall_s": 2.1865,
+      "new_rss_mib": 15.63,
+      "speedup": 9.43
+    },
+    {
+      "case": "good/perf/grind-field-kernel-cancel.ndjson",
+      "reps": 3,
+      "base_wall_s": 11.4158,
+      "base_rss_mib": 10.79,
+      "new_wall_s": 6.6615,
+      "new_rss_mib": 19.05,
+      "speedup": 1.71
+    },
+    {
+      "case": "good/perf/grind-ring-5.ndjson",
+      "reps": 3,
+      "base_wall_s": 1.1889,
+      "base_rss_mib": 23.47,
+      "new_wall_s": 0.9324,
+      "new_rss_mib": 24.49,
+      "speedup": 1.28
+    },
+    {
+      "case": "good/perf/gf3-matrix-product.ndjson",
+      "reps": 5,
+      "base_wall_s": 0.9564,
+      "base_rss_mib": 19.97,
+      "new_wall_s": 1.0209,
+      "new_rss_mib": 19.33,
+      "speedup": 0.94
+    },
+    {
+      "case": "good/perf/shared-subterm.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.6582,
+      "base_rss_mib": 5.61,
+      "new_wall_s": 0.0158,
+      "new_rss_mib": 8.78,
+      "speedup": 41.78
+    },
+    {
+      "case": "good/perf/fueled-chain.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0658,
+      "base_rss_mib": 7.96,
+      "new_wall_s": 0.0596,
+      "new_rss_mib": 7.68,
+      "speedup": 1.1
+    },
+    {
+      "case": "good/init-prelude.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.1216,
+      "base_rss_mib": 11.16,
+      "new_wall_s": 0.12,
+      "new_rss_mib": 11.55,
+      "speedup": 1.01
+    },
+    {
+      "case": "good/perf/app-lam.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0263,
+      "base_rss_mib": 10.17,
+      "new_wall_s": 0.0267,
+      "new_rss_mib": 10.78,
+      "speedup": 0.98
+    },
+    {
+      "case": "good/perf/short-circuit-and.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.2101,
+      "base_rss_mib": 11.91,
+      "new_wall_s": 0.1943,
+      "new_rss_mib": 12.45,
+      "speedup": 1.08
+    },
+    {
+      "case": "bad/perf/short-circuit-and-bad.ndjson",
+      "reps": 5,
+      "base_wall_s": 2.149,
+      "base_rss_mib": 35.77,
+      "new_wall_s": 1.2052,
+      "new_rss_mib": 120.39,
+      "speedup": 1.78
+    },
+    {
+      "case": "bad/perf/ite-taken-branch-bad.ndjson",
+      "reps": 5,
+      "base_wall_s": 3.6109,
+      "base_rss_mib": 26.95,
+      "new_wall_s": 0.8589,
+      "new_rss_mib": 21.23,
+      "speedup": 4.2
+    }
+  ],
+  "ab_j2": [
+    {
+      "case": "good/perf/church-numerals.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0222,
+      "base_rss_mib": 6.32,
+      "new_wall_s": 0.0324,
+      "new_rss_mib": 11.57,
+      "speedup": 0.68
+    },
+    {
+      "case": "good/perf/magma-list-pair-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 42.8393,
+      "base_rss_mib": 396.09,
+      "new_wall_s": 3.7378,
+      "new_rss_mib": 413.85,
+      "speedup": 11.46
+    },
+    {
+      "case": "good/perf/magma-list-deep-n21.ndjson",
+      "reps": 5,
+      "base_wall_s": 2.1744,
+      "base_rss_mib": 10.5,
+      "new_wall_s": 0.1963,
+      "new_rss_mib": 13.88,
+      "speedup": 11.07
+    },
+    {
+      "case": "good/perf/magma-list-deep-n36.ndjson",
+      "reps": 3,
+      "base_wall_s": 19.5836,
+      "base_rss_mib": 18.44,
+      "new_wall_s": 2.0416,
+      "new_rss_mib": 16.63,
+      "speedup": 9.59
+    },
+    {
+      "case": "good/perf/grind-field-kernel-cancel.ndjson",
+      "reps": 3,
+      "base_wall_s": 5.6224,
+      "base_rss_mib": 14.64,
+      "new_wall_s": 3.0973,
+      "new_rss_mib": 30.38,
+      "speedup": 1.82
+    },
+    {
+      "case": "good/perf/grind-ring-5.ndjson",
+      "reps": 3,
+      "base_wall_s": 0.8477,
+      "base_rss_mib": 26.12,
+      "new_wall_s": 0.6668,
+      "new_rss_mib": 27.42,
+      "speedup": 1.27
+    },
+    {
+      "case": "good/perf/gf3-matrix-product.ndjson",
+      "reps": 5,
+      "base_wall_s": 0.9205,
+      "base_rss_mib": 20.54,
+      "new_wall_s": 1.0333,
+      "new_rss_mib": 20.45,
+      "speedup": 0.89
+    },
+    {
+      "case": "good/perf/shared-subterm.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.6302,
+      "base_rss_mib": 6.23,
+      "new_wall_s": 0.0164,
+      "new_rss_mib": 9.7,
+      "speedup": 38.52
+    },
+    {
+      "case": "good/perf/fueled-chain.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0438,
+      "base_rss_mib": 10.16,
+      "new_wall_s": 0.0418,
+      "new_rss_mib": 9.43,
+      "speedup": 1.05
+    },
+    {
+      "case": "good/init-prelude.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0701,
+      "base_rss_mib": 13.28,
+      "new_wall_s": 0.0705,
+      "new_rss_mib": 13.71,
+      "speedup": 0.99
+    },
+    {
+      "case": "good/perf/app-lam.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.0258,
+      "base_rss_mib": 10.77,
+      "new_wall_s": 0.0251,
+      "new_rss_mib": 11.65,
+      "speedup": 1.03
+    },
+    {
+      "case": "good/perf/short-circuit-and.ndjson",
+      "reps": 7,
+      "base_wall_s": 0.1168,
+      "base_rss_mib": 13.73,
+      "new_wall_s": 0.1106,
+      "new_rss_mib": 14.36,
+      "speedup": 1.06
+    },
+    {
+      "case": "bad/perf/short-circuit-and-bad.ndjson",
+      "reps": 5,
+      "base_wall_s": 1.9491,
+      "base_rss_mib": 37.47,
+      "new_wall_s": 1.1156,
+      "new_rss_mib": 122.88,
+      "speedup": 1.75
+    },
+    {
+      "case": "bad/perf/ite-taken-branch-bad.ndjson",
+      "reps": 5,
+      "base_wall_s": 3.4786,
+      "base_rss_mib": 29.42,
+      "new_wall_s": 0.7802,
+      "new_rss_mib": 23.21,
+      "speedup": 4.46
+    }
+  ]
+}

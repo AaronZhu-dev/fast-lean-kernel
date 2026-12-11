@@ -1,0 +1,15 @@
+{
+  "max_total_wall_s": 11.709,
+  "max_p90_ms": 13.177,
+  "max_p99_ms": 1074.721,
+  "max_case_ms": 500.0,
+  "per_case_max_ms": {
+    "good/perf/magma-list-pair-n21.ndjson": 3555.827,
+    "good/perf/magma-list-deep-n36.ndjson": 1312.21,
+    "good/perf/grind-field-kernel-cancel.ndjson": 1074.721,
+    "bad/perf/short-circuit-and-bad.ndjson": 843.84,
+    "bad/perf/ite-taken-branch-bad.ndjson": 708.835,
+    "good/perf/gf3-matrix-product.ndjson": 636.825,
+    "bad/perf/unfold-before-literal-bad.ndjson": 539.644
+  }
+}

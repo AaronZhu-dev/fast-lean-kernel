@@ -1,3 +1,4 @@
+pub mod builtins_pin;
 pub mod expr_pool;
 pub mod level;
 pub mod nat_fast;
@@ -43,6 +44,7 @@ pub enum CheckPolicy {
     ///   are counted in `CheckStats::trust_axioms`.
     /// - `Partial` definitions have their types and bodies verified and remain opaque.
     ///   Lean's compiler-only recursive implementations are invisible to logical declarations.
+    ///   Their signatures and bodies are checked in a temporary implementation-only environment.
     /// - `Unsafe` declarations (`is_unsafe` / `DefinitionSafety::Unsafe`) are skipped during
     ///   body verification (counted in `CheckStats::unsafe_skipped`) and remain invisible to
     ///   safe declarations.
@@ -155,7 +157,9 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
         if !seen.insert(id) {
             continue;
         }
-        let e = arena.get_expr(id);
+        let Some(e) = arena.expr_hot.get(id.0 as usize) else {
+            continue;
+        };
         match e.tag {
             ExprTag::Const => {
                 if NameId(e.a) == target {
@@ -170,7 +174,7 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
             ExprTag::LetE => {
                 stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
             }
-            _ => {}
+            ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
         }
     }
     false
@@ -739,13 +743,14 @@ impl LocalCtx {
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        if self.decls.capacity() > 16_384 {
-            self.decls.clear();
-            self.decls.shrink_to(4_096);
-        }
-        if self.index_by_fvar.capacity() > 16_384 {
-            self.index_by_fvar.clear();
-            self.index_by_fvar.shrink_to(4_096);
+        if self.decls.capacity() > 16_384 || self.index_by_fvar.capacity() > 16_384 {
+            self.clear_scope();
+            if self.decls.capacity() > 16_384 {
+                self.decls.shrink_to(4_096);
+            }
+            if self.index_by_fvar.capacity() > 16_384 {
+                self.index_by_fvar.shrink_to(4_096);
+            }
         }
     }
 
@@ -1186,7 +1191,7 @@ impl<'a> KernelEnv<'a> {
             let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Constructor(c) => Some(c),
-                _ => None,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Recursor(_) => None,
             }
         } else {
             self.ctors.get(&name)
@@ -1204,7 +1209,7 @@ impl<'a> KernelEnv<'a> {
             let did = p.get_first_decl(cutoff, name)?;
             match self.arena.get_decl(did) {
                 Decl::Recursor(r) => Some(r),
-                _ => None,
+                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) => None,
             }
         } else {
             self.recs.get(&name)
@@ -1361,6 +1366,59 @@ impl<'a> KernelEnv<'a> {
     }
 }
 
+/// Maximum allowed cross-module `whnf <-> defeq <-> infer` reentry nesting depth.
+/// Prevents OS stack overflow on adversarial mutually nested K-like / Eta / DefEq chains
+/// while leaving ample headroom for deep legitimate Lean 4 proofs.
+pub const MAX_REENTRY_DEPTH: u32 = 64;
+
+/// RAII guard incrementing `TcState::reentry_depth` on entry and restoring it on exit/unwind.
+pub(crate) struct ReentryGuard<'r, 'a> {
+    tc: &'r mut TcState<'a>,
+}
+
+impl<'r, 'a> ReentryGuard<'r, 'a> {
+    #[inline]
+    pub(crate) fn enter(
+        tc: &'r mut TcState<'a>,
+        site: &'static str,
+    ) -> Result<Self, crate::types::KernelError> {
+        if tc.reentry_depth >= MAX_REENTRY_DEPTH {
+            return Err(crate::types::KernelError::new(
+                "REENTRY_LIMIT",
+                format!(
+                    "kernel reentry depth limit ({MAX_REENTRY_DEPTH}) exceeded in {site}"
+                ),
+            ));
+        }
+        tc.reentry_depth += 1;
+        Ok(Self { tc })
+    }
+}
+
+impl<'a> std::ops::Deref for ReentryGuard<'_, 'a> {
+    type Target = TcState<'a>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        self.tc
+    }
+}
+
+impl std::ops::DerefMut for ReentryGuard<'_, '_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.tc
+    }
+}
+
+impl Drop for ReentryGuard<'_, '_> {
+    #[inline]
+    fn drop(&mut self) {
+        debug_assert!(self.tc.reentry_depth > 0);
+        self.tc.reentry_depth = self.tc.reentry_depth.saturating_sub(1);
+    }
+}
+
 /// Mutable per-check workspace separated from `&KernelEnv<'a>`.
 #[derive(Debug)]
 pub struct TcState<'a> {
@@ -1378,6 +1436,8 @@ pub struct TcState<'a> {
     pub decl_cutoff: u32,
     /// Current declaration/block start ID used as monotonic timestamp for `MonotonicSessionCache`.
     pub current_decl_id: DeclId,
+    /// Cross-module `whnf <-> defeq <-> infer` reentry nesting depth (guarded by `ReentryGuard`).
+    pub(crate) reentry_depth: u32,
 }
 
 impl<'a> TcState<'a> {
@@ -1391,6 +1451,7 @@ impl<'a> TcState<'a> {
             temp_inds: FxHashMap::default(),
             decl_cutoff: u32::MAX,
             current_decl_id: DeclId(0),
+            reentry_depth: 0,
         }
     }
 
@@ -1417,6 +1478,7 @@ impl<'a> TcState<'a> {
         self.allowed_level_params.clear();
         self.allowed_level_params
             .extend_from_slice(allowed_level_params);
+        self.reentry_depth = 0;
     }
 }
 
@@ -1756,5 +1818,24 @@ mod tests {
         assert!(tbl.levels.capacity() < 4_096);
         assert_eq!(tbl.intern.len(), 0);
         assert!(tbl.intern.capacity() < 4_096);
+    }
+
+    #[test]
+    fn issue270_parallel_env_new_invalid_partial_val_no_panic() {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let p_name = arena.intern_name_str(NameId::ANONYMOUS, "BadPartial");
+        arena.push_decl(Decl::Definition {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            val: ExprId(999_999),
+            hints: crate::types::ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: Box::new([p_name]),
+        });
+        // Must not panic when scanning out-of-bounds ExprId in `expr_mentions_const`.
+        let penv = ParallelEnv::new(&arena);
+        assert_eq!(penv.get_first_decl(u32::MAX, p_name), Some(DeclId(0)));
     }
 }

@@ -18,15 +18,19 @@ use fast_lean_kernel::{
         olean_private::load_module_closure_with_private,
     },
     types::{
-        BinderInfo, Decl, DefinitionSafety, KernelError, KernelOutcome, LevelId, LevelNode, NameId,
-        ReducibilityHints,
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, KernelError,
+        KernelOutcome, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
     },
 };
 use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Command,
-    sync::atomic::{AtomicUsize, Ordering},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        mpsc,
+    },
+    time::Duration,
 };
 
 const BIN: &str = env!("CARGO_BIN_EXE_fast-lean-kernel");
@@ -1013,8 +1017,13 @@ fn cli_lazy_proofs_e2e_stats_json_axioms_and_flag_validation() {
         "whole_stdout={whole_stdout}"
     );
     assert!(
-        !whole_stdout.contains("clean_thm") && !whole_stdout.contains("sorry_thm"),
+        whole_stdout.contains("\"used_axioms\": [\"AxP\", \"sorryAx\"]")
+            && !whole_stdout.contains("clean_thm"),
         "demoted theorems must never be reported as axioms: {whole_stdout}"
+    );
+    assert!(
+        whole_stdout.contains("\"sorry_declarations\": [\"AxMod.sorry_thm\"]"),
+        "--lazy-proofs --json must populate sorry_declarations: {whole_stdout}"
     );
 
     // 4. Incompatible CLI flags return exit code 2.
@@ -2342,6 +2351,668 @@ fn lazy_decode_rejects_private_sidecar_drift_and_toolchain_rewrite_after_discove
     }
 }
 
+#[test]
+fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_hanging() {
+    // Regression test for Issue #267 (defense-in-depth inside `verify_wave_theorems_with_extras`):
+    // Construct a two-phase wave containing:
+    //   - `T1 : MyFalse := (fun x : MyFalse => x x) (fun x : MyFalse => x x)` (acyclic, closed, ill-typed omega)
+    //   - `T2` referencing `T1` (directly OR transitively via durable `def D : MyFalse := T1`) inside
+    //     a non-Prop `MyFalse.rec` major premise (`Eq Bool (MyFalse.rec ... T1) Bool.true`).
+    // Without dependency-ordered scheduling in `verify_wave_theorems_with_extras`, checking `T2`
+    // before `T1` completes can delta-unfold unverified `T1.val = omega` and hang forever!
+    // With sub-DAG scheduling, `T1` MUST run before `T2`, fail fast, and cancel `T2` cleanly.
+    let build_wave_arena = |via_durable_def: bool, valid_positive_control: bool| {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let u_n = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let u1_n = a.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let lu = a.intern_level(LevelNode::Param(u_n));
+        let lu1 = a.intern_level(LevelNode::Param(u1_n));
+        let sort_u = a.intern_sort(lu);
+        let sort_u1 = a.intern_sort(lu1);
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // 1. Eq inductive block
+        let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let refl_n = a.intern_name_str(eq_n, "refl");
+        let eq_rec_n = a.intern_name_str(eq_n, "rec");
+        let eq_u = a.intern_const(eq_n, &[lu]);
+        let refl_u = a.intern_const(refl_n, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, sort_u, t, BinderInfo::Default)
+        };
+        let refl_ret = {
+            let t = a.intern_app(eq_u, b1);
+            let t = a.intern_app(t, b0);
+            a.intern_app(t, b0)
+        };
+        let refl_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, refl_ret, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, sort_u, t, BinderInfo::Default)
+        };
+        let eq_in_mot = {
+            let t = a.intern_app(eq_u, b2);
+            let t = a.intern_app(t, b1);
+            a.intern_app(t, b0)
+        };
+        let mot_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_in_mot, sort_u1, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, b1, t, BinderInfo::Default)
+        };
+        let refl_in_minor = {
+            let t = a.intern_app(refl_u, b2);
+            a.intern_app(t, b1)
+        };
+        let minor_ty = {
+            let t = a.intern_app(b0, b1);
+            a.intern_app(t, refl_in_minor)
+        };
+        let eq_major = {
+            let t = a.intern_app(eq_u, b4);
+            let t = a.intern_app(t, b3);
+            a.intern_app(t, b0)
+        };
+        let eq_rec_ret = {
+            let t = a.intern_app(b3, b1);
+            a.intern_app(t, b0)
+        };
+        let eq_rec_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, eq_major, eq_rec_ret, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, minor_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, mot_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, sort_u, t, BinderInfo::Default)
+        };
+        let eq_rhs = {
+            let t = a.intern_lam(NameId::ANONYMOUS, minor_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, mot_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, b0, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, sort_u, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq_n,
+                level_params: Box::new([u_n]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([eq_n]),
+                ctors: Box::new([refl_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: refl_n,
+                level_params: Box::new([u_n]),
+                ty: refl_ty,
+                indep_ind: eq_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: eq_rec_n,
+                level_params: Box::new([u1_n, u_n]),
+                ty: eq_rec_ty,
+                all: Box::new([eq_n]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: refl_n,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. Bool inductive block
+        let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let false_n = a.intern_name_str(bool_n, "false");
+        let true_n = a.intern_name_str(bool_n, "true");
+        let bool_rec_n = a.intern_name_str(bool_n, "rec");
+        let bc = a.intern_const(bool_n, &[]);
+        let fc = a.intern_const(false_n, &[]);
+        let tc = a.intern_const(true_n, &[]);
+        let b_mot = a.intern_forall(NameId::ANONYMOUS, bc, sort_u, BinderInfo::Default);
+        let b_mf = a.intern_app(b0, fc);
+        let b_mt = a.intern_app(b1, tc);
+        let b_ret = a.intern_app(b3, b0);
+        let b_rec_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, bc, b_ret, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b_mt, t, BinderInfo::Default);
+            let t = a.intern_forall(NameId::ANONYMOUS, b_mf, t, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, b_mot, t, BinderInfo::Default)
+        };
+        let b_rhs_f = {
+            let t = a.intern_lam(NameId::ANONYMOUS, b_mt, b1, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, b_mf, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, b_mot, t, BinderInfo::Default)
+        };
+        let b_rhs_t = {
+            let t = a.intern_lam(NameId::ANONYMOUS, b_mt, b0, BinderInfo::Default);
+            let t = a.intern_lam(NameId::ANONYMOUS, b_mf, t, BinderInfo::Default);
+            a.intern_lam(NameId::ANONYMOUS, b_mot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: bool_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([bool_n]),
+                ctors: Box::new([false_n, true_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: false_n,
+                    level_params: Box::new([]),
+                    ty: bc,
+                    indep_ind: bool_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: true_n,
+                    level_params: Box::new([]),
+                    ty: bc,
+                    indep_ind: bool_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: bool_rec_n,
+                level_params: Box::new([u_n]),
+                ty: b_rec_ty,
+                all: Box::new([bool_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: false_n,
+                        nfields: 0,
+                        rhs: b_rhs_f,
+                    },
+                    RecursorRule {
+                        ctor: true_n,
+                        nfields: 0,
+                        rhs: b_rhs_t,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. `False : Prop` (0 constructors, `k = false`, subsingleton elimination into `Sort u`)
+        //    so `False.rec.{1} (fun _ => Bool) major : Bool` MUST evaluate its major premise in
+        //    WHNF (`DeltaMode::Full`), exposing any unverified `Decl::Theorem` body (`omega`).
+        let false_ind_n = a.intern_name_str(NameId::ANONYMOUS, "MyFalse");
+        let false_rec_n = a.intern_name_str(false_ind_n, "rec");
+        let false_ind_c = a.intern_const(false_ind_n, &[]);
+        let f_mot = a.intern_forall(NameId::ANONYMOUS, false_ind_c, sort_u, BinderInfo::Default);
+        let f_ret = a.intern_app(b1, b0);
+        let f_rec_ty = {
+            let t = a.intern_forall(NameId::ANONYMOUS, false_ind_c, f_ret, BinderInfo::Default);
+            a.intern_forall(NameId::ANONYMOUS, f_mot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: false_ind_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([false_ind_n]),
+                ctors: Box::new([]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![],
+            vec![RecursorInfo {
+                name: false_rec_n,
+                level_params: Box::new([u_n]),
+                ty: f_rec_ty,
+                all: Box::new([false_ind_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 0,
+                rules: Box::new([]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let p_n = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_ax_n = a.intern_name_str(NameId::ANONYMOUS, "pAx");
+        a.push_decl(Decl::Axiom {
+            name: p_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let p_c = a.intern_const(p_n, &[]);
+        a.push_decl(Decl::Axiom {
+            name: p_ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        let p_ax_c = a.intern_const(p_ax_n, &[]);
+
+        // 4. Phase A2 durable wave declarations: T1 stub, optional durable def D := T1, T2 stub.
+        let t1_n = a.intern_name_str(NameId::ANONYMOUS, "T1");
+        let t2_n = a.intern_name_str(NameId::ANONYMOUS, "T2");
+        let t1_ty = if valid_positive_control {
+            p_c
+        } else {
+            false_ind_c
+        };
+        let slot_t1 = a.num_decls();
+        a.push_decl(Decl::Axiom {
+            name: t1_n,
+            level_params: Box::new([]),
+            ty: t1_ty,
+            is_unsafe: false,
+        });
+        let t1_c = a.intern_const(t1_n, &[]);
+
+        let major_expr = if via_durable_def {
+            let d_n = a.intern_name_str(NameId::ANONYMOUS, "D");
+            a.push_decl(Decl::Definition {
+                name: d_n,
+                level_params: Box::new([]),
+                ty: t1_ty,
+                val: t1_c,
+                hints: ReducibilityHints::Abbrev,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([d_n]),
+            });
+            a.intern_const(d_n, &[])
+        } else {
+            t1_c
+        };
+
+        let eq1 = a.intern_const(eq_n, &[l1]);
+        let refl1 = a.intern_const(refl_n, &[l1]);
+        let eq0 = a.intern_const(eq_n, &[LevelId::ZERO]);
+        let refl0 = a.intern_const(refl_n, &[LevelId::ZERO]);
+        let (t2_ty, t2_val) = if valid_positive_control {
+            // Proof-irrelevant Prop equality (`Eq.{0} P major_expr pAx`) so the positive control
+            // stays valid even when `whnf.rs` forbids unfolding `Decl::Theorem`.
+            let ty = {
+                let t = a.intern_app(eq0, p_c);
+                let t = a.intern_app(t, major_expr);
+                a.intern_app(t, p_ax_c)
+            };
+            let val = {
+                let t = a.intern_app(refl0, p_c);
+                a.intern_app(t, major_expr)
+            };
+            (ty, val)
+        } else {
+            // Non-Prop eliminator (`MyFalse.rec.{1} (fun _ => Bool) major_expr : Bool`)
+            // which forces WHNF (`DeltaMode::Full`) on `major_expr` -> `T1` when checking `T2`.
+            let f_rec1 = a.intern_const(false_rec_n, &[l1]);
+            let mot_bool = a.intern_lam(NameId::ANONYMOUS, false_ind_c, bc, BinderInfo::Default);
+            let elim = {
+                let t = a.intern_app(f_rec1, mot_bool);
+                a.intern_app(t, major_expr)
+            };
+            let ty = {
+                let t = a.intern_app(eq1, bc);
+                let t = a.intern_app(t, elim);
+                a.intern_app(t, tc)
+            };
+            let val = {
+                let t = a.intern_app(refl1, bc);
+                a.intern_app(t, tc)
+            };
+            (ty, val)
+        };
+
+        let slot_t2 = a.num_decls();
+        a.push_decl(Decl::Axiom {
+            name: t2_n,
+            level_params: Box::new([]),
+            ty: t2_ty,
+            is_unsafe: false,
+        });
+
+        // Phase B materialization helper values:
+        let self_app = a.intern_app(b0, b0);
+        let half_omega = a.intern_lam(NameId::ANONYMOUS, false_ind_c, self_app, BinderInfo::Default);
+        let omega = a.intern_app(half_omega, half_omega);
+        let t1_val = if valid_positive_control {
+            p_ax_c
+        } else {
+            omega
+        };
+        let t1_thm = Decl::Theorem {
+            name: t1_n,
+            level_params: Box::new([]),
+            ty: t1_ty,
+            val: t1_val,
+            all: Box::new([t1_n]),
+        };
+        let t2_thm = Decl::Theorem {
+            name: t2_n,
+            level_params: Box::new([]),
+            ty: t2_ty,
+            val: t2_val,
+            all: Box::new([t2_n]),
+        };
+
+        (a, slot_t1, slot_t2, t1_thm, t2_thm)
+    };
+
+    // Negative cases: `T1.val = omega` + `T2` referencing `T1` (directly and via durable `def D`),
+    // tested on both 1T and 4T with reversed `[slot_t2, slot_t1]` and `[slot_t1, slot_t2]`.
+    for via_def in [false, true] {
+        for threads in [1usize, 4] {
+            for reversed in [true, false] {
+                let (mut arena, slot_t1, slot_t2, t1_thm, t2_thm) = build_wave_arena(via_def, false);
+                let mut session = StreamingOleanSession::new(CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::OleanLibrary,
+                    cache_shard_limit: 256,
+                });
+                let dur_out = session.verify_wave_durable(&arena, 0);
+                assert!(
+                    matches!(dur_out, KernelOutcome::Accepted),
+                    "durable phase must accept stripped stubs, got {dur_out:?}"
+                );
+                arena.decls[slot_t1] = t1_thm;
+                arena.decls[slot_t2] = t2_thm;
+                let slots = if reversed {
+                    vec![slot_t2, slot_t1]
+                } else {
+                    vec![slot_t1, slot_t2]
+                };
+
+                let (tx, rx) = mpsc::channel();
+                std::thread::spawn(move || {
+                    let out = session.verify_wave_theorems_with_extras(&arena, 0, &slots, &[]);
+                    let _ = tx.send(out);
+                });
+                let out = rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap_or_else(|_| {
+                        panic!(
+                            "verify_wave_theorems_with_extras hung (>5s) on omega T1 (via_def={via_def}, threads={threads}, reversed={reversed})"
+                        )
+                    });
+                assert!(
+                    matches!(
+                        out,
+                        KernelOutcome::Rejected(ref e)
+                            if e.code == "FUNCTION_EXPECTED" && e.detail.contains("[decl=T1]")
+                    ),
+                    "expected fast Rejected(FUNCTION_EXPECTED) on T1 before T2 runs (via_def={via_def}, threads={threads}, reversed={reversed}), got {out:?}"
+                );
+            }
+        }
+    }
+
+    // Cross-wave upgraded-base case (`has_upgraded_base == true`, `search_min_unit == 0`):
+    // Wave 0 has `axiom T1 : MyFalse` and durable `def D : MyFalse := T1`.
+    // Wave 1 upgrades `T1` (`slot < wave1_start`) to `omega` and adds `T2` referencing `D`.
+    // `T1` MUST still be scheduled before `T2` through Wave 0's `D`, rejecting fast without hanging!
+    {
+        for threads in [1usize, 4] {
+            let (mut arena, slot_t1, slot_t2, t1_thm, t2_thm) = build_wave_arena(true, false);
+            // Split before `slot_t2`: Wave 0 = `0..slot_t2` (includes `T1` stub and durable `D`),
+            // Wave 1 = `slot_t2..` (adds `T2` stub, then materializes upgraded `T1` + `T2`).
+            let t2_stub = arena.decls.pop().expect("T2 stub");
+            let t2_meta = arena.decl_meta.pop().expect("T2 meta");
+            arena.decl_by_name.remove(&t2_stub.name());
+            let wave1_start = arena.num_decls();
+            assert_eq!(wave1_start, slot_t2);
+
+            let mut session = StreamingOleanSession::new(CheckConfig {
+                num_threads: threads,
+                policy: CheckPolicy::OleanLibrary,
+                cache_shard_limit: 256,
+            });
+            assert!(matches!(
+                session.verify_wave_durable(&arena, 0),
+                KernelOutcome::Accepted
+            ));
+            assert!(matches!(
+                session.verify_wave_theorems_with_extras(&arena, 0, &[], &[]),
+                KernelOutcome::Accepted
+            ));
+
+            // Wave 1 durable: append `T2` stub.
+            let t2_name = t2_stub.name();
+            arena.decls.push(t2_stub);
+            arena.decl_meta.push(t2_meta);
+            arena
+                .decl_by_name
+                .insert(t2_name, fast_lean_kernel::types::DeclId(slot_t2 as u32));
+            assert!(matches!(
+                session.verify_wave_durable(&arena, wave1_start),
+                KernelOutcome::Accepted
+            ));
+
+            // Wave 1 theorem phase: upgrade Wave-0 `slot_t1` to `omega` and materialize `slot_t2`.
+            arena.decls[slot_t1] = t1_thm;
+            arena.decls[slot_t2] = t2_thm;
+            let slots = vec![slot_t2, slot_t1];
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let out =
+                    session.verify_wave_theorems_with_extras(&arena, wave1_start, &slots, &[]);
+                let _ = tx.send(out);
+            });
+            let out = rx
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap_or_else(|_| {
+                    panic!(
+                        "cross-wave upgraded omega hung (>5s) in verify_wave_theorems_with_extras (threads={threads})"
+                    )
+                });
+            assert!(
+                matches!(
+                    out,
+                    KernelOutcome::Rejected(ref e)
+                        if e.code == "FUNCTION_EXPECTED" && e.detail.contains("[decl=T1]")
+                ),
+                "cross-wave upgraded omega must reject T1 before T2 (threads={threads}), got {out:?}"
+            );
+        }
+    }
+
+    // Positive control: valid intra-wave theorem dependency chain (direct and via durable `def D`),
+    // listed in reverse order `[slot_t2, slot_t1]`, MUST accept cleanly on 1T and 4T.
+    for via_def in [false, true] {
+        for threads in [1usize, 4] {
+            let (mut arena, slot_t1, slot_t2, t1_thm, t2_thm) = build_wave_arena(via_def, true);
+            let mut session = StreamingOleanSession::new(CheckConfig {
+                num_threads: threads,
+                policy: CheckPolicy::OleanLibrary,
+                cache_shard_limit: 256,
+            });
+            assert!(matches!(
+                session.verify_wave_durable(&arena, 0),
+                KernelOutcome::Accepted
+            ));
+            arena.decls[slot_t1] = t1_thm;
+            arena.decls[slot_t2] = t2_thm;
+            let out =
+                session.verify_wave_theorems_with_extras(&arena, 0, &[slot_t2, slot_t1], &[]);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "valid intra-wave theorem chain must accept (via_def={via_def}, threads={threads}), got {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue267_two_phase_safe_checked_matches_eager_with_extra_theorems() {
+    // Regression test for Issue #267 P1: `verify_wave_theorems_with_extras` MUST accumulate
+    // `extra_theorems` into `stats.safe_checked` so `safe_checked_lazy == safe_checked_eager`
+    // both within the same wave and across waves.
+    let dir = TempDir::new("issue267-safe-checked-extra");
+    let lib = dir.path();
+
+    let base_bytes = {
+        let mut b = OleanBuilder::new();
+        let sort_prop = b.ctor(3, &[1], &[0; 8]);
+        let ax_p = b.axiom_entry(&["P"], sort_prop, false);
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let ax_h1 = b.axiom_entry(&["H1"], e_p, false);
+        let ax_h2 = b.axiom_entry(&["H2"], e_p, false);
+        let ax_h3 = b.axiom_entry(&["H3"], e_p, false);
+        b.finish(&[], &[ax_p, ax_h1, ax_h2, ax_h3])
+    };
+    let mod_a_bytes = {
+        let mut b = OleanBuilder::new();
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_h1 = b.name(&["H1"]);
+        let e_h1 = b.ctor(4, &[n_h1, 1], &[0; 8]);
+        let thm1 = b.theorem_entry(&["DupOne"], e_p, e_h1);
+        let thm2 = b.theorem_entry(&["DupTwo"], e_p, e_h1);
+        b.finish(&["Base"], &[thm1, thm2])
+    };
+    let mod_b_bytes = {
+        let mut b = OleanBuilder::new();
+        let n_p = b.name(&["P"]);
+        let e_p = b.ctor(4, &[n_p, 1], &[0; 8]);
+        let n_h2 = b.name(&["H2"]);
+        let e_h2 = b.ctor(4, &[n_h2, 1], &[0; 8]);
+        let n_h3 = b.name(&["H3"]);
+        let e_h3 = b.ctor(4, &[n_h3, 1], &[0; 8]);
+        let thm1 = b.theorem_entry(&["DupOne"], e_p, e_h2);
+        let thm2 = b.theorem_entry(&["DupTwo"], e_p, e_h3);
+        b.finish(&["Base", "ModA"], &[thm1, thm2])
+    };
+
+    write_mod(lib, "Base", &base_bytes);
+    write_mod(lib, "ModA", &mod_a_bytes);
+    write_mod(lib, "ModB", &mod_b_bytes);
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+
+    // 1. Eager reference count (contains 2 `extra_theorems` from `ModB`'s distinct proof bodies).
+    let (mut eager_arena, _) =
+        load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 2)
+            .expect("eager closure load");
+    assert_eq!(
+        eager_arena.extra_theorems.len(),
+        2,
+        "expected 2 distinct-body re-exported extra theorems"
+    );
+    topo_sort_olean_arena(&mut eager_arena).expect("topo sort");
+    let (eager_out, eager_stats) = check_arena_with_config(
+        &eager_arena,
+        CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        },
+    );
+    assert!(matches!(eager_out, KernelOutcome::Accepted));
+    assert_eq!(eager_stats.safe_checked, eager_arena.num_decls() + 2);
+
+    // 2. Compare both same-wave (`64 MiB`) and cross-wave (`1 byte`) budgets for two-phase and
+    //    single-phase streaming sessions against `eager_stats.safe_checked`.
+    for wave_budget_bytes in [64 * 1024 * 1024u64, 1u64] {
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes,
+            include_private: true,
+        };
+
+        let mut two_phase = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        let mut saw_extra = 0usize;
+        load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 2, |a, stage| {
+            match stage {
+                LazyWaveStage::Durable(dctx) => {
+                    let out = two_phase.verify_wave_durable(a, dctx.wave_decl_start);
+                    assert!(matches!(out, KernelOutcome::Accepted), "durable: {out:?}");
+                }
+                LazyWaveStage::Theorems(tctx) => {
+                    saw_extra += tctx.extra_theorems.len();
+                    let out = two_phase.verify_wave_theorems_with_extras(
+                        a,
+                        tctx.wave_decl_start,
+                        tctx.materialized_theorem_slots,
+                        tctx.extra_theorems,
+                    );
+                    assert!(matches!(out, KernelOutcome::Accepted), "theorems: {out:?}");
+                }
+            }
+            Ok(())
+        })
+        .expect("two-phase lazy verification");
+        assert_eq!(saw_extra, 2);
+        assert_eq!(
+            two_phase.stats().safe_checked,
+            eager_stats.safe_checked,
+            "two-phase safe_checked must equal eager safe_checked (budget={wave_budget_bytes})"
+        );
+
+        let mut single_phase = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        load_closure_lazy_with_hook(&search, &["ModB"], &opts, 2, |a, ctx| {
+            let out = single_phase.verify_wave_with_extras(
+                a,
+                ctx.wave_decl_start,
+                ctx.materialized_theorem_slots,
+                ctx.extra_theorems,
+            );
+            assert!(matches!(out, KernelOutcome::Accepted), "single: {out:?}");
+            Ok(())
+        })
+        .expect("single-phase lazy verification");
+        assert_eq!(
+            single_phase.stats().safe_checked,
+            eager_stats.safe_checked,
+            "single-phase safe_checked must equal eager safe_checked (budget={wave_budget_bytes})"
+        );
+    }
+}
+
 fn read_rss_mib() -> (f64, f64) {
     let mut rss = 0.0;
     let mut hwm = 0.0;
@@ -2366,7 +3037,7 @@ fn read_rss_mib() -> (f64, f64) {
 fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
     let lib_dir = PathBuf::from(env::var("FLK_LAZY_BENCH_LIB").expect("set FLK_LAZY_BENCH_LIB"));
     let module = env::var("FLK_LAZY_BENCH_MOD").unwrap_or_else(|_| "Init".to_string());
-    let mode = env::var("FLK_LAZY_BENCH_MODE").unwrap_or_else(|_| "lazy".to_string());
+    let mode = env::var("FLK_LAZY_BENCH_MODE").unwrap_or_else(|_| "stream".to_string());
     let wave_mb: u64 = env::var("FLK_LAZY_WAVE_MB")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -2374,154 +3045,749 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
     let verify_stripped = env::var("FLK_LAZY_VERIFY_STRIPPED").as_deref() == Ok("1");
 
     let search = OleanSearchPath::new(vec![lib_dir]);
-    if mode == "eager" {
-        let (mut arena, sum) =
-            load_module_closure_with_private(&search, &[module.as_str()], LoadOptions::default(), 8)
-                .expect("eager closure load");
-        let (rss_load, hwm_load) = read_rss_mib();
-        let mut check_s = 0.0;
-        if verify_stripped {
-            let t0 = std::time::Instant::now();
-            topo_sort_olean_arena(&mut arena).expect("topo");
-            let (out, _) = check_arena_with_config(
-                &arena,
-                CheckConfig {
-                    num_threads: 8,
-                    policy: CheckPolicy::OleanLibrary,
-                    ..CheckConfig::default()
-                },
+    match mode.as_str() {
+        "eager" => {
+            let (mut arena, sum) =
+                load_module_closure_with_private(&search, &[module.as_str()], LoadOptions::default(), 8)
+                    .expect("eager closure load");
+            let (rss_load, hwm_load) = read_rss_mib();
+            let mut check_s = 0.0;
+            if verify_stripped {
+                let t0 = std::time::Instant::now();
+                topo_sort_olean_arena(&mut arena).expect("topo");
+                let (out, _) = check_arena_with_config(
+                    &arena,
+                    CheckConfig {
+                        num_threads: 8,
+                        policy: CheckPolicy::OleanLibrary,
+                        ..CheckConfig::default()
+                    },
+                );
+                check_s = t0.elapsed().as_secs_f64();
+                assert!(matches!(out, KernelOutcome::Accepted), "eager check failed: {out:?}");
+            }
+            let (rss_end, hwm_end) = read_rss_mib();
+            println!(
+                "MODE=eager MOD={} modules={} decls={} exprs={} load_s={:.3} check_s={:.3} rss_load_mib={:.1} hwm_load_mib={:.1} rss_end_mib={:.1} hwm_end_mib={:.1}",
+                module,
+                sum.modules,
+                arena.num_decls(),
+                arena.num_exprs(),
+                sum.elapsed.as_secs_f64(),
+                check_s,
+                rss_load,
+                hwm_load,
+                rss_end,
+                hwm_end,
             );
-            check_s = t0.elapsed().as_secs_f64();
-            assert!(matches!(out, KernelOutcome::Accepted), "eager check failed: {out:?}");
         }
-        let (rss_end, hwm_end) = read_rss_mib();
-        println!(
-            "MODE=eager MOD={} modules={} decls={} exprs={} load_s={:.3} check_s={:.3} rss_load_mib={:.1} hwm_load_mib={:.1} rss_end_mib={:.1} hwm_end_mib={:.1}",
-            module,
-            sum.modules,
-            arena.num_decls(),
-            arena.num_exprs(),
-            sum.elapsed.as_secs_f64(),
-            check_s,
-            rss_load,
-            hwm_load,
-            rss_end,
-            hwm_end,
+        "stream" => {
+            let threads: usize = env::var("FLK_LAZY_THREADS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(4);
+            let opts = LazyLoadOptions {
+                base: LoadOptions::default(),
+                wave_budget_bytes: wave_mb * 1024 * 1024,
+                include_private: true,
+            };
+            let mut session = StreamingOleanSession::new(CheckConfig {
+                num_threads: threads,
+                policy: CheckPolicy::OleanLibrary,
+                ..CheckConfig::default()
+            });
+            let (_arena, sum) = load_closure_lazy_with_two_phase_hooks(
+                &search,
+                &[module.as_str()],
+                &opts,
+                threads,
+                |a, stage| match stage {
+                    LazyWaveStage::Durable(dctx) => {
+                        let out = session.verify_wave_durable(a, dctx.wave_decl_start);
+                        assert!(
+                            matches!(out, KernelOutcome::Accepted),
+                            "stream durable wave {} failed: {out:?}",
+                            dctx.wave_index
+                        );
+                        Ok(())
+                    }
+                    LazyWaveStage::Theorems(tctx) => {
+                        let out = session.verify_wave_theorems_with_extras(
+                            a,
+                            tctx.wave_decl_start,
+                            tctx.materialized_theorem_slots,
+                            tctx.extra_theorems,
+                        );
+                        assert!(
+                            matches!(out, KernelOutcome::Accepted),
+                            "stream theorem wave {} failed: {out:?}",
+                            tctx.wave_index
+                        );
+                        Ok(())
+                    }
+                },
+            )
+            .expect("stream lazy verify");
+            let (rss_end, hwm_end) = read_rss_mib();
+            let st = session.stats();
+            println!(
+                "MODE=stream MOD={} threads={} waves={} wave_mb={} modules={} decls={} safe_checked={} thms_stripped={} retained_exprs={} peak_exprs={} reclaimed_exprs={} load_s={:.3} check_s={:.3} cache_hits={} rss_end_mib={:.1} hwm_end_mib={:.1}",
+                module,
+                threads,
+                sum.waves,
+                wave_mb,
+                sum.modules,
+                sum.total_decls,
+                st.safe_checked,
+                sum.theorems_verified_and_stripped,
+                sum.retained_expr_nodes,
+                sum.peak_expr_nodes,
+                sum.total_exprs_reclaimed,
+                sum.loading_time.as_secs_f64(),
+                st.check_time.as_secs_f64(),
+                st.cache_stats.hits,
+                rss_end,
+                hwm_end,
+            );
+        }
+        other => {
+            panic!(
+                "unsupported FLK_LAZY_BENCH_MODE={other:?}: supported modes are \"stream\" (default, full proof verification) and \"eager\"; empty-hook \"lazy\" mode is forbidden"
+            );
+        }
+    }
+}
+
+#[test]
+fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness() {
+    use fast_lean_kernel::types::{
+        ConstructorInfo, ExprId, InductiveInfo, RecursorInfo, RecursorRule,
+    };
+
+    fn mk_pi(a: &mut GlobalArena, binders: &[(NameId, ExprId)], ret: ExprId) -> ExprId {
+        let mut cur = ret;
+        for &(name, ty) in binders.iter().rev() {
+            cur = a.intern_forall(name, ty, cur, BinderInfo::Default);
+        }
+        cur
+    }
+
+    fn mk_lam(a: &mut GlobalArena, binders: &[(NameId, ExprId)], body: ExprId) -> ExprId {
+        let mut cur = body;
+        for &(name, ty) in binders.iter().rev() {
+            cur = a.intern_lam(name, ty, cur, BinderInfo::Default);
+        }
+        cur
+    }
+
+    fn mk_app(a: &mut GlobalArena, f: ExprId, args: &[ExprId]) -> ExprId {
+        let mut cur = f;
+        for &arg in args {
+            cur = a.intern_app(cur, arg);
+        }
+        cur
+    }
+
+    struct Ids {
+        nu: NameId,
+        n_box: NameId,
+        n_bmk: NameId,
+        n_brec: NameId,
+        n_myprop: NameId,
+        n_bool: NameId,
+        n_b_true: NameId,
+        n_b_false: NameId,
+        n_nat: NameId,
+        n_zero: NameId,
+        n_succ: NameId,
+        n_eq: NameId,
+        n_refl: NameId,
+    }
+
+    fn build_wave0_arena() -> (GlobalArena, Ids) {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let sort1 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nu1 = a.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lu1 = a.intern_level(LevelNode::Param(nu1));
+        let type_u = a.intern_level(LevelNode::Succ(lu));
+        let sort_u = a.intern_sort(lu);
+        let sort_type_u = a.intern_sort(type_u);
+        let sort_u1 = a.intern_sort(lu1);
+
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let ny = a.intern_name_str(NameId::ANONYMOUS, "y");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // 1. `MyProp : Prop | MyProp.intro : MyProp`
+        let n_myprop = a.intern_name_str(NameId::ANONYMOUS, "MyProp");
+        let n_mp_intro = a.intern_name_str(n_myprop, "intro");
+        let n_mp_rec = a.intern_name_str(n_myprop, "rec");
+        let myprop_c = a.intern_const(n_myprop, &[]);
+        let mp_intro_c = a.intern_const(n_mp_intro, &[]);
+        let mp_mot_ty = a.intern_forall(nx, myprop_c, sort_u, BinderInfo::Default);
+        let mp_m_intro = a.intern_app(b0, mp_intro_c);
+        let mp_m_t = a.intern_app(b2, b0);
+        let mp_rec_ty = mk_pi(
+            &mut a,
+            &[(nx, mp_mot_ty), (nx, mp_m_intro), (nx, myprop_c)],
+            mp_m_t,
         );
-    } else if mode == "stream" {
-        let threads: usize = env::var("FLK_LAZY_THREADS")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(4);
-        let opts = LazyLoadOptions {
-            base: LoadOptions::default(),
-            wave_budget_bytes: wave_mb * 1024 * 1024,
-            include_private: true,
-        };
-        let mut session = StreamingOleanSession::new(CheckConfig {
-            num_threads: threads,
-            policy: CheckPolicy::OleanLibrary,
-            ..CheckConfig::default()
-        });
-        let (_arena, sum) = load_closure_lazy_with_two_phase_hooks(
-            &search,
-            &[module.as_str()],
-            &opts,
-            threads,
-            |a, stage| match stage {
-                LazyWaveStage::Durable(dctx) => {
-                    let out = session.verify_wave_durable(a, dctx.wave_decl_start);
-                    assert!(
-                        matches!(out, KernelOutcome::Accepted),
-                        "stream durable wave {} failed: {out:?}",
-                        dctx.wave_index
-                    );
-                    Ok(())
-                }
-                LazyWaveStage::Theorems(tctx) => {
-                    let out = session.verify_wave_theorems_with_extras(
-                        a,
-                        tctx.wave_decl_start,
-                        tctx.materialized_theorem_slots,
-                        tctx.extra_theorems,
-                    );
-                    assert!(
-                        matches!(out, KernelOutcome::Accepted),
-                        "stream theorem wave {} failed: {out:?}",
-                        tctx.wave_index
-                    );
-                    Ok(())
-                }
+        let mp_rhs = mk_lam(&mut a, &[(nx, mp_mot_ty), (nx, mp_m_intro)], b0);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_myprop,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_myprop]),
+                ctors: Box::new([n_mp_intro]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_mp_intro,
+                level_params: Box::new([]),
+                ty: myprop_c,
+                indep_ind: n_myprop,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_mp_rec,
+                level_params: Box::new([nu]),
+                ty: mp_rec_ty,
+                all: Box::new([n_myprop]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_mp_intro,
+                    nfields: 0,
+                    rhs: mp_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. `Bool : Type 0 | Bool.true | Bool.false`
+        let n_bool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let n_b_true = a.intern_name_str(n_bool, "true");
+        let n_b_false = a.intern_name_str(n_bool, "false");
+        let n_b_rec = a.intern_name_str(n_bool, "rec");
+        let bool_c = a.intern_const(n_bool, &[]);
+        let b_true_c = a.intern_const(n_b_true, &[]);
+        let b_false_c = a.intern_const(n_b_false, &[]);
+        let b_mot_ty = a.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+        let b_m_true = a.intern_app(b0, b_true_c);
+        let b_m_false = a.intern_app(b1, b_false_c);
+        let b_m_t = a.intern_app(b3, b0);
+        let b_rec_ty = mk_pi(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false), (nx, bool_c)],
+            b_m_t,
+        );
+        let b_rhs_true = mk_lam(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false)],
+            b1,
+        );
+        let b_rhs_false = mk_lam(
+            &mut a,
+            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false)],
+            b0,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_bool,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_bool]),
+                ctors: Box::new([n_b_true, n_b_false]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_b_true,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: n_bool,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_b_false,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: n_bool,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_b_rec,
+                level_params: Box::new([nu]),
+                ty: b_rec_ty,
+                all: Box::new([n_bool]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_b_true,
+                        nfields: 0,
+                        rhs: b_rhs_true,
+                    },
+                    RecursorRule {
+                        ctor: n_b_false,
+                        nfields: 0,
+                        rhs: b_rhs_false,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. `Nat : Type 0 | Nat.zero | Nat.succ`
+        let n_nat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_zero = a.intern_name_str(n_nat, "zero");
+        let n_succ = a.intern_name_str(n_nat, "succ");
+        let n_nrec = a.intern_name_str(n_nat, "rec");
+        let nat_c = a.intern_const(n_nat, &[]);
+        let zero_c = a.intern_const(n_zero, &[]);
+        let succ_c = a.intern_const(n_succ, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let z_ty = a.intern_app(b0, zero_c);
+        let succ_b1 = a.intern_app(succ_c, b1);
+        let m_succ_b1 = a.intern_app(b3, succ_b1);
+        let m_b2_b0 = a.intern_app(b2, b0);
+        let s_ty = mk_pi(&mut a, &[(nx, nat_c), (ny, m_b2_b0)], m_succ_b1);
+        let m_b0 = a.intern_app(b3, b0);
+        let nrec_ty = mk_pi(
+            &mut a,
+            &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty), (nx, nat_c)],
+            m_b0,
+        );
+        let n_zero_rhs = mk_lam(&mut a, &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty)], b1);
+        let nrec_u = a.intern_const(n_nrec, &[lu]);
+        let r_a4 = mk_app(&mut a, nrec_u, &[b3, b2, b1, b0]);
+        let s_app = mk_app(&mut a, b1, &[b0, r_a4]);
+        let n_succ_rhs = mk_lam(
+            &mut a,
+            &[(nx, nat_mot_ty), (nx, z_ty), (nx, s_ty), (nx, nat_c)],
+            s_app,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_nat,
+                level_params: Box::new([]),
+                ty: sort1,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([n_nat]),
+                ctors: Box::new([n_zero, n_succ]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: n_zero,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: n_nat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: n_succ,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: n_nat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: n_nrec,
+                level_params: Box::new([nu]),
+                ty: nrec_ty,
+                all: Box::new([n_nat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: n_zero,
+                        nfields: 0,
+                        rhs: n_zero_rhs,
+                    },
+                    RecursorRule {
+                        ctor: n_succ,
+                        nfields: 1,
+                        rhs: n_succ_rhs,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 4. `PolyBox.{u} (α : Type u) : Type u | PolyBox.mk (val : α) : PolyBox.{u} α`
+        let n_box = a.intern_name_str(NameId::ANONYMOUS, "PolyBox");
+        let n_bmk = a.intern_name_str(n_box, "mk");
+        let n_brec = a.intern_name_str(n_box, "rec");
+        let box_u = a.intern_const(n_box, &[lu]);
+        let bmk_u = a.intern_const(n_bmk, &[lu]);
+        let box_ind_ty = a.intern_forall(nx, sort_type_u, sort_type_u, BinderInfo::Default);
+        let box_b1 = a.intern_app(box_u, b1);
+        let box_mk_ty = mk_pi(&mut a, &[(nx, sort_type_u), (ny, b0)], box_b1);
+        let box_b0 = a.intern_app(box_u, b0);
+        let box_mot_ty = a.intern_forall(nx, box_b0, sort_u1, BinderInfo::Default);
+        let mk_app_val = mk_app(&mut a, bmk_u, &[b2, b0]);
+        let minor_ret = a.intern_app(b1, mk_app_val);
+        let box_minor_ty = a.intern_forall(ny, b1, minor_ret, BinderInfo::Default);
+        let box_b2 = a.intern_app(box_u, b2);
+        let box_rec_ret = a.intern_app(b2, b0);
+        let box_rec_ty = mk_pi(
+            &mut a,
+            &[
+                (nx, sort_type_u),
+                (nx, box_mot_ty),
+                (nx, box_minor_ty),
+                (nx, box_b2),
+            ],
+            box_rec_ret,
+        );
+        let box_rhs_body = a.intern_app(b1, b0);
+        let box_rhs = mk_lam(
+            &mut a,
+            &[
+                (nx, sort_type_u),
+                (nx, box_mot_ty),
+                (nx, box_minor_ty),
+                (ny, b2),
+            ],
+            box_rhs_body,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_box,
+                level_params: Box::new([nu]),
+                ty: box_ind_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([n_box]),
+                ctors: Box::new([n_bmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_bmk,
+                level_params: Box::new([nu]),
+                ty: box_mk_ty,
+                indep_ind: n_box,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_brec,
+                level_params: Box::new([nu1, nu]),
+                ty: box_rec_ty,
+                all: Box::new([n_box]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_bmk,
+                    nfields: 1,
+                    rhs: box_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 5. `Eq.{u} (α : Sort u) (a : α) : α → Prop | Eq.refl (a : α) : Eq.{u} α a a`
+        let n_eq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let n_refl = a.intern_name_str(n_eq, "refl");
+        let n_eqrec = a.intern_name_str(n_eq, "rec");
+        let eq_u = a.intern_const(n_eq, &[lu]);
+        let refl_u = a.intern_const(n_refl, &[lu]);
+        let eq_ty = mk_pi(&mut a, &[(nx, sort_u), (nx, b0), (nx, b1)], prop);
+        let refl_ret = mk_app(&mut a, eq_u, &[b1, b0, b0]);
+        let refl_ty = mk_pi(&mut a, &[(nx, sort_u), (nx, b0)], refl_ret);
+        let eq_aab = mk_app(&mut a, eq_u, &[b2, b1, b0]);
+        let eq_mot_ty = mk_pi(&mut a, &[(ny, b1), (nx, eq_aab)], sort_u1);
+        let refl_aa = mk_app(&mut a, refl_u, &[b2, b1]);
+        let eq_minor_ty = mk_app(&mut a, b0, &[b1, refl_aa]);
+        let eq_abh = mk_app(&mut a, eq_u, &[b4, b3, b0]);
+        let eq_ret = mk_app(&mut a, b3, &[b1, b0]);
+        let eq_rec_ty = mk_pi(
+            &mut a,
+            &[
+                (nx, sort_u),
+                (nx, b0),
+                (nx, eq_mot_ty),
+                (nx, eq_minor_ty),
+                (ny, b3),
+                (nx, eq_abh),
+            ],
+            eq_ret,
+        );
+        let eq_rhs = mk_lam(
+            &mut a,
+            &[
+                (nx, sort_u),
+                (nx, b0),
+                (nx, eq_mot_ty),
+                (nx, eq_minor_ty),
+            ],
+            b0,
+        );
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: n_eq,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([n_eq]),
+                ctors: Box::new([n_refl]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: n_refl,
+                level_params: Box::new([nu]),
+                ty: refl_ty,
+                indep_ind: n_eq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: n_eqrec,
+                level_params: Box::new([nu1, nu]),
+                ty: eq_rec_ty,
+                all: Box::new([n_eq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: n_refl,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        (
+            a,
+            Ids {
+                nu,
+                n_box,
+                n_bmk,
+                n_brec,
+                n_myprop,
+                n_bool,
+                n_b_true,
+                n_b_false,
+                n_nat,
+                n_zero,
+                n_succ,
+                n_eq,
+                n_refl,
             },
         )
-        .expect("stream lazy verify");
-        let (rss_end, hwm_end) = read_rss_mib();
-        let st = session.stats();
-        println!(
-            "MODE=stream MOD={} threads={} waves={} wave_mb={} modules={} decls={} thms_stripped={} retained_exprs={} peak_exprs={} reclaimed_exprs={} load_s={:.3} check_s={:.3} cache_hits={} rss_end_mib={:.1} hwm_end_mib={:.1}",
-            module,
-            threads,
-            sum.waves,
-            wave_mb,
-            sum.modules,
-            sum.total_decls,
-            sum.theorems_verified_and_stripped,
-            sum.retained_expr_nodes,
-            sum.peak_expr_nodes,
-            sum.total_exprs_reclaimed,
-            sum.loading_time.as_secs_f64(),
-            st.check_time.as_secs_f64(),
-            st.cache_stats.hits,
-            rss_end,
-            hwm_end,
-        );
-    } else {
-        let opts = LazyLoadOptions {
-            base: LoadOptions::default(),
-            wave_budget_bytes: wave_mb * 1024 * 1024,
-            include_private: true,
+    }
+
+    let make_valid_wave1 = |a: &mut GlobalArena, ids: &Ids| {
+        let lu = a.intern_level(LevelNode::Param(ids.nu));
+        let type_u = a.intern_level(LevelNode::Succ(lu));
+        let sort_type_u = a.intern_sort(type_u);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let na = a.intern_name_str(NameId::ANONYMOUS, "α");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+
+        let box_u = a.intern_const(ids.n_box, &[lu]);
+        let bmk_u = a.intern_const(ids.n_bmk, &[lu]);
+        let brec_up1_u = a.intern_const(ids.n_brec, &[type_u, lu]);
+        let eq_up1 = a.intern_const(ids.n_eq, &[type_u]);
+        let refl_up1 = a.intern_const(ids.n_refl, &[type_u]);
+        let eq_0 = a.intern_const(ids.n_eq, &[LevelId::ZERO]);
+        let refl_0 = a.intern_const(ids.n_refl, &[LevelId::ZERO]);
+        let myprop_c = a.intern_const(ids.n_myprop, &[]);
+
+        // `def polyUnbox.{u} (α : Type u) (p : PolyBox.{u} α) : α := PolyBox.rec.{u+1, u} α (fun _ => α) (fun a => a) p`
+        let n_unbox = a.intern_name_str(NameId::ANONYMOUS, "polyUnbox");
+        let box_b0 = a.intern_app(box_u, b0);
+        let box_b1 = a.intern_app(box_u, b1);
+        let unbox_ty = mk_pi(a, &[(na, sort_type_u), (nx, box_b0)], b1);
+        let mot = a.intern_lam(nx, box_b1, b2, BinderInfo::Default);
+        let minor = a.intern_lam(nx, b1, b0, BinderInfo::Default);
+        let unbox_body = mk_app(a, brec_up1_u, &[b1, mot, minor, b0]);
+        let unbox_val = mk_lam(a, &[(na, sort_type_u), (nx, box_b0)], unbox_body);
+        a.push_decl(Decl::Definition {
+            name: n_unbox,
+            level_params: Box::new([ids.nu]),
+            ty: unbox_ty,
+            val: unbox_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([n_unbox]),
+        });
+
+        // `theorem wave1_poly_eta.{u} (α : Type u) (p : PolyBox.{u} α) :
+        //    Eq.{u+1} (PolyBox.{u} α) (PolyBox.mk.{u} α (polyUnbox.{u} α p)) p := Eq.refl.{u+1} _ p`
+        let n_thm_eta = a.intern_name_str(NameId::ANONYMOUS, "wave1_poly_eta");
+        let unbox_u = a.intern_const(n_unbox, &[lu]);
+        let unbox_app = mk_app(a, unbox_u, &[b1, b0]);
+        let reboxed = mk_app(a, bmk_u, &[b1, unbox_app]);
+        let eq_eta = mk_app(a, eq_up1, &[box_b1, reboxed, b0]);
+        let eta_ty = mk_pi(a, &[(na, sort_type_u), (nx, box_b0)], eq_eta);
+        let refl_eta = mk_app(a, refl_up1, &[box_b1, b0]);
+        let eta_val = mk_lam(a, &[(na, sort_type_u), (nx, box_b0)], refl_eta);
+        a.push_decl(Decl::Theorem {
+            name: n_thm_eta,
+            level_params: Box::new([ids.nu]),
+            ty: eta_ty,
+            val: eta_val,
+            all: Box::new([n_thm_eta]),
+        });
+
+        // `theorem wave1_prop_irr (h1 h2 : MyProp) : Eq.{0} MyProp h1 h2 := Eq.refl.{0} MyProp h1`
+        let n_thm_prop = a.intern_name_str(NameId::ANONYMOUS, "wave1_prop_irr");
+        let eq_prop = mk_app(a, eq_0, &[myprop_c, b1, b0]);
+        let prop_irr_ty = mk_pi(a, &[(nx, myprop_c), (nx, myprop_c)], eq_prop);
+        let refl_prop = mk_app(a, refl_0, &[myprop_c, b1]);
+        let prop_irr_val = mk_lam(a, &[(nx, myprop_c), (nx, myprop_c)], refl_prop);
+        a.push_decl(Decl::Theorem {
+            name: n_thm_prop,
+            level_params: Box::new([]),
+            ty: prop_irr_ty,
+            val: prop_irr_val,
+            all: Box::new([n_thm_prop]),
+        });
+    };
+
+    // Wave 0 + Wave 1 accepted in a single multi-wave `StreamingOleanSession`.
+    let (mut a, ids) = build_wave0_arena();
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        ..CheckConfig::default()
+    };
+    let mut session = StreamingOleanSession::new(cfg);
+    let out0 = session.verify_wave(&a, 0, &[]);
+    assert!(matches!(out0, KernelOutcome::Accepted), "wave0 failed: {out0:?}");
+
+    let w1_start = a.num_decls();
+    make_valid_wave1(&mut a, &ids);
+    let out1 = session.verify_wave(&a, w1_start, &[]);
+    assert!(matches!(out1, KernelOutcome::Accepted), "wave1 failed: {out1:?}");
+
+    // Negative soundness checks in Wave 2 on fresh streaming sessions seeded with Wave 0+1:
+    // forged `Bool.true = Bool.false`, `Nat.zero = Nat.succ Nat.zero`, and
+    // `PolyBox.mk Bool true = PolyBox.mk Bool false` MUST all be REJECTED.
+    for forge_kind in 0..3 {
+        let (mut fa, fids) = build_wave0_arena();
+        let mut f_sess = StreamingOleanSession::new(cfg);
+        assert!(matches!(f_sess.verify_wave(&fa, 0, &[]), KernelOutcome::Accepted));
+        let f_w1 = fa.num_decls();
+        make_valid_wave1(&mut fa, &fids);
+        assert!(matches!(f_sess.verify_wave(&fa, f_w1, &[]), KernelOutcome::Accepted));
+
+        let f_w2 = fa.num_decls();
+        let l1 = fa.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let eq_1 = fa.intern_const(fids.n_eq, &[l1]);
+        let refl_1 = fa.intern_const(fids.n_refl, &[l1]);
+        let n_forged = fa.intern_name_str(NameId::ANONYMOUS, "forged");
+        let (ty_target, lhs, rhs) = match forge_kind {
+            0 => (
+                fa.intern_const(fids.n_bool, &[]),
+                fa.intern_const(fids.n_b_true, &[]),
+                fa.intern_const(fids.n_b_false, &[]),
+            ),
+            1 => {
+                let nc = fa.intern_const(fids.n_nat, &[]);
+                let zc = fa.intern_const(fids.n_zero, &[]);
+                let sc = fa.intern_const(fids.n_succ, &[]);
+                let one = fa.intern_app(sc, zc);
+                (nc, zc, one)
+            }
+            _ => {
+                let bool_c = fa.intern_const(fids.n_bool, &[]);
+                let box_0 = fa.intern_const(fids.n_box, &[LevelId::ZERO]);
+                let bmk_0 = fa.intern_const(fids.n_bmk, &[LevelId::ZERO]);
+                let bt_c = fa.intern_const(fids.n_b_true, &[]);
+                let bf_c = fa.intern_const(fids.n_b_false, &[]);
+                let box_bool = fa.intern_app(box_0, bool_c);
+                let bt = mk_app(&mut fa, bmk_0, &[bool_c, bt_c]);
+                let bf = mk_app(&mut fa, bmk_0, &[bool_c, bf_c]);
+                (box_bool, bt, bf)
+            }
         };
-        let (mut arena, sum) =
-            load_closure_lazy_with_hook(&search, &[module.as_str()], &opts, 8, |_a, _ctx| Ok(()))
-                .expect("lazy closure load");
-        let (rss_load, hwm_load) = read_rss_mib();
-        let mut check_s = 0.0;
-        if verify_stripped {
-            let t0 = std::time::Instant::now();
-            topo_sort_olean_arena(&mut arena).expect("topo");
-            let (out, _) = check_arena_with_config(
-                &arena,
-                CheckConfig {
-                    num_threads: 8,
-                    policy: CheckPolicy::OleanLibrary,
-                    ..CheckConfig::default()
-                },
-            );
-            check_s = t0.elapsed().as_secs_f64();
-            assert!(
-                matches!(out, KernelOutcome::Accepted),
-                "stripped persistent arena check failed on {module}: {out:?}"
-            );
-        }
-        let (rss_end, hwm_end) = read_rss_mib();
-        println!(
-            "MODE=lazy MOD={} waves={} wave_mb={} modules={} decls={} thms_stripped={} retained_exprs={} peak_exprs={} reclaimed_exprs={} reclaim_pct={:.1}% load_s={:.3} check_s={:.3} rss_load_mib={:.1} hwm_load_mib={:.1} rss_end_mib={:.1} hwm_end_mib={:.1}",
-            module,
-            sum.waves,
-            wave_mb,
-            sum.modules,
-            sum.total_decls,
-            sum.theorems_verified_and_stripped,
-            sum.retained_expr_nodes,
-            sum.peak_expr_nodes,
-            sum.total_exprs_reclaimed,
-            sum.reclaim_ratio() * 100.0,
-            sum.elapsed.as_secs_f64(),
-            check_s,
-            rss_load,
-            hwm_load,
-            rss_end,
-            hwm_end,
+        let forged_ty = mk_app(&mut fa, eq_1, &[ty_target, lhs, rhs]);
+        let forged_val = mk_app(&mut fa, refl_1, &[ty_target, lhs]);
+        fa.push_decl(Decl::Theorem {
+            name: n_forged,
+            level_params: Box::new([]),
+            ty: forged_ty,
+            val: forged_val,
+            all: Box::new([n_forged]),
+        });
+        let out_forged = f_sess.verify_wave(&fa, f_w2, &[]);
+        assert!(
+            matches!(out_forged, KernelOutcome::Rejected(_)),
+            "forged wave2 proof (kind={forge_kind}) MUST be rejected, got {out_forged:?}"
         );
     }
 }
+
+

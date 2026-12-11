@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -16,22 +17,52 @@ except ModuleNotFoundError:
     tomllib = None
 
 
-CHECKS = ("Cargo dependencies", "Rust unsafe", "Secret patterns", "Python scripts")
+CHECKS = ("Cargo dependencies", "Rust unsafe", "Secret patterns", "Python scripts", "Shell scripts")
 IGNORED = {".git", "target", "__pycache__"}
-SECRET = re.compile(r"-{5}BEGIN [^\r\n]*?PRIVATE KEY-{5}|AKID[A-Za-z0-9]{20,}")
+SECRET = re.compile(
+    r"-{5}BEGIN [^\r\n]*?PRIVATE KEY-{5}"
+    r"|AKID[A-Za-z0-9]{20,}"
+    r"|AKIA[0-9A-Z]{16}"
+    r"|gh[pousr]_[A-Za-z0-9]{20,}"
+    r"|(?<![A-Za-z0-9_-])sk-(?:proj-|ant-)?[A-Za-z0-9_-]{20,}"
+    r"|(?:~|/root|/home/[^/\s\"'`]+|/Users/[^/\s\"'`]+)/[^\s\"'`]*\.pe" r"m\b"
+    r"|[^\s\"'`]*/\.ssh/[^\s\"'`]*\.pe" r"m\b"
+)
+BASH_LINE_RE = re.compile(r"line (\d+):")
+SCAN_TARGETS = (
+    ("src", {".rs"}),
+    ("tests", {".rs"}),
+    ("scripts", {".py", ".sh"}),
+    (".github/workflows", {".yml", ".yaml"}),
+    ("docs", {".md"}),
+)
 DEP_TABLES = {"dependencies", "dev-dependencies", "build-dependencies",
               "dev_dependencies", "build_dependencies"}
-BANNED = {"serde", "serde_json"}
+BANNED = {"serde", "serde_json", "syn", "quote", "proc-macro2"}
+CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
 def dependencies(doc):
     groups = [doc, doc.get("workspace", {}), *doc.get("target", {}).values()]
     for group in groups:
+        if not isinstance(group, dict):
+            continue
         for table in DEP_TABLES.intersection(group):
-            for name, spec in group[table].items():
+            tbl = group[table]
+            if not isinstance(tbl, dict):
+                continue
+            for name, spec in tbl.items():
                 package = spec.get("package", name) if isinstance(spec, dict) else name
                 if name in BANNED or package in BANNED:
-                    yield name, package
+                    yield name, package, f"forbidden dependency {name if name in BANNED else package}"
+                if isinstance(spec, dict):
+                    if "git" in spec:
+                        yield name, package, f"forbidden git dependency {name}"
+                    if "path" in spec:
+                        yield name, package, f"forbidden path dependency {name}"
+                    if "registry" in spec:
+                        yield name, package, f"forbidden custom registry dependency {name}"
 
 
 def _fallback_cargo_findings(source):
@@ -46,16 +77,23 @@ def _fallback_cargo_findings(source):
         msec = sec_re.match(line)
         if msec:
             parts = [p.strip().strip('"').strip("'") for p in msec.group(1).split(".")]
+            if parts and parts[0] in ("patch", "replace"):
+                yield lineno, f"forbidden Cargo [{parts[0]}] override"
             in_dep = any(p in DEP_TABLES for p in parts)
             continue
         if in_dep:
             mkey = key_re.match(line)
             if mkey:
                 name = mkey.group(1) or mkey.group(2)
-                mpkg = pkg_re.search(mkey.group(3))
+                rhs = mkey.group(3)
+                mpkg = pkg_re.search(rhs)
                 pkg = mpkg.group(1) if mpkg else name
                 if name in BANNED or pkg in BANNED:
                     yield lineno, "forbidden dependency " + (name if name in BANNED else pkg)
+                if re.search(r"\bgit\s*=", rhs):
+                    yield lineno, f"forbidden git dependency {name}"
+                if re.search(r"\bpath\s*=", rhs):
+                    yield lineno, f"forbidden path dependency {name}"
 
 
 def cargo_findings(source):
@@ -63,12 +101,21 @@ def cargo_findings(source):
         yield from _fallback_cargo_findings(source)
         return
     try:
-        pending = set(dependencies(tomllib.loads(source)))
+        doc = tomllib.loads(source)
     except (tomllib.TOMLDecodeError, AttributeError, TypeError):
         yield 1, "invalid dependency manifest"
         return
-    # Locate each parsed dependency at its first complete TOML declaration.
     lines = source.splitlines(keepends=True)
+    for forbidden_sec in ("patch", "replace"):
+        if forbidden_sec in doc:
+            lineno = next(
+                (i for i, ln in enumerate(lines, 1)
+                 if re.match(rf"^\s*\[{forbidden_sec}(?:\.|\])", ln)),
+                1,
+            )
+            yield lineno, f"forbidden Cargo [{forbidden_sec}] override"
+    pending = set(dependencies(doc))
+    # Locate each parsed dependency finding at its first complete TOML declaration.
     for number in range(1, len(lines) + 1):
         if not pending:
             break
@@ -76,15 +123,85 @@ def cargo_findings(source):
             found = pending.intersection(dependencies(tomllib.loads("".join(lines[:number]))))
         except tomllib.TOMLDecodeError:
             continue
-        for dep in sorted(found):
-            yield number, "forbidden dependency " + next(x for x in dep if x in BANNED)
+        for item in sorted(found):
+            yield number, item[2]
         pending -= found
+    for item in sorted(pending):
+        yield 1, item[2]
+
+
+def cargo_lock_findings(source, root_pkg_name):
+    if tomllib is None:
+        pkg_name = None
+        pkg_line = 1
+        has_source = False
+        has_checksum = False
+        for lineno, raw in enumerate(source.splitlines(), 1):
+            stripped = raw.strip()
+            if stripped == "[[package]]":
+                if pkg_name is not None and pkg_name != root_pkg_name:
+                    if not has_source:
+                        yield pkg_line, f"Cargo.lock package {pkg_name} missing crates.io source"
+                    if not has_checksum:
+                        yield pkg_line, f"Cargo.lock package {pkg_name} missing valid checksum"
+                pkg_name, pkg_line, has_source, has_checksum = None, lineno, False, False
+            elif stripped.startswith("name = "):
+                pkg_name = stripped.split("=", 1)[1].strip().strip('"')
+                if pkg_name in BANNED:
+                    yield lineno, f"forbidden Cargo.lock package {pkg_name}"
+            elif stripped.startswith("source = "):
+                val = stripped.split("=", 1)[1].strip().strip('"')
+                has_source = (val == CRATES_IO_SOURCE)
+                if not has_source:
+                    yield lineno, f"non-crates.io Cargo.lock source for {pkg_name}: {val}"
+            elif stripped.startswith("checksum = "):
+                val = stripped.split("=", 1)[1].strip().strip('"')
+                has_checksum = bool(HEX64_RE.match(val))
+                if not has_checksum:
+                    yield lineno, f"invalid Cargo.lock checksum for {pkg_name}"
+        if pkg_name is not None and pkg_name != root_pkg_name:
+            if not has_source:
+                yield pkg_line, f"Cargo.lock package {pkg_name} missing crates.io source"
+            if not has_checksum:
+                yield pkg_line, f"Cargo.lock package {pkg_name} missing valid checksum"
+        return
+    try:
+        doc = tomllib.loads(source)
+    except (tomllib.TOMLDecodeError, AttributeError, TypeError):
+        yield 1, "invalid Cargo.lock"
+        return
+    lines = source.splitlines()
+    name_lines = {}
+    for lineno, raw in enumerate(lines, 1):
+        m = re.match(r'^\s*name\s*=\s*"([^"]+)"', raw)
+        if m:
+            name_lines.setdefault(m.group(1), []).append(lineno)
+    seen_counts = {}
+    for pkg in doc.get("package", []):
+        if not isinstance(pkg, dict):
+            continue
+        name = pkg.get("name", "<unknown>")
+        idx = seen_counts.get(name, 0)
+        seen_counts[name] = idx + 1
+        lineno = (name_lines.get(name) or [1])[min(idx, len(name_lines.get(name) or [1]) - 1)]
+        if name in BANNED:
+            yield lineno, f"forbidden Cargo.lock package {name}"
+        if name == root_pkg_name and "source" not in pkg:
+            continue
+        src = pkg.get("source")
+        if src != CRATES_IO_SOURCE:
+            yield lineno, f"Cargo.lock package {name} has non-crates.io source: {src!r}"
+        ck = pkg.get("checksum")
+        if not isinstance(ck, str) or not HEX64_RE.match(ck):
+            yield lineno, f"Cargo.lock package {name} missing valid crates.io SHA-256 checksum"
 
 
 # Match literals before interpreting their contents as Rust punctuation or keywords.
 RUST = re.compile(r'''//[^\n]*|/\*|\b(?:br|cr|r)(?P<h>\#*)".*?"(?P=h)|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\\n])'|\bunsafe\b''', re.S)
 DELIMITER = re.compile(r"/\*|\*/")
-MMAP = re.compile(r"\s*\{\s*Mmap\s*::\s*map\s*\(\s*&\s*\w+\s*\)\s*\}")
+SANDBOX_SYSCALL = re.compile(
+    r"\s+(?:fn\s+raw_syscall6\s*\(|\{\s*raw_syscall6\s*\([^}]*\}\s*;?)"
+)
 
 
 def rust_findings(source, path):
@@ -101,7 +218,7 @@ def rust_findings(source, path):
             else:
                 break
         elif match[0] == "unsafe":
-            if path != "src/kernel/decl.rs" or not MMAP.match(source, pos):
+            if path != "src/sandbox_linux.rs" or not SANDBOX_SYSCALL.match(source, pos):
                 yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
 
 
@@ -118,14 +235,46 @@ def python_findings(source):
                 yield node.lineno, "shell=True"
 
 
+def shell_findings(file_path):
+    bash_bin = shutil.which("bash")
+    if bash_bin is None:
+        return
+    if os.name == "nt":
+        # On Windows, `bash` on PATH is often WSL `bash.exe`, which rejects native
+        # `C:\...` paths and `\r\n` pipe encoding from `text=True`; stream LF bytes via stdin.
+        script_bytes = file_path.read_bytes().replace(b"\r\n", b"\n")
+        proc = subprocess.run(
+            [bash_bin, "-n"],
+            input=script_bytes,
+            shell=False, capture_output=True,
+        )
+        stderr_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        stdout_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+    else:
+        proc = subprocess.run(
+            [bash_bin, "-n", str(file_path)],
+            shell=False, capture_output=True, text=True, errors="replace",
+        )
+        stderr_txt = proc.stderr or ""
+        stdout_txt = proc.stdout or ""
+    if proc.returncode != 0:
+        err = (stderr_txt or stdout_txt or "invalid bash syntax").strip()
+        lines = [ln for ln in err.splitlines() if ln.strip() and not ln.strip().startswith("wsl:")]
+        first = lines[0] if lines else (err.splitlines()[0] if err else "invalid bash syntax")
+        m = BASH_LINE_RE.search(first)
+        lineno = int(m.group(1)) if m else 1
+        yield lineno, f"invalid bash syntax: {first}"
+
+
 def files(root):
     def unreadable(error):
         raise error
 
-    manifest = root / "Cargo.toml"
-    if manifest.resolve() == manifest and manifest.is_file():
-        yield manifest
-    for folder, suffix in (("src", ".rs"), ("tests", ".rs"), ("scripts", ".py")):
+    for top_name in ("Cargo.toml", "Cargo.lock", "build.rs", "README.md"):
+        top = root / top_name
+        if top.resolve() == top and top.is_file():
+            yield top
+    for folder, suffixes in SCAN_TARGETS:
         start = root / folder
         if start.resolve() != start or not start.is_dir():
             continue
@@ -135,12 +284,29 @@ def files(root):
                              (base / d).resolve() == base / d)
             for name in sorted(names):
                 path = base / name
-                if path.suffix == suffix and path.resolve() == path and path.is_file():
+                if path.suffix in suffixes and path.resolve() == path and path.is_file():
                     yield path
+
+
+def _detect_root_package_name(root):
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return "fast-lean-kernel"
+    raw = cargo_toml.resolve().read_text(encoding="utf-8", errors="replace")
+    if tomllib is not None:
+        try:
+            name = tomllib.loads(raw).get("package", {}).get("name")
+            if isinstance(name, str) and name:
+                return name
+        except tomllib.TOMLDecodeError:
+            pass
+    m = re.search(r'^\s*name\s*=\s*"([^"]+)"', raw, re.M)
+    return m.group(1) if m else "fast-lean-kernel"
 
 
 def audit(root, allowed):
     violations = []
+    root_pkg_name = _detect_root_package_name(root)
     for file in files(root):
         path = file.relative_to(root).as_posix()
         source = file.resolve().read_text(encoding="utf-8", errors="replace")
@@ -148,10 +314,16 @@ def audit(root, allowed):
                                enumerate(source.splitlines(), 1) if SECRET.search(line)))]
         if path == "Cargo.toml":
             checks.append((CHECKS[0], cargo_findings(source)))
+        elif path == "Cargo.lock":
+            checks.append((CHECKS[0], cargo_lock_findings(source, root_pkg_name)))
+        elif path == "build.rs":
+            checks.append((CHECKS[0], [(1, "forbidden build.rs build script")]))
         elif path.startswith("src/") and path not in allowed:
             checks.append((CHECKS[1], rust_findings(source, path)))
-        elif path.startswith("scripts/"):
+        elif path.startswith("scripts/") and path.endswith(".py"):
             checks.append((CHECKS[3], python_findings(source)))
+        elif path.startswith("scripts/") and path.endswith(".sh"):
+            checks.append((CHECKS[4], shell_findings(file.resolve())))
         for check, hits in checks:
             violations.extend(dict(check=check, path=path, line=n, reason=r) for n, r in hits)
     summary = []
@@ -166,22 +338,67 @@ def self_test():
         root = Path(tmp)
         kernel = root / "src/kernel"
         kernel.mkdir(parents=True)
-        (kernel / "decl.rs").write_text("let m = unsafe { Mmap::map(&file) };", encoding="utf-8")
-        cases = [(None, "", 0), ("Cargo.toml", '[dependencies]\nserde="1"', 1),
-                 ("src/lib.rs", "unsafe fn example() {}", 1),
-                 ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----", 1),
-                 ("scripts/job.py", "run(shell=True)", 1), ("scripts/job.py", "def (", 1)]
+        (kernel / "decl.rs").write_text("pub fn safe_only() -> u32 { 42 }\n", encoding="utf-8")
+        good_lock = (
+            '[[package]]\nname = "fast-lean-kernel"\nversion = "0.1.0"\n\n'
+            '[[package]]\nname = "memchr"\nversion = "2.8.4"\n'
+            f'source = "{CRATES_IO_SOURCE}"\n'
+            'checksum = "' + "a" * 64 + '"\n'
+        )
+        bad_lock_git = (
+            '[[package]]\nname = "evil"\nversion = "0.1.0"\n'
+            'source = "git+https://example.invalid/evil.git"\n'
+        )
+        bad_lock_ck = (
+            '[[package]]\nname = "memchr"\nversion = "2.8.4"\n'
+            f'source = "{CRATES_IO_SOURCE}"\n'
+        )
+        bad_lock_pm = (
+            '[[package]]\nname = "syn"\nversion = "2.0.0"\n'
+            f'source = "{CRATES_IO_SOURCE}"\n'
+            'checksum = "' + "b" * 64 + '"\n'
+        )
+        cases = [
+            (None, "", 0),
+            ("Cargo.lock", good_lock, 0),
+            ("Cargo.lock", bad_lock_git, 1),
+            ("Cargo.lock", bad_lock_ck, 1),
+            ("Cargo.lock", bad_lock_pm, 1),
+            ("Cargo.toml", '[dependencies]\nserde="1"\n', 1),
+            ("Cargo.toml", '[dependencies]\nfoo = { git = "https://example.invalid/foo" }\n', 1),
+            ("Cargo.toml", '[patch.crates-io]\nmemchr = { path = "../evil" }\n', 1),
+            ("build.rs", "fn main() {}\n", 1),
+            ("src/kernel/decl.rs", "let m = unsafe { Mmap::map(&file) };\n", 1),
+            ("src/lib.rs", "unsafe fn example() {}\n", 1),
+            ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
+            ("src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----\n", 1),
+            ("scripts/job.py", "run(shell=True)\n", 1),
+            ("scripts/job.py", "def (\n", 1),
+            ("scripts/ok.sh", "#!/usr/bin/env bash\nset -euo pipefail\necho ok\n", 0),
+            ("scripts/bad.sh", "#!/usr/bin/env bash\nif [ 1 -eq 1 ; then\n", 1),
+            ("scripts/leak.sh", 'KEY="/root/.ssh/' + 'spot.pe' + 'm"\n', 1),
+            (".github/workflows/ci.yml", "env:\n  AWS_KEY: " + "AKIA" + "0123456789ABCDEF\n", 1),
+            ("docs/leak_gh.md", "token: " + "ghp_" + "A" * 36 + "\n", 1),
+            ("docs/leak_sk.md", "api_key=" + "sk-" + "a" * 24 + "\n", 1),
+        ]
+        cmd = [sys.executable, __file__, "--strict", "--json", "--root"]
         for name, sample, expected in cases:
+            saved = None
             if name:
                 file = root / name
-                file.parent.mkdir(exist_ok=True)
+                if file.exists():
+                    saved = file.read_text(encoding="utf-8")
+                file.parent.mkdir(parents=True, exist_ok=True)
                 file.write_text(sample, encoding="utf-8")
-            cmd = [sys.executable, __file__, "--strict", "--json", "--root"]
             result = subprocess.run([*cmd, tmp], capture_output=True)
             if result.returncode != expected or json.loads(result.stdout)["ok"] != (expected == 0):
-                raise RuntimeError(f"self-test failed for {name}")
+                raise RuntimeError(f"self-test failed for {name}: rc={result.returncode}, out={result.stdout}")
             if name:
-                file.unlink()
+                if saved is not None:
+                    file.write_text(saved, encoding="utf-8")
+                else:
+                    file.unlink()
         if subprocess.run([*cmd, root / "missing"], capture_output=True).returncode != 2:
             raise RuntimeError("missing root accepted")
     print("Self-test passed")

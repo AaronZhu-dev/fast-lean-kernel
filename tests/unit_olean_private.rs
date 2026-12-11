@@ -1061,3 +1061,603 @@ fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
         );
     }
 }
+
+#[test]
+fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_independent() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_hook, load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+    };
+
+    fn thm_with_all(w: &mut OleanWriter, name_ptr: u64, ty: u64, val: u64, all: &[u64]) -> u64 {
+        let mut all_list = 1u64;
+        for &n in all.iter().rev() {
+            all_list = w.ctor(1, &[n, all_list], &[]);
+        }
+        let common = w.ctor(0, &[name_ptr, 1, ty], &[]);
+        let th = w.ctor(0, &[common, val, all_list], &[]);
+        w.ctor(2, &[th], &[])
+    }
+
+    // 1. Cross-wave duplicate theorem with mismatched `all` (`[T, Extra]` vs `[T]`) MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "Base.P"));
+
+        let mod_a = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let n_x = w.name("x");
+            let ty = w.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+            let b0 = w.expr_bvar(0);
+            let val = w.expr_lam(n_x, e_p, b0);
+            let n_t = w.name("DupAll.T");
+            let n_extra = w.name("DupAll.Extra");
+            let th = thm_with_all(&mut w, n_t, ty, val, &[n_t, n_extra]);
+            w.finish(&["Base"], &[(n_t, th)])
+        };
+        let mod_b = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let n_x = w.name("x");
+            let ty = w.ctor(7, &[n_x, e_p, e_p], &[0; 9]);
+            let b0 = w.expr_bvar(0);
+            let val = w.expr_lam(n_x, e_p, b0);
+            let n_t = w.name("DupAll.T");
+            let th = thm_with_all(&mut w, n_t, ty, val, &[n_t]);
+            w.finish(&["ModA"], &[(n_t, th)])
+        };
+        write_module_file(&dir.0, "ModA", "olean", &mod_a);
+        write_module_file(&dir.0, "ModB", "olean", &mod_b);
+
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1, // separate waves
+            include_private: false,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err("cross-wave theorem with mismatched `all` must be rejected");
+        assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err("two-phase cross-wave theorem with mismatched `all` must be rejected");
+        assert_eq!(err2.code, "olean_duplicate_constant", "{err2:?}");
+    }
+
+    // 2. Cross-wave Axiom upgrade by a Theorem whose `all != [name]` MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "Base.P"));
+
+        let mod_a = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let n_t = w.name("UpgBadAll.T");
+            let ax = w.axiom_info(n_t, e_p);
+            w.finish(&["Base"], &[(n_t, ax)])
+        };
+        let mod_b = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let b0 = w.expr_bvar(0);
+            let n_t = w.name("UpgBadAll.T");
+            let n_other = w.name("UpgBadAll.Other");
+            let th = thm_with_all(&mut w, n_t, e_p, b0, &[n_t, n_other]);
+            w.finish(&["ModA"], &[(n_t, th)])
+        };
+        write_module_file(&dir.0, "ModA", "olean", &mod_a);
+        write_module_file(&dir.0, "ModB", "olean", &mod_b);
+
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: false,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err("axiom upgrade with all != [name] must be rejected");
+        assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err("two-phase axiom upgrade with all != [name] must be rejected");
+        assert_eq!(err2.code, "olean_duplicate_constant", "{err2:?}");
+    }
+
+    // 3. Cross-wave demoted Theorem with `all = [T, Extra]` followed by `Axiom T` MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "Base", "olean", &simple_module(&[], "Base.P"));
+
+        let mod_a = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let b0 = w.expr_bvar(0);
+            let n_t = w.name("DemotedBadAx.T");
+            let n_other = w.name("DemotedBadAx.Other");
+            let th = thm_with_all(&mut w, n_t, e_p, b0, &[n_t, n_other]);
+            w.finish(&["Base"], &[(n_t, th)])
+        };
+        let mod_b = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("Base.P");
+            let e_p = w.expr_const(n_p);
+            let n_t = w.name("DemotedBadAx.T");
+            let ax = w.axiom_info(n_t, e_p);
+            w.finish(&["ModA"], &[(n_t, ax)])
+        };
+        write_module_file(&dir.0, "ModA", "olean", &mod_a);
+        write_module_file(&dir.0, "ModB", "olean", &mod_b);
+
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1,
+            include_private: false,
+        };
+        let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+            .expect_err("axiom matching demoted theorem with all != [name] must be rejected");
+        assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
+        let err2 =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
+                .expect_err("two-phase axiom matching demoted theorem with all != [name] must reject");
+        assert_eq!(err2.code, "olean_duplicate_constant", "{err2:?}");
+    }
+
+    // 4. Same-wave [Axiom T, Axiom T, Theorem T (all=[T])] where `T`'s type does NOT satisfy
+    //    `is_prop_cheap` (head predicate defined in the same wave) MUST succeed in both orders!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        let mod_stub1 = {
+            let mut w = OleanWriter::new(0x10000);
+            let prop = w.expr_sort(1);
+            let n_p = w.name("SameWave.P");
+            let ax_p = w.axiom_info(n_p, prop);
+            let e_p = w.expr_const(n_p);
+            let n_t = w.name("SameWave.T");
+            let ax_t = w.axiom_info(n_t, e_p);
+            w.finish(&[], &[(n_p, ax_p), (n_t, ax_t)])
+        };
+        let mod_stub2 = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("SameWave.P");
+            let e_p = w.expr_const(n_p);
+            let n_t = w.name("SameWave.T");
+            let ax_t = w.axiom_info(n_t, e_p);
+            w.finish(&["Stub1"], &[(n_t, ax_t)])
+        };
+        let mod_thm = {
+            let mut w = OleanWriter::new(0x10000);
+            let n_p = w.name("SameWave.P");
+            let e_p = w.expr_const(n_p);
+            let b0 = w.expr_bvar(0);
+            let n_t = w.name("SameWave.T");
+            let th_t = w.thm_info(n_t, e_p, b0);
+            w.finish(&["Stub2"], &[(n_t, th_t)])
+        };
+        write_module_file(&dir.0, "Stub1", "olean", &mod_stub1);
+        write_module_file(&dir.0, "Stub2", "olean", &mod_stub2);
+        write_module_file(&dir.0, "ThmMod", "olean", &mod_thm);
+
+        // Large budget forces Stub1 + Stub2 + ThmMod into ONE wave.
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 32 * 1024 * 1024,
+            include_private: false,
+        };
+        let (_, sum1) = load_closure_lazy_with_hook(&search, &["ThmMod"], &opts, 1, |_, _| Ok(()))
+            .expect("same-wave [Axiom, Axiom, Theorem] must not falsely reject");
+        assert_eq!(sum1.waves, 1);
+        assert_eq!(sum1.theorems_verified_and_stripped, 1);
+        let (_, sum2) =
+            load_closure_lazy_with_two_phase_hooks(&search, &["ThmMod"], &opts, 1, |_, _| Ok(()))
+                .expect("two-phase same-wave [Axiom, Axiom, Theorem] must not falsely reject");
+        assert_eq!(sum2.waves, 1);
+        assert_eq!(sum2.theorems_verified_and_stripped, 1);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue269_lazy_public_path_symlink_escape_after_discovery_rejected() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions, LazyWaveStage,
+    };
+
+    let dir = TempDir::new();
+    let outside = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+
+    write_module_file(&dir.0, "A", "olean", &simple_module(&[], "A.p"));
+    let mod_b = simple_module(&["A"], "B.q");
+    write_module_file(&dir.0, "B", "olean", &mod_b);
+    let escaped_target = outside.0.join("B_outside.olean");
+    fs::write(&escaped_target, &mod_b).unwrap();
+
+    let opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 1, // wave 0 = A, wave 1 = B
+        include_private: false,
+    };
+    let err = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
+        if let LazyWaveStage::Durable(ctx) = stage {
+            if ctx.wave_index == 0 {
+                let b_path = dir.0.join("B.olean");
+                fs::remove_file(&b_path).unwrap();
+                std::os::unix::fs::symlink(&escaped_target, &b_path).unwrap();
+            }
+        }
+        Ok(())
+    })
+    .expect_err("replacing public_path with escaping symlink after discovery must reject");
+    assert_eq!(err.code, "olean_path_escape", "{err:?}");
+}
+
+#[test]
+fn issue269_server_layer_distinct_wire_objects_validated_in_arena() {
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+
+    let (pub_bytes, n_a, ax_a) = {
+        let mut w = OleanWriter::new(0x10000);
+        let n = w.name("M.pub_ax");
+        let prop = w.expr_sort(1);
+        let ax = w.axiom_info(n, prop);
+        (w.finish(&[], &[(n, ax)]), n, ax)
+    };
+    // Distinct wire objects for the same constant `M.shared` in server vs private:
+    // Case 1: semantically identical definitions -> must succeed.
+    let srv_ok = {
+        let mut w = OleanWriter::new(0x20000);
+        let prop = w.expr_sort(1);
+        let b0 = w.expr_bvar(0);
+        let x = w.name("x");
+        let lam = w.expr_lam(x, prop, b0);
+        let n_s = w.name("M.shared");
+        let def = w.def_info(n_s, prop, lam);
+        w.finish(&[], &[(n_a, ax_a), (n_s, def)])
+    };
+    let priv_ok = {
+        let mut w = OleanWriter::new(0x40000);
+        let prop = w.expr_sort(1);
+        let b0 = w.expr_bvar(0);
+        let y = w.name("y"); // alpha-equivalent binder name!
+        let lam = w.expr_lam(y, prop, b0);
+        let n_s = w.name("M.shared");
+        let def = w.def_info(n_s, prop, lam);
+        w.finish(&[], &[(n_a, ax_a), (n_s, def)])
+    };
+    write_module_file(&dir.0, "M", "olean", &pub_bytes);
+    write_module_file(&dir.0, "M", "olean.server", &srv_ok);
+    write_module_file(&dir.0, "M", "olean.private", &priv_ok);
+    load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+        .expect("alpha-equivalent distinct wire objects in server/private must succeed");
+
+    // Case 2: server definition has a different body from private -> must reject!
+    let srv_bad = {
+        let mut w = OleanWriter::new(0x20000);
+        let prop = w.expr_sort(1);
+        let b1 = w.expr_bvar(1);
+        let x = w.name("x");
+        let lam = w.expr_lam(x, prop, b1);
+        let n_s = w.name("M.shared");
+        let def = w.def_info(n_s, prop, lam);
+        w.finish(&[], &[(n_a, ax_a), (n_s, def)])
+    };
+    write_module_file(&dir.0, "M", "olean.server", &srv_bad);
+    let err = load_module_closure_with_private(&search, &["M"], LoadOptions::default(), 1)
+        .expect_err("mismatched distinct wire objects in server/private must reject");
+    assert_eq!(err.code, "olean_server_conflict", "{err:?}");
+}
+
+#[test]
+fn issue269_private_sidecar_toctou_rejected_instead_of_silent_downgrade() {
+    use fast_lean_kernel::parse::olean_private::load_module_closure_with_private_with_after_discovery_hook;
+
+    let (pub_bytes, n_t, ty_t) = {
+        let mut w = OleanWriter::new(0x10000);
+        let prop = w.expr_sort(1);
+        let n_p = w.name("P");
+        let ax_p = w.axiom_info(n_p, prop);
+        let e_p = w.expr_const(n_p);
+        let n_t = w.name("T");
+        let ax_t = w.axiom_info(n_t, e_p);
+        (w.finish(&[], &[(n_p, ax_p), (n_t, ax_t)]), n_t, e_p)
+    };
+    let priv_bytes = {
+        let mut w = OleanWriter::new(0x40000);
+        let b0 = w.expr_bvar(0);
+        let th_t = w.thm_info(n_t, ty_t, b0);
+        w.finish(&[], &[(n_t, th_t)])
+    };
+
+    // Case 1: `.olean.private` deleted between discovery and load_parts MUST reject with
+    // `olean_changed_since_discovery` (never silently downgrade to public `.olean`).
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.private", &priv_bytes);
+        let priv_path = dir.0.join("M.olean.private");
+
+        for threads in [1usize, 2] {
+            write_module_file(&dir.0, "M", "olean.private", &priv_bytes);
+            let err = load_module_closure_with_private_with_after_discovery_hook(
+                &search,
+                &["M"],
+                LoadOptions::default(),
+                threads,
+                || {
+                    fs::remove_file(&priv_path).unwrap();
+                },
+            )
+            .expect_err("deleting .olean.private after discovery must not silently downgrade");
+            assert_eq!(err.code, "olean_changed_since_discovery", "t={threads}: {err:?}");
+        }
+    }
+
+    // Case 2: `.olean.private` newly added between discovery and load_parts MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        let err = load_module_closure_with_private_with_after_discovery_hook(
+            &search,
+            &["M"],
+            LoadOptions::default(),
+            1,
+            || {
+                write_module_file(&dir.0, "M", "olean.private", &priv_bytes);
+            },
+        )
+        .expect_err("adding .olean.private after discovery must reject");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+
+    // Case 3: `.olean.private` replaced with same-size different-imports sidecar MUST reject
+    // with `olean_changed_since_discovery` (and same-size toolchain drift also fails closed).
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "DepA", "olean", &simple_module(&[], "DepA.a"));
+        write_module_file(&dir.0, "DepZ", "olean", &simple_module(&[], "DepZ.z"));
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+
+        let priv_before = {
+            let mut w = OleanWriter::new(0x40000);
+            let b0 = w.expr_bvar(0);
+            let th_t = w.thm_info(n_t, ty_t, b0);
+            w.finish(&["DepA"], &[(n_t, th_t)])
+        };
+        let priv_after = {
+            let mut w = OleanWriter::new(0x40000);
+            let b0 = w.expr_bvar(0);
+            let th_t = w.thm_info(n_t, ty_t, b0);
+            w.finish(&["DepZ"], &[(n_t, th_t)])
+        };
+        assert_eq!(priv_before.len(), priv_after.len());
+        write_module_file(&dir.0, "M", "olean.private", &priv_before);
+
+        let err = load_module_closure_with_private_with_after_discovery_hook(
+            &search,
+            &["M"],
+            LoadOptions::default(),
+            1,
+            || {
+                write_module_file(&dir.0, "M", "olean.private", &priv_after);
+            },
+        )
+        .expect_err("same-size import rewrite in .olean.private must reject");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+
+        let mut bad_tc = priv_before.clone();
+        assert_eq!(bad_tc[12], b'0');
+        bad_tc[12] = b'1';
+        write_module_file(&dir.0, "M", "olean.private", &priv_before);
+        let err_tc = load_module_closure_with_private_with_after_discovery_hook(
+            &search,
+            &["M"],
+            LoadOptions {
+                strict_toolchain: false,
+            },
+            1,
+            || {
+                write_module_file(&dir.0, "M", "olean.private", &bad_tc);
+            },
+        )
+        .expect_err("same-size toolchain rewrite in .olean.private must reject");
+        assert!(
+            err_tc.code == "olean_changed_since_discovery"
+                || err_tc.code == "olean_toolchain_mismatch",
+            "{err_tc:?}"
+        );
+    }
+
+    // Case 4: `.olean.server` deleted between discovery and load_parts MUST reject!
+    {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        let srv_bytes = {
+            let mut w = OleanWriter::new(0x20000);
+            let n_s = w.name("M.srv_only");
+            let prop = w.expr_sort(1);
+            let ax_s = w.axiom_info(n_s, prop);
+            w.finish(&[], &[(n_s, ax_s)])
+        };
+        write_module_file(&dir.0, "M", "olean", &pub_bytes);
+        write_module_file(&dir.0, "M", "olean.server", &srv_bytes);
+        let srv_path = dir.0.join("M.olean.server");
+        let err = load_module_closure_with_private_with_after_discovery_hook(
+            &search,
+            &["M"],
+            LoadOptions::default(),
+            1,
+            || {
+                fs::remove_file(&srv_path).unwrap();
+            },
+        )
+        .expect_err("deleting .olean.server after discovery must reject");
+        assert_eq!(err.code, "olean_changed_since_discovery", "{err:?}");
+    }
+}
+
+#[test]
+fn issue301_oversized_sidecars_rejected_with_olean_format() {
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks, LazyLoadOptions,
+    };
+    use fast_lean_kernel::parse::olean_loader::DEFAULT_MAX_OLEAN_FILE_BYTES;
+
+    let pub_bytes = {
+        let mut w = OleanWriter::new(0x10000);
+        let n_t = w.name("BigSidecar.t");
+        let prop = w.expr_sort(1);
+        let ax_t = w.axiom_info(n_t, prop);
+        w.finish(&[], &[(n_t, ax_t)])
+    };
+
+    for ext in ["olean.private", "olean.server"] {
+        let dir = TempDir::new();
+        let search = OleanSearchPath::new([&dir.0]);
+        write_module_file(&dir.0, "BigSidecar", "olean", &pub_bytes);
+
+        // Sparse file strictly exceeding DEFAULT_MAX_OLEAN_FILE_BYTES (uses ~0 disk blocks).
+        let sidecar_path = dir.0.join(format!("BigSidecar.{ext}"));
+        let f = fs::File::create(&sidecar_path).unwrap();
+        f.set_len(DEFAULT_MAX_OLEAN_FILE_BYTES + 1).unwrap();
+        drop(f);
+
+        let eager_err = load_module_closure_with_private(
+            &search,
+            &["BigSidecar"],
+            LoadOptions::default(),
+            1,
+        )
+        .expect_err("oversized sidecar must be rejected by eager loader");
+        assert_eq!(
+            eager_err.code, "olean_format",
+            "expected olean_format for oversized {ext}, got {eager_err:?}"
+        );
+
+        let lazy_opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 64 * 1024,
+            include_private: true,
+        };
+        let lazy_err = load_closure_lazy_with_two_phase_hooks(
+            &search,
+            &["BigSidecar"],
+            &lazy_opts,
+            1,
+            |_, _| Ok(()),
+        )
+        .expect_err("oversized sidecar must be rejected by lazy loader");
+        assert_eq!(
+            lazy_err.code, "olean_format",
+            "expected olean_format for oversized {ext} in lazy loader, got {lazy_err:?}"
+        );
+    }
+}
+
+#[test]
+fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
+    use fast_lean_kernel::parse::olean_fast::load_module_closure_parallel_with_digests;
+    use fast_lean_kernel::parse::olean_lazy::{
+        load_closure_lazy_with_two_phase_hooks_and_digests, plan_lazy_closure, LazyLoadOptions,
+    };
+    use fast_lean_kernel::parse::olean_private::load_module_closure_with_private_with_digests;
+    use fast_lean_kernel::receipt::sha256_hex;
+
+    let dir = TempDir::new();
+    let search = OleanSearchPath::new([&dir.0]);
+
+    let (pub_bytes, n_t, ty_t) = {
+        let mut w = OleanWriter::new(0x10000);
+        let n_t = w.name("DigestMod.t");
+        let prop = w.expr_sort(1);
+        let ax_t = w.axiom_info(n_t, prop);
+        (w.finish(&[], &[(n_t, ax_t)]), n_t, prop)
+    };
+    let priv_bytes = {
+        let mut w = OleanWriter::new(0x40000);
+        let b0 = w.expr_bvar(0);
+        let th_t = w.thm_info(n_t, ty_t, b0);
+        w.finish(&[], &[(n_t, th_t)])
+    };
+    write_module_file(&dir.0, "DigestMod", "olean", &pub_bytes);
+    write_module_file(&dir.0, "DigestMod", "olean.private", &priv_bytes);
+
+    let pub_sha = sha256_hex(&pub_bytes);
+    let priv_sha = sha256_hex(&priv_bytes);
+
+    // 1. Public parallel loader with digests + extreme thread count (no capacity overflow).
+    let mut pub_digests = Vec::new();
+    let (_, sum) = load_module_closure_parallel_with_digests(
+        &search,
+        &["DigestMod"],
+        LoadOptions::default(),
+        1_000_000_000_000,
+        Some(&mut pub_digests),
+    )
+    .expect("extreme threads must clamp cleanly in olean_fast");
+    assert_eq!(sum.modules, 1);
+    assert_eq!(pub_digests.len(), 1);
+    assert_eq!(pub_digests[0].kind, "olean");
+    assert_eq!(pub_digests[0].bytes, pub_bytes.len() as u64);
+    assert_eq!(pub_digests[0].sha256, pub_sha);
+
+    // 2. Private eager loader with digests + extreme thread count.
+    let mut priv_digests = Vec::new();
+    let (_, psum) = load_module_closure_with_private_with_digests(
+        &search,
+        &["DigestMod"],
+        LoadOptions::default(),
+        1_000_000_000_000,
+        Some(&mut priv_digests),
+    )
+    .expect("extreme threads must clamp cleanly in olean_private");
+    assert_eq!(psum.modules, 1);
+    assert_eq!(priv_digests.len(), 2);
+    assert!(priv_digests
+        .iter()
+        .any(|d| d.kind == "olean" && d.sha256 == pub_sha && d.bytes == pub_bytes.len() as u64));
+    assert!(priv_digests.iter().any(
+        |d| d.kind == "olean_private" && d.sha256 == priv_sha && d.bytes == priv_bytes.len() as u64
+    ));
+
+    // 3. Lazy loader with digests + wrap-around thread count (usize::MAX / 4 + 1).
+    let wrap_threads = usize::MAX / 4 + 1;
+    let lazy_opts = LazyLoadOptions {
+        base: LoadOptions::default(),
+        wave_budget_bytes: 64 * 1024,
+        include_private: true,
+    };
+    let plan = plan_lazy_closure(&search, &["DigestMod"], &lazy_opts, wrap_threads)
+        .expect("usize::MAX/4 + 1 must not wrap threads * 4 to 0");
+    assert_eq!(plan.load_order.len(), 1);
+
+    let mut lazy_digests = Vec::new();
+    let (_, lsum) = load_closure_lazy_with_two_phase_hooks_and_digests(
+        &search,
+        &["DigestMod"],
+        &lazy_opts,
+        wrap_threads,
+        Some(&mut lazy_digests),
+        |_, _| Ok(()),
+    )
+    .expect("lazy two-phase loader with extreme threads must succeed");
+    assert_eq!(lsum.modules, 1);
+    assert_eq!(lazy_digests.len(), 2);
+    assert!(lazy_digests
+        .iter()
+        .any(|d| d.kind == "olean" && d.sha256 == pub_sha));
+    assert!(lazy_digests
+        .iter()
+        .any(|d| d.kind == "olean_private" && d.sha256 == priv_sha));
+}
+

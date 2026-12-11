@@ -2,9 +2,11 @@
 //!
 //! Designed for zero-lock, zero-reallocation reuse across declarations on each worker thread.
 
-use crate::kernel::defeq::DefEqScratch;
+use crate::kernel::defeq::DefEqValScratch;
 use crate::kernel::infer::InferScratch;
-use crate::kernel::whnf::{ReadbackScratch, WhnfEvalScratch};
+use crate::kernel::whnf::{
+    NbeFastCache, NbeInternTables, NbeLevelStore, ReadbackScratch, WhnfEvalScratch,
+};
 use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
 use num_bigint::BigUint;
 use rustc_hash::FxHasher;
@@ -141,6 +143,42 @@ impl<K: Eq, V> GenMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
+    /// Retain only current-generation entries satisfying `pred`, rebuilding open-addressing probe
+    /// chains only if at least one entry is removed.
+    pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
+        if self.len == 0 {
+            return;
+        }
+        let cur_gen = self.gen;
+        let mut any_dropped = false;
+        for (g, k, v) in self.slots.iter().flatten() {
+            if *g == cur_gen && !pred(k, v) {
+                any_dropped = true;
+                break;
+            }
+        }
+        if !any_dropped {
+            return;
+        }
+        let mask = self.mask;
+        let mut survivors = Vec::with_capacity(self.len);
+        for slot in &mut self.slots {
+            if let Some((g, k, v)) = slot.take() {
+                if g == cur_gen && pred(&k, &v) {
+                    survivors.push((k, v));
+                }
+            }
+        }
+        self.len = survivors.len();
+        for (k, v) in survivors {
+            let mut idx = hash_key(&k) & mask;
+            while self.slots[idx].is_some() {
+                idx = (idx + 1) & mask;
+            }
+            self.slots[idx] = Some((cur_gen, k, v));
+        }
+    }
+
     /// Look up `key` in the current generation.
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
@@ -207,12 +245,11 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
                 while new_slots[idx].is_some() {
                     idx = (idx + 1) & new_mask;
                 }
-                new_slots[idx] = Some((1, k, v));
+                new_slots[idx] = Some((cur_gen, k, v));
             }
         }
         self.slots = new_slots;
         self.mask = new_mask;
-        self.gen = 1;
     }
 
     /// Insert `(key, val)` into the current generation, returning the previous value if `key`
@@ -360,6 +397,11 @@ impl<T> ScratchPool<T> {
     }
 
     #[inline]
+    pub fn capacity(&self) -> usize {
+        self.items.capacity()
+    }
+
+    #[inline]
     pub fn shrink_to_if_gt(&mut self, max_cap: usize, target_cap: usize) {
         if self.items.capacity() > max_cap {
             self.items.clear();
@@ -482,7 +524,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn end_reuse_scope(&mut self, previous: ReuseSlots) {
         // Preserve inner writes to an outer prefix, compacting only the child
         // tail so enclosing collectors' journal marks remain valid.
-        let start = self.reuse.write_start;
+        let start = self.reuse.write_start.min(self.prefix_writes.len());
         let mut out = start;
         for i in start..self.prefix_writes.len() {
             let id = self.prefix_writes[i];
@@ -498,6 +540,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub(crate) fn mutation_mark(&self) -> usize { self.prefix_writes.len() }
 
     pub(crate) fn prefix_writes_since(&self, mark: usize) -> &[ValId] {
+        let mark = mark.min(self.prefix_writes.len());
         &self.prefix_writes[mark..]
     }
 
@@ -519,7 +562,22 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
-        self.prefix_writes.retain(|id| (id.0 as usize) < mark.vals);
+        let old_start = self.reuse.write_start.min(self.prefix_writes.len());
+        let mut new_start = 0usize;
+        let mut out = 0usize;
+        for i in 0..self.prefix_writes.len() {
+            let id = self.prefix_writes[i];
+            if (id.0 as usize) < mark.vals {
+                self.prefix_writes[out] = id;
+                out += 1;
+                if i < old_start {
+                    new_start += 1;
+                }
+            }
+        }
+        self.prefix_writes.truncate(out);
+        self.reuse.write_floor = self.reuse.write_floor.min(mark.vals);
+        self.reuse.write_start = new_start;
         self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
         self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
         self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
@@ -534,29 +592,37 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.prefix_writes.clear();
         self.reuse.envs.clear();
         self.reuse.spines.clear();
+        self.reuse.write_floor = 0;
+        self.reuse.write_start = 0;
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        // Each backing arena may clear its slots below. No free handle may
-        // survive that clear, even when the caller did not call clear() first.
-        self.reuse.vals.clear();
-        self.reuse.envs.clear();
-        self.reuse.spines.clear();
-        self.prefix_writes.clear();
+        // If any backing pool exceeds the threshold and will be cleared/shrunk,
+        // clear all three pools and reuse/journal metadata together so no surviving
+        // Env/Spine/Val holds dangling cross-pool handles (`ValId`/`EnvId`/`SpineId`).
+        if self.vals.capacity() > 65_536
+            || self.envs.capacity() > 65_536
+            || self.spines.capacity() > 65_536
+        {
+            self.clear();
+            self.vals.shrink_to_if_gt(65_536, 16_384);
+            self.envs.shrink_to_if_gt(65_536, 16_384);
+            self.spines.shrink_to_if_gt(65_536, 16_384);
+        }
         if self.prefix_writes.capacity() > 65_536 {
+            self.prefix_writes.clear();
+            self.reuse.write_start = 0;
             self.prefix_writes.shrink_to(16_384);
         }
         for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
             if free.capacity() > 65_536 {
+                free.clear();
                 free.shrink_to(16_384);
             }
         }
-        self.vals.shrink_to_if_gt(65_536, 16_384);
-        self.envs.shrink_to_if_gt(65_536, 16_384);
-        self.spines.shrink_to_if_gt(65_536, 16_384);
     }
 }
 
@@ -598,18 +664,22 @@ pub struct ScratchArena {
     pub infer_cache: GenMap<u32, u32>,
     /// O(1)-clearable per-declaration closed `is_prop` cache.
     pub(crate) prop_cache: GenMap<u32, bool>,
-    /// Reusable pair buffer for `defeq` iterative congruence frames.
-    pub(crate) defeq_pair_buf: Vec<(ExprId, ExprId)>,
-    /// Pool of reusable `ExprId` vectors for `defeq` binder telescopes.
-    pub(crate) expr_vec_pool: Vec<Vec<ExprId>>,
+    /// Reusable pair buffer for value-level `defeq` iterative congruence frames.
+    pub(crate) defeq_val_pair_buf: Vec<(ValId, ValId)>,
     /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
     pub(crate) whnf_eval_pool: Vec<WhnfEvalScratch>,
     /// Pool of reusable NbE readback scratch workspaces (re-entrancy safe).
     pub(crate) rb_pool: Vec<ReadbackScratch>,
-    /// Pool of reusable DefEq scratch workspaces (re-entrancy safe).
-    pub(crate) defeq_pool: Vec<DefEqScratch>,
+    /// Pool of reusable value-level DefEq scratch workspaces (re-entrancy safe).
+    pub(crate) defeq_val_pool: Vec<DefEqValScratch>,
     /// Pool of reusable type-inference scratch workspaces (re-entrancy safe).
     pub(crate) infer_pool: Vec<InferScratch>,
+    /// Compact inline/interned universe level slice & substitution store for NbE.
+    pub(crate) nbe_levels: NbeLevelStore,
+    /// Worker-local pre-analyzed fast-dispatch cache for safe definitions and recursor rules.
+    pub(crate) nbe_fast_cache: NbeFastCache,
+    /// O(1)-clearable local structural hash-consing tables for NbE `Val`/`Env`/`Spine` nodes.
+    pub(crate) nbe_intern: NbeInternTables,
     reset_count: u64,
 }
 
@@ -637,12 +707,14 @@ impl ScratchArena {
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             prop_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
-            defeq_pair_buf: Vec::with_capacity(64),
-            expr_vec_pool: Vec::new(),
+            defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
-            defeq_pool: Vec::new(),
+            defeq_val_pool: Vec::new(),
             infer_pool: Vec::new(),
+            nbe_levels: NbeLevelStore::new(),
+            nbe_fast_cache: NbeFastCache::new(),
+            nbe_intern: NbeInternTables::new(),
             reset_count: 0,
         }
     }
@@ -660,12 +732,14 @@ impl ScratchArena {
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
             prop_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
-            defeq_pair_buf: Vec::with_capacity(64),
-            expr_vec_pool: Vec::new(),
+            defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
-            defeq_pool: Vec::new(),
+            defeq_val_pool: Vec::new(),
             infer_pool: Vec::new(),
+            nbe_levels: NbeLevelStore::new(),
+            nbe_fast_cache: NbeFastCache::new(),
+            nbe_intern: NbeInternTables::new(),
             reset_count: 0,
         }
     }
@@ -726,7 +800,10 @@ impl ScratchArena {
         self.bytes.clear();
         self.big_nats.clear();
         self.big_nat_free.clear();
-        self.defeq_pair_buf.clear();
+        self.defeq_val_pair_buf.clear();
+        self.nbe_levels.clear();
+        self.nbe_intern.clear_o1();
+        self.nbe_intern.enabled = true;
         self.clear_caches_o1();
         self.reset_count += 1;
     }
@@ -758,23 +835,17 @@ impl ScratchArena {
         if self.big_nat_free.capacity() > 4_096 {
             self.big_nat_free.shrink_to(1_024);
         }
-        if self.defeq_pair_buf.capacity() > 65_536 {
-            self.defeq_pair_buf.clear();
-            self.defeq_pair_buf.shrink_to(16_384);
+        if self.defeq_val_pair_buf.capacity() > 65_536 {
+            self.defeq_val_pair_buf.clear();
+            self.defeq_val_pair_buf.shrink_to(16_384);
         }
+        self.nbe_levels.shrink_if_bloated();
+        self.nbe_intern.shrink_if_bloated();
+        self.nbe_fast_cache.shrink_if_bloated();
         self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
         self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.prop_cache.shrink_to_if_gt(1 << 16, 1 << 8);
-        if self.expr_vec_pool.len() > 4 {
-            self.expr_vec_pool.truncate(4);
-        }
-        for v in &mut self.expr_vec_pool {
-            if v.capacity() > 1_024 {
-                v.clear();
-                v.shrink_to(256);
-            }
-        }
         if self.whnf_eval_pool.len() > 2 {
             self.whnf_eval_pool.truncate(2);
         }
@@ -787,10 +858,10 @@ impl ScratchArena {
         for s in &mut self.rb_pool {
             s.shrink_if_bloated();
         }
-        if self.defeq_pool.len() > 2 {
-            self.defeq_pool.truncate(2);
+        if self.defeq_val_pool.len() > 2 {
+            self.defeq_val_pool.truncate(2);
         }
-        for s in &mut self.defeq_pool {
+        for s in &mut self.defeq_val_pool {
             s.shrink_if_bloated();
         }
         if self.infer_pool.len() > 2 {
@@ -798,19 +869,6 @@ impl ScratchArena {
         }
         for s in &mut self.infer_pool {
             s.shrink_if_bloated();
-        }
-    }
-
-    #[inline]
-    pub(crate) fn take_expr_vec(&mut self) -> Vec<ExprId> {
-        self.expr_vec_pool.pop().unwrap_or_default()
-    }
-
-    #[inline]
-    pub(crate) fn return_expr_vec(&mut self, mut v: Vec<ExprId>) {
-        v.clear();
-        if v.capacity() <= 1_024 && self.expr_vec_pool.len() < 8 {
-            self.expr_vec_pool.push(v);
         }
     }
 
@@ -841,15 +899,15 @@ impl ScratchArena {
     }
 
     #[inline]
-    pub(crate) fn take_defeq_scratch(&mut self) -> DefEqScratch {
-        self.defeq_pool.pop().unwrap_or_else(DefEqScratch::new)
+    pub(crate) fn take_defeq_val_scratch(&mut self) -> DefEqValScratch {
+        self.defeq_val_pool.pop().unwrap_or_else(DefEqValScratch::new)
     }
 
     #[inline]
-    pub(crate) fn return_defeq_scratch(&mut self, mut ds: DefEqScratch) {
+    pub(crate) fn return_defeq_val_scratch(&mut self, mut ds: DefEqValScratch) {
         ds.clear_o1();
-        if self.defeq_pool.len() < 8 {
-            self.defeq_pool.push(ds);
+        if self.defeq_val_pool.len() < 8 {
+            self.defeq_val_pool.push(ds);
         }
     }
 
@@ -974,13 +1032,13 @@ mod tests {
         scratch.infer_cache.insert(1, 5);
         scratch.prop_cache.insert(7, true);
         scratch.big_nats.push(BigUint::from(99u64));
-        scratch.defeq_pair_buf.push((ExprId(1), ExprId(2)));
+        scratch.defeq_val_pair_buf.push((ValId(1), ValId(2)));
 
         scratch.reset_o1();
         assert_eq!(scratch.reset_count(), 1);
         assert!(scratch.expr_buf.is_empty());
         assert!(scratch.big_nats.is_empty());
-        assert!(scratch.defeq_pair_buf.is_empty());
+        assert!(scratch.defeq_val_pair_buf.is_empty());
         assert!(scratch.defeq_cache.is_empty());
         assert_eq!(scratch.defeq_cache.get(&(1, 2)), None);
         assert_eq!(scratch.whnf_cache.get(&1), None);
@@ -1076,5 +1134,65 @@ mod tests {
         assert_eq!(capped.len(), 1);
         assert_eq!(capped.get(&96), Some(&96));
         assert_eq!(capped.get(&0), None);
+    }
+
+    #[test]
+    fn issue269_typed_bump_clear_rollback_and_partial_bloat_shrink_invariants() {
+        // 1. clear() inside an active reuse scope must reset write_floor and write_start to 0.
+        let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let v0 = bump.alloc_val(1);
+        let v1 = bump.alloc_val(2);
+        let _outer = bump.begin_reuse_scope();
+        *bump.get_val_mut(v0) = 10;
+        let _inner = bump.begin_reuse_scope();
+        *bump.get_val_mut(v1) = 20;
+        assert!(bump.reuse.write_floor > 0);
+        assert!(bump.reuse.write_start > 0);
+        bump.clear();
+        assert_eq!(bump.reuse.write_floor, 0);
+        assert_eq!(bump.reuse.write_start, 0);
+        assert!(bump.prefix_writes.is_empty());
+
+        // 2. rollback(mark) must adjust write_floor and write_start when prefix_writes shrinks.
+        let mut bump2: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        let a0 = bump2.alloc_val(1);
+        let mark = bump2.mark();
+        let a1 = bump2.alloc_val(2);
+        let scope1 = bump2.begin_reuse_scope();
+        *bump2.get_val_mut(a0) = 11; // kept (< mark.vals == 1)
+        *bump2.get_val_mut(a1) = 22; // dropped (>= mark.vals == 1)
+        let scope2 = bump2.begin_reuse_scope();
+        *bump2.get_val_mut(a1) = 33; // dropped
+        assert_eq!(bump2.reuse.write_start, 2);
+        assert_eq!(bump2.reuse.write_floor, 2);
+        bump2.rollback(mark);
+        assert_eq!(bump2.prefix_writes, vec![a0]);
+        assert_eq!(bump2.reuse.write_floor, 1);
+        assert_eq!(bump2.reuse.write_start, 1);
+        bump2.end_reuse_scope(scope2);
+        bump2.end_reuse_scope(scope1);
+
+        // 3. shrink_if_bloated() when ONLY vals is bloated must clear ALL THREE pools
+        //    (preventing dangling ValIds inside surviving envs/spines) and reset write_floor/start.
+        let mut bump3: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
+        for i in 0..70_000u64 {
+            bump3.alloc_val(i);
+        }
+        bump3.alloc_env(42);
+        bump3.alloc_spine(7);
+        let _scope = bump3.begin_reuse_scope();
+        *bump3.get_val_mut(ValId(0)) = 999;
+        bump3.shrink_if_bloated();
+        assert!(bump3.vals.is_empty());
+        assert!(
+            bump3.envs.is_empty(),
+            "envs must be cleared when vals shrinks to avoid dangling ValIds"
+        );
+        assert!(
+            bump3.spines.is_empty(),
+            "spines must be cleared when vals shrinks to avoid dangling ValIds"
+        );
+        assert_eq!(bump3.reuse.write_floor, 0);
+        assert_eq!(bump3.reuse.write_start, 0);
     }
 }
