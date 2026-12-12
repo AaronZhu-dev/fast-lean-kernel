@@ -516,7 +516,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     // floor through the immediate head dispatch, never through a saved frame,
     // an interned application, a cache hit, or a collector safepoint.
     let mut pending_floor = usize::MAX;
-    loop {
+    'eval: loop {
         let mut fresh_floor = std::mem::replace(&mut pending_floor, usize::MAX);
         if INTERN {
             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
@@ -540,15 +540,18 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
             }
         }
 
-        match state {
-            EvalState::EvalExpr {
+        // Resolving a bound variable or a constant head does not allocate
+        // NbE nodes or change delta. Fall straight through to application
+        // with the same private spine. Other transitions revisit the GC gate.
+        'dispatch: {
+            if let EvalState::EvalExpr {
                 mut expr,
                 env: mut env_id,
                 mut env_len,
                 lsubst,
                 mut spine,
                 mut spine_len,
-            } => {
+            } = state {
                 let mut hot;
                 (expr, hot) = load_expr(&tc.pool, expr)?;
 
@@ -564,97 +567,97 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     }
                 }
 
-                if hot.loose_bvar_range == 0
-                    && (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0
-                    && matches!(
-                        hot.tag,
-                        ExprTag::App | ExprTag::LetE | ExprTag::Const | ExprTag::Proj
-                    )
-                {
-                    if let Some(&cached_val) = closed_memo.get(&closed_memo_key(expr, delta)) {
+                // Once an argument is pending the global WHNF shortcut cannot
+                // apply. Carry the loaded head straight to dispatch, retaining
+                // every closed-expression memo boundary along the descent.
+                loop {
+                    if hot.loose_bvar_range == 0
+                        && (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0
+                        && matches!(
+                            hot.tag,
+                            ExprTag::App | ExprTag::LetE | ExprTag::Const | ExprTag::Proj
+                        )
+                    {
+                        if let Some(&cached_val) = closed_memo.get(&closed_memo_key(expr, delta)) {
+                            if spine_len == 0 {
+                                state = EvalState::ReturnVal(cached_val);
+                            } else {
+                                state = EvalState::ApplySpine {
+                                    val: cached_val,
+                                    spine,
+                                    spine_len,
+                                };
+                            }
+                            continue 'eval;
+                        }
                         if spine_len == 0 {
-                            state = EvalState::ReturnVal(cached_val);
-                        } else {
-                            state = EvalState::ApplySpine {
-                                val: cached_val,
+                            stack.push(WhnfFrame::MemoClosedExpr {
+                                expr,
+                                delta_used: delta,
+                                spine: EMPTY_SPINE,
+                                spine_len: 0,
+                            });
+                        } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj)
+                            || (hot.tag == ExprTag::App
+                                && tc
+                                    .pool
+                                    .get_expr(tc.pool.strip_mdata(ExprId(hot.a)))
+                                    .is_some_and(|ah| {
+                                        matches!(
+                                            ah.tag,
+                                            ExprTag::App | ExprTag::LetE | ExprTag::Lam | ExprTag::Proj
+                                        )
+                                    }))
+                        {
+                            stack.push(WhnfFrame::MemoClosedExpr {
+                                expr,
+                                delta_used: delta,
+                                spine,
+                                spine_len,
+                            });
+                            fresh_floor = usize::MAX;
+                            spine = EMPTY_SPINE;
+                            spine_len = 0;
+                        }
+                    }
+
+                    if hot.tag != ExprTag::App {
+                        break;
+                    }
+                    if !INTERN || delta != DeltaMode::Off {
+                        fresh_floor = tc.nbe.spines.len();
+                    }
+                    loop {
+                        let arg = alloc_lazy_arg::<INTERN>(
+                            env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
+                        )?;
+                        spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });
+                        spine_len += 1;
+                        expr = ExprId(hot.a);
+                        // Publish the whole spine before the collector can run.
+                        if collector.as_deref().is_some_and(|gc| gc.due(tc)) {
+                            state = EvalState::EvalExpr {
+                                expr,
+                                env: env_id,
+                                env_len,
+                                lsubst,
                                 spine,
                                 spine_len,
                             };
+                            continue 'eval;
                         }
-                        continue;
-                    }
-                    if spine_len == 0 {
-                        stack.push(WhnfFrame::MemoClosedExpr {
-                            expr,
-                            delta_used: delta,
-                            spine: EMPTY_SPINE,
-                            spine_len: 0,
-                        });
-                    } else if matches!(hot.tag, ExprTag::LetE | ExprTag::Proj)
-                        || (hot.tag == ExprTag::App
-                            && tc
-                                .pool
-                                .get_expr(tc.pool.strip_mdata(ExprId(hot.a)))
-                                .is_some_and(|ah| {
-                                    matches!(
-                                        ah.tag,
-                                        ExprTag::App | ExprTag::LetE | ExprTag::Lam | ExprTag::Proj
-                                    )
-                                }))
-                    {
-                        stack.push(WhnfFrame::MemoClosedExpr {
-                            expr,
-                            delta_used: delta,
-                            spine,
-                            spine_len,
-                        });
-                        spine = EMPTY_SPINE;
-                        spine_len = 0;
+                        (expr, hot) = load_expr(&tc.pool, expr)?;
+                        if hot.tag != ExprTag::App
+                            || (hot.loose_bvar_range == 0
+                                && hot.flags & expr_flags::HAS_LEVEL_PARAM == 0)
+                        {
+                            break;
+                        }
                     }
                 }
 
                 match hot.tag {
-                    ExprTag::MData => unreachable!("strip_mdata stripped MData"),
-                    ExprTag::App => {
-                        // A nonempty spine bypasses the global WHNF cache. Open or
-                        // universe-dependent prefixes also bypass closed_memo, so
-                        // keep descending without redispatching an identical state.
-                        if !INTERN || delta != DeltaMode::Off {
-                            pending_floor = tc.nbe.spines.len();
-                        }
-                        let mut fn_id;
-                        loop {
-                            fn_id = ExprId(hot.a);
-                            let arg = alloc_lazy_arg::<INTERN>(
-                                env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
-                            )?;
-                            spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });
-                            spine_len += 1;
-                            // Only the outer loop may collect, once the state owns
-                            // the entire spine. Stop at the same pressure boundary.
-                            if collector.as_deref().is_some_and(|gc| gc.due(tc)) {
-                                break;
-                            }
-                            let Some(next) = tc.pool.get_expr(fn_id) else {
-                                break;
-                            };
-                            if next.tag != ExprTag::App
-                                || (next.loose_bvar_range == 0
-                                    && next.flags & expr_flags::HAS_LEVEL_PARAM == 0)
-                            {
-                                break;
-                            }
-                            hot = next;
-                        }
-                        state = EvalState::EvalExpr {
-                            expr: fn_id,
-                            env: env_id,
-                            env_len,
-                            lsubst,
-                            spine,
-                            spine_len,
-                        };
-                    }
+                    ExprTag::MData | ExprTag::App => unreachable!("application head already loaded"),
                     ExprTag::LetE => {
                         let val_id = ExprId(hot.b);
                         let body_id = ExprId(hot.c);
@@ -683,12 +686,12 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let idx = hot.a;
                         if idx < env_len {
                             let val = env_lookup(tc, env_id, idx);
-                            pending_floor = fresh_floor;
                             state = EvalState::ApplySpine {
                                 val,
                                 spine,
                                 spine_len,
                             };
+                            break 'dispatch;
                         } else {
                             let val = alloc_val_mode::<INTERN>(
                                 tc,
@@ -718,7 +721,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             spine_len,
                                         };
                                     }
-                                    continue;
+                                    continue 'eval;
                                 }
                                 stack.push(WhnfFrame::MemoFVar {
                                     fvar,
@@ -734,7 +737,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     spine: EMPTY_SPINE,
                                     spine_len: 0,
                                 };
-                                continue;
+                                continue 'eval;
                             }
                         }
                         let val = alloc_val_mode::<INTERN>(tc, NbeVal::NeutralFVar { fvar, spine });
@@ -902,7 +905,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         };
                     }
                     ExprTag::Const => {
-                        pending_floor = fresh_floor;
                         let name = NameId(hot.a);
                         let const_ls = if hot.c == 0 {
                             EMPTY_LEVEL_SLICE
@@ -927,10 +929,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             spine,
                             spine_len,
                         };
+                        break 'dispatch;
                     }
                 }
+                continue 'eval;
             }
+        }
 
+        match state {
+            EvalState::EvalExpr { .. } => unreachable!("head dispatch consumed EvalExpr"),
             EvalState::ApplySpine {
                 val,
                 spine,

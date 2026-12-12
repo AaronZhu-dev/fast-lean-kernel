@@ -625,6 +625,54 @@ fn immediate_beta_releases_only_private_spine_nodes() {
 }
 
 #[test]
+fn head_dispatch_collects_after_the_last_argument_before_beta() {
+    let mut arena = GlobalArena::new();
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let domain = arena.intern_sort(one);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let id = arena.intern_lam(NameId::ANONYMOUS, domain, b0, BinderInfo::Default);
+    let ty = arena.intern_forall(NameId::ANONYMOUS, domain, domain, BinderInfo::Default);
+    let name = arena.intern_name_str(NameId::ANONYMOUS, "boundaryId");
+    arena.push_decl(Decl::Definition {
+        name, level_params: Box::new([]), ty, val: id,
+        hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([name]),
+    });
+    let constant = arena.intern_const(name, &[]);
+    for head in [b0, constant] {
+        let wrapped = arena.intern_mdata(head);
+        let expr = arena.intern_app(wrapped, b1);
+        let (env, mut tc) = setup_env(&arena);
+        let mut ws = WhnfEvalScratch::new();
+        let mut gc = gc::Collector::new(&tc);
+        let arg = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let fun = tc.nbe.alloc_val(NbeVal::Lam { expr: id, env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST });
+        let prev = tc.nbe.alloc_env(NbeEnvFrame { val: arg, prev: EMPTY_ENV, len: 1 });
+        let context = tc.nbe.alloc_env(NbeEnvFrame { val: fun, prev, len: 2 });
+        // The only allocation during descent is the spine cell. It must be
+        // published with its environment before the head consumes the cell.
+        for _ in 4..65_535 {
+            tc.nbe.alloc_val(NbeVal::Sort(one));
+        }
+        assert!(!gc.due(&tc));
+        gc::take_samples();
+        let initial = EvalState::EvalExpr {
+            expr, env: context, env_len: 2, lsubst: EMPTY_LEVEL_SUBST,
+            spine: EMPTY_SPINE, spine_len: 0,
+        };
+        let result = eval_state_to_val::<false>(
+            &env, &mut tc, DeltaMode::Full, initial, false, Some(&mut gc), &mut ws, None,
+        ).unwrap();
+        let samples = gc::take_samples();
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].suffix_slots, 65_536);
+        assert_eq!(samples[0].live_slots, 5);
+        assert_eq!(result, arg);
+        assert_eq!(tc.nbe.spines.len(), 1, "collection cancels private ownership");
+    }
+}
+
+#[test]
 fn long_open_application_descent_collects_before_finishing_the_spine() {
     const ARITY: usize = 70_000;
     let mut arena = GlobalArena::new();
