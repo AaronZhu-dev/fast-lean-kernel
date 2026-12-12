@@ -263,11 +263,9 @@ impl Collector {
                 WhnfFrame::NatBinOp1 { other_arg, .. } => {
                     pending.push(Root::Val(*other_arg));
                 }
-                WhnfFrame::NatBinOp2 { first_val, first_nat, .. } => {
+                WhnfFrame::NatBinOp2 { first_val, .. } => {
+                    // The same root keeps both the value and its big limbs live.
                     pending.push(Root::Val(*first_val));
-                    if let NatArg::Big(id) = first_nat {
-                        mark_big(bigs, self.big_floor, *id);
-                    }
                 }
                 WhnfFrame::QuotReduce { .. }
                 | WhnfFrame::RecursorMajor { .. }
@@ -663,16 +661,17 @@ mod tests {
         let value = alloc_big_nat_val(&mut tc, large.clone() + 1u64);
         let framed = tc.scratch.alloc_big_nat(large.clone() + 2u64);
         let unused = tc.scratch.alloc_big_nat(large.clone() + 3u64);
-        let first_val = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let first_val = tc.nbe.alloc_val(NbeVal::LitNatBig(framed));
         let frames = [WhnfFrame::NatBinOp2 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS,
-            const_ls: EMPTY_LEVEL_SLICE, first_nat: NatArg::Big(framed),
+            const_ls: EMPTY_LEVEL_SLICE,
             first_val, arg1_first: true, trailing: EMPTY_VAL_SLICE,
             prev_delta: DeltaMode::Off,
         }];
         gc.collect(&mut tc, &EvalState::ReturnVal(value), &frames,
             &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
         assert_eq!(tc.scratch.big_nat_free, vec![unused]);
+        assert!(matches!(tc.nbe.get_val(first_val), NbeVal::LitNatBig(id) if *id == framed));
         assert_eq!(tc.scratch.big_nats[prefix as usize], large);
         assert_eq!(tc.scratch.big_nats[framed as usize], large.clone() + 2u64);
         assert_eq!(tc.scratch.big_nats[unused as usize].bits(), 0);

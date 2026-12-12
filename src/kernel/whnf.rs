@@ -2413,7 +2413,8 @@ enum WhnfFrame {
         op: NativeNatBinOp,
         name: NameId,
         const_ls: LevelSliceId,
-        first_nat: NatArg,
+        // A forced Nat is immutable. Root its value and recover the
+        // arithmetic operand only when the other argument is ready.
         first_val: ValId,
         arg1_first: bool,
         trailing: ValSliceRef,
@@ -2430,14 +2431,14 @@ enum WhnfFrame {
         name: NameId,
         const_ls: LevelSliceId,
         args: ValSliceRef,
-        major_idx: usize,
+        major_idx: u32,
         prev_delta: DeltaMode,
     },
     StringExpandRec {
         rec_name: NameId,
         const_ls: LevelSliceId,
         args: ValSliceRef,
-        major_idx: usize,
+        major_idx: u32,
         prev_delta: DeltaMode,
     },
     StringExpandProj {

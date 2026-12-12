@@ -2148,6 +2148,22 @@ fn nbe_val_is_copy_and_compact() {
     assert_eq!(tc.scratch.big_nats.len(), before_len);
     let expected = BigUint::from(u64::MAX) + 6u64;
     assert_eq!(tc.pool.get_bignat(res), Some(&expected));
+
+    // Force the right operand first. Its value must keep the large
+    // magnitude alive while evaluation of the left operand triggers GC.
+    let add_one = tc.pool.mk_app(add_c, one);
+    let mut chain = one;
+    for _ in 0..20_000 {
+        chain = tc.pool.mk_app(add_one, chain);
+    }
+    let left = tc.pool.mk_app(add_c, chain);
+    let right = tc.pool.mk_mdata(big_expr);
+    let delayed = tc.pool.mk_app(left, right);
+    gc::take_samples();
+    let res = whnf(&env, &mut tc, delayed).unwrap();
+    assert!(!gc::take_samples().is_empty());
+    assert_eq!(tc.pool.get_bignat(res), Some(&(big_in + 20_001u64)));
+    assert_eq!(tc.scratch.big_nats.len(), before_len);
 }
 
 #[test]
