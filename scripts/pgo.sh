@@ -2,7 +2,7 @@
 # Three-stage LLVM Profile-Guided Optimization (PGO) build driver for fast-lean-kernel.
 #
 # Usage:
-#   scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+#   scripts/pgo.sh [--tests DIR] [--train-olean MODULE] [--out-dir DIR] [--offline]
 #   scripts/pgo.sh --ab-compare [--allow-no-pgo] [--tests DIR] [--out-dir DIR] [--offline]
 set -euo pipefail
 
@@ -17,18 +17,22 @@ TESTS_EXPLICIT=0
 OUT_DIR=""
 SYNTH_FILE=""
 CARGO_BUILD_ARGS=()
+TRAIN_MODULES=()
 AB_COMPARE=0
 ALLOW_NO_PGO=0
 EXPECTED_OUTCOME="accepted"
 
 usage() {
   cat <<'EOF'
-Usage: scripts/pgo.sh [--tests DIR] [--out-dir DIR] [--offline]
+Usage: scripts/pgo.sh [--tests DIR] [--train-olean MODULE] [--out-dir DIR] [--offline]
        scripts/pgo.sh --ab-compare [--allow-no-pgo] [--tests DIR] [--out-dir DIR] [--offline]
 
 Options:
   --tests DIR     Directory of NDJSON profiling fixtures (defaults to ~/arena-assets
                   or /root/fast-lean-kernel-assets if present, else synthetic fixtures)
+  --train-olean MODULE
+                  Also verify this module and its imports during training (repeatable).
+                  Set LEAN_PATH or LEAN_INIT_LIB to the directory containing the oleans.
   --out-dir DIR   Directory for raw/merged PGO profiles (default: <target>/pgo)
   --offline       Pass --offline to cargo build invocations
   --ab-compare    Benchmark default-release, target-cpu=native, and PGO release
@@ -45,6 +49,14 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --train-olean)
+      if [[ -z "${2:-}" || "$2" == -* ]]; then
+        echo "error: --train-olean requires a module name" >&2
+        exit 2
+      fi
+      TRAIN_MODULES+=("$2")
+      shift 2
+      ;;
     --tests)
       if [[ $# -lt 2 || -z "$2" ]]; then
         echo "error: --tests requires a directory argument" >&2
@@ -465,6 +477,13 @@ for fixture in "${WORKLOAD_FILES[@]}"; do
 done
 # Also exercise the multi-threaded parallel DAG & session-cache path.
 run_workload_case "$(expected_training_rc "${WORKLOAD_FILES[0]}")" -j 0 "${WORKLOAD_FILES[0]}"
+
+# Collect the loader and full proof-checking paths as well. Use one worker
+# for deterministic training without sharing instrumentation counters.
+for module in "${TRAIN_MODULES[@]}"; do
+  echo "[pgo] training on .olean closure: $module"
+  run_workload_case 0 -j 1 --olean "$module"
+done
 
 shopt -u nullglob
 
