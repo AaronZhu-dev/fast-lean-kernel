@@ -345,8 +345,18 @@ impl Collector {
                 });
             }
         }
-        // Rebuild each free set, including holes left from a previous collection.
-        // Handles of live nodes never change, preserving thunk and cache identity.
+        // Rebuild free sets without writing each dead slot. These pools
+        // hold Copy payloads, and allocation overwrites the entire slot before
+        // publishing a reused ID. BigUint limbs still need release below.
+        //
+        // Small naturals can also be found by index. If a caller cleared the
+        // arena, disarm dead entries in that range before a nested evaluator
+        // can suspend this free list and mistake them for protected values.
+        for i in self.floor.vals..tc.nbe.vals.len().min(SMALL_NAT_COUNT) {
+            if !bitset_test(vals, i - self.floor.vals) {
+                *tc.nbe.vals.get_mut(i as u32) = NbeVal::Sort(LevelId::ZERO);
+            }
+        }
         tc.nbe.reuse_slots().vals.clear();
         tc.nbe.reuse_slots().envs.clear();
         tc.nbe.reuse_slots().spines.clear();
@@ -355,27 +365,16 @@ impl Collector {
             let base = self.floor.vals + offset;
             tc.nbe.reuse_slots().vals.push_word(base, dead);
             live -= dead.count_ones() as usize;
-            for_each_set_bit(dead, |bit| {
-                *tc.nbe.vals.get_mut((base + bit) as u32) = NbeVal::Sort(LevelId::ZERO);
-            });
         });
         for_each_dead_word(envs, n_envs, |offset, dead| {
             let base = self.floor.envs + offset;
             tc.nbe.reuse_slots().envs.push_word(base, dead);
             live -= dead.count_ones() as usize;
-            for_each_set_bit(dead, |bit| {
-                *tc.nbe.envs.get_mut((base + bit) as u32) =
-                    NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
-            });
         });
         for_each_dead_word(spines, n_spines, |offset, dead| {
             let base = self.floor.spines + offset;
             tc.nbe.reuse_slots().spines.push_word(base, dead);
             live -= dead.count_ones() as usize;
-            for_each_set_bit(dead, |bit| {
-                *tc.nbe.spines.get_mut((base + bit) as u32) =
-                    NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
-            });
         });
         let recycled_any = !tc.nbe.reuse_slots().vals.is_empty()
             || !tc.nbe.reuse_slots().envs.is_empty()
@@ -465,6 +464,62 @@ fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_fl
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
+
+    #[test]
+    fn nested_small_nat_lookup_cannot_republish_a_vacant_outer_slot() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        // A caller can clear the public arena, losing the protected prefix.
+        tc.nbe.clear();
+        let previous = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        for n in 0..SMALL_NAT_COUNT as u64 {
+            tc.nbe.alloc_val(NbeVal::LitNatSmall(n));
+        }
+        let empty = GenMap::with_capacity_pow2(16);
+        gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &[], &empty, &empty);
+        assert!(tc.nbe.reuse_slots().vals.contains(&7));
+        let nested = tc.nbe.begin_reuse_scope();
+        assert_eq!(tc.nbe.alloc_small_nat(1), ValId(1));
+        let seven = tc.nbe.alloc_small_nat(7);
+        tc.nbe.end_reuse_scope(nested);
+        assert_ne!(seven, ValId(7));
+        for _ in 1..SMALL_NAT_COUNT {
+            tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        }
+        assert_eq!(*tc.nbe.get_val(seven), NbeVal::LitNatSmall(7));
+        tc.nbe.end_reuse_scope(previous);
+    }
+
+    #[test]
+    fn reused_nodes_do_not_trace_edges_from_the_previous_payload() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let previous = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        let empty = GenMap::with_capacity_pow2(16);
+        let old = tc.nbe.alloc_val(NbeVal::LitNatSmall(90));
+        let env = tc.nbe.alloc_env(NbeEnvFrame { val: old, prev: EMPTY_ENV, len: 1 });
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg: old, prev: EMPTY_SPINE });
+        let dead = tc.nbe.alloc_val(NbeVal::Thunk {
+            expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
+        });
+        for _ in 0..2 {
+            gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &[], &empty, &empty);
+        }
+        let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 0, spine: EMPTY_SPINE });
+        assert_eq!(root, dead);
+        assert_eq!(tc.nbe.alloc_env(NbeEnvFrame { val: root, prev: EMPTY_ENV, len: 1 }), env);
+        assert_eq!(tc.nbe.alloc_spine(NbeSpine { arg: root, prev: EMPTY_SPINE }), spine);
+        assert_eq!(tc.nbe.get_env(env).val, root);
+        assert_eq!(tc.nbe.get_spine(spine).arg, root);
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+        assert!(tc.nbe.reuse_slots().vals.contains(&old.0));
+        assert!(tc.nbe.reuse_slots().envs.contains(&env.0));
+        assert!(tc.nbe.reuse_slots().spines.contains(&spine.0));
+        assert!(!tc.nbe.reuse_slots().vals.contains(&root.0));
+        tc.nbe.end_reuse_scope(previous);
+    }
 
     #[test]
     fn sweep_masks_match_reference_at_partial_words_and_nested_floors() {
