@@ -28,7 +28,9 @@ fn small_nat_prefix_is_shared_across_modes_and_never_recycled() {
     }
     let empty = GenMap::with_capacity_pow2(16);
     collector.collect(&mut tc, &EvalState::ReturnVal(ValId(7)), &[], &empty, &empty);
-    assert!(tc.nbe.reuse_slots().vals.iter().all(|&id| id >= 32));
+    for id in 0..SMALL_NAT_COUNT as u32 {
+        assert!(!tc.nbe.reuse_slots().vals.contains(&id));
+    }
     for _ in 0..1_100 {
         tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
     }

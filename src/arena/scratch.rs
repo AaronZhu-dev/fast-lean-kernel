@@ -472,13 +472,81 @@ impl TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine> {
     }
 }
 
+/// Only groups containing reusable slots are stored. The highest set bit
+/// of the last group is the next handle, as in an ascending free-ID vector.
+/// Bases are absolute and can be unaligned at a nested invocation's floor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FreeSlots {
+    blocks: Vec<(u32, u32)>,
+}
+
+impl FreeSlots {
+    #[inline]
+    pub(crate) fn push_word(&mut self, base: usize, dead: u64) {
+        let lo = dead as u32;
+        let hi = (dead >> 32) as u32;
+        if lo != 0 {
+            self.blocks.push((base as u32, lo));
+        }
+        if hi != 0 {
+            self.blocks.push(((base + 32) as u32, hi));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<u32> {
+        let (base, mask) = self.blocks.last_mut()?;
+        let bit = 31 - mask.leading_zeros();
+        let id = *base + bit;
+        *mask ^= 1 << bit;
+        if *mask == 0 {
+            self.blocks.pop();
+        }
+        Some(id)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn truncate_at(&mut self, limit: usize) {
+        while let Some((base, mask)) = self.blocks.last_mut() {
+            if (*base as usize) < limit {
+                let keep = limit - *base as usize;
+                if keep >= 32 {
+                    return;
+                }
+                *mask &= (1 << keep) - 1;
+                if *mask != 0 {
+                    return;
+                }
+            }
+            self.blocks.pop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &u32) -> bool {
+        self.blocks.iter().any(|&(base, mask)| {
+            let bit = id.wrapping_sub(base);
+            bit < 32 && mask & (1 << bit) != 0
+        })
+    }
+}
+
 /// Free handles belong to one evaluator invocation only. Nested evaluators
 /// suspend the outer lists so they cannot reuse slots below their rollback mark.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReuseSlots {
-    pub vals: Vec<u32>,
-    pub envs: Vec<u32>,
-    pub spines: Vec<u32>,
+    pub vals: FreeSlots,
+    pub envs: FreeSlots,
+    pub spines: FreeSlots,
     write_floor: usize,
     write_start: usize,
 }
@@ -618,9 +686,9 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.prefix_writes.truncate(out);
         self.reuse.write_floor = self.reuse.write_floor.min(mark.vals);
         self.reuse.write_start = new_start;
-        self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
-        self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
-        self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
+        self.reuse.vals.truncate_at(mark.vals);
+        self.reuse.envs.truncate_at(mark.envs);
+        self.reuse.spines.truncate_at(mark.spines);
         self.vals.rollback(mark.vals);
         self.envs.rollback(mark.envs);
         self.spines.rollback(mark.spines);
@@ -672,9 +740,9 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             self.prefix_writes.shrink_to(16_384);
         }
         for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
-            if free.capacity() > 65_536 {
+            if free.blocks.capacity() > 2_048 {
                 free.clear();
-                free.shrink_to(16_384);
+                free.blocks.shrink_to(512);
             }
         }
     }
@@ -1115,6 +1183,38 @@ mod tests {
     }
 
     #[test]
+    fn free_masks_match_ordered_handles_across_pop_and_rollback() {
+        for base in [0, 37, u32::MAX as usize - 255] {
+            for pattern in [0, 1, 1 << 63, 0x8000_0001_8000_0001, u64::MAX, 0x1234_5678_9abc_def0] {
+                let mut slots = FreeSlots::default();
+                let mut reference = Vec::new();
+                for (i, bits) in [pattern, 0, !pattern, pattern].into_iter().enumerate() {
+                    let start = base + i * 64;
+                    slots.push_word(start, bits);
+                    for bit in 0..64 {
+                        if bits & (1 << bit) != 0 {
+                            reference.push((start + bit) as u32);
+                        }
+                    }
+                }
+                for offset in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 192, 224, 255] {
+                    let mut actual = slots.clone();
+                    let mut expected = reference.clone();
+                    for _ in 0..3 {
+                        assert_eq!(actual.pop(), expected.pop());
+                    }
+                    actual.truncate_at(base + offset);
+                    expected.retain(|&id| (id as usize) < base + offset);
+                    while let Some(id) = expected.pop() {
+                        assert_eq!(actual.pop(), Some(id));
+                    }
+                    assert_eq!(actual.pop(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn typed_bump_shrink_discards_free_handles_and_excess_capacity() {
         let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
         for i in 0..70_000 {
@@ -1125,14 +1225,17 @@ mod tests {
             assert_eq!(v.0, e.0);
             assert_eq!(v.0, s.0);
         }
-        bump.reuse.vals.extend(0..70_000);
-        bump.reuse.envs.extend(0..70_000);
-        bump.reuse.spines.extend(0..70_000);
+        for base in (0..70_000).step_by(64) {
+            let dead = u64::MAX >> 64usize.saturating_sub(70_000 - base);
+            bump.reuse.vals.push_word(base, dead);
+            bump.reuse.envs.push_word(base, dead);
+            bump.reuse.spines.push_word(base, dead);
+        }
         bump.shrink_if_bloated(); // Deliberately no preceding clear().
         assert!(bump.reuse.vals.is_empty() && bump.reuse.envs.is_empty() && bump.reuse.spines.is_empty());
-        assert!(bump.reuse.vals.capacity() <= 65_536);
-        assert!(bump.reuse.envs.capacity() <= 65_536);
-        assert!(bump.reuse.spines.capacity() <= 65_536);
+        assert!(bump.reuse.vals.blocks.capacity() <= 2_048);
+        assert!(bump.reuse.envs.blocks.capacity() <= 2_048);
+        assert!(bump.reuse.spines.blocks.capacity() <= 2_048);
         assert_eq!(bump.alloc_val(7).0, 0);
         assert_eq!(bump.alloc_env(8).0, 0);
         assert_eq!(bump.alloc_spine(9).0, 0);

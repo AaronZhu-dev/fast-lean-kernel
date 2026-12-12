@@ -71,12 +71,7 @@ fn bitset_set(bits: &mut [u64], idx: usize) {
 }
 
 #[inline(always)]
-fn bitset_count_ones(bits: &[u64]) -> usize {
-    bits.iter().map(|w| w.count_ones() as usize).sum()
-}
-
-#[inline(always)]
-fn for_each_dead_bit(bits: &[u64], n: usize, mut f: impl FnMut(usize)) {
+fn for_each_dead_word(bits: &[u64], n: usize, mut f: impl FnMut(usize, u64)) {
     for (w, &word) in bits.iter().enumerate() {
         let base = w << 6;
         let rem = n - base;
@@ -85,12 +80,18 @@ fn for_each_dead_bit(bits: &[u64], n: usize, mut f: impl FnMut(usize)) {
         } else {
             (1u64 << rem) - 1
         };
-        let mut dead = (!word) & valid_mask;
-        while dead != 0 {
-            let tz = dead.trailing_zeros() as usize;
-            f(base + tz);
-            dead &= dead - 1;
+        let dead = (!word) & valid_mask;
+        if dead != 0 {
+            f(base, dead);
         }
+    }
+}
+
+#[inline(always)]
+fn for_each_set_bit(mut dead: u64, mut f: impl FnMut(usize)) {
+    while dead != 0 {
+        f(dead.trailing_zeros() as usize);
+        dead &= dead - 1;
     }
 }
 
@@ -351,20 +352,32 @@ impl Collector {
         tc.nbe.reuse_slots().vals.clear();
         tc.nbe.reuse_slots().envs.clear();
         tc.nbe.reuse_slots().spines.clear();
-        for_each_dead_bit(vals, n_vals, |i| {
-            let i = i + self.floor.vals;
-            *tc.nbe.vals.get_mut(i as u32) = NbeVal::Sort(LevelId::ZERO);
-            tc.nbe.reuse_slots().vals.push(i as u32);
+        let mut live = n_vals + n_envs + n_spines;
+        for_each_dead_word(vals, n_vals, |offset, dead| {
+            let base = self.floor.vals + offset;
+            tc.nbe.reuse_slots().vals.push_word(base, dead);
+            live -= dead.count_ones() as usize;
+            for_each_set_bit(dead, |bit| {
+                *tc.nbe.vals.get_mut((base + bit) as u32) = NbeVal::Sort(LevelId::ZERO);
+            });
         });
-        for_each_dead_bit(envs, n_envs, |i| {
-            let i = i + self.floor.envs;
-            *tc.nbe.envs.get_mut(i as u32) = NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
-            tc.nbe.reuse_slots().envs.push(i as u32);
+        for_each_dead_word(envs, n_envs, |offset, dead| {
+            let base = self.floor.envs + offset;
+            tc.nbe.reuse_slots().envs.push_word(base, dead);
+            live -= dead.count_ones() as usize;
+            for_each_set_bit(dead, |bit| {
+                *tc.nbe.envs.get_mut((base + bit) as u32) =
+                    NbeEnvFrame { prev: EMPTY_ENV, ..NbeEnvFrame::default() };
+            });
         });
-        for_each_dead_bit(spines, n_spines, |i| {
-            let i = i + self.floor.spines;
-            *tc.nbe.spines.get_mut(i as u32) = NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
-            tc.nbe.reuse_slots().spines.push(i as u32);
+        for_each_dead_word(spines, n_spines, |offset, dead| {
+            let base = self.floor.spines + offset;
+            tc.nbe.reuse_slots().spines.push_word(base, dead);
+            live -= dead.count_ones() as usize;
+            for_each_set_bit(dead, |bit| {
+                *tc.nbe.spines.get_mut((base + bit) as u32) =
+                    NbeSpine { prev: EMPTY_SPINE, ..NbeSpine::default() };
+            });
         });
         let recycled_any = !tc.nbe.reuse_slots().vals.is_empty()
             || !tc.nbe.reuse_slots().envs.is_empty()
@@ -384,15 +397,14 @@ impl Collector {
             }
         }
         tc.scratch.big_nat_free.clear();
-        for_each_dead_bit(bigs, n_bigs, |i| {
-            let i = i + self.big_floor;
-            // Release the limbs as well as recycling the cold handle.
-            tc.scratch.big_nats[i] = BigUint::default();
-            tc.scratch.big_nat_free.push(i as u32);
+        for_each_dead_word(bigs, n_bigs, |base, dead| {
+            for_each_set_bit(dead, |bit| {
+                let i = self.big_floor + base + bit;
+                // Release the limbs as well as recycling the cold handle.
+                tc.scratch.big_nats[i] = BigUint::default();
+                tc.scratch.big_nat_free.push(i as u32);
+            });
         });
-        let live = bitset_count_ones(vals)
-            + bitset_count_ones(envs)
-            + bitset_count_ones(spines);
         #[cfg(test)]
         let suffix_slots = n_vals + n_envs + n_spines;
         #[cfg(test)]
@@ -455,6 +467,38 @@ fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_fl
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
+
+    #[test]
+    fn sweep_masks_match_reference_at_partial_words_and_nested_floors() {
+        let mut slots = crate::arena::scratch::FreeSlots::default();
+        for n in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 4097, 100_000] {
+            for floor in [0, 37, u32::MAX as usize - n] {
+                for stride in [1, 2, 7, 64, usize::MAX] {
+                    let mut bits = Vec::new();
+                    bitset_reset(&mut bits, n);
+                    let mut expected = Vec::new();
+                    for i in 0..n {
+                        if i % stride == 0 {
+                            bitset_set(&mut bits, i);
+                        } else {
+                            expected.push((floor + i) as u32);
+                        }
+                    }
+                    slots.clear();
+                    let mut live = n;
+                    for_each_dead_word(&bits, n, |offset, dead| {
+                        slots.push_word(floor + offset, dead);
+                        live -= dead.count_ones() as usize;
+                    });
+                    assert_eq!(live, n - expected.len());
+                    while let Some(id) = expected.pop() {
+                        assert_eq!(slots.pop(), Some(id));
+                    }
+                    assert!(slots.is_empty());
+                }
+            }
+        }
+    }
 
     #[test]
     fn large_prefix_small_live_suffix_collection_cost() {
@@ -589,9 +633,15 @@ mod tests {
         closed.insert(closed_memo_key(ExprId(0), DeltaMode::Off), cached);
         let state = EvalState::ReturnVal(projected);
         gc.collect(&mut tc, &state, &frames, &GenMap::with_capacity_pow2(16), &closed);
-        assert_eq!(tc.nbe.reuse_slots().vals, vec![dead.0]);
-        assert_eq!(tc.nbe.reuse_slots().envs, vec![dead_env.0]);
-        assert_eq!(tc.nbe.reuse_slots().spines, vec![dead_spine.0]);
+        let mut free = tc.nbe.reuse_slots().vals.clone();
+        assert_eq!(free.pop(), Some(dead.0));
+        assert!(free.is_empty());
+        let mut free = tc.nbe.reuse_slots().envs.clone();
+        assert_eq!(free.pop(), Some(dead_env.0));
+        assert!(free.is_empty());
+        let mut free = tc.nbe.reuse_slots().spines.clone();
+        assert_eq!(free.pop(), Some(dead_spine.0));
+        assert!(free.is_empty());
         let before = tc.nbe.mark();
         assert_eq!(tc.nbe.alloc_val(NbeVal::Sort(LevelId(6))), dead);
         assert_eq!(tc.nbe.alloc_env(NbeEnvFrame { val: arg, prev: env, len: 2 }), dead_env);
