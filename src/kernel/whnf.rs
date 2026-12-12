@@ -497,6 +497,8 @@ pub(crate) struct ValAppMemoKey {
     args: [SmallValKey; 4],
 }
 
+pub(crate) type AppMemo = crate::arena::scratch::DenseMemo<ValAppMemoKey, ValId>;
+
 impl ValAppMemoKey {
     #[inline]
     pub(super) fn for_each_val(&self, mut f: impl FnMut(ValId)) {
@@ -2481,13 +2483,13 @@ pub(crate) struct WhnfEvalScratch {
     thunk_delta_memo: GenMap<DeltaKey, ValId>,
     /// Canonical value-level memoization for recursive `FastDecl::PeeledBody` applications
     /// (`DeltaMode::Full` only, e.g. `List.brecOn`, `List.brecOn.go`, `List.get?Internal`).
-    val_app_memo: GenMap<ValAppMemoKey, ValId>,
+    val_app_memo: AppMemo,
     /// Side-stack holding `ValAppMemoKey` payloads for active `WhnfFrame::MemoApp` frames so
     /// `WhnfFrame` stays compact.
     memo_app_keys: Vec<Prehashed<ValAppMemoKey>>,
     /// Session-local memoization for `SingleRecMinor` `MemoConst` induction hypotheses,
     /// cleared in O(1) before GC so recursive chains never stall ephemeron fixpoint rounds.
-    rec_ih_memo: GenMap<ValAppMemoKey, ValId>,
+    rec_ih_memo: AppMemo,
     /// Ephemeron-GC'd memoization for outermost single-argument `(NbeVal::Lam, LitNatSmall)`
     /// applications (`DeltaMode::Full` only), avoiding redundant walks over shared `brecOn` towers.
     lam_nat_memo: GenMap<(ValId, u64), ValId>,
@@ -2511,9 +2513,9 @@ impl WhnfEvalScratch {
             closed_memo: GenMap::with_growable_pow2(1 << 8, 1 << 20),
             fvar_memo: GenMap::with_growable_pow2(1 << 6, 1 << 18),
             thunk_delta_memo: GenMap::with_growable_pow2(1 << 5, 1 << 16),
-            val_app_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
+            val_app_memo: AppMemo::new(1 << 6, 1 << 13),
             memo_app_keys: Vec::with_capacity(16),
-            rec_ih_memo: GenMap::with_growable_pow2(1 << 5, 1 << 14),
+            rec_ih_memo: AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             active_memo_lam_expr: ExprId(u32::MAX),
             root_proj_extracted: false,

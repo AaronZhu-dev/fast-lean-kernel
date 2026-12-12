@@ -225,7 +225,7 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         self.probe(key, hash_key(key))
     }
 
-    #[inline]
+    #[cfg(test)]
     pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
         self.probe(key.key(), key.hash)
     }
@@ -370,6 +370,151 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
             }
         }
         Err((key, val))
+    }
+}
+
+/// A bounded memo for large, copyable keys. Only the eight-byte index
+/// is sparse. The collector scans a dense prefix of initialized entries.
+#[derive(Clone, Debug)]
+pub(crate) struct DenseMemo<K, V> {
+    slots: Vec<MemoSlot>,
+    entries: Vec<(K, V, u32)>,
+    max_cap: usize,
+    gen: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoSlot {
+    gen: u32,
+    index: u16,
+    tag: u16,
+}
+
+impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
+    pub(crate) fn new(cap: usize, max_cap: usize) -> Self {
+        assert!(cap.is_power_of_two() && cap <= max_cap);
+        assert!(max_cap.is_power_of_two() && (128..=65536).contains(&max_cap));
+        Self {
+            slots: vec![MemoSlot::default(); cap],
+            entries: Vec::new(),
+            max_cap,
+            gen: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u32 {
+        self.gen
+    }
+
+    #[inline]
+    pub(crate) fn clear_o1(&mut self) {
+        self.entries.clear();
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(MemoSlot::default());
+            self.gen = 1;
+        }
+    }
+
+    pub(crate) fn shrink_to_if_gt(&mut self, limit: usize, target: usize) {
+        if self.slots.len() > limit {
+            *self = Self::new(target, self.max_cap);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn entries_current(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, v, _)| (k, v))
+    }
+
+    pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
+        let old_len = self.entries.len();
+        self.entries.retain(|(k, v, _)| pred(k, v));
+        if old_len != self.entries.len() {
+            // Suspended evaluations still own the current generation.
+            self.reindex(self.slots.len());
+        }
+    }
+
+    #[cold]
+    fn reindex(&mut self, capacity: usize) {
+        self.slots.clear();
+        self.slots.resize(capacity, MemoSlot::default());
+        let mask = capacity - 1;
+        for (index, &(_, _, hash)) in self.entries.iter().enumerate() {
+            let mut pos = hash as usize & mask;
+            while self.slots[pos].gen == self.gen {
+                pos = (pos + 1) & mask;
+            }
+            self.slots[pos] = MemoSlot {
+                gen: self.gen,
+                index: index as u16,
+                tag: (hash >> 16) as u16,
+            };
+        }
+    }
+
+    /// The table never exceeds 75% occupancy. At most 16 low hash bits
+    /// select the home slot, leaving 16 bits to reject most collisions
+    /// without loading a key. Equality always uses the complete key.
+    #[inline]
+    fn probe(&self, key: &Prehashed<K>) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut pos = key.hash & mask;
+        let tag = (key.hash >> 16) as u16;
+        loop {
+            let slot = self.slots[pos];
+            if slot.gen != self.gen {
+                return Err(pos);
+            }
+            let index = slot.index as usize;
+            if tag == slot.tag && self.entries[index].0 == key.key {
+                return Ok(index);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
+        self.probe(key).ok().map(|index| &self.entries[index].1)
+    }
+
+    #[inline]
+    pub(crate) fn insert_prehashed(&mut self, key: Prehashed<K>, value: V) -> Option<V> {
+        // Preserve GenMap's exact growth and generation boundaries, even
+        // for an update after a recursive lookup.
+        let cap = self.slots.len();
+        let len = self.entries.len();
+        if cap < self.max_cap && len * 2 >= cap {
+            self.reindex(cap * 2);
+        } else if cap == self.max_cap && len * 4 >= cap * 3 {
+            self.clear_o1();
+        }
+        match self.probe(&key) {
+            Ok(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
+            Err(pos) => {
+                let index = self.entries.len();
+                if index == self.entries.capacity() {
+                    // The last growth only needs three quarters of the
+                    // maximum slot count. Avoid doubling the large payload.
+                    let next = (index * 2).max(4).min(self.max_cap * 3 / 4);
+                    self.entries.reserve_exact(next - index);
+                }
+                self.entries.push((key.key, value, key.hash as u32));
+                self.slots[pos] = MemoSlot {
+                    gen: self.gen,
+                    index: index as u16,
+                    tag: (key.hash >> 16) as u16,
+                };
+                None
+            }
+        }
     }
 }
 
@@ -1110,6 +1255,67 @@ impl ScratchArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_memo_matches_gen_map_on_collisions_and_reuse() {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        struct Collision(u32);
+        impl Hash for Collision {
+            fn hash<H: Hasher>(&self, h: &mut H) {
+                h.write_u32(self.0 % 3);
+            }
+        }
+
+        let mut dense = DenseMemo::new(4, 128);
+        let mut reference = GenMap::with_growable_pow2(4, 128);
+        for i in 0..480 {
+            let key = Prehashed::new(Collision((i * 17) % 113));
+            let old = reference.insert_prehashed(key, i);
+            assert_eq!(dense.insert_prehashed(key, i), old);
+            if i % 13 == 0 {
+                assert_eq!(dense.insert_prehashed(key, i + 1), reference.insert_prehashed(key, i + 1));
+            }
+            if i % 57 == 0 {
+                let keep = |k: &Collision, _: &u32| k.0 % 4 != 1;
+                dense.retain_current(keep);
+                reference.retain_current(keep);
+            }
+            assert_eq!(dense.generation(), reference.generation());
+            assert_eq!(dense.entries_current().count(), reference.len());
+            for n in 0..113 {
+                let query = Prehashed::new(Collision(n));
+                assert_eq!(dense.get_prehashed(&query), reference.get_prehashed(&query));
+            }
+        }
+        assert!(dense.generation() > 1);
+        dense.shrink_to_if_gt(64, 4);
+        assert_eq!(dense.slots.len(), 4);
+        assert!(dense.is_empty());
+        assert_eq!(dense.entries.capacity(), 0);
+    }
+
+    #[test]
+    fn dense_memo_wrap_and_reindex_cannot_revive_stale_slots() {
+        let mut map = DenseMemo::new(2, 128);
+        let first = Prehashed::new(1u32);
+        map.insert_prehashed(first, 11);
+        map.gen = u32::MAX;
+        map.clear_o1();
+        assert_eq!(map.generation(), 1);
+        assert_eq!(map.get_prehashed(&first), None);
+        for n in 2..70 {
+            map.insert_prehashed(Prehashed::new(n), n);
+        }
+        let generation = map.generation();
+        map.retain_current(|_, _| false);
+        assert_eq!(map.generation(), generation);
+        assert!(map.is_empty());
+        for n in 1..70 {
+            assert_eq!(map.get_prehashed(&Prehashed::new(n)), None);
+        }
+        assert_eq!(map.insert_prehashed(first, 22), None);
+        assert_eq!(map.get_prehashed(&first), Some(&22));
+    }
 
     #[test]
     fn retain_current_preserves_wrapping_clusters_and_stale_gaps() {

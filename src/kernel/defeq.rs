@@ -52,8 +52,8 @@ pub(crate) struct DefEqValScratch {
     expr_prop_cache: GenMap<ExprId, bool>,
     /// Session-scoped NbE memos swapped into `WhnfEvalScratch` across `is_def_eq_val` reductions.
     pub(crate) thunk_delta_memo: GenMap<whnf::DeltaKey, ValId>,
-    pub(crate) val_app_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
-    pub(crate) rec_ih_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
+    pub(crate) val_app_memo: whnf::AppMemo,
+    pub(crate) rec_ih_memo: whnf::AppMemo,
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,
     /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
     pub(crate) gc_epoch: u32,
@@ -69,8 +69,8 @@ impl DefEqValScratch {
             val_type_prop_cache: GenMap::with_growable_pow2(1 << 5, 1 << 16),
             expr_prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
             thunk_delta_memo: GenMap::with_growable_pow2(1 << 5, 1 << 16),
-            val_app_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
-            rec_ih_memo: GenMap::with_growable_pow2(1 << 5, 1 << 14),
+            val_app_memo: whnf::AppMemo::new(1 << 6, 1 << 13),
+            rec_ih_memo: whnf::AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             gc_epoch: 0,
         }

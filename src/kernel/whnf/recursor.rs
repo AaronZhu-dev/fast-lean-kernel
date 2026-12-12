@@ -68,7 +68,7 @@ fn alloc_single_rec_ih<const INTERN: bool>(
     prefix_count: usize,
     rec_field_val: ValId,
     alloc_delta: DeltaMode,
-    val_app_memo: Option<&mut GenMap<ValAppMemoKey, ValId>>,
+    val_app_memo: Option<&mut AppMemo>,
 ) -> ValId {
     if alloc_delta == DeltaMode::Full && prefix_count <= 3 {
         if let Some(memo) = val_app_memo {
@@ -146,7 +146,7 @@ pub(super) fn dispatch_fast_rec_rule<const INTERN: bool>(
     major_idx: usize,
     fields: RecFields,
     alloc_delta: DeltaMode,
-    val_app_memo: Option<&mut GenMap<ValAppMemoKey, ValId>>,
+    val_app_memo: Option<&mut AppMemo>,
 ) -> RecStep {
     let args_start = args.start as usize;
     let args_end = args_start + args.len as usize;
@@ -539,7 +539,7 @@ pub(super) fn try_reduce_recursor_with_major<'a, const INTERN: bool>(
     major_val: ValId,
     alloc_delta: DeltaMode,
     allow_infer_eta: bool,
-    val_app_memo: &mut GenMap<ValAppMemoKey, ValId>,
+    val_app_memo: &mut AppMemo,
 ) -> Result<RecStep, KernelError> {
     let prefix_count = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
     let major_copy = *tc.nbe.get_val(major_val);

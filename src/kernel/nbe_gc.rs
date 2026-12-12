@@ -199,7 +199,7 @@ impl Collector {
         fvars: &GenMap<DeltaKey, ValId>,
         closed: &GenMap<DeltaKey, ValId>,
         thunk_delta: Option<&mut GenMap<DeltaKey, ValId>>,
-        val_app_memo: Option<&mut GenMap<ValAppMemoKey, ValId>>,
+        val_app_memo: Option<&mut AppMemo>,
         memo_app_keys: &[Prehashed<ValAppMemoKey>],
         lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
         defeq_gc: Option<&mut DefEqGcRoots<'_>>,
@@ -741,9 +741,9 @@ mod tests {
         let dead_app_key = mk_app_key(dead_key_val);
         let active_frame_key = mk_app_key(frame_app_key_val);
 
-        let mut val_app_memo = GenMap::with_capacity_pow2(16);
-        val_app_memo.insert(live_app_key, live_app_res);
-        val_app_memo.insert(dead_app_key, dead_app_res);
+        let mut val_app_memo = AppMemo::new(16, 128);
+        val_app_memo.insert_prehashed(Prehashed::new(live_app_key), live_app_res);
+        val_app_memo.insert_prehashed(Prehashed::new(dead_app_key), dead_app_res);
 
         let mut lam_nat_memo = GenMap::with_capacity_pow2(16);
         lam_nat_memo.insert((live_lam_val, 7), live_lam_res);
@@ -777,8 +777,8 @@ mod tests {
             None,
         );
 
-        assert_eq!(val_app_memo.get(&live_app_key), Some(&live_app_res));
-        assert_eq!(val_app_memo.get(&dead_app_key), None);
+        assert_eq!(val_app_memo.get_prehashed(&Prehashed::new(live_app_key)), Some(&live_app_res));
+        assert_eq!(val_app_memo.get_prehashed(&Prehashed::new(dead_app_key)), None);
         assert_eq!(lam_nat_memo.get(&(live_lam_val, 7)), Some(&live_lam_res));
         assert_eq!(lam_nat_memo.get(&(dead_lam_val, 7)), None);
 
