@@ -3,6 +3,76 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 
 #[test]
+fn arena_index_preserves_collisions_threshold_hits_and_recycled_handles() {
+    assert_eq!(std::mem::size_of::<InternSlot<ValId>>(), 8);
+    let mut index = ArenaIndex::<ValId>::new(4, 128);
+    let mut nodes = Vec::<u32>::new();
+    let insert = |index: &mut ArenaIndex<ValId>, nodes: &mut Vec<u32>, key: u32| {
+        // Every key has the same tag and wraps through bucket zero.
+        index.intern(
+            nodes,
+            u16::MAX,
+            |a, id| a[id.0 as usize] == key,
+            |a| {
+                let id = ValId(a.len() as u32);
+                a.push(key);
+                id
+            },
+        )
+    };
+    for k in 0..96 {
+        assert_eq!(insert(&mut index, &mut nodes, k), (ValId(k), true));
+        let cap = index.slots.len();
+        for j in 0..=k {
+            assert_eq!(insert(&mut index, &mut nodes, j), (ValId(j), false));
+        }
+        assert_eq!(index.slots.len(), cap);
+        assert_eq!(index.generation, 1);
+    }
+    assert_eq!(insert(&mut index, &mut nodes, 96), (ValId(96), true));
+    assert_eq!(index.generation, 2);
+    assert_eq!(index.len, 1);
+    index.generation = u16::MAX;
+    index.clear_o1();
+    nodes.clear();
+    assert_eq!(index.generation, 1);
+    assert_eq!(insert(&mut index, &mut nodes, 99), (ValId(0), true));
+    assert_eq!(insert(&mut index, &mut nodes, 1), (ValId(1), true));
+    index.shrink_to_if_gt(64, 4);
+    assert_eq!(index.slots.len(), 4);
+    assert_eq!(insert(&mut index, &mut nodes, 1), (ValId(2), true));
+}
+
+#[test]
+fn arena_index_keeps_full_width_values_and_original_thunk_keys() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let mut ids = Vec::new();
+    for i in 0..1024u64 {
+        let v = NbeVal::LitNatSmall((i << 48) | u32::MAX as u64);
+        let id = intern_val(&mut tc, v);
+        assert_eq!(*tc.nbe.get_val(id), v);
+        ids.push((v, id));
+    }
+    for (v, id) in ids {
+        assert_eq!(intern_val(&mut tc, v), id);
+    }
+    let thunk = NbeVal::Thunk {
+        expr: ExprId(1),
+        env: EMPTY_ENV,
+        lsubst: EMPTY_LEVEL_SUBST,
+        alloc_delta: DeltaMode::Off,
+    };
+    let id = intern_val(&mut tc, thunk);
+    let forced = NbeVal::Sort(LevelId(7));
+    *tc.nbe.get_val_mut(id) = forced;
+    assert_eq!(intern_val(&mut tc, thunk), id);
+    assert_ne!(intern_val(&mut tc, forced), id);
+    tc.scratch.nbe_intern.clear_o1();
+    assert_ne!(intern_val(&mut tc, thunk), id);
+}
+
+#[test]
 fn recursive_memo_preserves_high_natural_bits_and_live_values() {
     use std::hash::{Hash, Hasher};
     let arena = GlobalArena::new();
@@ -41,6 +111,101 @@ fn recursive_memo_preserves_high_natural_bits_and_live_values() {
         assert_eq!(map.get(&key), Some(&v));
         assert!(key.all_vals_live(|id| id == ValId(9)));
         assert!(!key.all_vals_live(|_| false));
+    }
+}
+
+#[test]
+fn reintern_preserves_shared_children_and_counts_only_unmarked_nodes() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(u64::MAX));
+    let env = tc.nbe.alloc_env(NbeEnvFrame { val: arg, prev: EMPTY_ENV, len: 1 });
+    let thunk = tc.nbe.alloc_val(NbeVal::Thunk {
+        alloc_delta: DeltaMode::Full,
+        expr: ExprId(3),
+        lsubst: EMPTY_LEVEL_SUBST,
+        env,
+    });
+    let sp = tc.nbe.alloc_spine(NbeSpine { arg: thunk, prev: EMPTY_SPINE });
+    let head = tc.nbe.alloc_val(NbeVal::MemoConst {
+        alloc_delta: DeltaMode::Full,
+        name: NameId::ANONYMOUS,
+        levels: EMPTY_LEVEL_SLICE,
+        spine: sp,
+    });
+    let root = alloc_projection(&mut tc, NameId::ANONYMOUS, 7, head, sp, false);
+    let mut work = ReinternScratch::default();
+    assert_eq!(work.walk(&mut tc, root, 5), root);
+    work.clear();
+    let result = work.walk(&mut tc, root, 6);
+    assert_ne!(result, root);
+    assert_eq!(reintern_val_dag(&mut tc, root), result);
+    let NbeVal::NeutralProj { pair, field_idx: 7, .. } = *tc.nbe.get_val(result) else {
+        panic!("lost projection");
+    };
+    let NbeSpine { arg: obj, prev } = *tc.nbe.get_spine(pair);
+    let NbeVal::ConstLazy { spine, .. } = *tc.nbe.get_val(obj) else {
+        panic!("expected lazy constant");
+    };
+    assert_eq!(prev, spine);
+    let arg = tc.nbe.get_spine(spine).arg;
+    let NbeVal::Thunk { alloc_delta: DeltaMode::Off, env, .. } = *tc.nbe.get_val(arg) else {
+        panic!("expected Off thunk");
+    };
+    let frame = *tc.nbe.get_env(env);
+    assert_eq!(frame.prev, EMPTY_ENV);
+    assert_eq!(frame.len, 1);
+    assert!(matches!(*tc.nbe.get_val(frame.val), NbeVal::LitNatSmall(u64::MAX)));
+    work.clear();
+    assert_eq!(work.walk(&mut tc, result, 0), result);
+}
+
+#[test]
+fn reintern_spilled_results_do_not_survive_rollback() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let mark = tc.nbe.mark();
+    let mut first = None;
+    for value in [999, u64::MAX] {
+        let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(value));
+        let mut spine = EMPTY_SPINE;
+        for _ in 0..2048 {
+            spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: spine });
+        }
+        let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 5, spine });
+        assert_eq!(root, *first.get_or_insert(root));
+        let v = reintern_val_dag(&mut tc, root);
+        let NbeVal::NeutralBVar { idx: 5, mut spine } = *tc.nbe.get_val(v) else {
+            panic!("expected open application");
+        };
+        for _ in 0..2048 {
+            let sp = *tc.nbe.get_spine(spine);
+            assert!(matches!(*tc.nbe.get_val(sp.arg), NbeVal::LitNatSmall(n) if n == value));
+            spine = sp.prev;
+        }
+        assert_eq!(spine, EMPTY_SPINE);
+        let work = tc.scratch.nbe_intern.reintern.as_ref().unwrap();
+        assert!(work.spines.overflow.is_empty());
+        assert!(work.spines.overflow.capacity() <= 1024);
+        assert!(work.stack.capacity() <= 512);
+        tc.nbe.rollback(mark);
+        tc.scratch.nbe_intern.clear_o1();
+    }
+}
+
+#[test]
+fn reintern_memo_collisions_preserve_full_handles() {
+    let mut memo = ReinternMemo::default();
+    let keys = [63, 127, (1 << 31) | 63, u32::MAX];
+    for k in keys {
+        memo.insert(k, ValId(!k));
+    }
+    for k in keys {
+        assert_eq!(memo.get(k), Some(ValId(!k)));
+    }
+    memo.clear();
+    for k in keys {
+        assert_eq!(memo.get(k), None);
     }
 }
 
@@ -4962,4 +5127,44 @@ fn canonicalize_val_guards_has_fvar_thunks_and_closures() {
     );
 
     tc.local_ctx.pop_to(0);
+}
+
+#[test]
+fn intern_marks_isolate_neighbors_across_gc_and_generation_wrap() {
+    let mut tables = NbeInternTables::new();
+    for id in [0, 1, 30, 31, 32, 63, 64, 65_537] {
+        tables.mark_val_interned(ValId(id));
+        tables.mark_env_interned(EnvId(id));
+        tables.mark_spine_interned(SpineId(id));
+    }
+    for id in [0, 1, 30, 31, 32, 63, 64, 65_537] {
+        assert!(tables.is_val_interned(ValId(id)));
+        assert!(tables.is_env_interned(EnvId(id)));
+        assert!(tables.is_spine_interned(SpineId(id)));
+    }
+    tables.clear_o1();
+    tables.mark_val_interned(ValId(31));
+    tables.mark_spine_interned(SpineId(30));
+    tables.mark_env_interned(EnvId(0));
+    for id in 0..=64 {
+        assert_eq!(tables.is_val_interned(ValId(id)), id == 31);
+        assert_eq!(tables.is_spine_interned(SpineId(id)), id == 30);
+        assert_eq!(tables.is_env_interned(EnvId(id)), id == 0);
+    }
+
+    // The distant block still has stamp 1. A counter wrap must retire it.
+    tables.intern_gen = u32::MAX;
+    tables.clear_o1();
+    assert_eq!(tables.intern_gen, 1);
+    assert!(!tables.is_val_interned(ValId(65_537)));
+    assert!(!tables.is_env_interned(EnvId(65_537)));
+    assert!(!tables.is_spine_interned(SpineId(65_537)));
+    tables.mark_env_interned(EMPTY_ENV);
+    tables.mark_spine_interned(EMPTY_SPINE);
+    assert!(tables.is_env_interned(EMPTY_ENV));
+    assert!(tables.is_spine_interned(EMPTY_SPINE));
+    tables.shrink_if_bloated();
+    assert!(tables.val_marks.blocks.is_empty());
+    assert!(tables.env_marks.blocks.is_empty());
+    assert!(tables.spine_marks.blocks.is_empty());
 }

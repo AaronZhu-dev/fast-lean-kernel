@@ -15,7 +15,7 @@ use std::hash::{Hash, Hasher};
 
 /// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 open addressing.
 #[inline]
-fn hash_key<K: Hash>(key: &K) -> usize {
+pub(crate) fn hash_key<K: Hash>(key: &K) -> usize {
     let mut h = FxHasher::default();
     key.hash(&mut h);
     let mut x = h.finish();
@@ -302,6 +302,52 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         self.mask = new_mask;
     }
 
+    #[inline]
+    fn insert_would_rebuild(&self) -> bool {
+        let cap = self.slots.len();
+        if cap < self.max_cap {
+            self.len * 2 >= cap
+        } else {
+            cap > 64 && self.len * 4 >= cap * 3
+        }
+    }
+
+    /// Equivalent to a lookup followed by an insert on a miss. Return the
+    /// value and whether it was allocated. Hits must never trigger growth or
+    /// clear a generation, even at the load threshold.
+    #[inline]
+    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> (V, bool)
+    where
+        V: Copy,
+    {
+        let cap = self.slots.len();
+        let hash = hash_key(&key);
+        let mut idx = hash & self.mask;
+        for _ in 0..cap {
+            match &self.slots[idx] {
+                Some((g, k, v)) if *g == self.gen => {
+                    if *k == key {
+                        return (*v, false);
+                    }
+                    idx = (idx + 1) & self.mask;
+                }
+                _ => {
+                    if self.insert_would_rebuild() {
+                        break;
+                    }
+                    let value = make();
+                    self.slots[idx] = Some((self.gen, key, value));
+                    self.len += 1;
+                    return (value, true);
+                }
+            }
+        }
+        // Let insert handle growth, generation changes and full fixed tables.
+        let value = make();
+        self.insert_prehashed(Prehashed { key, hash }, value);
+        (value, true)
+    }
+
     /// Insert `(key, val)` into the current generation, returning the previous value if `key`
     /// already existed in this generation.
     ///
@@ -317,13 +363,12 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
     #[inline]
     pub(crate) fn insert_prehashed(&mut self, entry: Prehashed<K>, val: V) -> Option<V> {
         let Prehashed { key, hash } = entry;
-        if self.slots.len() < self.max_cap && self.len * 2 >= self.slots.len() {
-            self.grow();
-        } else if self.slots.len() >= self.max_cap
-            && self.slots.len() > 64
-            && self.len * 4 >= self.slots.len() * 3
-        {
-            self.clear_o1();
+        if self.insert_would_rebuild() {
+            if self.slots.len() < self.max_cap {
+                self.grow();
+            } else {
+                self.clear_o1();
+            }
         }
         let cap = self.slots.len();
         let start = hash & self.mask;
@@ -1426,6 +1471,36 @@ mod tests {
         assert_eq!(map.get(&99), Some(&990));
         // Lookup of missing key terminates cleanly even when 100% full.
         assert_eq!(map.get(&12345), None);
+    }
+
+    #[test]
+    fn fused_lookup_matches_get_then_insert_across_capacity_boundaries() {
+        for (start, max) in [(1, 1), (4, 4), (2, 128)] {
+            let mut map = GenMap::with_growable_pow2(start, max);
+            let mut reference = GenMap::with_growable_pow2(start, max);
+            for i in 0..320u32 {
+                if i == 158 {
+                    map.clear_o1();
+                    reference.clear_o1();
+                }
+                let key = i % 113;
+                let expected = match reference.get(&key) {
+                    Some(&v) => (v, false),
+                    None => {
+                        reference.insert(key, i);
+                        (i, true)
+                    }
+                };
+                assert_eq!(map.get_or_insert_with(key, || i), expected);
+                assert_eq!(map.get_or_insert_with(key, || panic!("hit allocated")), (expected.0, false));
+                assert_eq!(map.generation(), reference.generation());
+                assert_eq!(map.capacity(), reference.capacity());
+                assert_eq!(map.len(), reference.len());
+                for k in 0..113 {
+                    assert_eq!(map.get(&k), reference.get(&k));
+                }
+            }
+        }
     }
 
     #[test]
