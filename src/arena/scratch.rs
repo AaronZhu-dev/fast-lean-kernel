@@ -165,39 +165,57 @@ impl<K: Eq, V> GenMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
-    /// Retain only current-generation entries satisfying `pred`, rebuilding open-addressing probe
-    /// chains only if at least one entry is removed.
+    /// Retain current entries in place. Only keys beyond a deletion in
+    /// the same probe cluster can need relocation.
     pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
         if self.len == 0 {
             return;
         }
-        let cur_gen = self.gen;
-        let mut any_dropped = false;
-        for (g, k, v) in self.slots.iter().flatten() {
-            if *g == cur_gen && !pred(k, v) {
-                any_dropped = true;
-                break;
-            }
-        }
-        if !any_dropped {
-            return;
-        }
+        let gen = self.gen;
         let mask = self.mask;
-        let mut survivors = Vec::with_capacity(self.len);
-        for slot in &mut self.slots {
-            if let Some((g, k, v)) = slot.take() {
-                if g == cur_gen && pred(&k, &v) {
-                    survivors.push((k, v));
+        let slots = &mut self.slots;
+        // Start after an existing gap, so even a cluster crossing slot zero
+        // is visited in probe order. A stale generation is also a gap.
+        let Some(gap) = slots.iter().rposition(|s| !matches!(s, Some((g, ..)) if *g == gen)) else {
+            // A full fixed table has no cluster boundary. Rebuild without
+            // invoking the normal insertion policy (which can evict entries).
+            if slots.iter().flatten().all(|(_, k, v)| pred(k, v)) {
+                return;
+            }
+            let survivors: Vec<_> = slots.iter_mut().filter_map(Option::take)
+                .filter(|(_, k, v)| pred(k, v)).collect();
+            self.len = 0;
+            for (_, k, v) in survivors {
+                let result = self.try_insert(k, v);
+                debug_assert!(matches!(result, Ok(None)));
+            }
+            return;
+        };
+
+        let mut dirty = false;
+        for offset in 1..slots.len() {
+            let i = (gap + offset) & mask;
+            let Some((g, key, value)) = &slots[i] else {
+                dirty = false;
+                continue;
+            };
+            if *g != gen {
+                dirty = false;
+            } else if !pred(key, value) {
+                slots[i] = None;
+                self.len -= 1;
+                dirty = true;
+            } else if dirty {
+                // This key was reachable before filtering. The first gap
+                // from its home through i is either a deletion or i itself.
+                let mut dst = hash_key(key) & mask;
+                while dst != i && matches!(&slots[dst], Some((g, ..)) if *g == gen) {
+                    dst = (dst + 1) & mask;
+                }
+                if dst != i {
+                    slots[dst] = slots[i].take();
                 }
             }
-        }
-        self.len = survivors.len();
-        for (k, v) in survivors {
-            let mut idx = hash_key(&k) & mask;
-            while self.slots[idx].is_some() {
-                idx = (idx + 1) & mask;
-            }
-            self.slots[idx] = Some((cur_gen, k, v));
         }
     }
 
@@ -1092,6 +1110,30 @@ impl ScratchArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retain_current_preserves_wrapping_clusters_and_stale_gaps() {
+        let keys: Vec<u32> = (0..).filter(|k| hash_key(k) & 7 == 6).take(8).collect();
+        let mut map = GenMap::with_capacity_pow2(8);
+        for n in 1..=8 {
+            for keep in 0..(1u32 << n) {
+                map.clear_o1();
+                for (i, &k) in keys.iter().take(n).enumerate() {
+                    map.insert(k, i);
+                }
+                let gen = map.generation();
+                map.retain_current(|_, &i| keep & (1 << i) != 0);
+                assert_eq!(map.generation(), gen);
+                assert_eq!(map.len(), keep.count_ones() as usize);
+                for (i, k) in keys.iter().enumerate() {
+                    assert_eq!(map.get(k).copied(), (keep & (1 << i) != 0).then_some(i));
+                }
+                for (i, &k) in keys.iter().enumerate() {
+                    assert_eq!(map.try_insert(k, i), Ok((keep & (1 << i) != 0).then_some(i)));
+                }
+            }
+        }
+    }
 
     #[test]
     fn prehashed_entries_survive_collisions_growth_and_clear() {
