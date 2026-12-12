@@ -1822,14 +1822,14 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                                 key_args[i] = canonicalize_val_key(tc, sp_node.arg);
                                             }
                                         }
-                                        let key = ValAppMemoKey {
+                                        let key = Prehashed::new(ValAppMemoKey {
                                             name,
                                             levels: const_ls,
                                             arity: arity as u8,
                                             args: key_args,
-                                        };
+                                        });
                                         let rem_len = spine_len - arity as u32;
-                                        if let Some(&cached) = val_app_memo.get(&key) {
+                                        if let Some(&cached) = val_app_memo.get_prehashed(&key) {
                                             if rem_len == 0 {
                                                 state = EvalState::ReturnVal(cached);
                                             } else {
@@ -2074,7 +2074,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => true,
                         };
                         if !skip_memo && admit && val_app_memo.generation() == gen {
-                            val_app_memo.insert(key, ret_val);
+                            val_app_memo.insert_prehashed(key, ret_val);
                         }
                         if spine_len == 0 {
                             state = EvalState::ReturnVal(ret_val);

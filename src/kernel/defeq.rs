@@ -51,7 +51,7 @@ pub(crate) struct DefEqValScratch {
     /// Open-expression `is_prop` fallback cache.
     expr_prop_cache: GenMap<ExprId, bool>,
     /// Session-scoped NbE memos swapped into `WhnfEvalScratch` across `is_def_eq_val` reductions.
-    pub(crate) thunk_delta_memo: GenMap<u64, ValId>,
+    pub(crate) thunk_delta_memo: GenMap<whnf::DeltaKey, ValId>,
     pub(crate) val_app_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
     pub(crate) rec_ih_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,

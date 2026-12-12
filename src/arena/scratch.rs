@@ -27,6 +27,27 @@ fn hash_key<K: Hash>(key: &K) -> usize {
     x as usize
 }
 
+/// Carry a large key through a suspended computation without hashing it
+/// again on insertion. The hash is independent of capacity and generation.
+/// A probe always checks the full key, even after a resize or collision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prehashed<K> {
+    key: K,
+    hash: usize,
+}
+
+impl<K: Hash> Prehashed<K> {
+    #[inline]
+    pub(crate) fn new(key: K) -> Self {
+        Self { hash: hash_key(&key), key }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &K {
+        &self.key
+    }
+}
+
 /// O(1)-clearable power-of-2 open-addressing hash map using `u32` generation counters.
 ///
 /// Clearing increments `gen` in O(1) without touching `slots` (except on `u32` wraparound once
@@ -183,8 +204,18 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
     /// Look up `key` in the current generation.
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
+        self.probe(key, hash_key(key))
+    }
+
+    #[inline]
+    pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
+        self.probe(key.key(), key.hash)
+    }
+
+    #[inline]
+    fn probe(&self, key: &K, hash: usize) -> Option<&V> {
         let cap = self.slots.len();
-        let mut idx = hash_key(key) & self.mask;
+        let mut idx = hash & self.mask;
         for _ in 0..cap {
             match &self.slots[idx] {
                 Some((g, k, v)) if *g == self.gen => {
@@ -262,6 +293,12 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
     /// tables evict the home slot for `key` when 100% full.
     #[inline]
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
+        self.insert_prehashed(Prehashed::new(key), val)
+    }
+
+    #[inline]
+    pub(crate) fn insert_prehashed(&mut self, entry: Prehashed<K>, val: V) -> Option<V> {
+        let Prehashed { key, hash } = entry;
         if self.slots.len() < self.max_cap && self.len * 2 >= self.slots.len() {
             self.grow();
         } else if self.slots.len() >= self.max_cap
@@ -271,7 +308,7 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
             self.clear_o1();
         }
         let cap = self.slots.len();
-        let start = hash_key(&key) & self.mask;
+        let start = hash & self.mask;
         let mut idx = start;
         for _ in 0..cap {
             match &mut self.slots[idx] {
@@ -1055,6 +1092,33 @@ impl ScratchArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn prehashed_entries_survive_collisions_growth_and_clear() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Collision(u32);
+        impl std::hash::Hash for Collision {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+                h.write_u32(1);
+            }
+        }
+        let mut map = GenMap::with_growable_pow2(2, 128);
+        let delayed = Prehashed::new(Collision(100));
+        assert_eq!(map.get_prehashed(&delayed), None);
+        for i in 0..48 {
+            assert_eq!(map.insert(Collision(i), i), None);
+        }
+        assert_eq!(map.insert_prehashed(delayed, 1), None);
+        assert_eq!(map.insert_prehashed(delayed, 2), Some(1));
+        assert_eq!(map.get(&Collision(100)), Some(&2));
+        for i in 0..48 {
+            assert_eq!(map.get_prehashed(&Prehashed::new(Collision(i))), Some(&i));
+        }
+        map.clear_o1();
+        assert_eq!(map.get_prehashed(&delayed), None);
+        assert_eq!(map.insert_prehashed(delayed, 3), None);
+        assert_eq!(map.get(&Collision(100)), Some(&3));
+    }
 
     #[test]
     fn gen_map_basic_insert_get_update_clear() {

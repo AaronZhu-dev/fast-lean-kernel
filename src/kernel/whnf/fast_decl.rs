@@ -205,7 +205,7 @@ pub(super) fn get_minor_lam_info(
 #[inline]
 pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLeaf {
     match *tc.nbe.get_val(val) {
-        NbeVal::LitNatSmall(n) => SmallValLeaf::Nat(n),
+        NbeVal::LitNatSmall(n) => SmallValLeaf::Nat(MemoNat(n.to_ne_bytes())),
         NbeVal::Sort(l) => SmallValLeaf::Sort(l),
         NbeVal::ConstLazy {
             name,
@@ -221,7 +221,7 @@ pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLea
                     }
                     if hot.tag == ExprTag::LitNat && hot.c == 0 {
                         let n = (hot.a as u64) | ((hot.b as u64) << 32);
-                        return SmallValLeaf::Nat(n);
+                        return SmallValLeaf::Nat(MemoNat(n.to_ne_bytes()));
                     }
                     let ls = if (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
                         lsubst

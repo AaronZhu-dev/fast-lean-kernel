@@ -182,8 +182,8 @@ impl Collector {
         tc: &mut TcState<'_>,
         state: &EvalState,
         frames: &[WhnfFrame],
-        fvars: &GenMap<u64, ValId>,
-        closed: &GenMap<u64, ValId>,
+        fvars: &GenMap<DeltaKey, ValId>,
+        closed: &GenMap<DeltaKey, ValId>,
     ) {
         self.collect_with_roots(tc, state, frames, fvars, closed, None, None, &[], None, None);
     }
@@ -196,11 +196,11 @@ impl Collector {
         tc: &mut TcState<'_>,
         state: &EvalState,
         frames: &[WhnfFrame],
-        fvars: &GenMap<u64, ValId>,
-        closed: &GenMap<u64, ValId>,
-        thunk_delta: Option<&mut GenMap<u64, ValId>>,
+        fvars: &GenMap<DeltaKey, ValId>,
+        closed: &GenMap<DeltaKey, ValId>,
+        thunk_delta: Option<&mut GenMap<DeltaKey, ValId>>,
         val_app_memo: Option<&mut GenMap<ValAppMemoKey, ValId>>,
-        memo_app_keys: &[ValAppMemoKey],
+        memo_app_keys: &[Prehashed<ValAppMemoKey>],
         lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
         defeq_gc: Option<&mut DefEqGcRoots<'_>>,
     ) {
@@ -273,7 +273,7 @@ impl Collector {
             }
         }
         for key in memo_app_keys {
-            key.for_each_val(|v| pending.push(Root::Val(v)));
+            key.key().for_each_val(|v| pending.push(Root::Val(v)));
         }
         // Frames borrow ValSliceRefs from this stack buffer. Include the whole
         // live buffer, including any slices owned by suspended outer evaluators.
@@ -772,7 +772,7 @@ mod tests {
             &empty,
             None,
             Some(&mut val_app_memo),
-            &[active_frame_key],
+            &[Prehashed::new(active_frame_key)],
             Some(&mut lam_nat_memo),
             None,
         );

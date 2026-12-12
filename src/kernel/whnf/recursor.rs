@@ -78,13 +78,13 @@ fn alloc_single_rec_ih<const INTERN: bool>(
                 *slot = canonicalize_val_key(tc, arg);
             }
             key_args[prefix_count] = canonicalize_val_key(tc, rec_field_val);
-            let key = ValAppMemoKey {
+            let key = Prehashed::new(ValAppMemoKey {
                 name: rec.name,
                 levels: const_ls,
                 arity: (prefix_count + 1) as u8,
                 args: key_args,
-            };
-            if let Some(&cached) = memo.get(&key) {
+            });
+            if let Some(&cached) = memo.get_prehashed(&key) {
                 return cached;
             }
             let mut rec_sp = alloc_spine_mode::<INTERN>(
@@ -109,7 +109,7 @@ fn alloc_single_rec_ih<const INTERN: bool>(
                     alloc_delta,
                 },
             );
-            memo.insert(key, ih);
+            memo.insert_prehashed(key, ih);
             return ih;
         }
     }

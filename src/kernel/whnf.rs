@@ -6,7 +6,7 @@ use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::NativeNatBinOp;
-use crate::arena::scratch::{GenMap, TypedBumpArena, SMALL_NAT_COUNT};
+use crate::arena::scratch::{GenMap, Prehashed, TypedBumpArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
     big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
@@ -456,10 +456,22 @@ struct MinorLamInfo {
     used_fields: u64,
 }
 
+/// Keep the full literal without imposing u64 alignment on every leaf
+/// in a closure key. Hash it exactly like the original integer.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct MemoNat([u8; 8]);
+
+impl std::hash::Hash for MemoNat {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(u64::from_ne_bytes(self.0));
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 enum SmallValLeaf {
     Val(ValId),
-    Nat(u64),
+    Nat(MemoNat),
     Sort(LevelId),
     Const0(NameId, LevelSliceId),
     ClosedThunk(ExprId, LevelSubstId),
@@ -2462,17 +2474,17 @@ impl std::fmt::Debug for QuotRedKind {
 #[derive(Debug)]
 pub(crate) struct WhnfEvalScratch {
     stack: Vec<WhnfFrame>,
-    closed_memo: GenMap<u64, ValId>,
-    fvar_memo: GenMap<u64, ValId>,
+    closed_memo: GenMap<DeltaKey, ValId>,
+    fvar_memo: GenMap<DeltaKey, ValId>,
     /// Protects outer shared `ValId` thunks from in-place mutation during `DeltaMode::Full`
     /// sub-evaluations inside `is_def_eq_val`, while preserving O(1) sharing across the sub-eval.
-    thunk_delta_memo: GenMap<u64, ValId>,
+    thunk_delta_memo: GenMap<DeltaKey, ValId>,
     /// Canonical value-level memoization for recursive `FastDecl::PeeledBody` applications
     /// (`DeltaMode::Full` only, e.g. `List.brecOn`, `List.brecOn.go`, `List.get?Internal`).
     val_app_memo: GenMap<ValAppMemoKey, ValId>,
     /// Side-stack holding `ValAppMemoKey` payloads for active `WhnfFrame::MemoApp` frames so
     /// `WhnfFrame` stays compact.
-    memo_app_keys: Vec<ValAppMemoKey>,
+    memo_app_keys: Vec<Prehashed<ValAppMemoKey>>,
     /// Session-local memoization for `SingleRecMinor` `MemoConst` induction hypotheses,
     /// cleared in O(1) before GC so recursive chains never stall ephemeron fixpoint rounds.
     rec_ih_memo: GenMap<ValAppMemoKey, ValId>,
@@ -2542,19 +2554,36 @@ impl WhnfEvalScratch {
     }
 }
 
-#[inline(always)]
-fn closed_memo_key(expr: ExprId, delta: DeltaMode) -> u64 {
-    ((expr.0 as u64) << 2) | (delta as u64)
+/// Keep the entire handle, including the scratch bit. The mode has
+/// unused discriminants, so an optional (generation, key, value) slot
+/// fits in 16 bytes on x86-64 without a separate presence flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeltaKey {
+    id: u32,
+    mode: DeltaMode,
+}
+
+impl std::hash::Hash for DeltaKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        // Preserve the existing hash and probe order, including on growth.
+        h.write_u64((u64::from(self.id) << 2) | self.mode as u64);
+    }
 }
 
 #[inline(always)]
-fn fvar_memo_key(fvar: FVarId, delta: DeltaMode) -> u64 {
-    ((fvar.0 as u64) << 2) | (delta as u64)
+fn closed_memo_key(expr: ExprId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: expr.0, mode }
 }
 
 #[inline(always)]
-fn thunk_delta_key(val: ValId, delta: DeltaMode) -> u64 {
-    ((val.0 as u64) << 2) | (delta as u64)
+fn fvar_memo_key(fvar: FVarId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: fvar.0, mode }
+}
+
+#[inline(always)]
+fn thunk_delta_key(val: ValId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: val.0, mode }
 }
 
 enum EvalState {

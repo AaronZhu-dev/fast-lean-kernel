@@ -204,16 +204,15 @@ pub(super) fn is_trivial_readback_atom(val: &NbeVal) -> bool {
 pub(super) fn readback_val_with_closed_harvest<'a>(
     tc: &mut TcState<'a>,
     root_val: ValId,
-    closed_memo: &GenMap<u64, ValId>,
+    closed_memo: &GenMap<DeltaKey, ValId>,
 ) -> Result<ExprId, KernelError> {
     let val_mark = tc.scratch.val_buf.len();
     let mut rs = tc.scratch.take_rb_scratch();
     let res = match readback_val_inner(tc, root_val, &mut rs) {
         Ok(res) => {
-            let full_tag = DeltaMode::Full as u64;
             let mut harvested = 0usize;
             for (&key, &vid) in closed_memo.entries_current() {
-                if (key & 3) != full_tag {
+                if key.mode != DeltaMode::Full {
                     continue;
                 }
                 if !matches!(
@@ -222,7 +221,7 @@ pub(super) fn readback_val_with_closed_harvest<'a>(
                 ) {
                     continue;
                 }
-                let expr = ExprId((key >> 2) as u32);
+                let expr = ExprId(key.id);
                 if tc.scratch.whnf_cache.contains_key(&expr.0) {
                     continue;
                 }

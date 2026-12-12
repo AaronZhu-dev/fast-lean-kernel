@@ -3,6 +3,84 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 
 #[test]
+fn recursive_memo_preserves_high_natural_bits_and_live_values() {
+    use std::hash::{Hash, Hasher};
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let mut map = GenMap::with_growable_pow2(2, 64);
+    let mut keys = Vec::new();
+    for n in [0, 1, 1 << 32, (1 << 32) | 1, 1 << 63, u64::MAX] {
+        let v = tc.nbe.alloc_val(NbeVal::LitNatSmall(n));
+        let leaf = canonicalize_val_leaf(&tc, v);
+        let SmallValLeaf::Nat(bits) = leaf else {
+            panic!("expected a natural key");
+        };
+        let mut before = rustc_hash::FxHasher::default();
+        let mut after = rustc_hash::FxHasher::default();
+        n.hash(&mut before);
+        bits.hash(&mut after);
+        assert_eq!(before.finish(), after.finish());
+        let key = ValAppMemoKey {
+            name: NameId::ANONYMOUS,
+            levels: EMPTY_LEVEL_SLICE,
+            arity: 1,
+            args: [
+                SmallValKey::Closure2(
+                    0, ExprId(1), EMPTY_LEVEL_SUBST, leaf, SmallValLeaf::Val(ValId(9)),
+                ),
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+            ],
+        };
+        let prepared = Prehashed::new(key);
+        assert_eq!(map.insert_prehashed(prepared, v), None);
+        keys.push((key, v));
+    }
+    for (key, v) in keys {
+        assert_eq!(map.get(&key), Some(&v));
+        assert!(key.all_vals_live(|id| id == ValId(9)));
+        assert!(!key.all_vals_live(|_| false));
+    }
+}
+
+#[test]
+fn delta_keys_preserve_all_id_bits_and_modes_across_reuse() {
+    use std::hash::{Hash, Hasher};
+    let mut memo = GenMap::with_growable_pow2(2, 128);
+    let ids = [0, 1, 1 << 30, 1 << 31, (1 << 31) | 1, u32::MAX];
+    let modes = [
+        DeltaMode::Off,
+        DeltaMode::AbbrevNat,
+        DeltaMode::AbbrevStrict,
+        DeltaMode::Full,
+    ];
+    let mut entries = Vec::new();
+    for id in ids {
+        for mode in modes {
+            let key = closed_memo_key(ExprId(id), mode);
+            let mut old = rustc_hash::FxHasher::default();
+            let mut new = rustc_hash::FxHasher::default();
+            ((u64::from(id) << 2) | mode as u64).hash(&mut old);
+            key.hash(&mut new);
+            assert_eq!(old.finish(), new.finish());
+            let val = ValId(entries.len() as u32);
+            assert_eq!(memo.insert(key, val), None);
+            entries.push((key, val));
+        }
+    }
+    assert_eq!(memo.len(), entries.len());
+    for (key, val) in &entries {
+        assert_eq!(memo.get(key), Some(val));
+    }
+    memo.clear_o1();
+    for (key, _) in entries {
+        assert_eq!(memo.get(&key), None);
+    }
+    assert_eq!(memo.values_current().count(), 0);
+}
+
+#[test]
 fn small_nat_prefix_is_shared_across_modes_and_never_recycled() {
     let arena = GlobalArena::new();
     let mut tc = TcState::new(&arena);
@@ -289,6 +367,50 @@ fn open_application_descent_preserves_capture_metadata_and_universe_instantiatio
     for (root, expected) in [(poly_zero, prop), (poly_one, sort_one)] {
         let reduced = whnf(&env, &mut tc, root).unwrap();
         assert_expr_struct_eq(&tc.pool, reduced, expected);
+    }
+}
+
+#[test]
+fn closed_prefix_resumes_the_callers_spine_across_metadata_and_modes() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let domain = arena.intern_sort(one);
+    let ident = arena.intern_bvar(0);
+    let inner = arena.intern_lam(NameId::ANONYMOUS, domain, ident, BinderInfo::Default);
+    let outer = arena.intern_lam(NameId::ANONYMOUS, domain, inner, BinderInfo::Default);
+    let prefix = arena.intern_app(outer, prop);
+    let wrapped = arena.intern_mdata(prefix);
+    let q = arena.intern_name_str(NameId::ANONYMOUS, "Q");
+    arena.push_decl(Decl::Axiom {
+        name: q, level_params: Box::new([]), ty: domain, is_unsafe: false,
+    });
+    let q_expr = arena.intern_const(q, &[]);
+    let first = arena.intern_app(wrapped, prop);
+    let second = arena.intern_app(wrapped, q_expr);
+    let (env, mut tc) = setup_env(&arena);
+    let mut ws = WhnfEvalScratch::new();
+    for mode in [DeltaMode::Off, DeltaMode::Full] {
+        assert!(ws.closed_memo.get(&closed_memo_key(prefix, mode)).is_none());
+        for expr in [first, second] {
+            let initial = EvalState::EvalExpr {
+                expr, env: EMPTY_ENV, env_len: 0, lsubst: EMPTY_LEVEL_SUBST,
+                spine: EMPTY_SPINE, spine_len: 0,
+            };
+            let result = eval_state_to_val::<true>(
+                &env, &mut tc, mode, initial, false, None, &mut ws, None,
+            ).unwrap();
+            let &cached = ws.closed_memo.get(&closed_memo_key(prefix, mode)).unwrap();
+            assert!(matches!(tc.nbe.get_val(cached), NbeVal::Lam { .. }));
+            if expr == first {
+                assert!(matches!(tc.nbe.get_val(result), NbeVal::Sort(LevelId::ZERO)));
+            } else {
+                assert!(matches!(
+                    tc.nbe.get_val(result),
+                    NbeVal::ConstLazy { name, spine: EMPTY_SPINE, .. } if *name == q
+                ));
+            }
+        }
     }
 }
 
