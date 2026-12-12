@@ -754,11 +754,25 @@ enum TopPayload {
 /// line in JsonCursor, which handles other field orders, whitespace and escapes.
 struct Compact<'a>(&'a [u8]);
 
-impl Compact<'_> {
+impl<'a> Compact<'a> {
     #[inline]
     fn take(&mut self, literal: &[u8]) -> Option<()> {
         self.0 = self.0.strip_prefix(literal)?;
         Some(())
+    }
+
+    /// Called just after the opening quote. Leave escapes and invalid strings
+    /// to JsonCursor, including a newline before the closing quote.
+    #[inline]
+    fn unescaped_str(&mut self) -> Option<&'a str> {
+        let end = memchr2(b'"', b'\\', self.0)?;
+        let raw = &self.0[..end];
+        if self.0[end] != b'"' || raw.iter().any(|&b| b < 0x20) {
+            return None;
+        }
+        let s = std::str::from_utf8(raw).ok()?;
+        self.0 = &self.0[end + 1..];
+        Some(s)
     }
 
     #[inline]
@@ -838,11 +852,12 @@ impl Compact<'_> {
 
     #[inline]
     fn end(&mut self) -> Option<()> {
-        self.take(b"}")?;
-        if !self.0.is_empty() {
-            self.take(b"\n")?;
+        // Match the usual two-byte suffix with a single prefix check.
+        if self.take(b"}\n").is_some() || self.take(b"}\r\n").is_some() {
+            return Some(());
         }
-        Some(())
+        (self.0.len() == 1).then_some(())?;
+        self.take(b"}")
     }
 }
 
@@ -1220,6 +1235,11 @@ impl NdjsonParser {
                         c.end()?;
                         (id, Ok(self.arena.intern_nat_u64(v)))
                     }
+                    b's' if c.take(br#"strVal":""#).is_some() => {
+                        let s = c.unescaped_str()?;
+                        c.end()?;
+                        (id, Ok(self.arena.intern_str(s)))
+                    }
                     b's' => {
                         c.take(br#"sort":"#)?;
                         let u = c.number()?;
@@ -1311,14 +1331,8 @@ impl NdjsonParser {
                 c.take(br#","str":{"pre":"#)?;
                 let pre = c.number()?;
                 c.take(br#","str":""#)?;
-                let end = memchr2(b'"', b'\\', c.0)?;
-                let raw = &c.0[..end];
-                if raw.iter().any(|&b| b < 0x20) {
-                    return None;
-                }
-                let name = std::str::from_utf8(raw).ok()?;
-                c.0 = &c.0[end..];
-                c.take(b"\"}")?;
+                let name = c.unescaped_str()?;
+                c.take(b"}")?;
                 c.end()?;
                 return Some(self.get_name(pre, line).and_then(|parent| {
                     let name = self.arena.intern_name_str(parent, name);
@@ -2540,8 +2554,11 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
             continue;
         }
 
-        if let Some(last_nl) = memrchr(b'\n', &buf[..valid]) {
-            let split = last_nl + 1;
+        // The carried prefix ends after the previous read's last newline.
+        // Searching it again on short reads makes a long record quadratic.
+        let start = valid - n;
+        if let Some(last_nl) = memrchr(b'\n', &buf[start..valid]) {
+            let split = start + last_nl + 1;
             if let Err(err) = parse_complete_slice(
                 &mut parser,
                 &buf[..split],
@@ -3063,6 +3080,78 @@ mod tests {
             let err = parse_ndjson(doc.as_bytes()).unwrap_err();
             assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
         }
+    }
+
+    #[test]
+    fn compact_crlf_strings_and_apps_preserve_record_boundaries() {
+        let doc = concat!(
+            "{\"ie\":0,\"strVal\":\"α 🦀\"}\r\n",
+            "{\"ie\":1,\"sort\":0}\r\n",
+            "{\"app\":{\"arg\":0,\"fn\":1},\"ie\":2}\r\n",
+            "{\"ie\":3,\"strVal\":\"\"}"
+        );
+        let mut parser = NdjsonParser::with_input_len(doc.len());
+        let mut rest = doc.as_bytes();
+        for line in 1..=4 {
+            rest = parser
+                .compact_line(rest, line)
+                .expect("compact record")
+                .unwrap();
+        }
+        assert!(rest.is_empty());
+        assert_eq!(parser.arena.num_exprs(), 4);
+        assert_eq!(parser.arena.get_lit_str(ExprId(0)), "α 🦀");
+        assert_eq!(parser.arena.get_lit_str(ExprId(3)), "");
+
+        for invalid in [
+            b"{\"ie\":4,\"strVal\":\"bad\nline\"}\r\n".as_slice(),
+            b"{\"ie\":4,\"strVal\":\"\xff\"}\r\n",
+            b"{\"ie\":4,\"strVal\":\"x\",\"ie\":5}\r\n",
+            b"{\"ie\":4,\"strVal\":\"x\"}\rx\n",
+            b"{\"ie\":4,\"strVal\":\"\\uD800\"}\r\n",
+        ] {
+            assert!(parser.compact_line(invalid, 5).is_none());
+            assert_eq!(parse_ndjson(invalid).unwrap_err().code, "PARSE_ERROR");
+        }
+        assert_eq!(parser.arena.num_exprs(), 4);
+        let escaped = b"{\"ie\":4,\"strVal\":\"a\\u000ab\"}\r\n";
+        assert!(parser.compact_line(escaped, 5).is_none());
+        assert_eq!(
+            parse_ndjson(escaped).unwrap().get_lit_str(ExprId(0)),
+            "a\nb"
+        );
+    }
+
+    #[test]
+    fn streaming_short_reads_preserve_partial_records_and_digest() {
+        struct ShortReads<'a>(&'a [u8]);
+        impl std::io::Read for ShortReads<'_> {
+            fn read(&mut self, dst: &mut [u8]) -> std::io::Result<usize> {
+                let n = dst.len().min(7).min(self.0.len());
+                dst[..n].copy_from_slice(&self.0[..n]);
+                self.0 = &self.0[n..];
+                Ok(n)
+            }
+        }
+        let payload = "α".repeat(65_536);
+        let doc = format!(
+            "{{\"ie\":0,\"sort\":0}}\r\n{{\"ie\":1,\"strVal\":\"{payload}\"}}\r\n{{\"ie\":2,\"sort\":0}}"
+        );
+        let raw = doc.as_bytes();
+        let (result, summary) = parse_ndjson_reader_inner(
+            &mut ShortReads(raw),
+            0,
+            raw.len() as u64,
+            "<short>",
+            true,
+            128,
+        )
+        .unwrap();
+        let arena = result.unwrap();
+        assert_eq!(arena.num_exprs(), 2);
+        assert_eq!(arena.get_lit_str(ExprId(1)), payload);
+        assert_eq!(summary.bytes_read, raw.len() as u64);
+        assert_eq!(summary.sha256, Some(crate::receipt::sha256_hex(raw)));
     }
 
     #[test]

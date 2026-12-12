@@ -459,14 +459,28 @@ struct SelectiveRemap {
     names: Vec<u32>,
     levels: Vec<u32>,
     exprs: Vec<u32>,
+    // Reuse traversal storage across all declaration roots of one shard.
+    // All three stacks are drained before returning to the caller.
+    name_chain: Vec<NameId>,
+    level_stack: Vec<LevelId>,
+    expr_stack: Vec<ExprId>,
+    const_levels: Vec<LevelId>,
 }
 
 impl SelectiveRemap {
     fn new(src: &GlobalArena) -> Self {
+        let mut names = vec![u32::MAX; src.num_names()];
+        let mut levels = vec![u32::MAX; src.num_levels()];
+        names[NameId::ANONYMOUS.0 as usize] = NameId::ANONYMOUS.0;
+        levels[LevelId::ZERO.0 as usize] = LevelId::ZERO.0;
         Self {
-            names: vec![u32::MAX; src.num_names()],
-            levels: vec![u32::MAX; src.num_levels()],
+            names,
+            levels,
             exprs: vec![u32::MAX; src.num_exprs()],
+            name_chain: Vec::new(),
+            level_stack: Vec::new(),
+            expr_stack: Vec::new(),
+            const_levels: Vec::new(),
         }
     }
 
@@ -474,23 +488,15 @@ impl SelectiveRemap {
         if self.names[root.0 as usize] != u32::MAX {
             return NameId(self.names[root.0 as usize]);
         }
-        let mut chain = Vec::new();
         let mut cur = root;
         while self.names[cur.0 as usize] == u32::MAX {
-            chain.push(cur);
+            self.name_chain.push(cur);
             match src.get_name(cur) {
-                NameNode::Anonymous => {
-                    self.names[cur.0 as usize] = NameId::ANONYMOUS.0;
-                    chain.pop();
-                    break;
-                }
+                NameNode::Anonymous => break,
                 NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => cur = *parent,
             }
         }
-        while let Some(nid) = chain.pop() {
-            if self.names[nid.0 as usize] != u32::MAX {
-                continue;
-            }
+        while let Some(nid) = self.name_chain.pop() {
             let interned = match src.get_name(nid) {
                 NameNode::Anonymous => NameId::ANONYMOUS,
                 NameNode::Num { parent, n } => {
@@ -511,46 +517,45 @@ impl SelectiveRemap {
         if self.levels[root.0 as usize] != u32::MAX {
             return LevelId(self.levels[root.0 as usize]);
         }
-        let mut stack: Vec<(LevelId, bool)> = vec![(root, false)];
-        while let Some((lid, expanded)) = stack.pop() {
+        self.level_stack.push(root);
+        while let Some(&lid) = self.level_stack.last() {
             if self.levels[lid.0 as usize] != u32::MAX {
+                self.level_stack.pop();
                 continue;
             }
             let node = src.get_level(lid);
-            if !expanded {
-                stack.push((lid, true));
-                match node {
-                    LevelNode::Zero | LevelNode::Param(_) => {}
-                    LevelNode::Succ(a) => {
-                        if self.levels[a.0 as usize] == u32::MAX {
-                            stack.push((a, false));
-                        }
+            let remapped = match node {
+                LevelNode::Zero => LevelNode::Zero,
+                LevelNode::Param(n) => LevelNode::Param(self.copy_name(src, dst, n)),
+                LevelNode::Succ(a) => {
+                    let child = self.levels[a.0 as usize];
+                    if child == u32::MAX {
+                        self.level_stack.push(a);
+                        continue;
                     }
-                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
-                        if self.levels[b.0 as usize] == u32::MAX {
-                            stack.push((b, false));
+                    LevelNode::Succ(LevelId(child))
+                }
+                LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                    let lhs = self.levels[a.0 as usize];
+                    let rhs = self.levels[b.0 as usize];
+                    if lhs == u32::MAX || rhs == u32::MAX {
+                        if rhs == u32::MAX && a != b {
+                            self.level_stack.push(b);
                         }
-                        if self.levels[a.0 as usize] == u32::MAX {
-                            stack.push((a, false));
+                        if lhs == u32::MAX {
+                            self.level_stack.push(a);
                         }
+                        continue;
+                    }
+                    if matches!(node, LevelNode::Max(..)) {
+                        LevelNode::Max(LevelId(lhs), LevelId(rhs))
+                    } else {
+                        LevelNode::IMax(LevelId(lhs), LevelId(rhs))
                     }
                 }
-            } else {
-                let remapped = match node {
-                    LevelNode::Zero => LevelNode::Zero,
-                    LevelNode::Succ(a) => LevelNode::Succ(LevelId(self.levels[a.0 as usize])),
-                    LevelNode::Max(a, b) => LevelNode::Max(
-                        LevelId(self.levels[a.0 as usize]),
-                        LevelId(self.levels[b.0 as usize]),
-                    ),
-                    LevelNode::IMax(a, b) => LevelNode::IMax(
-                        LevelId(self.levels[a.0 as usize]),
-                        LevelId(self.levels[b.0 as usize]),
-                    ),
-                    LevelNode::Param(n) => LevelNode::Param(self.copy_name(src, dst, n)),
-                };
-                self.levels[lid.0 as usize] = dst.intern_level(remapped).0;
-            }
+            };
+            self.levels[lid.0 as usize] = dst.intern_level(remapped).0;
+            self.level_stack.pop();
         }
         LevelId(self.levels[root.0 as usize])
     }
@@ -559,103 +564,107 @@ impl SelectiveRemap {
         if self.exprs[root.0 as usize] != u32::MAX {
             return ExprId(self.exprs[root.0 as usize]);
         }
-        let mut stack: Vec<(ExprId, bool)> = vec![(root, false)];
-        let mut lvls_buf: Vec<LevelId> = Vec::new();
-        while let Some((eid, expanded)) = stack.pop() {
+        // Leave a parent on the stack only while its uncopied children are
+        // processed, in source order. Leaves and fully shared applications
+        // finish on the first visit, without a separate expansion frame.
+        self.expr_stack.push(root);
+        while let Some(&eid) = self.expr_stack.last() {
             if self.exprs[eid.0 as usize] != u32::MAX {
+                self.expr_stack.pop();
                 continue;
             }
             let e = src.get_expr(eid);
-            if !expanded {
-                stack.push((eid, true));
-                match e.tag {
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        if self.exprs[e.b as usize] == u32::MAX {
-                            stack.push((ExprId(e.b), false));
-                        }
-                        if self.exprs[e.a as usize] == u32::MAX {
-                            stack.push((ExprId(e.a), false));
-                        }
-                    }
-                    ExprTag::LetE => {
-                        if self.exprs[e.c as usize] == u32::MAX {
-                            stack.push((ExprId(e.c), false));
-                        }
-                        if self.exprs[e.b as usize] == u32::MAX {
-                            stack.push((ExprId(e.b), false));
-                        }
-                        if self.exprs[e.a as usize] == u32::MAX {
-                            stack.push((ExprId(e.a), false));
-                        }
-                    }
-                    ExprTag::MData => {
-                        if self.exprs[e.a as usize] == u32::MAX {
-                            stack.push((ExprId(e.a), false));
-                        }
-                    }
-                    ExprTag::Proj => {
-                        if self.exprs[e.c as usize] == u32::MAX {
-                            stack.push((ExprId(e.c), false));
-                        }
-                    }
-                    ExprTag::BVar
-                    | ExprTag::Sort
-                    | ExprTag::Const
-                    | ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::FVar => {}
+            let out = match e.tag {
+                ExprTag::BVar => dst.intern_bvar(e.a),
+                ExprTag::Sort => {
+                    let u = self.copy_level(src, dst, LevelId(e.a));
+                    dst.intern_sort(u)
                 }
-            } else {
-                let out = match e.tag {
-                    ExprTag::BVar => dst.intern_bvar(e.a),
-                    ExprTag::Sort => {
-                        let u = self.copy_level(src, dst, LevelId(e.a));
-                        dst.intern_sort(u)
+                ExprTag::Const => {
+                    let nm = self.copy_name(src, dst, NameId(e.a));
+                    self.const_levels.clear();
+                    for &u in src.get_const_levels_from_hot(e) {
+                        let mapped = self.copy_level(src, dst, u);
+                        self.const_levels.push(mapped);
                     }
-                    ExprTag::Const => {
-                        let nm = self.copy_name(src, dst, NameId(e.a));
-                        lvls_buf.clear();
-                        for &u in src.get_const_levels_from_hot(e) {
-                            lvls_buf.push(self.copy_level(src, dst, u));
+                    dst.intern_const(nm, &self.const_levels)
+                }
+                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                    let a = self.exprs[e.a as usize];
+                    let b = self.exprs[e.b as usize];
+                    if a == u32::MAX || b == u32::MAX {
+                        if b == u32::MAX && e.a != e.b {
+                            self.expr_stack.push(ExprId(e.b));
                         }
-                        dst.intern_const(nm, &lvls_buf)
+                        if a == u32::MAX {
+                            self.expr_stack.push(ExprId(e.a));
+                        }
+                        continue;
                     }
-                    ExprTag::App => {
-                        dst.intern_app(ExprId(self.exprs[e.a as usize]), ExprId(self.exprs[e.b as usize]))
-                    }
-                    ExprTag::Lam | ExprTag::ForallE => {
-                        let b = src.get_binder(e.c);
-                        let nm = self.copy_name(src, dst, b.name);
-                        let da = ExprId(self.exprs[e.a as usize]);
-                        let db = ExprId(self.exprs[e.b as usize]);
+                    if e.tag == ExprTag::App {
+                        dst.intern_app(ExprId(a), ExprId(b))
+                    } else {
+                        let binder = src.get_binder(e.c);
+                        let nm = self.copy_name(src, dst, binder.name);
                         if e.tag == ExprTag::Lam {
-                            dst.intern_lam(nm, da, db, b.info)
+                            dst.intern_lam(nm, ExprId(a), ExprId(b), binder.info)
                         } else {
-                            dst.intern_forall(nm, da, db, b.info)
+                            dst.intern_forall(nm, ExprId(a), ExprId(b), binder.info)
                         }
                     }
-                    ExprTag::LetE => dst.intern_let(
-                        NameId::ANONYMOUS,
-                        ExprId(self.exprs[e.a as usize]),
-                        ExprId(self.exprs[e.b as usize]),
-                        ExprId(self.exprs[e.c as usize]),
-                        e.flags & expr_flags::NON_DEP_LET != 0,
-                    ),
-                    ExprTag::LitNat => match src.get_lit_nat_u64(eid) {
-                        Some(n) => dst.intern_nat_u64(n),
-                        None => dst
-                            .intern_nat_big(src.get_lit_bignat(eid).expect("validated big literal")),
-                    },
-                    ExprTag::LitStr => dst.intern_str(src.get_lit_str(eid)),
-                    ExprTag::MData => dst.intern_mdata(ExprId(self.exprs[e.a as usize])),
-                    ExprTag::Proj => {
-                        let nm = self.copy_name(src, dst, NameId(e.a));
-                        dst.intern_proj(nm, e.b, ExprId(self.exprs[e.c as usize]))
+                }
+                ExprTag::LetE => {
+                    let a = self.exprs[e.a as usize];
+                    let b = self.exprs[e.b as usize];
+                    let c = self.exprs[e.c as usize];
+                    if a == u32::MAX || b == u32::MAX || c == u32::MAX {
+                        if c == u32::MAX && e.c != e.a && e.c != e.b {
+                            self.expr_stack.push(ExprId(e.c));
+                        }
+                        if b == u32::MAX && e.a != e.b {
+                            self.expr_stack.push(ExprId(e.b));
+                        }
+                        if a == u32::MAX {
+                            self.expr_stack.push(ExprId(e.a));
+                        }
+                        continue;
                     }
-                    ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
-                };
-                self.exprs[eid.0 as usize] = out.0;
-            }
+                    dst.intern_let(
+                        NameId::ANONYMOUS,
+                        ExprId(a),
+                        ExprId(b),
+                        ExprId(c),
+                        e.flags & expr_flags::NON_DEP_LET != 0,
+                    )
+                }
+                ExprTag::LitNat => match src.get_lit_nat_u64(eid) {
+                    Some(n) => dst.intern_nat_u64(n),
+                    None => {
+                        dst.intern_nat_big(src.get_lit_bignat(eid).expect("validated big literal"))
+                    }
+                },
+                ExprTag::LitStr => dst.intern_str(src.get_lit_str(eid)),
+                ExprTag::MData => {
+                    let inner = self.exprs[e.a as usize];
+                    if inner == u32::MAX {
+                        self.expr_stack.push(ExprId(e.a));
+                        continue;
+                    }
+                    dst.intern_mdata(ExprId(inner))
+                }
+                ExprTag::Proj => {
+                    let inner = self.exprs[e.c as usize];
+                    if inner == u32::MAX {
+                        self.expr_stack.push(ExprId(e.c));
+                        continue;
+                    }
+                    let nm = self.copy_name(src, dst, NameId(e.a));
+                    dst.intern_proj(nm, e.b, ExprId(inner))
+                }
+                ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
+            };
+            self.exprs[eid.0 as usize] = out.0;
+            self.expr_stack.pop();
         }
         ExprId(self.exprs[root.0 as usize])
     }
@@ -1210,8 +1219,6 @@ fn materialize_wave_proofs(
                 arena,
                 pt.src_val,
             );
-            let stub_decl = arena.decls[slot].clone();
-            let stub_meta = arena.decl_meta[slot];
             let orig_all = pt.all.clone();
             let thm_decl = Decl::Theorem {
                 name: pt.name,
@@ -1221,10 +1228,10 @@ fn materialize_wave_proofs(
                 all: pt.all,
             };
             // Push computes exact DeclMeta without modifying decl_by_name (already mapped to `slot`),
-            // then swap_remove places the full Theorem into `slot` and restores decls.len().
+            // then swap_remove moves the old stub into the undo log without cloning its levels.
             arena.push_decl(thm_decl);
-            arena.decls.swap_remove(slot);
-            arena.decl_meta.swap_remove(slot);
+            let stub_decl = arena.decls.swap_remove(slot);
+            let stub_meta = arena.decl_meta.swap_remove(slot);
             undo_slots.push(UndoTheoremSlot {
                 slot,
                 stub_decl,
@@ -1676,4 +1683,60 @@ where
     summary.elapsed = total_start.elapsed();
     summary.loading_time = summary.elapsed.saturating_sub(hook_time);
     Ok((arena, summary))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn selective_remap_preserves_shared_dag_and_proof_checkpoint() {
+        fn roots(arena: &mut GlobalArena) -> (ExprId, ExprId) {
+            let n = arena.intern_name_str(NameId::ANONYMOUS, "f");
+            let u = arena.intern_name_num(n, 7);
+            let param = arena.intern_level(LevelNode::Param(u));
+            let succ = arena.intern_level(LevelNode::Succ(param));
+            let max = arena.intern_level(LevelNode::Max(succ, succ));
+            let imax = arena.intern_level(LevelNode::IMax(max, param));
+            let sig = arena.intern_const(n, &[imax, LevelId::ZERO, max]);
+            let proof_name = arena.intern_name_str(n, "proof");
+            let leaf = arena.intern_const(proof_name, &[]);
+            let proj = arena.intern_proj(proof_name, 1, leaf);
+            let annot = arena.intern_mdata(proj);
+            let mut body = arena.intern_let(n, sig, annot, leaf, true);
+            for _ in 0..16_384 {
+                body = arena.intern_app(body, body);
+            }
+            let lam = arena.intern_lam(u, sig, body, BinderInfo::Implicit);
+            (sig, arena.intern_forall(n, sig, lam, BinderInfo::Default))
+        }
+
+        let mut src = GlobalArena::new();
+        let (sig, proof) = roots(&mut src);
+        src.intern_str("unreachable");
+        let mut dst = GlobalArena::new();
+        // Ensure that name, level and expression IDs differ between arenas.
+        dst.intern_name_str(NameId::ANONYMOUS, "unrelated");
+        dst.intern_level(LevelNode::Succ(LevelId::ZERO));
+        dst.intern_bvar(0);
+        let mut remap = SelectiveRemap::new(&src);
+        let mapped_sig = remap.copy_expr(&src, &mut dst, sig);
+        assert_eq!(dst.num_exprs(), 2);
+        assert!(dst.lookup_name_path(&["f", "proof"]).is_none());
+
+        let checkpoint = dst.checkpoint();
+        let mapped_proof = remap.copy_expr(&src, &mut dst, proof);
+        assert_eq!(remap.copy_expr(&src, &mut dst, proof), mapped_proof);
+        assert!(dst.lookup_str("unreachable").is_none());
+        let copied = dst.num_exprs();
+        // Rebuilding in the destination must hit the same interned nodes.
+        assert_eq!(roots(&mut dst), (mapped_sig, mapped_proof));
+        assert_eq!(dst.num_exprs(), copied);
+        let binder = dst.get_expr_binder(mapped_proof).unwrap();
+        assert_eq!(dst.format_name(binder.name), "f");
+        dst.rollback(checkpoint);
+        assert_eq!(dst.num_exprs(), 2);
+        assert!(dst.lookup_name_path(&["f", "proof"]).is_none());
+        assert_eq!(dst.get_const_levels(mapped_sig).len(), 3);
+    }
 }
