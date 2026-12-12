@@ -580,6 +580,51 @@ fn closed_prefix_resumes_the_callers_spine_across_metadata_and_modes() {
 }
 
 #[test]
+fn immediate_beta_releases_only_private_spine_nodes() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let id = arena.intern_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
+    let app = arena.intern_app(b0, b1);
+    let extended = arena.intern_app(app, b1);
+    let (env, mut tc) = setup_env(&arena);
+    let neutral = tc.nbe.alloc_val(NbeVal::NeutralFVar { fvar: FVarId(11), spine: EMPTY_SPINE });
+    let lam = tc.nbe.alloc_val(NbeVal::Lam { expr: id, env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST });
+    let prev = tc.nbe.alloc_env(NbeEnvFrame { val: neutral, prev: EMPTY_ENV, len: 1 });
+    let context = tc.nbe.alloc_env(NbeEnvFrame { val: lam, prev, len: 2 });
+    let tail = tc.nbe.alloc_spine(NbeSpine { arg: lam, prev: EMPTY_SPINE });
+    let mut ws = WhnfEvalScratch::new();
+    for (expr, mode) in [(app, DeltaMode::Full), (extended, DeltaMode::Full), (app, DeltaMode::Off)] {
+        let initial = EvalState::EvalExpr {
+            expr, env: context, env_len: 2, lsubst: EMPTY_LEVEL_SUBST,
+            spine: tail, spine_len: 1,
+        };
+        let before = tc.nbe.spines.len();
+        let result = eval_state_to_val::<true>(
+            &env, &mut tc, mode, initial, false, None, &mut ws, None,
+        ).unwrap();
+        let NbeVal::NeutralFVar { fvar: FVarId(11), spine } = *tc.nbe.get_val(result) else {
+            panic!("expected a neutral head");
+        };
+        if expr == extended {
+            let remaining = tc.nbe.get_spine(spine);
+            assert_eq!((remaining.arg, remaining.prev), (neutral, tail));
+        } else {
+            assert_eq!(spine, tail);
+        }
+        assert_eq!(tc.nbe.get_spine(tail).arg, lam);
+        if mode == DeltaMode::Full {
+            assert_eq!(tc.nbe.spines.len(), before + usize::from(expr == extended));
+        } else {
+            let shared = intern_spine(&mut tc, neutral, tail);
+            assert_eq!(tc.nbe.get_spine(shared).prev, tail);
+            assert!(tc.scratch.nbe_intern.is_spine_interned(shared));
+        }
+    }
+}
+
+#[test]
 fn long_open_application_descent_collects_before_finishing_the_spine() {
     const ARITY: usize = 70_000;
     let mut arena = GlobalArena::new();

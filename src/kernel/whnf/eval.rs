@@ -512,12 +512,18 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     let root_proj_extracted = &mut ws.root_proj_extracted;
     let closed_big_budget_left = &mut ws.closed_big_budget_left;
 
+    // Only a direct application descent owns a disposable suffix. Pass its
+    // floor through the immediate head dispatch, never through a saved frame,
+    // an interned application, a cache hit, or a collector safepoint.
+    let mut pending_floor = usize::MAX;
     loop {
+        let mut fresh_floor = std::mem::replace(&mut pending_floor, usize::MAX);
         if INTERN {
             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
         }
         if let Some(col) = collector.as_deref_mut() {
             if col.due(tc) {
+                fresh_floor = usize::MAX;
                 rec_ih_memo.clear_o1();
                 col.collect_with_roots(
                     tc,
@@ -613,6 +619,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         // A nonempty spine bypasses the global WHNF cache. Open or
                         // universe-dependent prefixes also bypass closed_memo, so
                         // keep descending without redispatching an identical state.
+                        if !INTERN || delta != DeltaMode::Off {
+                            pending_floor = tc.nbe.spines.len();
+                        }
                         let mut fn_id;
                         loop {
                             fn_id = ExprId(hot.a);
@@ -674,6 +683,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let idx = hot.a;
                         if idx < env_len {
                             let val = env_lookup(tc, env_id, idx);
+                            pending_floor = fresh_floor;
                             state = EvalState::ApplySpine {
                                 val,
                                 spine,
@@ -892,6 +902,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         };
                     }
                     ExprTag::Const => {
+                        pending_floor = fresh_floor;
                         let name = NameId(hot.a);
                         let const_ls = if hot.c == 0 {
                             EMPTY_LEVEL_SLICE
@@ -1059,6 +1070,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             );
                             cur = ExprId(cur_hot.b);
                         }
+                        release_consumed(tc, fresh_floor, spine, spine_len - cur_spine_len);
                         state = EvalState::EvalExpr {
                             expr: cur,
                             env: c_env,
@@ -1206,6 +1218,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let sp0 = *tc.nbe.get_spine(spine);
                         let arg0 = sp0.arg;
                         if let Some(n0) = val_as_nat_arg(tc, env, arg0) {
+                            release_consumed(tc, fresh_floor, spine, 1);
                             let res = eval_nat_succ_arg::<INTERN>(tc, n0);
                             if spine_len == 1 {
                                 state = EvalState::ReturnVal(res);
@@ -1223,6 +1236,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         } else {
                             push_spine_to_val_buf(tc, sp0.prev)
                         };
+                        release_consumed(tc, fresh_floor, spine, spine_len);
                         stack.push(WhnfFrame::NatSucc {
                             const_ls,
                             trailing,
@@ -1264,6 +1278,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             (n1, arg1),
                                         ) {
                                             NativeNatEval::Reduced(res_raw) => {
+                                                release_consumed(tc, fresh_floor, spine, 2);
                                                 let res_val =
                                                     canonicalize_nat_result::<INTERN>(tc, res_raw);
                                                 if spine_len == 2 {
@@ -1317,6 +1332,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     } else {
                                         push_spine_to_val_buf(tc, sp1.prev)
                                     };
+                                    release_consumed(tc, fresh_floor, spine, spine_len);
                                     let arg1_first = matches!(
                                         op,
                                         NativeNatBinOp::Add
@@ -1422,6 +1438,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     if spine_len >= 5 && env.quot_ctor(tc.decl_cutoff).is_some() {
                         if spine_len >= 6 && env.quot_lift(tc.decl_cutoff) == Some(name) {
                             let args = push_spine_to_val_buf(tc, spine);
+                            release_consumed(tc, fresh_floor, spine, spine_len);
                             let major = tc.scratch.val_buf[args.start as usize + 5];
                             stack.push(WhnfFrame::QuotReduce {
                                 kind: QuotRedKind::Lift,
@@ -1444,6 +1461,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         }
                         if env.quot_ind(tc.decl_cutoff) == Some(name) {
                             let args = push_spine_to_val_buf(tc, spine);
+                            release_consumed(tc, fresh_floor, spine, spine_len);
                             let major = tc.scratch.val_buf[args.start as usize + 4];
                             stack.push(WhnfFrame::QuotReduce {
                                 kind: QuotRedKind::Ind,
@@ -1518,6 +1536,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     env, tc, rec, const_ls, args, major_idx, major, delta,
                                 )?
                             } else {
+                                // Only the deferred case is guaranteed to use the copied
+                                // arguments. A stuck fast step still returns the original.
+                                release_consumed(tc, fresh_floor, spine, spine_len);
                                 None
                             };
                             if let Some(step) = fast_step {
@@ -1660,6 +1681,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         }
                                         cur_sp = sp_node.prev;
                                     }
+                                    release_consumed(tc, fresh_floor, spine, arity as u32);
                                     let rem_spine_len = spine_len - arity as u32;
                                     if let NbeVal::ConstLazy {
                                         name: c_name,
@@ -1723,6 +1745,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         *slot = sp_node.arg;
                                         cur_sp = sp_node.prev;
                                     }
+                                    release_consumed(tc, fresh_floor, spine, arity as u32);
+                                    // Delta unfolding runs with interning disabled.
+                                    // Only the newly forwarded prefix is private.
+                                    pending_floor = tc.nbe.spines.len();
                                     let mut out_sp = cur_sp;
                                     for &idx in arg_indices[..num_out_args as usize].iter().rev() {
                                         out_sp = alloc_spine_mode::<INTERN>(
@@ -1756,6 +1782,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         *slot = sp_node.arg;
                                         cur_sp = sp_node.prev;
                                     }
+                                    release_consumed(tc, fresh_floor, spine, arity as u32);
+                                    // Delta unfolding runs with interning disabled.
+                                    // Only the newly forwarded prefix is private.
+                                    pending_floor = tc.nbe.spines.len();
                                     let mut out_sp = cur_sp;
                                     for &idx in arg_indices[..num_out_args as usize].iter().rev() {
                                         out_sp = alloc_spine_mode::<INTERN>(
@@ -1828,6 +1858,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             arity: arity as u8,
                                             args: key_args,
                                         });
+                                        release_consumed(tc, fresh_floor, spine, arity as u32);
                                         let rem_len = spine_len - arity as u32;
                                         if let Some(&cached) = val_app_memo.get_prehashed(&key) {
                                             if rem_len == 0 {
@@ -1898,6 +1929,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                                 },
                                             );
                                         }
+                                        release_consumed(tc, fresh_floor, spine, arity as u32);
                                     }
                                     let lsubst = if body_has_lparam {
                                         let lp = tc
@@ -2841,5 +2873,17 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 }
             }
         }
+    }
+}
+
+/// Application descent pushes arguments right to left. It may consume
+/// recycled slots first, then appends consecutive nodes. The head is the
+/// last appended node, so the consumed prefix is a suffix of the arena.
+/// Leave older tails, recycled IDs and the allocation pressure counter alone.
+#[inline(always)]
+fn release_consumed(tc: &mut TcState<'_>, floor: usize, head: SpineId, count: u32) {
+    let end = tc.nbe.spines.len();
+    if floor < end && head.0 as usize == end - 1 {
+        tc.nbe.spines.rollback(floor.max(end.saturating_sub(count as usize)));
     }
 }
