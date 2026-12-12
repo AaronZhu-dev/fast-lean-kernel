@@ -1574,6 +1574,47 @@ pub fn sqr_big_ref(a: &BigUint) -> BigUint {
     })
 }
 
+/// Accumulate a sparse product in the digit format consumed by
+/// BigUint::from_slice. Each pair stores a little-endian base-2^64 limb.
+/// This avoids a second full-size output buffer and packing pass even
+/// when only a few of the multiplier's limbs are nonzero.
+fn mul_sparse_packed(x: &[u64], y: &BigUint, pack: &mut Vec<u32>) -> BigUint {
+    #[inline(always)]
+    fn step(dst: &mut [u32; 2], v: u64, m: u64, carry: u64) -> u64 {
+        let acc = dst[0] as u64 | ((dst[1] as u64) << 32);
+        let p = v as u128 * m as u128 + acc as u128 + carry as u128;
+        *dst = [p as u32, (p >> 32) as u32];
+        (p >> 64) as u64
+    }
+
+    let digits = y.iter_u64_digits();
+    pack.clear();
+    pack.resize(2 * (x.len() + digits.len()), 0);
+    let (out, _) = pack.as_chunks_mut::<2>();
+    for (j, m) in digits.enumerate() {
+        if m == 0 {
+            continue;
+        }
+        let (row, tail) = out[j..].split_at_mut(x.len());
+        let mut carry = 0u64;
+        let (rows, rem) = row.as_chunks_mut::<4>();
+        let (xs, xrem) = x.as_chunks::<4>();
+        for (dst, src) in rows.iter_mut().zip(xs) {
+            carry = step(&mut dst[0], src[0], m, carry);
+            carry = step(&mut dst[1], src[1], m, carry);
+            carry = step(&mut dst[2], src[2], m, carry);
+            carry = step(&mut dst[3], src[3], m, carry);
+        }
+        for (dst, &v) in rem.iter_mut().zip(xrem) {
+            carry = step(dst, v, m, carry);
+        }
+        // Earlier rows end strictly before j + x.len(). This limb is
+        // still zero, so the final carry needs no propagation.
+        tail[0] = [carry as u32, (carry >> 32) as u32];
+    }
+    BigUint::from_slice(pack)
+}
+
 /// Fast `Big × Big` multiplication (`a * b`) with:
 /// - squaring fast path when `std::ptr::eq(a, b)`,
 /// - sparse-aware zero-skipping streaming `u64`-limb schoolbook for unbalanced sparse operands
@@ -1620,19 +1661,7 @@ pub fn mul_big_ref(a: &BigUint, b: &BigUint) -> BigUint {
                 *dst = d;
             }
             let x = &xbuf[..min_n];
-            return with_mul_scratch(|sc| {
-                let out_len = na + nb;
-                sc.u64_out.clear();
-                sc.u64_out.resize(out_len, 0);
-                let out = &mut sc.u64_out[..out_len];
-                for (j, yj) in long_big.iter_u64_digits().enumerate() {
-                    if yj != 0 {
-                        addmul_1(&mut out[j..], x, yj);
-                    }
-                }
-                let sc_ref = &mut *sc;
-                limbs_to_biguint_with_pack(&sc_ref.u64_out[..out_len], &mut sc_ref.u32_pack)
-            });
+            return with_mul_scratch(|sc| mul_sparse_packed(x, long_big, &mut sc.u32_pack));
         }
         if min_n <= KARATSUBA_MUL_CUTOFF {
             return a * b;
