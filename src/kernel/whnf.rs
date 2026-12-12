@@ -602,7 +602,10 @@ pub(crate) enum DeclPropInfo {
 pub(crate) struct NbeFastCache {
     arena_id: u64,
     mutation_epoch: u64,
-    decls: Vec<Option<FastDecl>>,
+    /// Zero means unseen. Only the small index spans all declaration IDs.
+    /// Each worker stores full analysis only for definitions it unfolds.
+    decl_index: Vec<u32>,
+    decls: Vec<FastDecl>,
     /// Indexed by `DeclId`: pre-analyzed Prop / non-Prop return classification.
     decl_prop_info: Vec<DeclPropInfo>,
     /// Indexed by `DeclId`: `(start, len)` into `rec_rules`, or `(u32::MAX, 0)` if unanalyzed.
@@ -619,6 +622,7 @@ impl NbeFastCache {
         Self {
             arena_id: u64::MAX,
             mutation_epoch: u64::MAX,
+            decl_index: Vec::new(),
             decls: Vec::new(),
             decl_prop_info: Vec::new(),
             rec_spans: Vec::new(),
@@ -633,6 +637,7 @@ impl NbeFastCache {
         if self.arena_id != arena_id || self.mutation_epoch != mutation_epoch {
             self.arena_id = arena_id;
             self.mutation_epoch = mutation_epoch;
+            self.decl_index.clear();
             self.decls.clear();
             self.decl_prop_info.clear();
             self.rec_spans.clear();

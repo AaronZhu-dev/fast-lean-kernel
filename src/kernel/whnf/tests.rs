@@ -3,6 +3,42 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 
 #[test]
+fn sparse_decl_analysis_caches_only_unfolded_definitions() {
+    let mut arena = GlobalArena::new();
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let ty = arena.intern_sort(one);
+    let low = arena.intern_sort(LevelId::ZERO);
+    let two = arena.intern_level(LevelNode::Succ(one));
+    let high_ty = arena.intern_sort(two);
+    let mut defs = Vec::new();
+    for i in 0..1025 {
+        let name = arena.intern_name_str(NameId::ANONYMOUS, &format!("sparse{i}"));
+        if i == 0 || i == 1024 {
+            let (ty, val) = if i == 0 { (ty, low) } else { (high_ty, ty) };
+            let did = arena.push_decl(Decl::Definition {
+                name, level_params: Box::new([]), ty, val,
+                hints: ReducibilityHints::Abbrev, safety: DefinitionSafety::Safe, all: Box::new([name]),
+            });
+            defs.push((did, val));
+        } else {
+            arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty, is_unsafe: false });
+        }
+    }
+    let (env, mut tc) = setup_env(&arena);
+    for (did, val) in [defs[1], defs[0], defs[1], defs[0]] {
+        let fd = get_or_analyze_fast_decl(&env, &mut tc, did, &[], val);
+        assert!(matches!(fd, FastDecl::ZeroArity { body, .. } if body == val));
+    }
+    let cache = &mut tc.scratch.nbe_fast_cache;
+    assert_eq!(cache.decls.len(), 2);
+    assert_eq!(cache.decl_index[1024], 1);
+    assert_eq!(cache.decl_index[0], 2);
+    assert!(cache.decl_index[1..1024].iter().all(|&s| s == 0));
+    cache.ensure_arena(arena.arena_id(), arena.mutation_epoch().wrapping_add(1));
+    assert!(cache.decls.is_empty() && cache.decl_index.is_empty());
+}
+
+#[test]
 fn suspended_frame_args_restore_nested_slices_above_the_caller() {
     let arena = GlobalArena::new();
     let mut tc = TcState::new(&arena);

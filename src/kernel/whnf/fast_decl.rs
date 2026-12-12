@@ -14,20 +14,19 @@ pub(super) fn get_or_analyze_fast_decl(
 ) -> FastDecl {
     let arena_id = env.arena.arena_id();
     let mutation_epoch = env.arena.mutation_epoch();
-    tc.scratch
-        .nbe_fast_cache
-        .ensure_arena(arena_id, mutation_epoch);
+    let cache = &mut tc.scratch.nbe_fast_cache;
+    cache.ensure_arena(arena_id, mutation_epoch);
     let idx = decl_id.0 as usize;
-    if idx < tc.scratch.nbe_fast_cache.decls.len() {
-        if let Some(fd) = tc.scratch.nbe_fast_cache.decls[idx] {
-            return fd;
+    if let Some(&slot) = cache.decl_index.get(idx) {
+        if slot != 0 {
+            return cache.decls[slot as usize - 1];
         }
+    } else {
+        cache.decl_index.resize(idx + 1, 0);
     }
     let fd = analyze_fast_decl(env, &tc.pool, decl_id, level_params, val_expr);
-    if idx >= tc.scratch.nbe_fast_cache.decls.len() {
-        tc.scratch.nbe_fast_cache.decls.resize(idx + 1, None);
-    }
-    tc.scratch.nbe_fast_cache.decls[idx] = Some(fd);
+    cache.decls.push(fd);
+    cache.decl_index[idx] = u32::try_from(cache.decls.len()).expect("too many analyzed definitions");
     fd
 }
 
