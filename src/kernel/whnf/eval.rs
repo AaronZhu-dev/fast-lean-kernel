@@ -1035,7 +1035,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     }
                                     stack.push(WhnfFrame::MemoLamNat {
                                         lam_val: val,
-                                        arg_nat,
+                                        arg_nat: arg_nat.to_ne_bytes(),
                                         prev_expr: *active_memo_lam_expr,
                                     });
                                     *active_memo_lam_expr = lam_expr;
@@ -1355,7 +1355,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                                 const_ls,
                                                 first_val: arg1,
                                                 arg1_first: true,
-                                                trailing,
+                                                trailing: FrameArgs::save(trailing, &tc.scratch.val_buf),
                                                 prev_delta: delta,
                                             });
                                             delta = match delta {
@@ -1379,7 +1379,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             const_ls,
                                             first_val: arg0,
                                             arg1_first: false,
-                                            trailing,
+                                            trailing: FrameArgs::save(trailing, &tc.scratch.val_buf),
                                             prev_delta: delta,
                                         });
                                         delta = match delta {
@@ -1407,7 +1407,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         const_ls,
                                         other_arg,
                                         arg1_first,
-                                        trailing,
+                                        trailing: FrameArgs::save(trailing, &tc.scratch.val_buf),
                                         prev_delta: delta,
                                     });
                                     delta = match delta {
@@ -1620,7 +1620,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             stack.push(WhnfFrame::RecursorMajor {
                                 name,
                                 const_ls,
-                                args,
+                                args: FrameArgs::save(args, &tc.scratch.val_buf),
                                 major_idx: major_idx as u32,
                                 prev_delta: delta,
                             });
@@ -2151,7 +2151,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => true,
                         };
                         if !skip_memo && admit {
-                            lam_nat_memo.insert((lam_val, arg_nat), ret_val);
+                            lam_nat_memo.insert((lam_val, u64::from_ne_bytes(arg_nat)), ret_val);
                         }
                         state = EvalState::ReturnVal(ret_val);
                     }
@@ -2402,6 +2402,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         trailing,
                         prev_delta,
                     } => {
+                        let trailing = trailing.restore(&tc.scratch.val_buf);
                         delta = prev_delta;
                         let ret_val = if INTERN && delta == DeltaMode::Off {
                             tc.scratch.nbe_intern.enabled = true;
@@ -2419,7 +2420,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 const_ls,
                                 first_val: ret_val,
                                 arg1_first,
-                                trailing,
+                                trailing: FrameArgs::save(trailing, &tc.scratch.val_buf),
                                 prev_delta: delta,
                             });
                             delta = match delta {
@@ -2487,6 +2488,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         trailing,
                         prev_delta,
                     } => {
+                        let trailing = trailing.restore(&tc.scratch.val_buf);
                         delta = prev_delta;
                         let ret_val = if INTERN && delta == DeltaMode::Off {
                             tc.scratch.nbe_intern.enabled = true;
@@ -2668,6 +2670,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         major_idx,
                         prev_delta,
                     } => {
+                        let args = args.restore(&tc.scratch.val_buf);
                         delta = prev_delta;
                         if INTERN {
                             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
@@ -2740,7 +2743,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 stack.push(WhnfFrame::StringExpandRec {
                                     rec_name: name,
                                     const_ls,
-                                    args,
+                                    args: FrameArgs::save(args, &tc.scratch.val_buf),
                                     major_idx,
                                     prev_delta: delta,
                                 });
@@ -2789,6 +2792,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         major_idx,
                         prev_delta,
                     } => {
+                        let args = args.restore(&tc.scratch.val_buf);
                         delta = prev_delta;
                         if INTERN {
                             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;

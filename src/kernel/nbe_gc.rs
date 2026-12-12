@@ -247,7 +247,7 @@ impl Collector {
             match frame {
                 WhnfFrame::MemoThunk { thunk_val, spine, .. } => {
                     pending.push(Root::Val(*thunk_val));
-                    pending.push(Root::Spine(*spine));
+                    if *spine != EMPTY_SPINE { pending.push(Root::Spine(*spine)); }
                 }
                 WhnfFrame::MemoLamNat { lam_val, .. } => {
                     pending.push(Root::Val(*lam_val));
@@ -257,7 +257,7 @@ impl Collector {
                 | WhnfFrame::MemoApp { spine, .. }
                 | WhnfFrame::ReduceProj { spine, .. }
                 | WhnfFrame::StringExpandProj { spine, .. } => {
-                    pending.push(Root::Spine(*spine));
+                    if *spine != EMPTY_SPINE { pending.push(Root::Spine(*spine)); }
                 }
                 WhnfFrame::NatSucc { .. } => {}
                 WhnfFrame::NatBinOp1 { other_arg, .. } => {
@@ -678,7 +678,7 @@ mod tests {
         tc.scratch.val_buf.push(buffered);
         let frames = vec![WhnfFrame::NatBinOp1 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS, const_ls: EMPTY_LEVEL_SLICE,
-            other_arg: in_frame, arg1_first: false, trailing: ValSliceRef { start: 0, len: 1 }, prev_delta: DeltaMode::Off,
+            other_arg: in_frame, arg1_first: false, trailing: FrameArgs(1), prev_delta: DeltaMode::Off,
         }];
         let mut closed = GenMap::with_capacity_pow2(16);
         closed.insert(closed_memo_key(ExprId(1), DeltaMode::Off), dead);
@@ -720,7 +720,7 @@ mod tests {
         let frames = [WhnfFrame::NatBinOp2 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS,
             const_ls: EMPTY_LEVEL_SLICE,
-            first_val, arg1_first: true, trailing: EMPTY_VAL_SLICE,
+            first_val, arg1_first: true, trailing: FrameArgs(0),
             prev_delta: DeltaMode::Off,
         }];
         gc.collect(&mut tc, &EvalState::ReturnVal(value), &frames,
@@ -815,7 +815,7 @@ mod tests {
         };
         let frames = [WhnfFrame::MemoLamNat {
             lam_val: frame_lam_val,
-            arg_nat: 5,
+            arg_nat: 5u64.to_ne_bytes(),
             prev_expr: ExprId(u32::MAX),
         }];
         let empty = GenMap::with_capacity_pow2(16);

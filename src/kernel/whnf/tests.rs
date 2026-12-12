@@ -3,6 +3,32 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{LevelNode, QuotKind, ReducibilityHints};
 
 #[test]
+fn suspended_frame_args_restore_nested_slices_above_the_caller() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let caller = [ValId(1), ValId(2)];
+    tc.scratch.val_buf.extend(caller);
+    let mut frames = Vec::new();
+    for n in [4, 0, 1, 63, 0, 257, 2] {
+        let mut spine = EMPTY_SPINE;
+        for i in (0..n).rev() {
+            spine = tc.nbe.alloc_spine(NbeSpine { arg: ValId(i % 32), prev: spine });
+        }
+        let slice = push_spine_to_val_buf(&mut tc, spine);
+        frames.push((FrameArgs::save(slice, &tc.scratch.val_buf), slice));
+    }
+    for (saved, original) in frames.into_iter().rev() {
+        let restored = saved.restore(&tc.scratch.val_buf);
+        assert_eq!((restored.start, restored.len), (original.start, original.len));
+        for i in 0..restored.len {
+            assert_eq!(tc.scratch.val_buf[(restored.start + i) as usize], ValId(i % 32));
+        }
+        pop_val_slice(&mut tc.scratch.val_buf, restored);
+    }
+    assert_eq!(tc.scratch.val_buf, caller);
+}
+
+#[test]
 fn arena_index_preserves_collisions_threshold_hits_and_recycled_handles() {
     assert_eq!(std::mem::size_of::<InternSlot<ValId>>(), 8);
     let mut index = ArenaIndex::<ValId>::new(4, 128);

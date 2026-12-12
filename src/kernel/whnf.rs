@@ -2464,6 +2464,31 @@ enum NatArg {
     Big(u32),
 }
 
+// A suspended evaluator owns a suffix of val_buf. Nested calls restore
+// their marks before returning, so only the suffix length has to travel
+// with a frame. Recover the slice before pushing any new arguments.
+#[derive(Copy, Clone, Debug)]
+struct FrameArgs(u32);
+
+impl FrameArgs {
+    #[inline]
+    fn save(slice: ValSliceRef, buf: &[ValId]) -> Self {
+        debug_assert!(slice.len == 0 || slice.start as usize + slice.len as usize == buf.len());
+        Self(slice.len)
+    }
+
+    #[inline]
+    fn restore(self, buf: &[ValId]) -> ValSliceRef {
+        if self.0 == 0 {
+            return EMPTY_VAL_SLICE;
+        }
+        let start = u32::try_from(buf.len() - self.0 as usize).expect("ScratchArena::val_buf overflow");
+        ValSliceRef { start, len: self.0 }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<WhnfFrame>() <= 20);
+
 #[derive(Copy, Clone, Debug)]
 enum WhnfFrame {
     MemoThunk {
@@ -2491,7 +2516,8 @@ enum WhnfFrame {
     },
     MemoLamNat {
         lam_val: ValId,
-        arg_nat: u64,
+        // Keep all 64 bits without imposing eight-byte alignment on every frame.
+        arg_nat: [u8; 8],
         prev_expr: ExprId,
     },
     ReduceProj {
@@ -2512,7 +2538,7 @@ enum WhnfFrame {
         const_ls: LevelSliceId,
         other_arg: ValId,
         arg1_first: bool,
-        trailing: ValSliceRef,
+        trailing: FrameArgs,
         prev_delta: DeltaMode,
     },
     NatBinOp2 {
@@ -2523,7 +2549,7 @@ enum WhnfFrame {
         // arithmetic operand only when the other argument is ready.
         first_val: ValId,
         arg1_first: bool,
-        trailing: ValSliceRef,
+        trailing: FrameArgs,
         prev_delta: DeltaMode,
     },
     QuotReduce {
@@ -2536,14 +2562,14 @@ enum WhnfFrame {
     RecursorMajor {
         name: NameId,
         const_ls: LevelSliceId,
-        args: ValSliceRef,
+        args: FrameArgs,
         major_idx: u32,
         prev_delta: DeltaMode,
     },
     StringExpandRec {
         rec_name: NameId,
         const_ls: LevelSliceId,
-        args: ValSliceRef,
+        args: FrameArgs,
         major_idx: u32,
         prev_delta: DeltaMode,
     },
