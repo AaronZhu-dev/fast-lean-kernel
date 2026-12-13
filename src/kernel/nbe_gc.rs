@@ -107,27 +107,42 @@ fn drain_mark_queue(
     bigs: &mut [u64],
     pending: &mut Vec<Root>,
 ) {
-    while let Some(root) = pending.pop() {
-        match root {
-            Root::Val(id) => {
-                if (id.0 as usize) < floor.vals { continue; }
-                if bitset_test_and_set(vals, id.0 as usize - floor.vals) { continue; }
-                trace_value(tc.nbe.get_val(id), pending, bigs, big_floor);
-            }
-            Root::Env(id) => {
-                if id == EMPTY_ENV || (id.0 as usize) < floor.envs { continue; }
-                if bitset_test_and_set(envs, id.0 as usize - floor.envs) { continue; }
-                let frame = tc.nbe.get_env(id);
-                pending.push(Root::Val(frame.val));
-                pending.push(Root::Env(frame.prev));
-            }
-            Root::Spine(id) => {
-                if id == EMPTY_SPINE || (id.0 as usize) < floor.spines { continue; }
-                if bitset_test_and_set(spines, id.0 as usize - floor.spines) { continue; }
-                let frame = tc.nbe.get_spine(id);
-                pending.push(Root::Val(frame.arg));
-                pending.push(Root::Spine(frame.prev));
-            }
+    // The LIFO traversal immediately consumes the last edge it pushes.
+    // Follow that edge in a register and queue only the other branch.
+    // Keep the old visitation order, including the predecessor before its
+    // payload, and test every handle before following it (cycles are legal).
+    while let Some(mut root) = pending.pop() {
+        loop {
+            root = match root {
+                Root::Val(id) => {
+                    let i = id.0 as usize;
+                    if i < floor.vals || bitset_test_and_set(vals, i - floor.vals) {
+                        break;
+                    }
+                    let Some(edge) = trace_value(tc.nbe.get_val(id), bigs, big_floor) else {
+                        break;
+                    };
+                    edge
+                }
+                Root::Env(id) => {
+                    let i = id.0 as usize;
+                    if id == EMPTY_ENV || i < floor.envs || bitset_test_and_set(envs, i - floor.envs) {
+                        break;
+                    }
+                    let frame = tc.nbe.get_env(id);
+                    pending.push(Root::Val(frame.val));
+                    Root::Env(frame.prev)
+                }
+                Root::Spine(id) => {
+                    let i = id.0 as usize;
+                    if id == EMPTY_SPINE || i < floor.spines || bitset_test_and_set(spines, i - floor.spines) {
+                        break;
+                    }
+                    let frame = tc.nbe.get_spine(id);
+                    pending.push(Root::Val(frame.arg));
+                    Root::Spine(frame.prev)
+                }
+            };
         }
     }
 }
@@ -226,7 +241,9 @@ impl Collector {
         // not followed: each changed prefix value is an independent root.
         for &id in tc.nbe.prefix_writes_since(self.mutation_start) {
             if (id.0 as usize) < self.floor.vals {
-                trace_value(tc.nbe.get_val(id), pending, bigs, self.big_floor);
+                if let Some(edge) = trace_value(tc.nbe.get_val(id), bigs, self.big_floor) {
+                    pending.push(edge);
+                }
             }
         }
         match state {
@@ -446,17 +463,21 @@ fn mark_big(bigs: &mut [u64], floor: usize, id: u32) {
     if (id as usize) >= floor { bitset_set(bigs, id as usize - floor); }
 }
 
-fn trace_value(value: &NbeVal, pending: &mut Vec<Root>, bigs: &mut [u64], big_floor: usize) {
+#[inline(always)]
+fn trace_value(value: &NbeVal, bigs: &mut [u64], big_floor: usize) -> Option<Root> {
     match value {
         NbeVal::Lam { env, .. } | NbeVal::Pi { env, .. }
-        | NbeVal::Thunk { env, .. } => pending.push(Root::Env(*env)),
+        | NbeVal::Thunk { env, .. } => Some(Root::Env(*env)),
         NbeVal::ConstLazy { spine, .. }
         | NbeVal::MemoConst { spine, .. }
         | NbeVal::NeutralFVar { spine, .. }
-        | NbeVal::NeutralBVar { spine, .. } => pending.push(Root::Spine(*spine)),
-        NbeVal::NeutralProj { pair, .. } => pending.push(Root::Spine(*pair)),
-        NbeVal::LitNatBig(id) => mark_big(bigs, big_floor, *id),
-        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) => {},
+        | NbeVal::NeutralBVar { spine, .. } => Some(Root::Spine(*spine)),
+        NbeVal::NeutralProj { pair, .. } => Some(Root::Spine(*pair)),
+        NbeVal::LitNatBig(id) => {
+            mark_big(bigs, big_floor, *id);
+            None
+        }
+        NbeVal::Sort(_) | NbeVal::LitNatSmall(_) | NbeVal::LitStr(_) => None,
     }
 }
 
@@ -488,6 +509,48 @@ mod tests {
             tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
         }
         assert_eq!(*tc.nbe.get_val(seven), NbeVal::LitNatSmall(7));
+        tc.nbe.end_reuse_scope(previous);
+    }
+
+    #[test]
+    fn mark_follows_cycles_and_keeps_sibling_payloads() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let previous = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        let root = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let leaf = alloc_big_nat_val(&mut tc, BigUint::from(1u64) << 130usize);
+        let tail = tc.nbe.alloc_spine(NbeSpine { arg: root, prev: EMPTY_SPINE });
+        let head = tc.nbe.alloc_spine(NbeSpine { arg: leaf, prev: tail });
+        let fun = tc.nbe.alloc_val(NbeVal::ConstLazy {
+            name: NameId::ANONYMOUS, levels: EMPTY_LEVEL_SLICE, spine: head,
+        });
+        let base = tc.nbe.alloc_env(NbeEnvFrame { val: fun, prev: EMPTY_ENV, len: 1 });
+        let env = tc.nbe.alloc_env(NbeEnvFrame { val: root, prev: base, len: 2 });
+        *tc.nbe.get_val_mut(root) = NbeVal::Thunk {
+            expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Full,
+        };
+        let dead = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let empty = GenMap::with_capacity_pow2(16);
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+        assert!(tc.nbe.reuse_slots().envs.is_empty());
+        assert!(tc.nbe.reuse_slots().spines.is_empty());
+        assert!(tc.scratch.big_nat_free.is_empty());
+        assert_eq!(tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO)), dead);
+        assert!(tc.nbe.reuse_slots().vals.is_empty());
+
+        // Once unrooted the cycle itself must not keep its nodes alive.
+        gc.collect(&mut tc, &EvalState::ReturnVal(dead), &[], &empty, &empty);
+        assert_eq!(tc.scratch.big_nat_free.len(), 1);
+        for id in [root, fun, leaf] {
+            assert!(tc.nbe.reuse_slots().vals.contains(&id.0));
+        }
+        for id in [tail, head] {
+            assert!(tc.nbe.reuse_slots().spines.contains(&id.0));
+        }
+        for id in [base, env] {
+            assert!(tc.nbe.reuse_slots().envs.contains(&id.0));
+        }
         tc.nbe.end_reuse_scope(previous);
     }
 
