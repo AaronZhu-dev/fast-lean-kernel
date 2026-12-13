@@ -15,12 +15,11 @@ use std::sync::{OnceLock, RwLock};
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::{GlobalArena, WellKnownNames};
-use crate::arena::scratch::{ScratchArena, TypedBumpArena};
+use crate::arena::scratch::{NbeArena, ScratchArena};
 use crate::kernel::expr_pool::ExprPool;
 use crate::kernel::inductive::{ExternalInductiveView, InductiveMetadata};
 use crate::kernel::level::LevelPool;
 use crate::kernel::quot::QuotEnvState;
-use crate::kernel::whnf::{NbeEnvFrame, NbeSpine, NbeVal};
 use crate::sched::MonotonicSessionCache;
 use crate::types::{
     BinderInfo, ConstructorInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, FVarId,
@@ -1425,7 +1424,7 @@ pub struct TcState<'a> {
     pub pool: ExprPool<'a>,
     pub local_ctx: LocalCtx,
     pub scratch: ScratchArena,
-    pub nbe: TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine>,
+    pub nbe: NbeArena,
     /// Allowed universe params for the declaration currently being checked.
     pub allowed_level_params: Vec<NameId>,
     /// Temporary inductive types visible only within the current inductive block check
@@ -1446,7 +1445,7 @@ impl<'a> TcState<'a> {
             pool: ExprPool::new(arena),
             local_ctx: LocalCtx::new(),
             scratch: ScratchArena::new(),
-            nbe: TypedBumpArena::new(),
+            nbe: NbeArena::new(),
             allowed_level_params: Vec::new(),
             temp_inds: FxHashMap::default(),
             decl_cutoff: u32::MAX,

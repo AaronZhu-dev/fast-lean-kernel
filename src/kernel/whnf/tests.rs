@@ -768,6 +768,37 @@ fn closed_prefix_resumes_the_callers_spine_across_metadata_and_modes() {
 }
 
 #[test]
+fn bound_variable_closure_projects_without_extending_the_environment() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let lams = [0, 1, 2].map(|i| {
+        let body = arena.intern_bvar(i);
+        arena.intern_lam(NameId::ANONYMOUS, prop, body, BinderInfo::Default)
+    });
+    let (env, mut tc) = setup_env(&arena);
+    let outer = tc.nbe.alloc_val(NbeVal::LitNatSmall(70));
+    let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(71));
+    let captured = tc.nbe.alloc_env(NbeEnvFrame { val: outer, prev: EMPTY_ENV, len: 1 });
+    let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
+    for mode in [DeltaMode::Off, DeltaMode::Full] {
+        for (idx, expr) in lams.into_iter().enumerate() {
+            let val = tc.nbe.alloc_val(NbeVal::Lam { expr, env: captured, lsubst: EMPTY_LEVEL_SUBST });
+            let state = EvalState::ApplySpine { val, spine, spine_len: 1 };
+            let before = tc.nbe.envs.len();
+            let result = eval_state_to_val::<true>(
+                &env, &mut tc, mode, state, false, None, &mut WhnfEvalScratch::new(), None,
+            ).unwrap();
+            if idx < 2 {
+                assert_eq!(result, [arg, outer][idx]);
+                assert_eq!(tc.nbe.envs.len(), before);
+            } else {
+                assert!(matches!(*tc.nbe.get_val(result), NbeVal::NeutralBVar { idx: 0, .. }));
+            }
+        }
+    }
+}
+
+#[test]
 fn immediate_beta_releases_only_private_spine_nodes() {
     let mut arena = GlobalArena::new();
     let prop = arena.intern_sort(LevelId::ZERO);

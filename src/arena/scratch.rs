@@ -664,14 +664,170 @@ pub struct TypedBumpMark {
     pub spines: usize,
 }
 
+/// Environment storage can return either a borrowed frame or a decoded one.
+pub trait EnvStorage<E> {
+    type View<'a>: std::ops::Deref<Target = E> where Self: 'a, E: 'a;
+    fn reserve_empty(cap: usize) -> Self;
+    fn put(&mut self, slot: Option<u32>, frame: E) -> u32;
+    fn view(&self, id: u32) -> Self::View<'_>;
+    fn count(&self) -> usize;
+    fn reserved(&self) -> usize;
+    fn truncate_envs(&mut self, len: usize);
+    fn trim_empty(&mut self);
+}
+
+impl<E> EnvStorage<E> for ScratchPool<E> {
+    type View<'a> = &'a E where E: 'a;
+    fn reserve_empty(cap: usize) -> Self { Self::with_capacity(cap) }
+    #[inline]
+    fn put(&mut self, slot: Option<u32>, frame: E) -> u32 {
+        if let Some(id) = slot {
+            *self.get_mut(id) = frame;
+            id
+        } else {
+            self.alloc(frame)
+        }
+    }
+    #[inline]
+    fn view(&self, id: u32) -> &E { self.get(id) }
+    fn count(&self) -> usize { self.len() }
+    fn reserved(&self) -> usize { self.capacity() }
+    fn truncate_envs(&mut self, len: usize) { self.rollback(len); }
+    fn trim_empty(&mut self) { self.shrink_to_if_gt(65_536, 16_384); }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EnvView(NbeEnvFrame);
+
+impl std::ops::Deref for EnvView {
+    type Target = NbeEnvFrame;
+    #[inline]
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+/// Each frame normally uses two words. Keep the full value handle and
+/// encode the predecessor below the depth (all low bits set means empty).
+/// If either field would overflow, split off the depths without relocating
+/// the links. Both layouts keep the original slot indices, including holes.
+#[derive(Clone, Debug)]
+pub struct EnvFrames {
+    links: Vec<(ValId, u32)>,
+    depths: Vec<u32>,
+}
+
+impl EnvFrames {
+    const SHIFT: u32 = 24;
+    const MASK: u32 = (1 << Self::SHIFT) - 1;
+
+    #[inline]
+    fn unpack_prev(link: u32) -> u32 {
+        let prev = link & Self::MASK;
+        if prev == Self::MASK { u32::MAX } else { prev }
+    }
+
+    /// The caller established index < depth, so no traversed link is
+    /// empty. Select the layout once and never fetch the depth column.
+    #[inline]
+    pub(crate) fn lookup(&self, env: EnvId, index: u32) -> ValId {
+        let mask = if self.depths.is_empty() { Self::MASK } else { u32::MAX };
+        let mut id = env.0;
+        for _ in 0..index {
+            id = self.links[id as usize].1 & mask;
+        }
+        self.links[id as usize].0
+    }
+
+    #[cold]
+    fn widen(&mut self) {
+        self.depths.reserve_exact(self.links.len() + 1);
+        for (_, link) in &mut self.links {
+            self.depths.push(*link >> Self::SHIFT);
+            *link = Self::unpack_prev(*link);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize { self.links.len() }
+    pub fn is_empty(&self) -> bool { self.links.is_empty() }
+    pub fn capacity(&self) -> usize { self.links.capacity() }
+
+    #[inline(never)]
+    fn put_wide(&mut self, slot: Option<u32>, frame: NbeEnvFrame) -> u32 {
+        if self.depths.is_empty() {
+            self.widen();
+        }
+        let item = (frame.val, frame.prev.0);
+        if let Some(id) = slot {
+            self.links[id as usize] = item;
+            self.depths[id as usize] = frame.len;
+            id
+        } else {
+            let id = u32::try_from(self.links.len()).expect("EnvId space exhausted");
+            self.links.push(item);
+            self.depths.push(frame.len);
+            id
+        }
+    }
+}
+
+impl EnvStorage<NbeEnvFrame> for EnvFrames {
+    type View<'a> = EnvView;
+
+    fn reserve_empty(cap: usize) -> Self {
+        Self { links: Vec::with_capacity(cap), depths: Vec::new() }
+    }
+
+    #[inline]
+    fn put(&mut self, slot: Option<u32>, frame: NbeEnvFrame) -> u32 {
+        let prev = frame.prev.0.wrapping_add(1);
+        if !self.depths.is_empty() || prev > Self::MASK || frame.len > (u32::MAX >> Self::SHIFT) {
+            return self.put_wide(slot, frame);
+        }
+        let item = (frame.val, (frame.prev.0 & Self::MASK) | (frame.len << Self::SHIFT));
+        if let Some(id) = slot {
+            self.links[id as usize] = item;
+            id
+        } else {
+            let id = u32::try_from(self.links.len()).expect("EnvId space exhausted");
+            self.links.push(item);
+            id
+        }
+    }
+
+    #[inline]
+    fn view(&self, id: u32) -> EnvView {
+        let (val, link) = self.links[id as usize];
+        let (prev, len) = if self.depths.is_empty() {
+            (Self::unpack_prev(link), link >> Self::SHIFT)
+        } else {
+            (link, self.depths[id as usize])
+        };
+        EnvView(NbeEnvFrame { val, prev: EnvId(prev), len })
+    }
+
+    fn count(&self) -> usize { self.len() }
+    fn reserved(&self) -> usize { self.capacity().max(self.depths.capacity()) }
+    fn truncate_envs(&mut self, len: usize) {
+        self.links.truncate(len);
+        self.depths.truncate(len);
+    }
+    fn trim_empty(&mut self) {
+        if self.links.capacity() > 65_536 { self.links.shrink_to(16_384); }
+        if self.depths.is_empty() && self.depths.capacity() > 65_536 { self.depths = Vec::new(); }
+    }
+}
+
+pub type NbeArena = TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine, EnvFrames>;
+
 /// Generic lock-free thread-local bump arena for NbE `Val`/`Env`/`Spine` nodes.
 ///
 /// Parameterized over Role 2's concrete node types while vending frozen `ValId`/`EnvId`/`SpineId`
 /// handles from `crate::types`.
 #[derive(Clone, Debug)]
-pub struct TypedBumpArena<V, E, S> {
+pub struct TypedBumpArena<V, E, S, P = ScratchPool<E>> {
     pub vals: ScratchPool<V>,
-    pub envs: ScratchPool<E>,
+    pub envs: P,
+    marker: std::marker::PhantomData<E>,
     pub spines: ScratchPool<S>,
     reuse: ReuseSlots,
     prefix_writes: Vec<ValId>,
@@ -686,7 +842,7 @@ pub(crate) const SMALL_NAT_COUNT: usize = 32;
 /// Normal, immutable arena nodes pinned before any evaluator/rollback mark.
 /// TcState installs them once per worker and preserves them across resets. They carry
 /// no environment, universe substitution, delta mode, or mutable memo state.
-impl TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine> {
+impl NbeArena {
     pub(crate) fn init_small_nat_prefix(&mut self) {
         assert!(self.vals.is_empty(), "numeric prefix requires an empty arena");
         for n in 0..SMALL_NAT_COUNT as u64 {
@@ -818,13 +974,13 @@ pub(crate) struct ReuseSlots {
     write_start: usize,
 }
 
-impl<V, E, S> Default for TypedBumpArena<V, E, S> {
+impl<V, E, S, P: EnvStorage<E>> Default for TypedBumpArena<V, E, S, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V, E, S> TypedBumpArena<V, E, S> {
+impl<V, E, S, P: EnvStorage<E>> TypedBumpArena<V, E, S, P> {
     pub fn new() -> Self {
         Self::with_capacities(1024, 512, 512)
     }
@@ -832,7 +988,8 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub fn with_capacities(vals_cap: usize, envs_cap: usize, spines_cap: usize) -> Self {
         Self {
             vals: ScratchPool::with_capacity(vals_cap),
-            envs: ScratchPool::with_capacity(envs_cap),
+            envs: P::reserve_empty(envs_cap),
+            marker: std::marker::PhantomData,
             spines: ScratchPool::with_capacity(spines_cap),
             reuse: ReuseSlots::default(),
             prefix_writes: Vec::new(),
@@ -869,15 +1026,12 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
         self.allocations = self.allocations.wrapping_add(1);
-        EnvId(if let Some(id) = self.reuse.envs.pop() {
-            *self.envs.get_mut(id) = e;
-            id
-        } else { self.envs.alloc(e) })
+        EnvId(self.envs.put(self.reuse.envs.pop(), e))
     }
 
     #[inline]
-    pub fn get_env(&self, id: EnvId) -> &E {
-        self.envs.get(id.0)
+    pub fn get_env(&self, id: EnvId) -> P::View<'_> {
+        self.envs.view(id.0)
     }
 
     #[inline]
@@ -952,7 +1106,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub fn mark(&self) -> TypedBumpMark {
         TypedBumpMark {
             vals: self.vals.mark(),
-            envs: self.envs.mark(),
+            envs: self.envs.count(),
             spines: self.spines.mark(),
         }
     }
@@ -980,7 +1134,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.reuse.envs.truncate_at(mark.envs);
         self.reuse.spines.truncate_at(mark.spines);
         self.vals.rollback(mark.vals);
-        self.envs.rollback(mark.envs);
+        self.envs.truncate_envs(mark.envs);
         self.spines.rollback(mark.spines);
     }
 
@@ -1002,7 +1156,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.reuse.write_floor = 0;
         self.reuse.write_start = 0;
         self.vals.rollback(keep);
-        self.envs.clear();
+        self.envs.truncate_envs(0);
         self.spines.clear();
     }
 
@@ -1015,14 +1169,14 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         // clear all three pools and reuse/journal metadata together so no surviving
         // Env/Spine/Val holds dangling cross-pool handles (`ValId`/`EnvId`/`SpineId`).
         if self.vals.capacity() > 65_536
-            || self.envs.capacity() > 65_536
+            || self.envs.reserved() > 65_536
             || self.spines.capacity() > 65_536
         {
             self.clear_preserving_values(keep);
             if self.vals.capacity() > 65_536 {
                 self.vals.items.shrink_to(16_384);
             }
-            self.envs.shrink_to_if_gt(65_536, 16_384);
+            self.envs.trim_empty();
             self.spines.shrink_to_if_gt(65_536, 16_384);
         }
         if self.prefix_writes.capacity() > 65_536 {
@@ -1712,6 +1866,63 @@ mod tests {
         assert_eq!(bump.alloc_val(7).0, 0);
         assert_eq!(bump.alloc_env(8).0, 0);
         assert_eq!(bump.alloc_spine(9).0, 0);
+    }
+
+    #[test]
+    fn env_frames_keep_ids_across_widening_reuse_and_reset() {
+        fn check(a: &NbeArena, id: EnvId, expected: NbeEnvFrame) {
+            let f = *a.get_env(id);
+            assert_eq!((f.val, f.prev, f.len), (expected.val, expected.prev, expected.len));
+        }
+        let mut a = NbeArena::new();
+        let empty = a.mark();
+        let first = NbeEnvFrame { val: ValId(u32::MAX), prev: EnvId(u32::MAX), len: 1 };
+        let last = NbeEnvFrame { val: ValId(87), prev: EnvId(EnvFrames::MASK - 1), len: 255 };
+        let high = NbeEnvFrame { val: ValId(83), prev: EnvId(EnvFrames::MASK), len: 2 };
+        let deep = NbeEnvFrame { val: ValId(9), prev: EnvId(0), len: u32::MAX };
+        for wide in [high, deep] {
+            let a0 = a.alloc_env(first);
+            let a1 = a.alloc_env(last);
+            let saved = a.mark();
+            let a2 = a.alloc_env(first);
+            assert!(a.envs.depths.is_empty());
+            check(&a, a0, first);
+            check(&a, a1, last);
+            a.reuse.envs.push_word(a2.0 as usize, 1);
+            assert_eq!(a.alloc_env(wide), a2);
+            check(&a, a0, first);
+            check(&a, a1, last);
+            check(&a, a2, wide);
+            a.rollback(saved);
+            check(&a, a1, last);
+            assert_eq!(a.alloc_env(deep), a2);
+            check(&a, a2, deep);
+            a.rollback(empty);
+            assert!(a.envs.is_empty());
+            assert_eq!(a.alloc_env(wide), a0);
+            check(&a, a0, wide);
+            a.clear();
+        }
+    }
+
+    #[test]
+    fn env_chain_remains_traversable_after_depth_overflow() {
+        let mut a = NbeArena::new();
+        let mut id = EnvId(u32::MAX);
+        for len in 1..=4096 {
+            id = a.alloc_env(NbeEnvFrame { val: ValId(len * 31), prev: id, len });
+            if matches!(len, 1 | 255 | 256 | 257 | 4096) {
+                for index in 0..len {
+                    assert_eq!(a.envs.lookup(id, index), ValId((len - index) * 31));
+                }
+            }
+        }
+        for len in (1..=4096).rev() {
+            let frame = *a.get_env(id);
+            assert_eq!((frame.val, frame.len), (ValId(len * 31), len));
+            id = frame.prev;
+        }
+        assert_eq!(id, EnvId(u32::MAX));
     }
 
     #[test]

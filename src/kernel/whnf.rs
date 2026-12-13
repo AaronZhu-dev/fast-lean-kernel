@@ -6,7 +6,7 @@ use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::NativeNatBinOp;
-use crate::arena::scratch::{hash_key, GenMap, Prehashed, TypedBumpArena, SMALL_NAT_COUNT};
+use crate::arena::scratch::{hash_key, GenMap, Prehashed, NbeArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
     big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64,
@@ -2440,7 +2440,7 @@ pub(crate) fn push_spine_to_val_buf(tc: &mut TcState<'_>, mut spine: SpineId) ->
 
 #[inline]
 fn push_spine_from_val_slice(
-    nbe: &mut TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine>,
+    nbe: &mut NbeArena,
     mut base: SpineId,
     slice: &[ValId],
 ) -> SpineId {
@@ -2772,12 +2772,8 @@ enum EvalState {
 }
 
 #[inline]
-pub(crate) fn env_lookup(tc: &TcState<'_>, mut env: EnvId, mut idx: u32) -> ValId {
-    while idx > 0 {
-        env = tc.nbe.get_env(env).prev;
-        idx -= 1;
-    }
-    tc.nbe.get_env(env).val
+pub(crate) fn env_lookup(tc: &TcState<'_>, env: EnvId, idx: u32) -> ValId {
+    tc.nbe.envs.lookup(env, idx)
 }
 
 #[inline]

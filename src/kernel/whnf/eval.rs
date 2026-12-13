@@ -1051,6 +1051,28 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         }
                         let mut cur_spine = sp_node.prev;
                         let mut cur_spine_len = spine_len - 1;
+                        let body = lam_body(&tc.pool, lam_expr).ok_or_else(|| {
+                            KernelError::new("INVALID_EXPR", "invalid lambda closure expression")
+                        })?;
+                        // A lambda returning a bound variable needs no new
+                        // environment. The pending argument is index zero,
+                        // and captured variables start at index one.
+                        if let Some(b) = tc.pool.get_expr(body) {
+                            if b.tag == ExprTag::BVar && b.a <= compute_env_len(tc, c_env) {
+                                let result = if b.a == 0 {
+                                    sp_node.arg
+                                } else {
+                                    env_lookup(tc, c_env, b.a - 1)
+                                };
+                                release_consumed(tc, fresh_floor, spine, 1);
+                                state = EvalState::ApplySpine {
+                                    val: result,
+                                    spine: cur_spine,
+                                    spine_len: cur_spine_len,
+                                };
+                                continue;
+                            }
+                        }
                         let mut c_env_len = compute_env_len(tc, c_env) + 1;
                         c_env = alloc_env_mode::<INTERN>(
                             tc,
@@ -1060,9 +1082,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 len: c_env_len,
                             },
                         );
-                        let body = lam_body(&tc.pool, lam_expr).ok_or_else(|| {
-                            KernelError::new("INVALID_EXPR", "invalid lambda closure expression")
-                        })?;
                         let mut cur = body;
                         while cur_spine_len > 0 {
                             let cur_hot;
