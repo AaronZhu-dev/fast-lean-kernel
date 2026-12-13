@@ -742,6 +742,25 @@ impl FreeSlots {
     }
 
     #[inline]
+    pub(crate) fn top_word(&self) -> Option<(u32, u32)> {
+        self.blocks.last().copied()
+    }
+
+    /// The chain was allocated from the highest free bit down to head.
+    /// Its first `count` IDs must include all saved set bits in the next
+    /// `count` bit positions starting at head. Holes may reduce the number
+    /// we can return cheaply. Never recreate an exhausted group.
+    #[inline]
+    pub(crate) fn return_run(&mut self, (base, saved): (u32, u32), head: u32, count: u32) {
+        let Some((current, mask)) = self.blocks.last_mut() else { return };
+        let bit = head.wrapping_sub(base);
+        if *current == base && bit < 32 && saved & (1 << bit) != 0 {
+            let span = 1u32.checked_shl(count).unwrap_or(0).wrapping_sub(1);
+            *mask |= saved & (span << bit);
+        }
+    }
+
+    #[inline]
     pub(crate) fn pop(&mut self) -> Option<u32> {
         let (base, mask) = self.blocks.last_mut()?;
         let bit = 31 - mask.leading_zeros();
@@ -1626,6 +1645,46 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn returned_spine_bits_never_include_live_holes_or_other_allocations() {
+        for base in [0usize, 13, u32::MAX as usize - 64] {
+            for word in [u32::MAX, 0x9000_00af, 0x5555_5555, 0x8000_0003, 7] {
+                for taken in 1..=word.count_ones() {
+                    for count in [0, 1, 2, 3, 5, 31, 32, u32::MAX] {
+                        let mut free = FreeSlots::default();
+                        free.push_word(base, word as u64);
+                        let mark = free.top_word().unwrap();
+                        let mut consumed = Vec::new();
+                        for _ in 0..taken {
+                            consumed.push(free.pop().unwrap());
+                        }
+                        let head = *consumed.last().unwrap();
+                        // A later allocation is never part of the prefix.
+                        let other = free.pop();
+                        let before = free.clone();
+                        free.return_run(mark, head, count);
+                        let mut last = None;
+                        while let Some(id) = free.pop() {
+                            assert_ne!(Some(id), other);
+                            assert!(last.is_none_or(|prev| prev > id));
+                            assert!(before.contains(&id) ||
+                                consumed.iter().rev().take(count as usize).any(|&v| v == id));
+                            last = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Crossing a group boundary must not restore the exhausted group.
+        let mut free = FreeSlots::default();
+        free.push_word(17, (3u64 << 32) | 7);
+        let mark = free.top_word().unwrap();
+        assert_eq!((free.pop(), free.pop()), (Some(50), Some(49)));
+        free.return_run(mark, 49, 2);
+        assert_eq!((free.pop(), free.pop(), free.pop(), free.pop()), (Some(19), Some(18), Some(17), None));
     }
 
     #[test]

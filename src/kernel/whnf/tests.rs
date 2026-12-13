@@ -764,6 +764,60 @@ fn immediate_beta_releases_only_private_spine_nodes() {
 }
 
 #[test]
+fn recycled_beta_preserves_caller_tails_partial_applications_and_interned_ids() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let id = arena.intern_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
+    let app = arena.intern_app(b0, b1);
+    let extended = arena.intern_app(app, b1);
+    for (expr, mode) in [(app, DeltaMode::Full), (extended, DeltaMode::Full), (app, DeltaMode::Off)] {
+        let (env, mut tc) = setup_env(&arena);
+        let neutral = tc.nbe.alloc_val(NbeVal::NeutralFVar { fvar: FVarId(11), spine: EMPTY_SPINE });
+        let lam = tc.nbe.alloc_val(NbeVal::Lam { expr: id, env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST });
+        let prev = tc.nbe.alloc_env(NbeEnvFrame { val: neutral, prev: EMPTY_ENV, len: 1 });
+        let context = tc.nbe.alloc_env(NbeEnvFrame { val: lam, prev, len: 2 });
+        let tail = tc.nbe.alloc_spine(NbeSpine { arg: lam, prev: EMPTY_SPINE });
+        let outer = tc.nbe.begin_reuse_scope();
+        let mut gc = gc::Collector::new(&tc);
+        for _ in 0..7 {
+            tc.nbe.alloc_spine(NbeSpine { arg: neutral, prev: EMPTY_SPINE });
+        }
+        let initial = EvalState::EvalExpr {
+            expr, env: context, env_len: 2, lsubst: EMPTY_LEVEL_SUBST, spine: tail, spine_len: 1,
+        };
+        let empty = GenMap::with_capacity_pow2(16);
+        gc.collect(&mut tc, &initial, &[], &empty, &empty);
+        let mut ws = WhnfEvalScratch::new();
+        let result = eval_state_to_val::<true>(
+            &env, &mut tc, mode, initial, false, Some(&mut gc), &mut ws, None,
+        ).unwrap();
+        let NbeVal::NeutralFVar { fvar: FVarId(11), spine } = *tc.nbe.get_val(result) else {
+            panic!("expected neutral head");
+        };
+        let shared = if mode == DeltaMode::Off { Some(intern_spine(&mut tc, neutral, tail)) } else { None };
+        let free = &tc.nbe.reuse_slots().spines;
+        assert!(!free.contains(&tail.0));
+        if expr == extended {
+            assert!(!free.contains(&spine.0));
+            assert_eq!(tc.nbe.get_spine(spine).prev, tail);
+        } else {
+            assert_eq!(spine, tail);
+        }
+        if let Some(shared) = shared {
+            assert!(!tc.nbe.reuse_slots().spines.contains(&shared.0));
+            assert!(tc.scratch.nbe_intern.is_spine_interned(shared));
+        } else {
+            let next = tc.nbe.alloc_spine(NbeSpine { arg: lam, prev: EMPTY_SPINE });
+            assert_eq!(next, SpineId(if expr == extended { 6 } else { 7 }));
+        }
+        assert_eq!(tc.nbe.get_spine(tail).arg, lam);
+        tc.nbe.end_reuse_scope(outer);
+    }
+}
+
+#[test]
 fn head_dispatch_collects_after_the_last_argument_before_beta() {
     let mut arena = GlobalArena::new();
     let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));

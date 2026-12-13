@@ -515,15 +515,15 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     // Only a direct application descent owns a disposable suffix. Pass its
     // floor through the immediate head dispatch, never through a saved frame,
     // an interned application, a cache hit, or a collector safepoint.
-    let mut pending_floor = usize::MAX;
+    let mut pending_floor = NO_PRIVATE_SPINE;
     'eval: loop {
-        let mut fresh_floor = std::mem::replace(&mut pending_floor, usize::MAX);
+        let mut fresh_floor = std::mem::replace(&mut pending_floor, NO_PRIVATE_SPINE);
         if INTERN {
             tc.scratch.nbe_intern.enabled = delta == DeltaMode::Off;
         }
         if let Some(col) = collector.as_deref_mut() {
             if col.due(tc) {
-                fresh_floor = usize::MAX;
+                fresh_floor = NO_PRIVATE_SPINE;
                 rec_ih_memo.clear_o1();
                 col.collect_with_roots(
                     tc,
@@ -615,7 +615,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 spine,
                                 spine_len,
                             });
-                            fresh_floor = usize::MAX;
+                            fresh_floor = NO_PRIVATE_SPINE;
                             spine = EMPTY_SPINE;
                             spine_len = 0;
                         }
@@ -625,7 +625,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         break;
                     }
                     if !INTERN || delta != DeltaMode::Off {
-                        fresh_floor = tc.nbe.spines.len();
+                        fresh_floor = private_spine_mark(tc);
                     }
                     loop {
                         let arg = alloc_lazy_arg::<INTERN>(
@@ -1755,7 +1755,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     release_consumed(tc, fresh_floor, spine, arity as u32);
                                     // Delta unfolding runs with interning disabled.
                                     // Only the newly forwarded prefix is private.
-                                    pending_floor = tc.nbe.spines.len();
+                                    pending_floor = private_spine_mark(tc);
                                     let mut out_sp = cur_sp;
                                     for &idx in arg_indices[..num_out_args as usize].iter().rev() {
                                         out_sp = alloc_spine_mode::<INTERN>(
@@ -1792,7 +1792,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     release_consumed(tc, fresh_floor, spine, arity as u32);
                                     // Delta unfolding runs with interning disabled.
                                     // Only the newly forwarded prefix is private.
-                                    pending_floor = tc.nbe.spines.len();
+                                    pending_floor = private_spine_mark(tc);
                                     let mut out_sp = cur_sp;
                                     for &idx in arg_indices[..num_out_args as usize].iter().rev() {
                                         out_sp = alloc_spine_mode::<INTERN>(
@@ -2887,14 +2887,35 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     }
 }
 
-/// Application descent pushes arguments right to left. It may consume
-/// recycled slots first, then appends consecutive nodes. The head is the
-/// last appended node, so the consumed prefix is a suffix of the arena.
-/// Leave older tails, recycled IDs and the allocation pressure counter alone.
+/// A nonzero mask identifies a recycled group. Otherwise the first
+/// word is the start of a private suffix in the bump arena.
+#[derive(Clone, Copy)]
+struct PrivateSpineMark(u32, u32);
+const NO_PRIVATE_SPINE: PrivateSpineMark = PrivateSpineMark(u32::MAX, 0);
+
 #[inline(always)]
-fn release_consumed(tc: &mut TcState<'_>, floor: usize, head: SpineId, count: u32) {
-    let end = tc.nbe.spines.len();
-    if floor < end && head.0 as usize == end - 1 {
-        tc.nbe.rollback_spines(floor.max(end.saturating_sub(count as usize)));
+fn private_spine_mark(tc: &mut TcState<'_>) -> PrivateSpineMark {
+    match tc.nbe.reuse_slots().spines.top_word() {
+        Some((base, mask)) => PrivateSpineMark(base, mask),
+        None => PrivateSpineMark(u32::try_from(tc.nbe.spines.len()).unwrap_or(u32::MAX), 0),
+    }
+}
+
+/// Immediate application owns only its newest cells. A chain crossing
+/// allocation groups falls back to the next GC. Pressure is unchanged.
+#[inline(always)]
+fn release_consumed(tc: &mut TcState<'_>, mark: PrivateSpineMark, head: SpineId, count: u32) {
+    if mark.1 != 0 {
+        // Returned cells can lie below the contiguous spine watermark.
+        if let Some(work) = tc.scratch.nbe_intern.reintern.as_mut() {
+            work.valid = false;
+        }
+        tc.nbe.reuse_slots().spines.return_run((mark.0, mark.1), head.0, count);
+    } else {
+        let end = tc.nbe.spines.len();
+        let floor = mark.0 as usize;
+        if mark.0 != u32::MAX && floor < end && head.0 as usize == end - 1 {
+            tc.nbe.rollback_spines(floor.max(end.saturating_sub(count as usize)));
+        }
     }
 }
