@@ -521,6 +521,54 @@ impl ArgPath {
     }
 }
 
+/// Share specialized syntax only. The tail environment and universe
+/// substitution are supplied afresh by each closure. Expression IDs are
+/// stable for this evaluation, including across value collections.
+#[derive(Default)]
+struct NatBodies {
+    rows: Vec<(ExprId, [ExprId; SMALL_NAT_COUNT])>,
+}
+
+impl NatBodies {
+    #[inline]
+    fn bind(&mut self, tc: &mut TcState<'_>, body: ExprId, arg: ValId) -> Option<ExprId> {
+        let NbeVal::LitNatSmall(n) = *tc.nbe.get_val(arg) else { return None };
+        if n >= SMALL_NAT_COUNT as u64 {
+            return None;
+        }
+        for (id, entries) in &mut self.rows {
+            if *id == body {
+                let entry = &mut entries[n as usize];
+                if *entry == ExprId::INVALID {
+                    *entry = tc.pool.bind_outer_nat(body, n)?;
+                }
+                // A declined shape is independent of n. An application
+                // containing #1 cannot specialize to its original ID.
+                return (*entry != body).then_some(*entry);
+            }
+        }
+        self.admit(&mut tc.pool, body, n)
+    }
+
+    #[cold]
+    fn admit(&mut self, pool: &mut ExprPool<'_>, body: ExprId, n: u64) -> Option<ExprId> {
+        // At most eight different bodies, with no eviction. An unsupported
+        // shape need only be tried once across all small arguments.
+        if self.rows.len() == 8 {
+            return None;
+        }
+        if let Some(inner) = pool.bind_outer_nat(body, n) {
+            let mut entries = [ExprId::INVALID; SMALL_NAT_COUNT];
+            entries[n as usize] = inner;
+            self.rows.push((body, entries));
+            Some(inner)
+        } else {
+            self.rows.push((body, [body; SMALL_NAT_COUNT]));
+            None
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     env: &KernelEnv<'a>,
@@ -548,6 +596,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
 
     let mut factors = SparseFactors::default();
     let mut args = ArgPath::default();
+    let mut nat_bodies = NatBodies::default();
 
     // Only a direct application descent owns a disposable suffix. Pass its
     // floor through the immediate head dispatch, never through a saved frame,
@@ -1088,7 +1137,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         }
                         let mut cur_spine = sp_node.prev;
                         let mut cur_spine_len = spine_len - 1;
-                        let body = lam_body(&tc.pool, lam_expr).ok_or_else(|| {
+                        let mut first = sp_node.arg;
+                        let mut body = lam_body(&tc.pool, lam_expr).ok_or_else(|| {
                             KernelError::new("INVALID_EXPR", "invalid lambda closure expression")
                         })?;
                         // A lambda returning a bound variable needs no new
@@ -1109,12 +1159,24 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 };
                                 continue;
                             }
+                            // Two arguments are already present. Specializing
+                            // the first can avoid retaining a frame in every
+                            // suspended subexpression of the body.
+                            if !INTERN && b.tag == ExprTag::Lam && cur_spine_len != 0 {
+                                if let Some(inner) = nat_bodies.bind(tc, ExprId(b.b), first) {
+                                    let second = *tc.nbe.get_spine(cur_spine);
+                                    first = second.arg;
+                                    cur_spine = second.prev;
+                                    cur_spine_len -= 1;
+                                    body = inner;
+                                }
+                            }
                         }
                         let mut c_env_len = compute_env_len(tc, c_env) + 1;
                         c_env = alloc_env_mode::<INTERN>(
                             tc,
                             NbeEnvFrame {
-                                val: sp_node.arg,
+                                val: first,
                                 prev: c_env,
                                 len: c_env_len,
                             },

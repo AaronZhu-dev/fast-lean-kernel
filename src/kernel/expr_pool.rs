@@ -737,6 +737,31 @@ impl<'a> ExprPool<'a> {
     /// supplied by the caller. Record it right-first, then replay in the
     /// usual left-to-right order. No arena writes until the shape is known.
     fn instantiate_app(&mut self, root: ExprHot, args: &[ExprId]) -> Option<ExprId> {
+        self.map_app_vars(root, |_, id, index| {
+            let arg = *args.get(index as usize)?;
+            (arg != id).then_some(arg)
+        })
+    }
+
+    /// Substitute the outer argument of a pair of lambdas. The second
+    /// argument stays at #0 and earlier captures move down one slot.
+    pub(super) fn bind_outer_nat(&mut self, body: ExprId, n: u64) -> Option<ExprId> {
+        let root = self.get_expr(body)?;
+        if root.tag != ExprTag::App || root.loose_bvar_range < 2 {
+            return None;
+        }
+        self.map_app_vars(root, |pool, id, index| Some(match index {
+            0 => id,
+            1 => pool.mk_nat_u64(n),
+            _ => pool.mk_bvar(index - 1),
+        }))
+    }
+
+    fn map_app_vars(
+        &mut self,
+        root: ExprHot,
+        mut var: impl FnMut(&mut Self, ExprId, u32) -> Option<ExprId>,
+    ) -> Option<ExprId> {
         // A tree with 16 leaves has 15 applications. One bit per visit
         // bounds even repeated visits to a shared DAG. One denotes App.
         const LEAVES: usize = 16;
@@ -753,11 +778,7 @@ impl<'a> ExprPool<'a> {
             let leaf = if hot.loose_bvar_range == 0 {
                 next
             } else if hot.tag == ExprTag::BVar {
-                let arg = *args.get(hot.a as usize)?;
-                if arg == next {
-                    return None;
-                }
-                arg
+                var(self, next, hot.a)?
             } else if hot.tag == ExprTag::App && pending + count + 1 < LEAVES {
                 plan |= 1;
                 stack[pending] = ExprId(hot.a);

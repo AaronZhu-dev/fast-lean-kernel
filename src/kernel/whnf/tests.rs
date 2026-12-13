@@ -946,6 +946,71 @@ fn head_dispatch_collects_after_the_last_argument_before_beta() {
 }
 
 #[test]
+fn short_nat_binding_matches_substitution_beneath_a_lambda() {
+    let arena = GlobalArena::new();
+    let mut pool = ExprPool::new(&arena);
+    let ty = pool.mk_sort(LevelId::ZERO);
+    let zero = pool.mk_bvar(0);
+    let one = pool.mk_bvar(1);
+    let mut body = pool.mk_app(one, zero);
+    for i in 2..=16 {
+        let var = pool.mk_bvar(i * 7);
+        body = if i & 1 == 0 { pool.mk_app(var, body) } else { pool.mk_app(body, var) };
+        let lam = pool.mk_lam(NameId::ANONYMOUS, ty, body, BinderInfo::Default);
+        for n in [0, 1, 31] {
+            let lit = pool.mk_nat_u64(n);
+            let expected = pool.try_instantiate_bvar0(lam, lit).unwrap();
+            let got = pool.bind_outer_nat(body, n);
+            if i < 16 {
+                assert_eq!(got, lam_body(&pool, expected));
+            } else {
+                assert_eq!(got, None);
+            }
+        }
+    }
+    let nested = pool.mk_lam(NameId::ANONYMOUS, ty, one, BinderInfo::Default);
+    let unsupported = pool.mk_app(nested, one);
+    assert_eq!(pool.bind_outer_nat(unsupported, 2), None);
+}
+
+#[test]
+fn applied_nat_pair_preserves_captures_and_pending_arguments() {
+    let mut arena = GlobalArena::new();
+    let ty = arena.intern_sort(LevelId::ZERO);
+    let a = arena.intern_bvar(0);
+    let b = arena.intern_bvar(1);
+    let f = arena.intern_bvar(2);
+    let fb = arena.intern_app(f, b);
+    let body = arena.intern_app(fb, a);
+    let inner = arena.intern_lam(NameId::ANONYMOUS, ty, body, BinderInfo::Default);
+    let lam = arena.intern_lam(NameId::ANONYMOUS, ty, inner, BinderInfo::Default);
+    let (env, mut tc) = setup_env(&arena);
+    for n in [0, 1, 31, 32, u64::MAX] {
+        let fun = tc.nbe.alloc_val(NbeVal::NeutralFVar { fvar: FVarId(23), spine: EMPTY_SPINE });
+        let captured = tc.nbe.alloc_env(NbeEnvFrame { val: fun, prev: EMPTY_ENV, len: 1 });
+        let closure = tc.nbe.alloc_val(NbeVal::Lam { expr: lam, env: captured, lsubst: EMPTY_LEVEL_SUBST });
+        let first = tc.nbe.alloc_val(NbeVal::LitNatSmall(n));
+        let second = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let tail = tc.nbe.alloc_spine(NbeSpine { arg: fun, prev: EMPTY_SPINE });
+        let args = tc.nbe.alloc_spine(NbeSpine { arg: second, prev: tail });
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg: first, prev: args });
+        let before = tc.nbe.envs.len();
+        let state = EvalState::ApplySpine { val: closure, spine, spine_len: 3 };
+        let got = eval_state_to_val::<false>(
+            &env, &mut tc, DeltaMode::Full, state, false, None, &mut WhnfEvalScratch::new(), None,
+        ).unwrap();
+        let NbeVal::NeutralFVar { fvar: FVarId(23), spine } = *tc.nbe.get_val(got) else {
+            panic!("wrong captured function");
+        };
+        let first = *tc.nbe.get_spine(spine);
+        assert_eq!(*tc.nbe.get_val(first.arg), NbeVal::LitNatSmall(n));
+        let rest = *tc.nbe.get_spine(first.prev);
+        assert_eq!((rest.arg, rest.prev), (second, tail));
+        assert_eq!(tc.nbe.envs.len() - before, if n < SMALL_NAT_COUNT as u64 { 1 } else { 2 });
+    }
+}
+
+#[test]
 fn forwarded_arguments_preserve_order_across_blocks_and_collection() {
     let mut arena = GlobalArena::new();
     let indices = [96, 65, 97, 63, 0, 64, 95, 96, 64, 98, 127, 128, 129];

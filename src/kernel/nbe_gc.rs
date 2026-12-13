@@ -109,8 +109,8 @@ fn drain_mark_queue(
 ) {
     // The LIFO traversal immediately consumes the last edge it pushes.
     // Follow that edge in a register and queue only the other branch.
-    // Keep the old visitation order, including the predecessor before its
-    // payload, and test every handle before following it (cycles are legal).
+    // Environments often share a tail. Leave an unmarked tail on the
+    // worklist and consume the directly captured value first.
     while let Some(mut root) = pending.pop() {
         loop {
             root = match root {
@@ -130,8 +130,22 @@ fn drain_mark_queue(
                         break;
                     }
                     let frame = tc.nbe.get_env(id);
-                    pending.push(Root::Val(frame.val));
-                    Root::Env(frame.prev)
+                    let p = frame.prev.0 as usize;
+                    if (frame.val.0 as usize) < floor.vals {
+                        Root::Env(frame.prev)
+                    } else if frame.prev == EMPTY_ENV || p < floor.envs
+                        || bitset_test(envs, p - floor.envs)
+                    {
+                        Root::Val(frame.val)
+                    } else if pending.len() < 4096 {
+                        pending.push(Root::Env(frame.prev));
+                        Root::Val(frame.val)
+                    } else {
+                        // A chain of captures can defer the same tail many
+                        // times. Drain predecessors first under pressure.
+                        pending.push(Root::Val(frame.val));
+                        Root::Env(frame.prev)
+                    }
                 }
                 Root::Spine(id) => {
                     let i = id.0 as usize;
