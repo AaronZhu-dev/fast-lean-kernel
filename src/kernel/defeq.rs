@@ -678,7 +678,15 @@ fn is_def_eq_val_loop<'a>(
                         NbeVal::Lam { expr, .. }
                         | NbeVal::Pi { expr, .. }
                         | NbeVal::Thunk { expr, .. } => Some(expr),
-                        _ => None,
+                        NbeVal::Sort(_)
+                        | NbeVal::ConstLazy { .. }
+                        | NbeVal::MemoConst { .. }
+                        | NbeVal::NeutralFVar { .. }
+                        | NbeVal::NeutralBVar { .. }
+                        | NbeVal::NeutralProj { .. }
+                        | NbeVal::LitNatSmall(_)
+                        | NbeVal::LitNatBig(_)
+                        | NbeVal::LitStr(_) => None,
                     };
                     if let Some(c1) = closure_expr(*tc.nbe.get_val(v1)) {
                         if closure_expr(*tc.nbe.get_val(v2)) == Some(c1) {
