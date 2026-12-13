@@ -545,6 +545,55 @@ fn big_nat_pressure_probe(node_only: bool) {
 }
 
 #[test]
+fn masked_shift_elides_only_the_private_quotient() {
+    let mut arena = GlobalArena::new();
+    let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let shr = arena.intern_name_str(nat, "shiftRight");
+    let land = arena.intern_name_str(nat, "land");
+    let add = arena.intern_name_str(nat, "add");
+    let level = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort = arena.intern_sort(level);
+    let ty = arena.intern_const(nat, &[]);
+    let arrow = arena.intern_forall(NameId::ANONYMOUS, ty, ty, BinderInfo::Default);
+    let bin = arena.intern_forall(NameId::ANONYMOUS, ty, arrow, BinderInfo::Default);
+    for (name, ty) in [(nat, sort), (shr, bin), (land, bin), (add, bin)] {
+        arena.push_decl(Decl::Axiom { name, level_params: Box::new([]), ty, is_unsafe: false });
+    }
+    let (env, mut tc) = setup_env(&arena);
+    let big = (BigUint::from(1u64) << 65535usize) + (37u64 << 9);
+    let input = tc.pool.mk_nat_big(&big);
+    let b = tc.pool.mk_bvar(0);
+    let shr = tc.pool.mk_const(shr, &[]);
+    let land = tc.pool.mk_const(land, &[]);
+    let add = tc.pool.mk_const(add, &[]);
+    let shift = tc.pool.mk_nat_u64(9);
+    let mask = tc.pool.mk_nat_u64(15);
+    let base = tc.pool.mk_app(shr, b);
+    let quotient = tc.pool.mk_app(base, shift);
+    let apply_mask = tc.pool.mk_app(land, quotient);
+    let low = tc.pool.mk_app(apply_mask, mask);
+    let lam = tc.pool.mk_lam(NameId::ANONYMOUS, ty, low, BinderInfo::Default);
+    let expr = tc.pool.mk_app(lam, input);
+    let before = tc.scratch.big_nat_allocated_bytes;
+    let value = eval_to_val(&env, &mut tc, DeltaMode::Full, expr, false).unwrap();
+    assert!(matches!(tc.nbe.get_val(value), NbeVal::LitNatSmall(5)));
+    assert_eq!(tc.scratch.big_nat_allocated_bytes - before, 8192);
+
+    // (fun q => q + (q &&& 15)) (x >>> 9) needs the full shared value.
+    let apply_mask = tc.pool.mk_app(land, b);
+    let masked = tc.pool.mk_app(apply_mask, mask);
+    let lhs = tc.pool.mk_app(add, b);
+    let sum = tc.pool.mk_app(lhs, masked);
+    let inner = tc.pool.mk_lam(NameId::ANONYMOUS, ty, sum, BinderInfo::Default);
+    let body = tc.pool.mk_app(inner, quotient);
+    let outer = tc.pool.mk_lam(NameId::ANONYMOUS, ty, body, BinderInfo::Default);
+    let expr = tc.pool.mk_app(outer, input);
+    let value = eval_to_val(&env, &mut tc, DeltaMode::Full, expr, false).unwrap();
+    let NbeVal::LitNatBig(id) = *tc.nbe.get_val(value) else { panic!("expected full sum") };
+    assert_eq!(tc.scratch.big_nats[id as usize], (big >> 9usize) + 5u64);
+}
+
+#[test]
 fn automatic_big_nat_byte_pressure() {
     big_nat_pressure_probe(false);
 }

@@ -1074,6 +1074,36 @@ pub(super) fn bool_const_val(env: &KernelEnv<'_>, tc: &mut TcState<'_>, b: bool)
     }))
 }
 
+/// Fuse only directly adjacent, saturated native operations at full delta.
+/// Both registrations have already been checked by ApplyConst. Do not
+/// cross memo frames or consume a pending application on either operator.
+fn masked_shift_result(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    a: &BigUint,
+    shift: u64,
+    stack: &mut Vec<WhnfFrame>,
+) -> Option<BigUint> {
+    let WhnfFrame::NatBinOp1 {
+        op: NativeNatBinOp::Land,
+        other_arg,
+        arg1_first: false,
+        trailing: FrameArgs(0),
+        prev_delta: DeltaMode::Full,
+        ..
+    } = stack.last()? else {
+        return None;
+    };
+    let result = match val_as_nat_arg(tc, env, *other_arg)? {
+        NatArg::Small(mask) => BigUint::from(big_shr_to_u64(a, shift) & mask),
+        NatArg::Big(id) => crate::kernel::nat_fast::masked_shr(
+            a, shift, &tc.scratch.big_nats[id as usize],
+        )?,
+    };
+    stack.pop();
+    Some(result)
+}
+
 pub(super) enum NativeNatEval {
     Reduced(ValId),
     /// Exceeded `MAX_NAT_RESULT_BITS` (DoS/OOM cap): stay stuck without retrying or delta-unfolding.
@@ -1090,6 +1120,7 @@ pub(super) fn eval_native_nat_binop_args(
     (n0, v0): (NatArg, ValId),
     (n1, v1): (NatArg, ValId),
     factors: &mut SparseFactors,
+    continuation: Option<&mut Vec<WhnfFrame>>,
 ) -> NativeNatEval {
     match op {
         NativeNatBinOp::Add => match (n0, n1) {
@@ -1476,6 +1507,11 @@ pub(super) fn eval_native_nat_binop_args(
                     let res = BigUint::from(big_shr_to_u128(a, s));
                     NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 } else {
+                    if let Some(result) = continuation.and_then(|stack| {
+                        masked_shift_result(env, tc, a, s, stack)
+                    }) {
+                        return NativeNatEval::Reduced(alloc_big_nat_val(tc, result));
+                    }
                     let res = a >> (s as usize);
                     NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
                 }

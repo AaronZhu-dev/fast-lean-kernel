@@ -546,6 +546,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
         // Resolving a bound variable or a constant head does not allocate
         // NbE nodes or change delta. Fall straight through to application
         // with the same private spine. Other transitions revisit the GC gate.
+        // Only the immediately descended application can own a lazy argument.
+        // Never carry this hint across a safepoint or a state transition.
+        let mut direct_arg = None;
         'dispatch: {
             if let EvalState::EvalExpr {
                 mut expr,
@@ -634,6 +637,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         let arg = alloc_lazy_arg::<INTERN>(
                             env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
                         )?;
+                        direct_arg = Some((arg, ExprId(hot.b)));
                         spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });
                         spine_len += 1;
                         expr = ExprId(hot.a);
@@ -1287,6 +1291,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             (n0, arg0),
                                             (n1, arg1),
                                             &mut factors,
+                                            (spine_len == 2 && delta == DeltaMode::Full).then_some(&mut *stack),
                                         ) {
                                             NativeNatEval::Reduced(res_raw) => {
                                                 release_consumed(tc, fresh_floor, spine, 2);
@@ -1419,6 +1424,30 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                         DeltaMode::AbbrevStrict => DeltaMode::AbbrevStrict,
                                         DeltaMode::Off | DeltaMode::AbbrevNat => DeltaMode::AbbrevNat,
                                     };
+                                    // A direct, non-interned application thunk is private.
+                                    // Enter it without a memo boundary so shiftRight can
+                                    // see its mask. A BVar might refer to a shared thunk.
+                                    if op == NativeNatBinOp::Land && delta == DeltaMode::Full
+                                        && n1_opt.is_some() && spine_len == 2
+                                    {
+                                        if let NbeVal::Thunk { expr, env: captured, lsubst, .. } =
+                                            *tc.nbe.get_val(first_arg)
+                                        {
+                                            if direct_arg == Some((first_arg, expr))
+                                                && tc.pool.get_expr(expr).is_some_and(|e| e.tag == ExprTag::App)
+                                            {
+                                                state = EvalState::EvalExpr {
+                                                    expr,
+                                                    env: captured,
+                                                    env_len: compute_env_len(tc, captured),
+                                                    lsubst,
+                                                    spine: EMPTY_SPINE,
+                                                    spine_len: 0,
+                                                };
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     state = EvalState::ApplySpine {
                                         val: first_arg,
                                         spine: EMPTY_SPINE,
@@ -2513,7 +2542,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             val_as_nat_arg(tc, env, v1),
                         ) {
                             (Some(n0), Some(n1)) => {
-                                eval_native_nat_binop_args(env, tc, op, (n0, v0), (n1, v1), &mut factors)
+                                eval_native_nat_binop_args(
+                                    env, tc, op, (n0, v0), (n1, v1), &mut factors,
+                                    (trailing.len == 0 && delta == DeltaMode::Full).then_some(&mut *stack),
+                                )
                             }
                             _ => NativeNatEval::CannotEval,
                         };

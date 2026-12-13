@@ -168,11 +168,11 @@ pub fn big_to_u128(b: &BigUint) -> Option<u128> {
     }
 }
 
-/// Extract `(a >> s) as u64` with zero heap allocation.
-/// Caller must guarantee `a.bits() - s <= 64` (i.e., `a >> s <= u64::MAX`).
+/// Extract the low 64 bits of `a >> s` without allocating. Callers using
+/// the full quotient must first check that it fits in 64 bits.
 #[inline(always)]
 pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
-    let word = (s / 64) as usize;
+    let Ok(word) = usize::try_from(s / 64) else { return 0 };
     let bit = (s % 64) as u32;
     let mut it = a.iter_u64_digits();
     let lo = it.nth(word).unwrap_or(0);
@@ -182,6 +182,31 @@ pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
         let hi = it.next().unwrap_or(0);
         (lo >> bit) | (hi << (64 - bit))
     }
+}
+
+/// Return (a >> shift) & mask without constructing the unmasked quotient.
+/// Only read the source limbs that can affect a short mask.
+pub(super) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
+    let n = mask.iter_u64_digits().len();
+    if n > 128 || a.bits().saturating_sub(shift) <= 2 * mask.bits() {
+        return None;
+    }
+    let mut out = [0; 128];
+    let mut src = a.iter_u64_digits().skip((shift / 64) as usize);
+    let bit = (shift % 64) as u32;
+    if bit == 0 {
+        for ((dst, m), v) in out.iter_mut().zip(mask.iter_u64_digits()).zip(src) {
+            *dst = v & m;
+        }
+    } else {
+        let mut lo = src.next().unwrap_or_default();
+        for (dst, m) in out.iter_mut().zip(mask.iter_u64_digits()) {
+            let hi = src.next().unwrap_or_default();
+            *dst = ((lo >> bit) | (hi << (64 - bit))) & m;
+            lo = hi;
+        }
+    }
+    Some(limbs_to_biguint_small::<256>(&out[..n]))
 }
 
 /// Extract `(a >> s) as u128` with zero heap allocation.
@@ -3435,6 +3460,23 @@ impl From<BigUint> for NatVal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn masked_shift_agrees_with_full_quotient_across_limbs() {
+        let words: Vec<_> = (0..1024u32).map(|i| i.wrapping_mul(0x9e37_79b9)).collect();
+        let a = BigUint::from_slice(&words);
+        for s in [0u64, 1, 31, 32, 33, 63, 64, 65, 255, 4077, 8192] {
+            let full = &a >> s;
+            assert_eq!(big_shr_to_u64(&a, s), full.iter_u64_digits().next().unwrap());
+            for n in [1, 2, 3, 7, 63, 127, 128] {
+                let mask = BigUint::from_slice(&words[1..=2 * n]);
+                assert_eq!(masked_shr(&a, s, &mask), Some(&full & mask));
+            }
+        }
+        assert_eq!(masked_shr(&a, 7, &a), None);
+        assert_eq!(masked_shr(&a, 7, &(BigUint::from(1u64) << 8192usize)), None);
+        assert_eq!(masked_shr(&a, u64::MAX, &BigUint::from(1u64)), None);
+    }
 
     #[test]
     fn sparse_factors_reuse_rows_and_drop_recycled_keys() {
