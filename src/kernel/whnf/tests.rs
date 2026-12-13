@@ -946,6 +946,62 @@ fn head_dispatch_collects_after_the_last_argument_before_beta() {
 }
 
 #[test]
+fn forwarded_arguments_preserve_order_across_blocks_and_collection() {
+    let mut arena = GlobalArena::new();
+    let indices = [96, 65, 97, 63, 0, 64, 95, 96, 64, 98, 127, 128, 129];
+    let mut expr = arena.intern_bvar(130);
+    for index in indices {
+        let arg = arena.intern_bvar(index);
+        expr = arena.intern_app(expr, arg);
+    }
+    for depth in [130, 300] {
+        let (env, mut tc) = setup_env(&arena);
+        let mut gc = gc::Collector::new(&tc);
+        let mut root = EMPTY_ENV;
+        let mut expected = Vec::new();
+        for len in 1..=depth {
+            let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(u64::from(len)));
+            root = tc.nbe.alloc_env(NbeEnvFrame { val, prev: root, len });
+            expected.push(val);
+            // Adjacent binders need not have adjacent storage slots.
+            tc.nbe.alloc_env(NbeEnvFrame { val, prev: EMPTY_ENV, len: 1 });
+        }
+        // Use the same open expression with both compact and wide frames.
+        let mut body = expr;
+        if depth > 130 {
+            body = tc.pool.mk_bvar(depth);
+            for index in indices {
+                let arg = tc.pool.mk_bvar(index);
+                body = tc.pool.mk_app(body, arg);
+            }
+        }
+        // Trigger collection five arguments into the application descent.
+        for _ in (3 * depth)..65_531 {
+            tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        }
+        gc::take_samples();
+        let state = EvalState::EvalExpr {
+            expr: body, env: root, env_len: depth, lsubst: EMPTY_LEVEL_SUBST,
+            spine: EMPTY_SPINE, spine_len: 0,
+        };
+        let result = eval_state_to_val::<false>(
+            &env, &mut tc, DeltaMode::Full, state, false, Some(&mut gc),
+            &mut WhnfEvalScratch::new(), None,
+        ).unwrap();
+        assert!(!gc::take_samples().is_empty());
+        let NbeVal::NeutralBVar { idx: 0, mut spine } = *tc.nbe.get_val(result) else {
+            panic!("expected an open application");
+        };
+        for index in indices {
+            let node = *tc.nbe.get_spine(spine);
+            assert_eq!(node.arg, expected[(depth - 1 - index) as usize]);
+            spine = node.prev;
+        }
+        assert_eq!(spine, EMPTY_SPINE);
+    }
+}
+
+#[test]
 fn long_open_application_descent_collects_before_finishing_the_spine() {
     const ARITY: usize = 70_000;
     let mut arena = GlobalArena::new();

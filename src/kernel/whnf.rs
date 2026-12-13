@@ -3026,6 +3026,21 @@ fn alloc_lazy_arg<const INTERN: bool>(
     lsubst: LevelSubstId,
     alloc_delta: DeltaMode,
 ) -> Result<ValId, KernelError> {
+    alloc_arg_with::<INTERN>(env, tc, arg_id, env_id, env_len, lsubst, alloc_delta, env_lookup)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn alloc_arg_with<const INTERN: bool>(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    arg_id: ExprId,
+    env_id: EnvId,
+    env_len: u32,
+    lsubst: LevelSubstId,
+    alloc_delta: DeltaMode,
+    lookup: impl FnOnce(&TcState<'_>, EnvId, u32) -> ValId,
+) -> Result<ValId, KernelError> {
     let Some(ah) = tc.pool.get_expr(arg_id) else {
         return Err(KernelError::new(
             "INVALID_EXPR",
@@ -3033,7 +3048,7 @@ fn alloc_lazy_arg<const INTERN: bool>(
         ));
     };
     let val = match ah.tag {
-        ExprTag::BVar if ah.a < env_len => env_lookup(tc, env_id, ah.a),
+        ExprTag::BVar if ah.a < env_len => lookup(tc, env_id, ah.a),
         ExprTag::LitNat if ah.c == 0 => {
             let n = ((ah.b as u64) << 32) | (ah.a as u64);
             alloc_val_mode::<INTERN>(tc, NbeVal::LitNatSmall(n))

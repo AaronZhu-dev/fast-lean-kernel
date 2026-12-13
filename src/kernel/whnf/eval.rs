@@ -487,6 +487,40 @@ fn load_expr(
     }
 }
 
+/// Repeated references into the same immutable environment need only
+/// traverse each complete block once, in any argument order. Local to one
+/// evaluation and cleared before a collection can recycle frame handles.
+#[derive(Default)]
+struct ArgPath {
+    blocks: Vec<EnvId>,
+}
+
+impl ArgPath {
+    const STEP: u32 = 32;
+
+    #[inline]
+    fn lookup(&mut self, tc: &TcState<'_>, env: EnvId, index: u32) -> ValId {
+        if index < 2 * Self::STEP {
+            return env_lookup(tc, env, index);
+        }
+        self.distant(tc, env, index)
+    }
+
+    #[cold]
+    fn distant(&mut self, tc: &TcState<'_>, env: EnvId, index: u32) -> ValId {
+        if self.blocks.first() != Some(&env) {
+            self.blocks.clear();
+            self.blocks.push(env);
+        }
+        let target = (index / Self::STEP) as usize;
+        while self.blocks.len() <= target {
+            let prev = *self.blocks.last().unwrap();
+            self.blocks.push(tc.nbe.envs.ancestor(prev, Self::STEP));
+        }
+        env_lookup(tc, self.blocks[target], index % Self::STEP)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     env: &KernelEnv<'a>,
@@ -513,6 +547,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     let closed_big_budget_left = &mut ws.closed_big_budget_left;
 
     let mut factors = SparseFactors::default();
+    let mut args = ArgPath::default();
 
     // Only a direct application descent owns a disposable suffix. Pass its
     // floor through the immediate head dispatch, never through a saved frame,
@@ -527,6 +562,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
             if col.due(tc) {
                 fresh_floor = NO_PRIVATE_SPINE;
                 factors.invalidate();
+                args.blocks.clear();
                 rec_ih_memo.clear_o1();
                 col.collect_with_roots(
                     tc,
@@ -634,8 +670,9 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                         fresh_floor = private_spine_mark(tc);
                     }
                     loop {
-                        let arg = alloc_lazy_arg::<INTERN>(
+                        let arg = alloc_arg_with::<INTERN>(
                             env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
+                            |tc, root, index| args.lookup(tc, root, index),
                         )?;
                         direct_arg = Some((arg, ExprId(hot.b)));
                         spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });

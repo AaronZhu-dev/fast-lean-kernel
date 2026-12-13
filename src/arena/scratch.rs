@@ -729,12 +729,17 @@ impl EnvFrames {
     /// empty. Select the layout once and never fetch the depth column.
     #[inline]
     pub(crate) fn lookup(&self, env: EnvId, index: u32) -> ValId {
+        self.links[self.ancestor(env, index).0 as usize].0
+    }
+
+    #[inline]
+    pub(crate) fn ancestor(&self, env: EnvId, index: u32) -> EnvId {
         let mask = if self.depths.is_empty() { Self::MASK } else { u32::MAX };
         let mut id = env.0;
         for _ in 0..index {
             id = self.links[id as usize].1 & mask;
         }
-        self.links[id as usize].0
+        EnvId(id)
     }
 
     #[cold]
