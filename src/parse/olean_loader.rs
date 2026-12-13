@@ -110,12 +110,29 @@ fn split_module_path(module: &str) -> Result<(PathBuf, String)> {
     Ok((parent, leaf))
 }
 
+fn canonicalize_candidate(_root: &Path, candidate: &Path) -> Result<Option<PathBuf>> {
+    match fs::canonicalize(candidate) {
+        Ok(path) => Ok(Some(path)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            // Windows also reports PATH_NOT_FOUND for a regular file used
+            // as a directory. Do not silently load from a later search root.
+            #[cfg(windows)]
+            if fs::metadata(_root).is_ok_and(|m| !m.is_dir()) {
+                return Err(KernelError::new(
+                    "olean_io",
+                    format!("{} is not a directory", _root.display()),
+                ));
+            }
+            Ok(None)
+        }
+        Err(e) => Err(context(&candidate.display().to_string(), io_error(e))),
+    }
+}
+
 fn resolve_candidate_fallback(root: &Path, relative: &Path) -> Result<Option<PathBuf>> {
     let candidate = root.join(relative);
-    let path = match fs::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+    let Some(path) = canonicalize_candidate(root, &candidate)? else {
+        return Ok(None);
     };
     let canonical_root = fs::canonicalize(root).map_err(io_error)?;
     if !path.starts_with(&canonical_root) {
@@ -605,10 +622,8 @@ fn resolve_candidate_fallback_open(
             Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
         }
     }
-    let path = match fs::canonicalize(&candidate) {
-        Ok(p) => p,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(context(&candidate.display().to_string(), io_error(e))),
+    let Some(path) = canonicalize_candidate(root, &candidate)? else {
+        return Ok(None);
     };
     if !path.starts_with(&canonical_root) {
         return Err(KernelError::new(
