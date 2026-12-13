@@ -1574,11 +1574,45 @@ pub fn sqr_big_ref(a: &BigUint) -> BigUint {
     })
 }
 
+/// Scoped to a single evaluator. An arena index identifies an immutable
+/// integer only until the next collection. Drop all keys before recycling
+/// handles, including when an evaluation returns to its caller.
+#[derive(Default)]
+pub(super) struct SparseFactors(Option<Box<SparseRows>>);
+
+#[derive(Default)]
+struct SparseRows {
+    // Each gap counts the zero limbs before the next nonzero row. Two
+    // factors with at most 512 gaps each need at most 2 KiB of gap data.
+    rows: [(Option<u32>, Vec<u16>); 2],
+    next: usize,
+}
+
+impl SparseFactors {
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        if let Some(cache) = self.0.as_mut() {
+            for (key, _) in &mut cache.rows {
+                *key = None;
+            }
+        }
+    }
+
+    pub(super) fn mul(&mut self, values: &[BigUint], i: u32, j: u32) -> BigUint {
+        mul_big_inner(&values[i as usize], &values[j as usize], Some((self, i, j)))
+    }
+}
+
 /// Accumulate a sparse product in the digit format consumed by
 /// BigUint::from_slice. Each pair stores a little-endian base-2^64 limb.
 /// This avoids a second full-size output buffer and packing pass even
 /// when only a few of the multiplier's limbs are nonzero.
-fn mul_sparse_packed(x: &[u64], y: &BigUint, pack: &mut Vec<u32>) -> BigUint {
+fn mul_sparse_packed(
+    x: &[u64],
+    y: &BigUint,
+    pack: &mut Vec<u32>,
+    cache: Option<(&mut SparseFactors, u32)>,
+) -> BigUint {
     #[inline(always)]
     fn step(dst: &mut [u32; 2], v: u64, m: u64, carry: u64) -> u64 {
         let acc = dst[0] as u64 | ((dst[1] as u64) << 32);
@@ -1587,14 +1621,8 @@ fn mul_sparse_packed(x: &[u64], y: &BigUint, pack: &mut Vec<u32>) -> BigUint {
         (p >> 64) as u64
     }
 
-    let digits = y.iter_u64_digits();
-    pack.clear();
-    pack.resize(2 * (x.len() + digits.len()), 0);
-    let (out, _) = pack.as_chunks_mut::<2>();
-    for (j, m) in digits.enumerate() {
-        if m == 0 {
-            continue;
-        }
+    #[inline(always)]
+    fn add_row(out: &mut [[u32; 2]], x: &[u64], j: usize, m: u64) {
         let (row, tail) = out[j..].split_at_mut(x.len());
         let mut carry = 0u64;
         let (rows, rem) = row.as_chunks_mut::<4>();
@@ -1612,6 +1640,55 @@ fn mul_sparse_packed(x: &[u64], y: &BigUint, pack: &mut Vec<u32>) -> BigUint {
         // still zero, so the final carry needs no propagation.
         tail[0] = [carry as u32, (carry >> 32) as u32];
     }
+
+    let mut digits = y.iter_u64_digits();
+    let n = digits.len();
+    pack.clear();
+    pack.resize(2 * (x.len() + n), 0);
+    let (out, _) = pack.as_chunks_mut::<2>();
+    if let Some((cache, id)) = cache {
+        let cache = cache.0.get_or_insert_with(Box::default);
+        for (key, gaps) in &cache.rows {
+            if *key == Some(id) {
+                let mut next = 0;
+                for &gap in gaps {
+                    let j = next + gap as usize;
+                    let m = digits.nth(gap as usize).expect("cached sparse row");
+                    add_row(out, x, j, m);
+                    next = j + 1;
+                }
+                return BigUint::from_slice(pack);
+            }
+        }
+        let (key, gaps) = &mut cache.rows[cache.next];
+        cache.next ^= 1;
+        *key = None;
+        gaps.clear();
+        let limit = (n / 8).min(512);
+        let mut next = 0;
+        let mut complete = true;
+        for (j, m) in digits.enumerate() {
+            if m != 0 {
+                add_row(out, x, j, m);
+                // Sampling is only a hint. Never publish an incomplete list.
+                if gaps.len() < limit && j - next <= u16::MAX as usize {
+                    gaps.push((j - next) as u16);
+                    next = j + 1;
+                } else {
+                    complete = false;
+                }
+            }
+        }
+        if complete {
+            *key = Some(id);
+        }
+    } else {
+        for (j, m) in digits.enumerate() {
+            if m != 0 {
+                add_row(out, x, j, m);
+            }
+        }
+    }
     BigUint::from_slice(pack)
 }
 
@@ -1623,6 +1700,15 @@ fn mul_sparse_packed(x: &[u64], y: &BigUint, pack: &mut Vec<u32>) -> BigUint {
 /// - exact 2-prime 62-bit Radix-4 Shoup+Montgomery NTT (`>= 1536` limbs, up to 3×+ faster).
 #[inline]
 pub fn mul_big_ref(a: &BigUint, b: &BigUint) -> BigUint {
+    mul_big_inner(a, b, None)
+}
+
+#[inline]
+fn mul_big_inner(
+    a: &BigUint,
+    b: &BigUint,
+    cache: Option<(&mut SparseFactors, u32, u32)>,
+) -> BigUint {
     if std::ptr::eq(a, b) {
         return sqr_big_ref(a);
     }
@@ -1661,7 +1747,9 @@ pub fn mul_big_ref(a: &BigUint, b: &BigUint) -> BigUint {
                 *dst = d;
             }
             let x = &xbuf[..min_n];
-            return with_mul_scratch(|sc| mul_sparse_packed(x, long_big, &mut sc.u32_pack));
+            let rows = cache.filter(|_| zeros >= 14 && max_n >= 256)
+                .map(|(cache, i, j)| (cache, if na <= nb { j } else { i }));
+            return with_mul_scratch(|sc| mul_sparse_packed(x, long_big, &mut sc.u32_pack, rows));
         }
         if min_n <= KARATSUBA_MUL_CUTOFF {
             return a * b;
@@ -3347,6 +3435,60 @@ impl From<BigUint> for NatVal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_factors_reuse_rows_and_drop_recycled_keys() {
+        fn sparse(n: usize, rows: &[usize]) -> BigUint {
+            let mut v = vec![0u32; 2 * n];
+            for &i in rows.iter().chain([&(n - 1)]) {
+                v[2 * i..2 * i + 2].fill(u32::MAX);
+            }
+            BigUint::from_slice(&v)
+        }
+        let mut cache = SparseFactors::default();
+        let mut values = vec![
+            sparse(257, &[0, 1, 7, 8, 9]),
+            sparse(1025, &[3, 4, 5, 6]),
+            sparse(300, &[7, 11]),
+            sparse(5, &[0, 1, 2, 3]),
+            sparse(128, &[1, 9, 63]),
+        ];
+        let check = |cache: &mut SparseFactors, values: &[BigUint], i: u32, j: u32| {
+            let expected = &values[i as usize] * &values[j as usize];
+            assert_eq!(cache.mul(values, i, j), expected);
+            assert_eq!(cache.mul(values, j, i), expected);
+        };
+        check(&mut cache, &values, 3, 4);
+        assert!(cache.0.is_none());
+        for i in [0, 1, 0, 2] {
+            check(&mut cache, &values, i, 3);
+            check(&mut cache, &values, 4, i);
+        }
+        let rows = &cache.0.as_ref().unwrap().rows;
+        assert_eq!([rows[0].0, rows[1].0], [Some(2), Some(1)]);
+        cache.invalidate();
+        assert!(cache.0.as_ref().unwrap().rows.iter().all(|r| r.0.is_none()));
+        values[2] = sparse(300, &[1, 2, 3, 13]);
+        check(&mut cache, &values, 2, 4);
+
+        // A deceptively sparse probe must not cache a partial factor.
+        for (n, positions, fits) in [
+            (256, (1..255).filter(|i| i % 16 != 0).collect::<Vec<_>>(), false),
+            (8192, (1..512).collect(), true),
+            (8192, (1..513).collect(), false),
+            (65536, vec![], true),
+            (65537, vec![], false),
+            (65541, vec![0, 65538], false),
+        ] {
+            cache.invalidate();
+            values[0] = sparse(n, &positions);
+            check(&mut cache, &values, 0, 3);
+            let rows = &cache.0.as_ref().unwrap().rows;
+            assert_eq!(rows.iter().any(|r| r.0 == Some(0)), fits);
+            assert!(rows.iter().all(|r| r.1.len() <= 512));
+        }
+    }
+
 
     fn n(v: u64) -> NatVal {
         NatVal::Small(v)

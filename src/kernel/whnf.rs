@@ -9,8 +9,8 @@ use crate::arena::intern::NativeNatBinOp;
 use crate::arena::scratch::{hash_key, GenMap, Prehashed, TypedBumpArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
-    big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
-    mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal,
+    big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64,
+    mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal, SparseFactors,
 };
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;

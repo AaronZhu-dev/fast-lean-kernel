@@ -512,6 +512,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
     let root_proj_extracted = &mut ws.root_proj_extracted;
     let closed_big_budget_left = &mut ws.closed_big_budget_left;
 
+    let mut factors = SparseFactors::default();
+
     // Only a direct application descent owns a disposable suffix. Pass its
     // floor through the immediate head dispatch, never through a saved frame,
     // an interned application, a cache hit, or a collector safepoint.
@@ -524,6 +526,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
         if let Some(col) = collector.as_deref_mut() {
             if col.due(tc) {
                 fresh_floor = NO_PRIVATE_SPINE;
+                factors.invalidate();
                 rec_ih_memo.clear_o1();
                 col.collect_with_roots(
                     tc,
@@ -1283,6 +1286,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                             op,
                                             (n0, arg0),
                                             (n1, arg1),
+                                            &mut factors,
                                         ) {
                                             NativeNatEval::Reduced(res_raw) => {
                                                 release_consumed(tc, fresh_floor, spine, 2);
@@ -2509,7 +2513,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             val_as_nat_arg(tc, env, v1),
                         ) {
                             (Some(n0), Some(n1)) => {
-                                eval_native_nat_binop_args(env, tc, op, (n0, v0), (n1, v1))
+                                eval_native_nat_binop_args(env, tc, op, (n0, v0), (n1, v1), &mut factors)
                             }
                             _ => NativeNatEval::CannotEval,
                         };

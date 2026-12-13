@@ -1089,6 +1089,7 @@ pub(super) fn eval_native_nat_binop_args(
     op: NativeNatBinOp,
     (n0, v0): (NatArg, ValId),
     (n1, v1): (NatArg, ValId),
+    factors: &mut SparseFactors,
 ) -> NativeNatEval {
     match op {
         NativeNatBinOp::Add => match (n0, n1) {
@@ -1188,10 +1189,7 @@ pub(super) fn eval_native_nat_binop_args(
                 NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
             (NatArg::Big(i0), NatArg::Big(i1)) => {
-                let res = mul_big_ref(
-                    &tc.scratch.big_nats[i0 as usize],
-                    &tc.scratch.big_nats[i1 as usize],
-                );
+                let res = factors.mul(&tc.scratch.big_nats, i0, i1);
                 NativeNatEval::Reduced(alloc_big_nat_val(tc, res))
             }
         },
