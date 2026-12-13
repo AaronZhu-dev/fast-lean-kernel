@@ -42,6 +42,9 @@ pub(crate) struct DefEqValScratch {
     /// Exact order-independent `(min(v1, v2), max(v1, v2)) -> bool` cache.
     /// Defense #1: NEVER use transitive Union-Find!
     val_defeq_cache: GenMap<(u32, u32), bool>,
+    /// DefEq-preserving expression representatives for closure DAGs. Value handles in
+    /// this weak memo must be forgotten before a collected slot can be reused.
+    canonical_readback: whnf::ReadbackScratch,
     /// Value-level `whnf_core` (`DeltaMode::Off`) cache within this `is_def_eq` call.
     whnf_core_val_cache: GenMap<ValId, ValId>,
     /// Value-level Proof Irrelevance cache: `None` = non-Prop, `Some(ty_val)` = Prop with type `ty_val`.
@@ -60,10 +63,21 @@ pub(crate) struct DefEqValScratch {
 }
 
 impl DefEqValScratch {
+    #[cfg(test)]
+    pub(crate) fn canonical_pair(
+        &mut self,
+        tc: &mut TcState<'_>,
+        v1: ValId,
+        v2: ValId,
+    ) -> Result<(ExprId, ExprId), KernelError> {
+        whnf::canonical_readback_pair(tc, v1, v2, &mut self.canonical_readback)
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(64),
             val_defeq_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            canonical_readback: whnf::ReadbackScratch::new(),
             whnf_core_val_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
             val_prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
             val_type_prop_cache: GenMap::with_growable_pow2(1 << 5, 1 << 16),
@@ -80,6 +94,7 @@ impl DefEqValScratch {
     pub(crate) fn clear_o1(&mut self) {
         self.stack.clear();
         self.val_defeq_cache.clear_o1();
+        self.canonical_readback.clear();
         self.whnf_core_val_cache.clear_o1();
         self.val_prop_cache.clear_o1();
         self.val_type_prop_cache.clear_o1();
@@ -94,6 +109,7 @@ impl DefEqValScratch {
     #[inline]
     pub(crate) fn invalidate_after_gc(&mut self) {
         self.val_defeq_cache.clear_o1();
+        self.canonical_readback.clear();
         self.whnf_core_val_cache.clear_o1();
         self.val_prop_cache.clear_o1();
         self.val_type_prop_cache.clear_o1();
@@ -160,6 +176,7 @@ impl DefEqValScratch {
             self.stack.shrink_to(1_024);
         }
         self.val_defeq_cache.shrink_to_if_gt(1 << 14, 1 << 8);
+        self.canonical_readback.shrink_if_bloated();
         self.whnf_core_val_cache.shrink_to_if_gt(1 << 14, 1 << 8);
         self.val_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
         self.val_type_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
@@ -608,7 +625,7 @@ fn is_def_eq_val_loop<'a>(
                     continue;
                 }
                 // Cross-call cache hit for closed thunks (reuses `defeq_cache` / `session_cache`).
-                let expr_key = if let (
+                let mut expr_key = if let (
                     NbeVal::Thunk {
                         expr: e1,
                         env: EMPTY_ENV,
@@ -652,6 +669,39 @@ fn is_def_eq_val_loop<'a>(
                 } else {
                     None
                 };
+
+                // Step 2.2: For deep fresh-`EnvId` closure DAGs (gated on `val_defeq_cache.len() >= 512`
+                // so small/medium checks stay in pure value space with zero readback overhead), reify
+                // matching closure bodies with a shared DAG memo and reuse exact proved pairs.
+                if expr_key.is_none() && ds.val_defeq_cache.len() >= 512 {
+                    let closure_expr = |v| match v {
+                        NbeVal::Lam { expr, .. }
+                        | NbeVal::Pi { expr, .. }
+                        | NbeVal::Thunk { expr, .. } => Some(expr),
+                        _ => None,
+                    };
+                    if let Some(c1) = closure_expr(*tc.nbe.get_val(v1)) {
+                        if closure_expr(*tc.nbe.get_val(v2)) == Some(c1) {
+                            let (e1, e2) = whnf::canonical_readback_pair(
+                                tc,
+                                v1,
+                                v2,
+                                &mut ds.canonical_readback,
+                            )?;
+                            let key = if e1.0 <= e2.0 {
+                                (e1.0, e2.0)
+                            } else {
+                                (e2.0, e1.0)
+                            };
+                            if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
+                                ds.val_defeq_cache.insert(cache_key, true);
+                                state = DefEqValState::Return(true);
+                                continue;
+                            }
+                            expr_key = Some(key);
+                        }
+                    }
+                }
 
                 ds.stack.push(DefEqValFrame::CacheResult {
                     cache_key,

@@ -6366,5 +6366,111 @@ fn issue294_reducible_recursor_major_defers_reintern_shared_subterm() {
     );
 }
 
+#[test]
+fn closure_dag_cache_reuses_exact_proofs_across_fresh_handles_when_gated() {
+    let mut arena = GlobalArena::new();
+    let one = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort = arena.intern_sort(one);
+    let ty_name = arena.intern_name_str(NameId::ANONYMOUS, "T");
+    let c5_name = arena.intern_name_str(NameId::ANONYMOUS, "c5");
+    let c6_name = arena.intern_name_str(NameId::ANONYMOUS, "c6");
+    let id = arena.intern_name_str(NameId::ANONYMOUS, "closureId");
+    let x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let ty_expr = arena.intern_const(ty_name, &[]);
+    let b0 = arena.intern_bvar(0);
+    let b1 = arena.intern_bvar(1);
+    let id_ty = arena.intern_forall(x, ty_expr, ty_expr, BinderInfo::Default);
+    let id_val = arena.intern_lam(x, ty_expr, b0, BinderInfo::Default);
+    let closure = arena.intern_lam(x, ty_expr, b1, BinderInfo::Default);
+    let arena = finalize_arena(
+        arena,
+        vec![
+            Decl::Axiom {
+                name: ty_name,
+                level_params: Box::new([]),
+                ty: sort,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: c5_name,
+                level_params: Box::new([]),
+                ty: ty_expr,
+                is_unsafe: false,
+            },
+            Decl::Axiom {
+                name: c6_name,
+                level_params: Box::new([]),
+                ty: ty_expr,
+                is_unsafe: false,
+            },
+            Decl::Definition {
+                name: id,
+                level_params: Box::new([]),
+                ty: id_ty,
+                val: id_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([id]),
+            },
+        ],
+    );
+    let (env, mut tc) = setup_env(&arena);
+    let c5 = tc.pool.mk_const(c5_name, &[]);
+    let id_const = tc.pool.mk_const(id, &[]);
+    let id_c5 = tc.pool.mk_app(id_const, c5);
+    let left_expr = tc.pool.mk_lam(x, ty_expr, c5, BinderInfo::Default);
+    let right_expr = tc.pool.mk_lam(x, ty_expr, id_c5, BinderInfo::Default);
+    let key = if left_expr.0 <= right_expr.0 {
+        (left_expr.0, right_expr.0)
+    } else {
+        (right_expr.0, left_expr.0)
+    };
+    let make_closure = |tc: &mut TcState<'_>, captured| {
+        let captured_env = tc.nbe.alloc_env(whnf::NbeEnvFrame {
+            val: captured,
+            prev: EMPTY_ENV,
+            len: 1,
+        });
+        tc.nbe.alloc_val(NbeVal::Lam {
+            expr: closure,
+            body: b1,
+            env: captured_env,
+            lsubst: EMPTY_LEVEL_SUBST,
+        })
+    };
+    for round in 0..3 {
+        let lhs_val = tc.nbe.alloc_val(NbeVal::ConstLazy {
+            name: if round == 2 { c6_name } else { c5_name },
+            levels: whnf::EMPTY_LEVEL_SLICE,
+            spine: EMPTY_SPINE,
+        });
+        let thunk = tc.nbe.alloc_val(NbeVal::Thunk {
+            expr: id_c5,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Off,
+        });
+        let left = make_closure(&mut tc, lhs_val);
+        let right = make_closure(&mut tc, thunk);
+        let mut collector = whnf::NbeCollector::new(&tc);
+        let mut ds = DefEqValScratch::new();
+        // Pre-fill `val_defeq_cache` to cross the >= 512 deep-DAG gate.
+        for i in 0..512u32 {
+            ds.val_defeq_cache.insert((100_000 + i, 200_000 + i), true);
+        }
+        let equal =
+            is_def_eq_val_loop(&env, &mut tc, left, right, &mut collector, &mut ds).unwrap();
+        assert_eq!(equal, round != 2);
+        if round == 0 {
+            assert_eq!(tc.scratch.defeq_cache.get(&key), Some(&true));
+        } else if round == 1 {
+            assert!(
+                matches!(tc.nbe.get_val(thunk), NbeVal::Thunk { .. }),
+                "second pair must reuse exact proved expr pair without forcing its new thunk"
+            );
+        }
+    }
+}
+
 
 
