@@ -11,7 +11,7 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rustc_hash::{FxHashMap, FxHasher};
 
-use crate::arena::intern::GlobalArena;
+use crate::arena::intern::{BinaryExpr, GlobalArena};
 use crate::kernel::level::LevelPool;
 use crate::kernel::nat_fast::NatVal;
 use crate::types::{
@@ -679,45 +679,65 @@ impl<'a> ExprPool<'a> {
         )
     }
 
-    pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
-        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
-        if ((fn_id.0 | arg_id.0) & SCRATCH_EXPR_BIT) == 0 {
-            let key = ((fn_id.0 as u64) << 32) | arg_id.0 as u64;
-            let slot = h as usize & (self.global_app_cache.len() - 1);
-            let (cached_key, result) = self.global_app_cache[slot];
-            if result != ExprId::INVALID && cached_key == key {
-                return result;
+    #[inline]
+    fn mk_pair(&mut self, kind: BinaryExpr, left: ExprId, right: ExprId) -> ExprId {
+        let tag = kind.tag();
+        let child = left.0.max(right.0);
+        let next = (child & !SCRATCH_EXPR_BIT) as usize + 1;
+        let adjacent = child & SCRATCH_EXPR_BIT != 0 && next == self.scratch_exprs.len();
+        let h = hash_expr_u32_2(tag, left.0, right.0);
+        if !adjacent {
+            if child & SCRATCH_EXPR_BIT == 0 {
+                if tag == ExprTag::App {
+                    let key = ((left.0 as u64) << 32) | right.0 as u64;
+                    let slot = h as usize & (self.global_app_cache.len() - 1);
+                    let (cached_key, result) = self.global_app_cache[slot];
+                    if result != ExprId::INVALID && cached_key == key {
+                        return result;
+                    }
+                    if let Some(id) = self.arena.lookup_app(left, right) {
+                        self.global_app_cache[slot] = (key, id);
+                        return id;
+                    }
+                } else if let Some(id) = self.arena.lookup_pair(tag, left, right) {
+                    return id;
+                }
+            } else if let Some(e) = self.scratch_exprs.get(next) {
+                if e.tag == tag && e.a == left.0 && e.b == right.0 {
+                    return ExprId(next as u32 | SCRATCH_EXPR_BIT);
+                }
             }
-            if let Some(id) = self.arena.lookup_app(fn_id, arg_id) {
-                self.global_app_cache[slot] = (key, id);
-                return id;
+            let exprs = &self.scratch_exprs;
+            if let Some(slot) = self.scratch_table.find(h, |s| {
+                let e = exprs[s as usize];
+                e.tag == tag && e.a == left.0 && e.b == right.0
+            }) {
+                return ExprId(slot | SCRATCH_EXPR_BIT);
             }
         }
-        let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
-            let e = exprs[s as usize];
-            e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
-        }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
+
+        let hot = kind.record(
+            left,
+            right,
+            self.get_expr_hot(left),
+            self.get_expr_hot(right),
+            &mut self.scratch_cold_binders,
+        );
+        // Scratch storage is private and append-only until clear_scratch.
+        // Only a pair with a scratch child may use an implicit scratch slot.
+        if adjacent {
+            assert!(next < MAX_SCRATCH_EXPR_IDX, "ExprPool scratch ExprId space exhausted");
+            self.scratch_exprs.push(hot);
+            return ExprId(next as u32 | SCRATCH_EXPR_BIT);
         }
-        let f = self.get_expr_hot(fn_id);
-        let a = self.get_expr_hot(arg_id);
-        let flags = (f.flags | a.flags) & PROP_FLAGS;
-        let loose = f.loose_bvar_range.max(a.loose_bvar_range);
-        self.push_scratch(
-            h,
-            ExprHot {
-                tag: ExprTag::App,
-                flags,
-                loose_bvar_range: loose,
-                a: fn_id.0,
-                b: arg_id.0,
-                c: 0,
-            },
-        )
+        self.push_scratch(h, hot)
     }
 
-    /// Construct a lambda expression. Scratch hash-consing ignores `binder_name` and `binder_info`.
+    pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        self.mk_pair(BinaryExpr::App, fn_id, arg_id)
+    }
+
+    /// Intern `Lam` ignoring binder name and info for equality.
     pub fn mk_lam(
         &mut self,
         binder_name: NameId,
@@ -725,42 +745,14 @@ impl<'a> ExprPool<'a> {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
-        if ((domain_ty.0 | body.0) & SCRATCH_EXPR_BIT) == 0 {
-            if let Some(id) = self.arena.lookup_lam(domain_ty, body) {
-                return id;
-            }
-        }
-        let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
-        let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
-            let e = exprs[s as usize];
-            e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
-        }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
-        let dom = self.get_expr_hot(domain_ty);
-        let bod = self.get_expr_hot(body);
-        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
-        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
-        let cold_idx = self.scratch_cold_binders.len() as u32;
-        self.scratch_cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        self.push_scratch(
-            h,
-            ExprHot {
-                tag: ExprTag::Lam,
-                flags,
-                loose_bvar_range: loose,
-                a: domain_ty.0,
-                b: body.0,
-                c: cold_idx,
-            },
+        self.mk_pair(
+            BinaryExpr::Lam(ColdBinder { name: binder_name, info: binder_info }),
+            domain_ty,
+            body,
         )
     }
 
-    /// Construct a Pi (`ForallE`) expression. Scratch hash-consing ignores `binder_name` and `binder_info`.
+    /// Intern `ForallE` ignoring binder name and info for equality.
     pub fn mk_forall(
         &mut self,
         binder_name: NameId,
@@ -768,38 +760,10 @@ impl<'a> ExprPool<'a> {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
-        if ((domain_ty.0 | body.0) & SCRATCH_EXPR_BIT) == 0 {
-            if let Some(id) = self.arena.lookup_forall(domain_ty, body) {
-                return id;
-            }
-        }
-        let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
-        let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
-            let e = exprs[s as usize];
-            e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
-        }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
-        let dom = self.get_expr_hot(domain_ty);
-        let bod = self.get_expr_hot(body);
-        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
-        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
-        let cold_idx = self.scratch_cold_binders.len() as u32;
-        self.scratch_cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        self.push_scratch(
-            h,
-            ExprHot {
-                tag: ExprTag::ForallE,
-                flags,
-                loose_bvar_range: loose,
-                a: domain_ty.0,
-                b: body.0,
-                c: cold_idx,
-            },
+        self.mk_pair(
+            BinaryExpr::Forall(ColdBinder { name: binder_name, info: binder_info }),
+            domain_ty,
+            body,
         )
     }
 
@@ -2065,6 +2029,43 @@ mod tests {
             assert_eq!(bp.mk_app(bf, ba), bx);
             ap.clear_scratch();
             bp.clear_scratch();
+        }
+    }
+
+    #[test]
+    fn scratch_pairs_share_only_matching_nodes_until_reset() {
+        let mut arena = GlobalArena::new();
+        let base = arena.intern_bvar(0);
+        let global = arena.intern_app(base, base);
+        let mut pool = ExprPool::new(&arena);
+        for round in 0..3 {
+            let mut tail = pool.mk_bvar(1 + round);
+            let mut expected = Vec::new();
+            for i in 0..512 {
+                let next = match i % 3 {
+                    0 => pool.mk_app(base, tail),
+                    1 => pool.mk_lam(NameId::ANONYMOUS, tail, base, BinderInfo::Implicit),
+                    _ => pool.mk_forall(NameId::ANONYMOUS, base, tail, BinderInfo::Default),
+                };
+                assert_eq!(next.0, tail.0 + 1);
+                expected.push((i, tail, next));
+                tail = next;
+            }
+            assert_eq!(pool.scratch_table.len, 1);
+            for i in 0..1024 {
+                let n = pool.mk_nat_u64(i);
+                assert_eq!(pool.mk_app(n, n).0, n.0 + 1);
+            }
+            for (i, old, next) in expected {
+                let app = pool.mk_app(base, old);
+                let lam = pool.mk_lam(NameId::ANONYMOUS, old, base, BinderInfo::Default);
+                let pi = pool.mk_forall(NameId::ANONYMOUS, base, old, BinderInfo::Implicit);
+                assert_eq!([app, lam, pi][i % 3], next);
+                assert!(app != lam && lam != pi && app != pi);
+                assert_eq!(pool.mk_app(base, base), global);
+                assert_eq!(pool.mk_app(base, old), app);
+            }
+            pool.clear_scratch();
         }
     }
 
