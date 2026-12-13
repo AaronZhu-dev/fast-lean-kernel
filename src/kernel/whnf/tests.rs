@@ -223,6 +223,83 @@ fn reintern_preserves_shared_children_and_counts_only_unmarked_nodes() {
 }
 
 #[test]
+fn reintern_invalidates_after_forcing_a_nested_thunk() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let arg = tc.nbe.alloc_val(NbeVal::Thunk {
+        expr: ExprId(3),
+        env: EMPTY_ENV,
+        lsubst: EMPTY_LEVEL_SUBST,
+        alloc_delta: DeltaMode::Full,
+    });
+    let mut sp = EMPTY_SPINE;
+    for _ in 0..192 {
+        sp = tc.nbe.alloc_spine(NbeSpine { arg, prev: sp });
+    }
+    let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 7, spine: sp });
+    let before = reintern_val_dag(&mut tc, root);
+    assert_ne!(before, root);
+    let mut work = tc.scratch.nbe_intern.reintern.take().unwrap();
+    assert!(work.valid);
+    // Even with no remaining traversal budget, an unchanged root is a hit.
+    assert_eq!(work.walk(&mut tc, root, 0), before);
+    tc.scratch.nbe_intern.reintern = Some(work);
+    *tc.nbe.get_val_mut(arg) = NbeVal::LitNatSmall(19);
+    let after = reintern_val_dag(&mut tc, root);
+    assert_ne!(before, after);
+    let NbeVal::NeutralBVar { idx: 7, spine } = *tc.nbe.get_val(after) else {
+        panic!("lost application");
+    };
+    assert_eq!(*tc.nbe.get_val(tc.nbe.get_spine(spine).arg), NbeVal::LitNatSmall(19));
+    tc.scratch.nbe_intern.clear_o1();
+    let work = tc.scratch.nbe_intern.reintern.as_ref().unwrap();
+    assert!(!work.valid);
+}
+
+#[test]
+fn reintern_spine_bound_detects_reuse_after_truncation() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let first = tc.nbe.alloc_val(NbeVal::LitNatSmall(40));
+    let second = tc.nbe.alloc_val(NbeVal::LitNatSmall(41));
+    let sp = tc.nbe.alloc_spine(NbeSpine { arg: first, prev: EMPTY_SPINE });
+    let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 3, spine: sp });
+    let _ = reintern_val_dag(&mut tc, root);
+    assert!(!tc.scratch.nbe_intern.reintern.as_ref().unwrap().valid);
+    let mark = tc.nbe.mark();
+    let tmp = tc.nbe.alloc_spine(NbeSpine { arg: second, prev: sp });
+    tc.nbe.rollback_spines(mark.spines);
+    assert!(!tc.nbe.reintern_dirty());
+    assert_eq!(tc.nbe.alloc_spine(NbeSpine { arg: first, prev: sp }), tmp);
+    tc.nbe.rollback_spines(mark.spines - 1);
+    assert!(tc.nbe.reintern_dirty());
+    tc.nbe.alloc_spine(NbeSpine { arg: second, prev: sp });
+    assert!(tc.nbe.reintern_dirty());
+    tc.nbe.mark_reintern_clean();
+    tc.nbe.rollback(mark);
+    assert!(tc.nbe.reintern_dirty());
+}
+
+#[test]
+fn reintern_budget_exit_discards_partial_translations() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let a = tc.nbe.alloc_val(NbeVal::LitNatSmall(45));
+    let b = tc.nbe.alloc_val(NbeVal::LitNatSmall(46));
+    let tail = tc.nbe.alloc_spine(NbeSpine { arg: a, prev: EMPTY_SPINE });
+    let spine = tc.nbe.alloc_spine(NbeSpine { arg: b, prev: tail });
+    let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 3, spine });
+    let mut work = ReinternScratch::default();
+    assert_eq!(work.walk(&mut tc, root, 4), root);
+    assert!(work.vals.get(a.0).is_some());
+    work.finish();
+    assert!(work.stack.is_empty());
+    assert!(work.vals.get(a.0).is_none());
+    assert!(work.spines.get(tail.0).is_none());
+    assert_ne!(work.walk(&mut tc, root, 5), root);
+}
+
+#[test]
 fn reintern_spilled_results_do_not_survive_rollback() {
     let arena = GlobalArena::new();
     let mut tc = TcState::new(&arena);

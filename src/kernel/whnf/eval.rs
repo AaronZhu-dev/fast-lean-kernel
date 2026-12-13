@@ -2895,6 +2895,6 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
 fn release_consumed(tc: &mut TcState<'_>, floor: usize, head: SpineId, count: u32) {
     let end = tc.nbe.spines.len();
     if floor < end && head.0 as usize == end - 1 {
-        tc.nbe.spines.rollback(floor.max(end.saturating_sub(count as usize)));
+        tc.nbe.rollback_spines(floor.max(end.saturating_sub(count as usize)));
     }
 }

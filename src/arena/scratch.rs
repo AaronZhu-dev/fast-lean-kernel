@@ -675,6 +675,9 @@ pub struct TypedBumpArena<V, E, S> {
     pub spines: ScratchPool<S>,
     reuse: ReuseSlots,
     prefix_writes: Vec<ValId>,
+    // None after a write or rollback. Otherwise, the exclusive upper bound
+    // of all spine IDs present at the end of the last re-interning walk.
+    reintern_spine_bound: Option<u32>,
     allocations: u64,
 }
 
@@ -814,6 +817,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             spines: ScratchPool::with_capacity(spines_cap),
             reuse: ReuseSlots::default(),
             prefix_writes: Vec::new(),
+            reintern_spine_bound: None,
             allocations: 0,
         }
     }
@@ -834,6 +838,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn get_val_mut(&mut self, id: ValId) -> &mut V {
+        self.reintern_spine_bound = None;
         // Forcing a thunk can create an old-to-new edge. Remember these writes
         // for all enclosing evaluators; environments and spines are immutable.
         if (id.0 as usize) < self.reuse.write_floor {
@@ -866,6 +871,26 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     }
 
     pub(crate) fn allocations(&self) -> u64 { self.allocations }
+
+    #[inline]
+    pub(crate) fn reintern_dirty(&self) -> bool {
+        self.reintern_spine_bound.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn mark_reintern_clean(&mut self) {
+        self.reintern_spine_bound = u32::try_from(self.spines.len()).ok();
+    }
+
+    #[inline]
+    pub(crate) fn rollback_spines(&mut self, floor: usize) {
+        // Popping only a newly allocated suffix cannot affect earlier DAGs.
+        // Invalidate before any older ID can be allocated again.
+        if self.reintern_spine_bound.is_some_and(|end| floor < end as usize) {
+            self.reintern_spine_bound = None;
+        }
+        self.spines.rollback(floor);
+    }
 
     pub(crate) fn begin_reuse_scope(&mut self) -> ReuseSlots {
         let previous = std::mem::take(&mut self.reuse);
@@ -915,6 +940,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.reintern_spine_bound = None;
         let old_start = self.reuse.write_start.min(self.prefix_writes.len());
         let mut new_start = 0usize;
         let mut out = 0usize;
@@ -948,6 +974,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     // cross-pool references, installed before any invocation-local marks.
     #[inline]
     fn clear_preserving_values(&mut self, keep: usize) {
+        self.reintern_spine_bound = None;
         debug_assert!(keep <= self.vals.len());
         self.reuse.vals.clear();
         self.prefix_writes.clear();

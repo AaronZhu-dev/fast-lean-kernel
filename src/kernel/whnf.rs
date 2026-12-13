@@ -877,6 +877,10 @@ impl NbeInternTables {
 
     #[inline]
     pub(crate) fn clear_o1(&mut self) {
+        // GC, declaration changes and session rollback can recycle handles.
+        if let Some(work) = self.reintern.as_mut() {
+            work.valid = false;
+        }
         self.env_intern.clear_o1();
         self.spine_intern.clear_o1();
         self.thunk_intern.clear_o1();
@@ -2003,10 +2007,12 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
     }
 
     let mut work = tc.scratch.nbe_intern.reintern.take().unwrap_or_default();
+    if tc.nbe.reintern_dirty() || !work.valid {
+        work.clear();
+    }
     let result = work.walk(tc, root, 262_144);
-    // Also discard partially completed translations on the budget exit. A
-    // thunk may change in place and rollback/GC may recycle any of these IDs.
-    work.clear();
+    work.finish();
+    tc.nbe.mark_reintern_clean();
     tc.scratch.nbe_intern.reintern = Some(work);
     result
 }
@@ -2055,18 +2061,22 @@ impl<T: Copy> ReinternMemo<T> {
         }
     }
 
-    fn clear(&mut self) {
-        self.occupied = 0;
+    fn trim(&mut self) {
         if self.overflow.capacity() > 1024 {
             self.overflow = FxHashMap::default();
-        } else {
-            self.overflow.clear();
         }
+    }
+
+    fn clear(&mut self) {
+        self.occupied = 0;
+        self.trim();
+        self.overflow.clear();
     }
 }
 
 #[derive(Debug, Default)]
 struct ReinternScratch {
+    valid: bool,
     vals: ReinternMemo<ValId>,
     envs: ReinternMemo<EnvId>,
     spines: ReinternMemo<SpineId>,
@@ -2087,13 +2097,34 @@ enum ReinternFrame {
 
 impl ReinternScratch {
     fn clear(&mut self) {
+        self.valid = false;
         self.vals.clear();
         self.envs.clear();
         self.spines.clear();
+        self.stack.clear();
+    }
+
+    // Successive stuck reductions can return overlapping DAGs. Reuse exact
+    // translations until a thunk write, rollback or intern reset. Keep all
+    // collisions during a walk, then drop oversized maps at the old limit.
+    fn finish(&mut self) {
+        if self.stack.is_empty() {
+            // Short walks rarely overlap. Carrying them forward fills the
+            // direct slots and forces subsequent small walks into hash maps.
+            // Admit only walks with at least a direct table's worth of spills.
+            let spills = self.vals.overflow.len()
+                + self.envs.overflow.len()
+                + self.spines.overflow.len();
+            self.valid = spills >= self.vals.slots.len();
+            self.vals.trim();
+            self.envs.trim();
+            self.spines.trim();
+        } else {
+            // Budget exit: discard the entire partial traversal.
+            self.clear();
+        }
         if self.stack.capacity() > 512 {
             self.stack = Vec::new();
-        } else {
-            self.stack.clear();
         }
     }
 
