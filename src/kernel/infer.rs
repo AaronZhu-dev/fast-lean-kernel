@@ -2446,31 +2446,9 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                         tc.local_ctx.pop_to(saved_ctx_len);
                         bvar_env.truncate(saved_bvar_len);
                         eager_ladder_streak = saved_streak;
-                        let mut acc = ret_ty;
-                        let has_fvar = tc
-                            .pool
-                            .get_expr(acc)
-                            .is_some_and(|h| (h.flags & expr_flags::HAS_FVAR) != 0);
-                        if has_fvar {
-                            let mut present_fvs = collect_present_fvars(&tc.pool, acc);
-                            for b in let_binders[binder_base..].iter().rev() {
-                                if !present_fvs.contains(&b.fv) {
-                                    continue;
-                                }
-                                let abs = tc.pool.abstract_fvar(acc, b.fv);
-                                if abs != acc {
-                                    acc = tc.pool.mk_let(
-                                        b.name,
-                                        b.inst_ty,
-                                        b.inst_val,
-                                        abs,
-                                        b.non_dep,
-                                    );
-                                    collect_present_fvars_into(&tc.pool, b.inst_ty, &mut present_fvs);
-                                    collect_present_fvars_into(&tc.pool, b.inst_val, &mut present_fvs);
-                                }
-                            }
-                        }
+                        let acc = close_let_telescope(
+                            &mut tc.pool, ret_ty, &let_binders[binder_base..],
+                        );
                         let_binders.truncate(binder_base);
                         cache_inferred::<INFER_ONLY>(tc, open_cache, bvar_env, orig_e, acc);
                         state = InferState::Return(acc);
@@ -2481,38 +2459,81 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
     }
 }
 
-fn collect_present_fvars(pool: &ExprPool<'_>, root: ExprId) -> FxHashSet<FVarId> {
-    let mut set = FxHashSet::default();
-    collect_present_fvars_into(pool, root, &mut set);
-    set
+/// Keep only lets used by the result type or by another retained let.
+/// Number them from the inside out, then close each component in its own
+/// prefix. Re-abstracting the entire growing result per binder can allocate
+/// a quadratic number of intermediate expressions.
+fn close_let_telescope(pool: &mut ExprPool<'_>, ty: ExprId, binders: &[LetBinderRec]) -> ExprId {
+    let Some(hot) = pool.get_expr(ty) else { return ty };
+    if hot.flags & expr_flags::HAS_FVAR == 0 {
+        return ty;
+    }
+    if let [b] = binders {
+        let body = pool.abstract_fvar(ty, b.fv);
+        return if ty == body {
+            ty
+        } else {
+            pool.mk_let(b.name, b.inst_ty, b.inst_val, body, b.non_dep)
+        };
+    }
+
+    // None records a referenced local whose binder we have not reached.
+    // Outer locals stay unnumbered. All roots are in the same FVar context.
+    let mut ranks = FxHashMap::default();
+    let mut visited = FxHashSet::default();
+    let mut stack = Vec::new();
+    let mut scan = |id, ranks: &mut FxHashMap<FVarId, Option<u32>>| {
+        collect_present_fvars(pool, id, ranks, &mut visited, &mut stack);
+    };
+    scan(ty, &mut ranks);
+    let mut count = 0u32;
+    for b in binders.iter().rev() {
+        if let Some(rank) = ranks.get_mut(&b.fv) {
+            *rank = Some(count);
+            count += 1;
+            scan(b.inst_ty, &mut ranks);
+            scan(b.inst_val, &mut ranks);
+        }
+    }
+    if count == 0 {
+        return ty;
+    }
+
+    let mut acc = pool.abstract_fvars_with(ty, hot, |fv| ranks.get(&fv).copied().flatten());
+    for b in binders.iter().rev() {
+        let Some(&Some(rank)) = ranks.get(&b.fv) else { continue };
+        // The type and value are outside this binder and all inner ones.
+        let close = |pool: &mut ExprPool<'_>, id| {
+            let Some(hot) = pool.get_expr(id) else { return id };
+            pool.abstract_fvars_with(id, hot, |fv| {
+                ranks.get(&fv).copied().flatten()?.checked_sub(rank + 1)
+            })
+        };
+        let ty = close(pool, b.inst_ty);
+        let val = close(pool, b.inst_val);
+        acc = pool.mk_let(b.name, ty, val, acc, b.non_dep);
+    }
+    acc
 }
 
-fn collect_present_fvars_into(
+fn collect_present_fvars(
     pool: &ExprPool<'_>,
     root: ExprId,
-    out: &mut FxHashSet<FVarId>,
+    ranks: &mut FxHashMap<FVarId, Option<u32>>,
+    visited: &mut FxHashSet<ExprId>,
+    stack: &mut Vec<ExprId>,
 ) {
-    let Some(rhot) = pool.get_expr(root) else {
-        return;
-    };
-    if (rhot.flags & expr_flags::HAS_FVAR) == 0 {
-        return;
-    }
-    let mut visited = FxHashSet::default();
-    let mut stack = vec![root];
+    stack.push(root);
     while let Some(id) = stack.pop() {
-        if !visited.insert(id) {
-            continue;
-        }
         let Some(hot) = pool.get_expr(id) else {
             continue;
         };
-        if (hot.flags & expr_flags::HAS_FVAR) == 0 {
+        if hot.flags & expr_flags::HAS_FVAR == 0 || !visited.insert(id) {
             continue;
         }
         match hot.tag {
             ExprTag::FVar => {
-                out.insert(FVarId(hot.a));
+                ranks.entry(FVarId(hot.a)).or_default();
             }
             ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
                 stack.push(ExprId(hot.b));
@@ -2588,191 +2609,11 @@ fn abstract_fvar_telescope(
         Some(h) => h,
         None => return expr,
     };
-    if (root_hot.flags & expr_flags::HAS_FVAR) == 0 {
-        return expr;
-    }
-
     // Exclude both outer locals and binders beyond this prefix.
-    let relative = |id: u32| -> Option<u32> {
-        let index = ctx.index_of(FVarId(id))?.checked_sub(base)?;
+    pool.abstract_fvars_with(expr, root_hot, |id| {
+        let index = ctx.index_of(id)?.checked_sub(base)?;
         (count - 1).checked_sub(index).map(|i| i as u32)
-    };
-
-    if root_hot.tag == ExprTag::FVar {
-        return match relative(root_hot.a) {
-            Some(rel) => pool.mk_bvar(rel),
-            None => expr,
-        };
-    }
-
-    enum Task {
-        Enter(ExprId, u32),
-        Finish {
-            orig: ExprId,
-            depth: u32,
-            hot: ExprHot,
-        },
-    }
-
-    let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-    let mut stack = vec![Task::Enter(expr, 0)];
-
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::Enter(id, depth) => {
-                if memo.contains_key(&(id, depth)) {
-                    continue;
-                }
-                let hot = pool.get_expr(id).expect("ExprId out of bounds");
-                if (hot.flags & expr_flags::HAS_FVAR) == 0 {
-                    memo.insert((id, depth), id);
-                    continue;
-                }
-                match hot.tag {
-                    ExprTag::FVar => {
-                        let res = match relative(hot.a) {
-                            Some(rel) => pool.mk_bvar(depth + rel),
-                            None => id,
-                        };
-                        memo.insert((id, depth), res);
-                    }
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat
-                    | ExprTag::LitStr => {
-                        memo.insert((id, depth), id);
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                    | ExprTag::Proj | ExprTag::MData => {
-                        stack.push(Task::Finish {
-                            orig: id,
-                            depth,
-                            hot,
-                        });
-                        match hot.tag {
-                            ExprTag::App => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                if !memo.contains_key(&(c1, depth)) {
-                                    stack.push(Task::Enter(c1, depth));
-                                }
-                                if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::Lam | ExprTag::ForallE => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                let nd = depth + 1;
-                                if !memo.contains_key(&(c1, nd)) {
-                                    stack.push(Task::Enter(c1, nd));
-                                }
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::LetE => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                let c2 = ExprId(hot.c);
-                                let nd = depth + 1;
-                                if !memo.contains_key(&(c2, nd)) {
-                                    stack.push(Task::Enter(c2, nd));
-                                }
-                                if !memo.contains_key(&(c1, depth)) {
-                                    stack.push(Task::Enter(c1, depth));
-                                }
-                                if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::Proj => {
-                                let c0 = ExprId(hot.c);
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::MData => {
-                                let c0 = ExprId(hot.a);
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => unreachable!(),
-                        }
-                    }
-                }
-            }
-            Task::Finish { orig, depth, hot } => {
-                let res = match hot.tag {
-                    ExprTag::App => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            pool.mk_app(c0, c1)
-                        }
-                    }
-                    ExprTag::Lam => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
-                                name: NameId::ANONYMOUS,
-                                info: BinderInfo::Default,
-                            });
-                            pool.mk_lam(cb.name, c0, c1, cb.info)
-                        }
-                    }
-                    ExprTag::ForallE => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
-                                name: NameId::ANONYMOUS,
-                                info: BinderInfo::Default,
-                            });
-                            pool.mk_forall(cb.name, c0, c1, cb.info)
-                        }
-                    }
-                    ExprTag::LetE => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth)];
-                        let c2 = memo[&(ExprId(hot.c), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b && c2.0 == hot.c {
-                            orig
-                        } else {
-                            let non_dep = (hot.flags & expr_flags::NON_DEP_LET) != 0;
-                            pool.mk_let(NameId::ANONYMOUS, c0, c1, c2, non_dep)
-                        }
-                    }
-                    ExprTag::Proj => {
-                        let c0 = memo[&(ExprId(hot.c), depth)];
-                        if c0.0 == hot.c {
-                            orig
-                        } else {
-                            pool.mk_proj(NameId(hot.a), hot.b, c0)
-                        }
-                    }
-                    ExprTag::MData => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        if c0.0 == hot.a {
-                            orig
-                        } else {
-                            pool.mk_mdata(c0)
-                        }
-                    }
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
-                };
-                memo.insert((orig, depth), res);
-            }
-        }
-    }
-
-    memo[&(expr, 0)]
+    })
 }
 
 // ============================================================================
@@ -3142,6 +2983,79 @@ mod tests {
             expected = tc.pool.mk_forall(NameId::ANONYMOUS, prop, expected, BinderInfo::Default);
         }
         assert_eq!(deep_ty, expected);
+    }
+
+    #[test]
+    fn let_prefixes_match_successive_abstraction_with_gaps_and_shared_terms() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let name = NameId::ANONYMOUS;
+        for seed in 0..32u32 {
+            pool.clear_scratch();
+            let outside = pool.mk_fvar(FVarId(1));
+            let mut terms = vec![outside, pool.mk_sort(LevelId::ZERO)];
+            let mut lets = Vec::new();
+            for i in 0..16 {
+                let fv = FVarId(4 * i + 3);
+                let prev = terms[(seed + 3 * i) as usize % terms.len()];
+                let shared = pool.mk_app(prev, outside);
+                let ty = pool.mk_forall(name, shared, prev, BinderInfo::Implicit);
+                let val = pool.mk_let(name, prev, shared, ty, false);
+                lets.push(LetBinderRec {
+                    name, inst_ty: ty, inst_val: val, non_dep: i % 2 == 0, fv,
+                });
+                terms.push(pool.mk_fvar(fv));
+            }
+            for (i, &term) in terms.iter().enumerate() {
+                let lam = pool.mk_lam(name, outside, term, BinderInfo::Default);
+                let pair = pool.mk_app(lam, term);
+                let ty = pool.mk_app(pair, pair);
+                let slice = &lets[..i.saturating_sub(1)];
+                let actual = close_let_telescope(&mut pool, ty, slice);
+                let mut expected = ty;
+                for b in slice.iter().rev() {
+                    let body = pool.abstract_fvar(expected, b.fv);
+                    if body != expected {
+                        expected = pool.mk_let(b.name, b.inst_ty, b.inst_val, body, b.non_dep);
+                    }
+                }
+                assert_eq!(actual, expected, "seed={seed}, term={i}");
+            }
+        }
+    }
+
+    #[test]
+    fn dependent_let_telescope_does_not_materialize_intermediate_prefixes() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let name = NameId::ANONYMOUS;
+        let sort = pool.mk_sort(LevelId::ZERO);
+        let mut ty = sort;
+        let mut lets = Vec::new();
+        let mut prev = sort;
+        const N: usize = 512;
+        for i in 0..N {
+            let fv = FVarId(i as u32);
+            lets.push(LetBinderRec {
+                name, inst_ty: sort, inst_val: prev, non_dep: false, fv,
+            });
+            prev = pool.mk_fvar(fv);
+            ty = pool.mk_forall(name, prev, ty, BinderInfo::Default);
+        }
+        let before = pool.scratch_len();
+        let actual = close_let_telescope(&mut pool, ty, &lets);
+        assert!(pool.scratch_len() - before <= 3 * N);
+        let zero = pool.mk_bvar(0);
+        let mut expected = sort;
+        for i in (0..N).rev() {
+            let var = pool.mk_bvar((2 * i) as u32);
+            expected = pool.mk_forall(name, var, expected, BinderInfo::Default);
+        }
+        for i in (0..N).rev() {
+            let value = if i == 0 { sort } else { zero };
+            expected = pool.mk_let(name, sort, value, expected, false);
+        }
+        assert_eq!(actual, expected);
     }
 
     #[test]

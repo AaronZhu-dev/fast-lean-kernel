@@ -1391,20 +1391,32 @@ impl<'a> ExprPool<'a> {
     /// Abstract free variable `fvar` to `BVar(depth)`.
     /// Iterative, DAG-memoized, with O(1) `HAS_FVAR` pruning.
     pub fn abstract_fvar(&mut self, expr: ExprId, fvar: FVarId) -> ExprId {
-        let root_hot = self.get_expr_hot(expr);
-        if (root_hot.flags & expr_flags::HAS_FVAR) == 0 {
+        let hot = self.get_expr_hot(expr);
+        self.abstract_fvars_with(expr, hot, |id| (id == fvar).then_some(0))
+    }
+
+    /// Abstract a fixed set of locals. The resolver returns each local's
+    /// index at the root, before accounting for binders inside the term.
+    pub(super) fn abstract_fvars_with(
+        &mut self,
+        expr: ExprId,
+        hot: ExprHot,
+        relative: impl Fn(FVarId) -> Option<u32>,
+    ) -> ExprId {
+        if (hot.flags & expr_flags::HAS_FVAR) == 0 {
             return expr;
         }
-        if root_hot.tag == ExprTag::FVar {
-            return if root_hot.a == fvar.0 {
-                self.mk_bvar(0)
-            } else {
-                expr
+        if hot.tag == ExprTag::FVar {
+            return match relative(FVarId(hot.a)) {
+                Some(index) => self.mk_bvar(index),
+                None => expr,
             };
         }
-
         self.transform::<true, false>(expr, 0, |pool, id, hot, depth| {
-            Some(if hot.a == fvar.0 { pool.mk_bvar(depth) } else { id })
+            Some(match relative(FVarId(hot.a)) {
+                Some(index) => pool.mk_bvar(depth + index),
+                None => id,
+            })
         })
         .expect("ExprPool: invalid expression in depth traversal")
     }
@@ -1521,8 +1533,8 @@ impl<'a> ExprPool<'a> {
 }
 
 // Most substitutions touch only a few compound nodes. Keep the first
-// completed result in each bucket for the whole traversal. Collisions go to
-// the exact map, never evicting a result needed by a shared sub-DAG.
+// two results in each pair of slots. A slot is never evicted, so a stale
+// generation in either probe proves the key cannot have spilled.
 #[derive(Debug)]
 struct DirectResults {
     slots: Box<[(u32, ExprId, u32, ExprId); 128]>,
@@ -1593,25 +1605,31 @@ enum DepthTask {
 impl DepthWorkspace {
     #[inline]
     fn lookup(&self, id: ExprId, depth: u32) -> Option<ExprId> {
-        let (stamp, key, at, value) = self.direct.slots[DirectResults::index(id, depth)];
-        if stamp != self.direct.generation {
-            None
-        } else if key == id && at == depth {
-            Some(value)
-        } else {
-            self.memo.get(&(id, depth)).copied()
+        let first = DirectResults::index(id, depth);
+        for index in [first, first ^ 1] {
+            let (stamp, key, at, value) = self.direct.slots[index];
+            if stamp != self.direct.generation {
+                return None;
+            }
+            if key == id && at == depth {
+                return Some(value);
+            }
         }
+        self.memo.get(&(id, depth)).copied()
     }
 
     #[inline]
     fn remember(&mut self, orig: ExprId, depth: u32, value: ExprId) {
-        // A child may have occupied the slot after we entered the parent.
-        let slot = &mut self.direct.slots[DirectResults::index(orig, depth)];
-        if slot.0 == self.direct.generation {
-            self.memo.insert((orig, depth), value);
-        } else {
-            *slot = (self.direct.generation, orig, depth, value);
+        // A child may have filled either slot since entering the parent.
+        let first = DirectResults::index(orig, depth);
+        for index in [first, first ^ 1] {
+            let slot = &mut self.direct.slots[index];
+            if slot.0 != self.direct.generation {
+                *slot = (self.direct.generation, orig, depth, value);
+                return;
+            }
         }
+        self.memo.insert((orig, depth), value);
     }
 
     // Carry one result directly into its parent's frame. Children are visited
