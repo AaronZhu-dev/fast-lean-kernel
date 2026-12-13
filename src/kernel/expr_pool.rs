@@ -733,6 +733,65 @@ impl<'a> ExprPool<'a> {
         self.push_scratch(h, hot)
     }
 
+    /// An application tree needs no depth map if every open leaf is
+    /// supplied by the caller. Record it right-first, then replay in the
+    /// usual left-to-right order. No arena writes until the shape is known.
+    fn instantiate_app(&mut self, root: ExprHot, args: &[ExprId]) -> Option<ExprId> {
+        // A tree with 16 leaves has 15 applications. One bit per visit
+        // bounds even repeated visits to a shared DAG. One denotes App.
+        const LEAVES: usize = 16;
+        let mut stack = [ExprId::INVALID; LEAVES];
+        let mut leaves = [ExprId::INVALID; LEAVES];
+        let mut pending = 1;
+        let mut count = 0;
+        let mut plan = 1u32;
+        stack[0] = ExprId(root.a);
+        let mut next = ExprId(root.b);
+        loop {
+            let hot = self.get_expr(next)?;
+            plan <<= 1;
+            let leaf = if hot.loose_bvar_range == 0 {
+                next
+            } else if hot.tag == ExprTag::BVar {
+                let arg = *args.get(hot.a as usize)?;
+                if arg == next {
+                    return None;
+                }
+                arg
+            } else if hot.tag == ExprTag::App && pending + count + 1 < LEAVES {
+                plan |= 1;
+                stack[pending] = ExprId(hot.a);
+                pending += 1;
+                next = ExprId(hot.b);
+                continue;
+            } else {
+                return None;
+            };
+            leaves[count] = leaf;
+            count += 1;
+            if pending == 0 {
+                break;
+            }
+            pending -= 1;
+            next = stack[pending];
+        }
+
+        let mut len = 0;
+        while plan != 0 {
+            if plan & 1 == 0 {
+                count -= 1;
+                stack[len] = leaves[count];
+                len += 1;
+            } else {
+                len -= 1;
+                stack[len - 1] = self.mk_app(stack[len - 1], stack[len]);
+            }
+            plan >>= 1;
+        }
+        debug_assert_eq!(len, 1);
+        Some(stack[0])
+    }
+
     pub fn mk_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
         self.mk_pair(BinaryExpr::App, fn_id, arg_id)
     }
@@ -1262,6 +1321,11 @@ impl<'a> ExprPool<'a> {
             });
         }
 
+        if root_hot.tag == ExprTag::App {
+            if let Some(result) = self.instantiate_app(root_hot, &[subst]) {
+                return Some(result);
+            }
+        }
         let subst_closed = subst_hot.loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
         let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
@@ -1358,6 +1422,11 @@ impl<'a> ExprPool<'a> {
             });
         }
 
+        if root_hot.tag == ExprTag::App {
+            if let Some(result) = self.instantiate_app(root_hot, args) {
+                return Some(result);
+            }
+        }
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
         let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
         stack.push(DepthTask::Enter(body, 0));
@@ -1451,6 +1520,11 @@ impl<'a> ExprPool<'a> {
             };
         }
 
+        if root_hot.tag == ExprTag::App {
+            if let Some(result) = self.instantiate_app(root_hot, &[subst]) {
+                return result;
+            }
+        }
         let subst_closed = self.get_expr_hot(subst).loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
         let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
@@ -1516,6 +1590,14 @@ impl<'a> ExprPool<'a> {
     /// Batch substitution for `#0 .. #(args.len() - 1)` (`#i -> args[i]`, `#m -> #(m - args.len())` for `m >= args.len()`).
     /// Iterative, DAG-memoized, with O(1) `loose_bvar_range` pruning.
     pub fn instantiate_bvars(&mut self, body: ExprId, args: &[ExprId]) -> ExprId {
+        if args.len() > 1 && u32::try_from(args.len()).is_ok() {
+            let hot = self.get_expr_hot(body);
+            if hot.tag == ExprTag::App && hot.loose_bvar_range != 0 {
+                if let Some(result) = self.instantiate_app(hot, args) {
+                    return result;
+                }
+            }
+        }
         if args.is_empty() {
             return body;
         }
@@ -2030,6 +2112,74 @@ mod tests {
             ap.clear_scratch();
             bp.clear_scratch();
         }
+    }
+
+    #[test]
+    fn application_substitution_replays_both_orders_and_bounds_shared_visits() {
+        let mut arena = GlobalArena::new();
+        let x = arena.intern_bvar(0);
+        let y = arena.intern_bvar(1);
+        let xy = arena.intern_app(x, y);
+        let mut pool = ExprPool::new(&arena);
+        let a = pool.mk_bvar(3);
+        let b = pool.mk_sort(LevelId::ZERO);
+        for reverse in [false, true] {
+            let mut body = xy;
+            let mut expected = pool.mk_app(a, b);
+            for leaves in 3..=17 {
+                if reverse {
+                    body = pool.mk_app(y, body);
+                    expected = pool.mk_app(b, expected);
+                } else {
+                    body = pool.mk_app(body, x);
+                    expected = pool.mk_app(expected, a);
+                }
+                let root = pool.get_expr_hot(body);
+                let fast = pool.instantiate_app(root, &[a, b]);
+                assert_eq!(fast, (leaves <= 16).then_some(expected));
+                assert_eq!(pool.instantiate_bvars(body, &[a, b]), expected);
+                assert_eq!(pool.try_instantiate_bvars(body, &[a, b]), Some(expected));
+            }
+        }
+        let mut dag = x;
+        let mut expected = b;
+        for _ in 0..256 {
+            dag = pool.mk_app(dag, dag);
+            expected = pool.mk_app(expected, expected);
+        }
+        assert_eq!(pool.instantiate_app(pool.get_expr_hot(dag), &[b]), None);
+        assert_eq!(pool.try_instantiate_bvar0(dag, b), Some(expected));
+        assert_eq!(pool.instantiate_bvar0(dag, b), expected);
+    }
+
+    #[test]
+    fn application_plan_falls_back_before_allocating_and_keeps_checked_errors() {
+        let mut arena = GlobalArena::new();
+        let x = arena.intern_bvar(0);
+        let y = arena.intern_bvar(1);
+        let z = arena.intern_bvar(2);
+        let ty = arena.intern_sort(LevelId::ZERO);
+        let lambda = arena.intern_lam(NameId::ANONYMOUS, ty, y, BinderInfo::Default);
+        let pair = arena.intern_app(x, x);
+        let body = arena.intern_app(lambda, pair);
+        let mut invalid = arena.get_expr(pair);
+        invalid.a = ExprId::INVALID.0;
+        let bad = ExprId(arena.expr_hot.len() as u32);
+        arena.expr_hot.push(invalid);
+        let mut pool = ExprPool::new(&arena);
+        let root = pool.get_expr_hot(body);
+        assert_eq!(pool.instantiate_app(root, &[y]), None);
+        assert_eq!(pool.scratch_len(), 0);
+        assert_eq!(pool.try_instantiate_bvar0(bad, ty), None);
+        assert_eq!(pool.try_instantiate_bvars(pair, &[ty, ExprId::INVALID]), None);
+        assert_eq!(pool.instantiate_bvar0(pair, x), pair);
+        let result = pool.try_instantiate_bvar0(body, y).unwrap();
+        let shifted = pool.mk_lam(NameId::ANONYMOUS, ty, z, BinderInfo::Default);
+        let yy = pool.mk_app(y, y);
+        assert_eq!(result, pool.mk_app(shifted, yy));
+        let higher = pool.mk_app(z, x);
+        let lowered = pool.mk_app(x, ty);
+        assert_eq!(pool.instantiate_bvars(higher, &[ty, y]), lowered);
     }
 
     #[test]
