@@ -200,13 +200,10 @@ category = "infer"
 file = "src/kernel/infer.rs"
 description = "Applying an argument to a non-ForallE head must fail with FUNCTION_EXPECTED"
 anchor = '''            if fn_hot.tag != ExprTag::ForallE {
-                return_spine_vec(spine_pool, spine_rev);
-                return_pending_vec(pending_pool, pending_args);
                 return Err(KernelError::new(
                     "FUNCTION_EXPECTED",'''
 replacement = '''            if fn_hot.tag != ExprTag::ForallE {
-                return_spine_vec(spine_pool, spine_rev);
-                return_pending_vec(pending_pool, pending_args);
+                apps.truncate(cursor.base);
                 return Ok(InferState::Return(clean_ty));
             }
             if false {

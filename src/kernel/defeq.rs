@@ -57,6 +57,8 @@ pub(crate) struct DefEqValScratch {
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,
     /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
     pub(crate) gc_epoch: u32,
+    // Weak indexes, one for each side of a binder comparison.
+    domains: [DomainPath; 2],
 }
 
 impl DefEqValScratch {
@@ -73,6 +75,7 @@ impl DefEqValScratch {
             rec_ih_memo: whnf::AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             gc_epoch: 0,
+            domains: Default::default(),
         }
     }
 
@@ -84,6 +87,9 @@ impl DefEqValScratch {
         self.val_prop_cache.clear_o1();
         self.val_type_prop_cache.clear_o1();
         self.expr_prop_cache.clear_o1();
+        for path in &mut self.domains {
+            path.frames.clear();
+        }
         self.thunk_delta_memo.clear_o1();
         self.val_app_memo.clear_o1();
         self.rec_ih_memo.clear_o1();
@@ -98,6 +104,9 @@ impl DefEqValScratch {
         self.val_prop_cache.clear_o1();
         self.val_type_prop_cache.clear_o1();
         self.expr_prop_cache.clear_o1();
+        for path in &mut self.domains {
+            path.frames.clear();
+        }
         self.thunk_delta_memo.clear_o1();
         self.val_app_memo.clear_o1();
         self.rec_ih_memo.clear_o1();
@@ -164,6 +173,11 @@ impl DefEqValScratch {
         self.val_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
         self.val_type_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
         self.expr_prop_cache.shrink_to_if_gt(1 << 12, 1 << 6);
+        for path in &mut self.domains {
+            if path.frames.capacity() > 4096 {
+                path.frames = Default::default();
+            }
+        }
         self.thunk_delta_memo.shrink_to_if_gt(1 << 12, 1 << 5);
         self.val_app_memo.shrink_to_if_gt(1 << 12, 1 << 6);
         self.rec_ih_memo.shrink_to_if_gt(1 << 12, 1 << 5);
@@ -535,6 +549,72 @@ fn step_proj_val_with_roots<'a>(
         cur_v2: other,
     };
     whnf::step_proj_val_once_whnf_core(env, tc, val, collector, Some(&mut roots))
+}
+
+/// Successive domains of a Pi or lambda may all refer far back into the
+/// captured environment. Index just the part traversed, at a fixed stride.
+/// Frames are immutable until GC or rollback, when the session forgets both
+/// paths. Depth alone never proves that two chains have the same ancestor.
+#[derive(Debug, Default)]
+struct DomainPath {
+    top: u32,
+    frames: std::collections::VecDeque<EnvId>,
+}
+
+impl DomainPath {
+    const STEP: u32 = 32;
+
+    fn lookup(&mut self, tc: &TcState<'_>, env: EnvId, len: u32, index: u32) -> ValId {
+        debug_assert!(index >= Self::STEP && index < len);
+        let ascend = |mut id, steps| {
+            for _ in 0..steps {
+                id = tc.nbe.get_env(id).prev;
+            }
+            id
+        };
+        let block = len / Self::STEP;
+        let skip = len % Self::STEP;
+        let head = ascend(env, skip);
+        let remaining = index - skip;
+        // The usual extension crosses exactly one boundary. Check the link
+        // before keeping any entries from the previous path.
+        if block == self.top + 1 && !self.frames.is_empty()
+            && ascend(head, Self::STEP) == self.frames[0]
+        {
+            self.frames.push_front(head);
+            self.top = block;
+        } else if self.frames.get(self.top.wrapping_sub(block) as usize) != Some(&head) {
+            self.frames.clear();
+            self.frames.push_back(head);
+            self.top = block;
+        }
+        let target = (self.top - block + remaining / Self::STEP) as usize;
+        while self.frames.len() <= target {
+            let next = ascend(*self.frames.back().unwrap(), Self::STEP);
+            self.frames.push_back(next);
+        }
+        whnf::env_lookup(tc, self.frames[target], remaining % Self::STEP)
+    }
+
+    #[inline]
+    fn domain(
+        &mut self,
+        env: &KernelEnv<'_>,
+        tc: &mut TcState<'_>,
+        expr: ExprId,
+        chain: EnvId,
+        len: u32,
+        levels: LevelSubstId,
+    ) -> Result<ValId, KernelError> {
+        if len > 2 * Self::STEP {
+            if let Some(hot) = tc.pool.get_expr(tc.pool.strip_mdata(expr)) {
+                if hot.tag == ExprTag::BVar && hot.a >= 2 * Self::STEP && hot.a < len {
+                    return Ok(self.lookup(tc, chain, len, hot.a));
+                }
+            }
+        }
+        whnf::intern_thunk_with_env(env, tc, expr, chain, len, levels)
+    }
 }
 
 #[inline]
@@ -1350,8 +1430,8 @@ fn is_def_eq_val_loop<'a>(
                 }
                 let dom1_raw = ExprId(h1.a);
                 let dom2_raw = ExprId(h2.a);
-                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1)?;
-                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2)?;
+                let d1_val = ds.domains[0].domain(env, tc, dom1_raw, env1, env1_len, ls1)?;
+                let d2_val = ds.domains[1].domain(env, tc, dom2_raw, env2, env2_len, ls2)?;
                 let info = tc
                     .pool
                     .get_binder(e1)
@@ -1429,8 +1509,8 @@ fn is_def_eq_val_loop<'a>(
                 }
                 let dom1_raw = ExprId(h1.a);
                 let dom2_raw = ExprId(h2.a);
-                let d1_val = whnf::intern_thunk_with_env(env, tc, dom1_raw, env1, env1_len, ls1)?;
-                let d2_val = whnf::intern_thunk_with_env(env, tc, dom2_raw, env2, env2_len, ls2)?;
+                let d1_val = ds.domains[0].domain(env, tc, dom1_raw, env1, env1_len, ls1)?;
+                let d2_val = ds.domains[1].domain(env, tc, dom2_raw, env2, env2_len, ls2)?;
                 let info = tc
                     .pool
                     .get_binder(e1)

@@ -674,7 +674,9 @@ pub struct LocalDecl {
 #[derive(Clone, Debug, Default)]
 pub struct LocalCtx {
     decls: Vec<LocalDecl>,
-    index_by_fvar: FxHashMap<FVarId, usize>,
+    // Only the suffix following the first gap needs a hash index.
+    // Monotone IDs keep every later binding in that suffix until popped.
+    sparse: FxHashMap<FVarId, usize>,
     next_fvar_id: u32,
 }
 
@@ -694,70 +696,84 @@ impl LocalCtx {
         id
     }
 
+    #[inline]
+    fn alloc_local(&mut self) -> FVarId {
+        let id = self.alloc_fvar();
+        if let Some(first) = self.decls.first() {
+            let index = self.decls.len();
+            if (id.0 - first.id.0) as usize != index {
+                self.sparse.insert(id, index);
+            }
+        }
+        id
+    }
+
     /// Push a non-let local binder (`val = None`) and return its fresh `FVarId`.
     #[inline]
     pub fn push_local(&mut self, ty: ExprId, binder_info: BinderInfo) -> FVarId {
-        let id = self.alloc_fvar();
-        let idx = self.decls.len();
+        let id = self.alloc_local();
         self.decls.push(LocalDecl {
             id,
             ty,
             val: None,
             binder_info,
         });
-        self.index_by_fvar.insert(id, idx);
         id
     }
 
     /// Push a let-binding (`val = Some(val)`) and return its fresh `FVarId`.
     #[inline]
     pub fn push_let(&mut self, ty: ExprId, val: ExprId, binder_info: BinderInfo) -> FVarId {
-        let id = self.alloc_fvar();
-        let idx = self.decls.len();
+        let id = self.alloc_local();
         self.decls.push(LocalDecl {
             id,
             ty,
             val: Some(val),
             binder_info,
         });
-        self.index_by_fvar.insert(id, idx);
         id
     }
 
     /// Pop active declarations back to `len`, preserving `next_fvar_id` monotonicity.
     #[inline]
     pub fn pop_to(&mut self, len: usize) {
-        while self.decls.len() > len {
+        while self.decls.len() > len && !self.sparse.is_empty() {
             if let Some(decl) = self.decls.pop() {
-                self.index_by_fvar.remove(&decl.id);
+                self.sparse.remove(&decl.id);
             }
         }
+        self.decls.truncate(len);
     }
 
     /// Clear all active local declarations while keeping `next_fvar_id` strictly monotonic.
     #[inline]
     pub fn clear_scope(&mut self) {
         self.decls.clear();
-        self.index_by_fvar.clear();
+        self.sparse.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
-        if self.decls.capacity() > 16_384 || self.index_by_fvar.capacity() > 16_384 {
+        if self.decls.capacity() > 16_384 || self.sparse.capacity() > 16_384 {
             self.clear_scope();
-            if self.decls.capacity() > 16_384 {
-                self.decls.shrink_to(4_096);
-            }
-            if self.index_by_fvar.capacity() > 16_384 {
-                self.index_by_fvar.shrink_to(4_096);
-            }
+            self.decls.shrink_to(4_096);
+            self.sparse.shrink_to(4_096);
         }
     }
 
     #[inline]
+    fn index_of(&self, id: FVarId) -> Option<usize> {
+        if !self.sparse.is_empty() {
+            if let Some(&index) = self.sparse.get(&id) {
+                return Some(index);
+            }
+        }
+        let offset = id.0.checked_sub(self.decls.first()?.id.0)? as usize;
+        (self.decls.get(offset)?.id == id).then_some(offset)
+    }
+
+    #[inline]
     pub fn get(&self, id: FVarId) -> Option<&LocalDecl> {
-        self.index_by_fvar
-            .get(&id)
-            .map(|&idx| &self.decls[idx])
+        self.index_of(id).map(|index| &self.decls[index])
     }
 
     #[inline]
@@ -1486,6 +1502,29 @@ impl<'a> TcState<'a> {
 mod tests {
     use super::*;
     use crate::kernel::inductive::StructureEtaInfo;
+
+    #[test]
+    fn local_lookup_rejects_gaps_after_pop_and_clear() {
+        let mut ctx = LocalCtx::new();
+        let ty = ExprId(1);
+        for round in 0..48 {
+            ctx.pop_to(round / 2);
+            let temp = ctx.alloc_fvar();
+            assert!(ctx.get(temp).is_none());
+            ctx.push_let(ty, ExprId(round as u32), BinderInfo::Default);
+            ctx.push_local(ty, BinderInfo::Default);
+            ctx.push_local(ty, BinderInfo::Default);
+            if round == 32 {
+                ctx.clear_scope();
+            }
+            for n in (0..=ctx.next_fvar_id()).chain([u32::MAX]) {
+                let id = FVarId(n);
+                let expected = ctx.decls().iter().find(|d| d.id == id);
+                let fields = |d: &LocalDecl| (d.id, d.ty, d.val);
+                assert_eq!(ctx.get(id).map(fields), expected.map(fields));
+            }
+        }
+    }
 
     fn dummy_ind_meta(name: NameId) -> InductiveMetadata {
         InductiveMetadata {

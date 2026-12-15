@@ -30,6 +30,79 @@ fn setup_env<'a>(arena: &'a GlobalArena) -> (KernelEnv<'a>, TcState<'a>) {
 }
 
 #[test]
+fn distant_domains_follow_exact_paths_across_forks_and_block_boundaries() {
+    let arena = GlobalArena::new();
+    let (env, mut tc) = setup_env(&arena);
+    let mut path = DomainPath::default();
+    let mut left = vec![EMPTY_ENV];
+    let mut right = vec![EMPTY_ENV];
+    for len in 1..=257u32 {
+        for lane in [&mut left, &mut right] {
+            let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(u64::from(len)));
+            let prev = *lane.last().unwrap();
+            lane.push(tc.nbe.alloc_env(whnf::NbeEnvFrame { val, prev, len }));
+        }
+    }
+
+    // Extend, walk back into an old prefix, then switch to another chain
+    // with the same depths and interleaved (non-contiguous) handles.
+    for chain in [&left, &right, &left] {
+        for len in (65..=257u32).chain((65..=257u32).rev()) {
+            let head = chain[len as usize];
+            for idx in [len - 1, 64, len / 2, len - 2, 0] {
+                let var = tc.pool.mk_bvar(idx);
+                let dom = tc.pool.mk_mdata(var);
+                let want = tc.nbe.get_env(chain[(len - idx) as usize]).val;
+                let got = path.domain(&env, &mut tc, dom, head, len, EMPTY_LEVEL_SUBST);
+                assert_eq!(got.unwrap(), want);
+            }
+        }
+    }
+
+    // Out-of-scope variables are handled by the ordinary thunk path.
+    let loose = tc.pool.mk_bvar(257);
+    let got = path.domain(&env, &mut tc, loose, left[257], 257, EMPTY_LEVEL_SUBST).unwrap();
+    assert!(matches!(
+        *tc.nbe.get_val(got),
+        NbeVal::Thunk { expr, env, .. } if expr == loose && env == left[257]
+    ));
+}
+
+#[test]
+fn domain_paths_forget_recycled_handles_on_gc_and_session_reset() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let mut ds = tc.scratch.take_defeq_val_scratch();
+    let a = tc.nbe.alloc_val(NbeVal::LitNatSmall(100));
+    let b = tc.nbe.alloc_val(NbeVal::LitNatSmall(200));
+    let mark = tc.nbe.mark();
+    let mut last = None;
+    for (round, val) in [a, b, a].into_iter().enumerate() {
+        let mut head = EMPTY_ENV;
+        for len in 1..=128 {
+            head = tc.nbe.alloc_env(whnf::NbeEnvFrame { val, prev: head, len });
+        }
+        if let Some(prev) = last {
+            assert_eq!(head, prev);
+        }
+        last = Some(head);
+        for path in &mut ds.domains {
+            assert!(path.frames.is_empty());
+            assert_eq!(path.lookup(&tc, head, 128, 127), val);
+            assert_eq!(path.frames.len(), 4);
+        }
+        if round == 0 {
+            ds.invalidate_after_gc();
+        } else {
+            tc.scratch.return_defeq_val_scratch(ds);
+            ds = tc.scratch.take_defeq_val_scratch();
+        }
+        tc.nbe.rollback(mark);
+    }
+    tc.scratch.return_defeq_val_scratch(ds);
+}
+
+#[test]
 fn defeq_no_union_find_and_proof_irrelevance_prop_only() {
     let mut arena = GlobalArena::new();
     let prop = arena.intern_sort(LevelId::ZERO);

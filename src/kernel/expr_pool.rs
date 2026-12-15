@@ -278,7 +278,6 @@ pub struct ExprPool<'a> {
     // Reuse allocation capacity, never substitution results. A nested shift
     // borrows a separate workspace while its caller's memo is still live.
     depth_workspaces: Vec<DepthWorkspace>,
-    level_workspace: LevelWorkspace,
 }
 
 impl<'a> ExprStore for ExprPool<'a> {
@@ -394,7 +393,6 @@ impl<'a> ExprPool<'a> {
             scratch_table: ScratchInternTable::default(),
             global_app_cache: [(0, ExprId::INVALID); 256],
             depth_workspaces: Vec::new(),
-            level_workspace: LevelWorkspace::default(),
         }
     }
 
@@ -1188,64 +1186,13 @@ impl<'a> ExprPool<'a> {
             return Some(expr);
         }
 
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(expr, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let Some(hot) = self.get_expr(id) else {
-                        self.recycle_depth_workspace(memo, stack);
-                        return None;
-                    };
-                    let eff_cutoff = (cutoff as u64) + (depth as u64);
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u64) <= eff_cutoff
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if (hot.a as u64) >= eff_cutoff {
-                                let Some(shifted) =
-                                    u32::try_from((hot.a as i64) + (delta as i64)).ok()
-                                else {
-                                    self.recycle_depth_workspace(memo, stack);
-                                    return None;
-                                };
-                                self.mk_bvar(shifted)
-                            } else {
-                                id
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
+        self.transform::<false, false>(expr, cutoff, |pool, id, hot, depth| {
+            if (hot.a as u64) < u64::from(cutoff) + u64::from(depth) {
+                return Some(id);
             }
-        }
-
-        let result = memo[&(expr, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        Some(result)
+            let shifted = u32::try_from(i64::from(hot.a) + i64::from(delta)).ok()?;
+            Some(pool.mk_bvar(shifted))
+        })
     }
 
     /// Shift all loose `BVar(idx)` with `idx >= cutoff + depth` by `delta`.
@@ -1267,57 +1214,15 @@ impl<'a> ExprPool<'a> {
             return expr;
         }
 
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(expr, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let hot = self.get_expr_hot(id);
-                    let eff_cutoff = (cutoff as u64) + (depth as u64);
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u64) <= eff_cutoff
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if (hot.a as u64) >= eff_cutoff {
-                                let shifted = u32::try_from((hot.a as i64) + (delta as i64))
-                                    .expect("shift_bvars: shifted index out of u32 bounds");
-                                self.mk_bvar(shifted)
-                            } else {
-                                id
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
+        self.transform::<false, false>(expr, cutoff, |pool, id, hot, depth| {
+            if (hot.a as u64) < u64::from(cutoff) + u64::from(depth) {
+                return Some(id);
             }
-        }
-
-        let result = memo[&(expr, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        result
+            let shifted = u32::try_from(i64::from(hot.a) + i64::from(delta))
+                .expect("shift_bvars: shifted index out of u32 bounds");
+            Some(pool.mk_bvar(shifted))
+        })
+        .expect("ExprPool: invalid expression in depth traversal")
     }
 
     /// Lower all loose `BVar(k)` with `k >= 1` by `1` (`shift_bvars(expr, -1, 1)`).
@@ -1349,71 +1254,21 @@ impl<'a> ExprPool<'a> {
         }
         let subst_closed = subst_hot.loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(body, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let Some(hot) = self.get_expr(id) else {
-                        self.recycle_depth_workspace(memo, stack);
-                        return None;
-                    };
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u32) <= depth
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if hot.a < depth {
-                                id
-                            } else if hot.a == depth {
-                                if subst_closed || depth == 0 {
-                                    subst
-                                } else if let Some(&cached) = shifted_subst_cache.get(&depth) {
-                                    cached
-                                } else {
-                                    let Some(s) = self.try_shift_bvars(subst, depth as i32, 0)
-                                    else {
-                                        self.recycle_depth_workspace(memo, stack);
-                                        return None;
-                                    };
-                                    shifted_subst_cache.insert(depth, s);
-                                    s
-                                }
-                            } else {
-                                self.mk_bvar(hot.a - 1)
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
-            }
-        }
-
-        let result = memo[&(body, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        Some(result)
+        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+            Some(if hot.a < depth {
+                id
+            } else if hot.a > depth {
+                pool.mk_bvar(hot.a - 1)
+            } else if subst_closed || depth == 0 {
+                subst
+            } else if let Some(&cached) = shifted_subst_cache.get(&depth) {
+                cached
+            } else {
+                let shifted = pool.try_shift_bvars(subst, depth as i32, 0)?;
+                shifted_subst_cache.insert(depth, shifted);
+                shifted
+            })
+        })
     }
 
     /// Checked variant of [`Self::instantiate_bvars`] returning `None` if `body`, any `args[i]`,
@@ -1449,81 +1304,24 @@ impl<'a> ExprPool<'a> {
             }
         }
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(body, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let Some(hot) = self.get_expr(id) else {
-                        self.recycle_depth_workspace(memo, stack);
-                        return None;
-                    };
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u32) <= depth
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if hot.a < depth {
-                                id
-                            } else {
-                                let rel = (hot.a - depth) as usize;
-                                if rel < args.len() {
-                                    let arg = args[rel];
-                                    let Some(arg_hot) = self.get_expr(arg) else {
-                                        self.recycle_depth_workspace(memo, stack);
-                                        return None;
-                                    };
-                                    if depth == 0 || arg_hot.loose_bvar_range == 0 {
-                                        arg
-                                    } else if let Some(&cached) =
-                                        shifted_arg_cache.get(&(rel, depth))
-                                    {
-                                        cached
-                                    } else {
-                                        let Some(s) = self.try_shift_bvars(arg, depth as i32, 0)
-                                        else {
-                                            self.recycle_depth_workspace(memo, stack);
-                                            return None;
-                                        };
-                                        shifted_arg_cache.insert((rel, depth), s);
-                                        s
-                                    }
-                                } else {
-                                    self.mk_bvar(hot.a - n_args)
-                                }
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
+        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+            let Some(rel) = hot.a.checked_sub(depth) else {
+                return Some(id);
+            };
+            let rel = rel as usize;
+            let Some(&arg) = args.get(rel) else {
+                return Some(pool.mk_bvar(hot.a - n_args));
+            };
+            if depth == 0 || pool.get_expr(arg)?.loose_bvar_range == 0 {
+                return Some(arg);
             }
-        }
-
-        let result = memo[&(body, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        Some(result)
+            if let Some(&cached) = shifted_arg_cache.get(&(rel, depth)) {
+                return Some(cached);
+            }
+            let shifted = pool.try_shift_bvars(arg, depth as i32, 0)?;
+            shifted_arg_cache.insert((rel, depth), shifted);
+            Some(shifted)
+        })
     }
 
     /// Substitute `BVar(0)` with `subst` and lower all higher loose `BVar`s by 1.
@@ -1548,64 +1346,22 @@ impl<'a> ExprPool<'a> {
         }
         let subst_closed = self.get_expr_hot(subst).loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(body, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let hot = self.get_expr_hot(id);
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u32) <= depth
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if hot.a < depth {
-                                id
-                            } else if hot.a == depth {
-                                if subst_closed || depth == 0 {
-                                    subst
-                                } else if let Some(&cached) = shifted_subst_cache.get(&depth) {
-                                    cached
-                                } else {
-                                    let s = self.shift_bvars(subst, depth as i32, 0);
-                                    shifted_subst_cache.insert(depth, s);
-                                    s
-                                }
-                            } else {
-                                self.mk_bvar(hot.a - 1)
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
-            }
-        }
-
-        let result = memo[&(body, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        result
+        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+            Some(if hot.a < depth {
+                id
+            } else if hot.a > depth {
+                pool.mk_bvar(hot.a - 1)
+            } else if subst_closed || depth == 0 {
+                subst
+            } else if let Some(&cached) = shifted_subst_cache.get(&depth) {
+                cached
+            } else {
+                let shifted = pool.shift_bvars(subst, depth as i32, 0);
+                shifted_subst_cache.insert(depth, shifted);
+                shifted
+            })
+        })
+        .expect("ExprPool: invalid expression in depth traversal")
     }
 
     /// Batch substitution for `#0 .. #(args.len() - 1)` (`#i -> args[i]`, `#m -> #(m - args.len())` for `m >= args.len()`).
@@ -1625,148 +1381,111 @@ impl<'a> ExprPool<'a> {
         if args.len() == 1 {
             return self.instantiate_bvar0(body, args[0]);
         }
-        let n_args = u32::try_from(args.len()).expect("instantiate_bvars: args exceeds u32::MAX");
+        self.instantiate_bvars_with(body, args.len(), |_, i| args[i])
+    }
+
+    /// Simultaneous substitution from a stable, indexed source. The resolver
+    /// receives a de Bruijn index relative to the outermost binder. It may
+    /// run a nested substitution using the pool's independent workspace.
+    pub(super) fn instantiate_bvars_with(
+        &mut self,
+        body: ExprId,
+        len: usize,
+        mut resolve: impl FnMut(&mut Self, usize) -> ExprId,
+    ) -> ExprId {
+        if len == 0 {
+            return body;
+        }
+        let n_args = u32::try_from(len).expect("instantiate_bvars: args exceeds u32::MAX");
         let root_hot = self.get_expr_hot(body);
         if root_hot.loose_bvar_range == 0 {
             return body;
         }
         if root_hot.tag == ExprTag::BVar {
             let idx = root_hot.a as usize;
-            return if idx < args.len() {
-                args[idx]
+            return if idx < len {
+                resolve(self, idx)
             } else {
                 self.mk_bvar(root_hot.a - n_args)
             };
         }
 
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(body, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let hot = self.get_expr_hot(id);
-                    if hot.loose_bvar_range != u16::MAX
-                        && (hot.loose_bvar_range as u32) <= depth
-                    {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::BVar => {
-                            let res = if hot.a < depth {
-                                id
-                            } else {
-                                let rel = (hot.a - depth) as usize;
-                                if rel < args.len() {
-                                    let arg = args[rel];
-                                    if depth == 0 || self.get_expr_hot(arg).loose_bvar_range == 0 {
-                                        arg
-                                    } else if let Some(&cached) =
-                                        shifted_arg_cache.get(&(rel, depth))
-                                    {
-                                        cached
-                                    } else {
-                                        let s = self.shift_bvars(arg, depth as i32, 0);
-                                        shifted_arg_cache.insert((rel, depth), s);
-                                        s
-                                    }
-                                } else {
-                                    self.mk_bvar(hot.a - n_args)
-                                }
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr
-                        | ExprTag::FVar => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
+        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+            let Some(rel) = hot.a.checked_sub(depth) else {
+                return Some(id);
+            };
+            let rel = rel as usize;
+            if rel >= len {
+                return Some(pool.mk_bvar(hot.a - n_args));
             }
-        }
+            let arg = resolve(pool, rel);
+            if depth == 0 || pool.get_expr(arg)?.loose_bvar_range == 0 {
+                return Some(arg);
+            }
+            if let Some(&cached) = shifted_arg_cache.get(&(rel, depth)) {
+                return Some(cached);
+            }
+            let shifted = pool.shift_bvars(arg, depth as i32, 0);
+            shifted_arg_cache.insert((rel, depth), shifted);
+            Some(shifted)
+        })
+        .expect("ExprPool: invalid expression in depth traversal")
+    }
 
-        let result = memo[&(body, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        result
+    /// The local context stores FVars in introduction order. Unlike general
+    /// substitutions these leaves cannot contain loose variables, so no
+    /// shifting or reversed argument buffer is required.
+    pub(super) fn instantiate_fvars(&mut self, body: ExprId, locals: &[ExprId]) -> ExprId {
+        if locals.is_empty() {
+            return body;
+        }
+        let n = u32::try_from(locals.len()).expect("too many locals");
+        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+            let Some(rel) = hot.a.checked_sub(depth) else {
+                return Some(id);
+            };
+            if rel >= n {
+                return Some(pool.mk_bvar(hot.a - n));
+            }
+            let local = locals[(n - 1 - rel) as usize];
+            debug_assert_eq!(pool.get_expr_hot(local).tag, ExprTag::FVar);
+            Some(local)
+        })
+        .expect("ExprPool: invalid expression in local substitution")
     }
 
     /// Abstract free variable `fvar` to `BVar(depth)`.
     /// Iterative, DAG-memoized, with O(1) `HAS_FVAR` pruning.
     pub fn abstract_fvar(&mut self, expr: ExprId, fvar: FVarId) -> ExprId {
-        let root_hot = self.get_expr_hot(expr);
-        if (root_hot.flags & expr_flags::HAS_FVAR) == 0 {
+        let hot = self.get_expr_hot(expr);
+        self.abstract_fvars_with(expr, hot, |id| (id == fvar).then_some(0))
+    }
+
+    /// Abstract a fixed set of locals. The resolver returns each local's
+    /// index at the root, before accounting for binders inside the term.
+    pub(super) fn abstract_fvars_with(
+        &mut self,
+        expr: ExprId,
+        hot: ExprHot,
+        relative: impl Fn(FVarId) -> Option<u32>,
+    ) -> ExprId {
+        if (hot.flags & expr_flags::HAS_FVAR) == 0 {
             return expr;
         }
-        if root_hot.tag == ExprTag::FVar {
-            return if root_hot.a == fvar.0 {
-                self.mk_bvar(0)
-            } else {
-                expr
+        if hot.tag == ExprTag::FVar {
+            return match relative(FVarId(hot.a)) {
+                Some(index) => self.mk_bvar(index),
+                None => expr,
             };
         }
-
-        let DepthWorkspace { mut memo, mut stack } = self.depth_workspaces.pop().unwrap_or_default();
-        stack.push(DepthTask::Enter(expr, 0));
-
-        while let Some(task) = stack.pop() {
-            match task {
-                DepthTask::Enter(id, depth) => {
-                    if memo.contains_key(&(id, depth)) {
-                        continue;
-                    }
-                    let hot = self.get_expr_hot(id);
-                    if (hot.flags & expr_flags::HAS_FVAR) == 0 {
-                        memo.insert((id, depth), id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::FVar => {
-                            let res = if hot.a == fvar.0 {
-                                self.mk_bvar(depth)
-                            } else {
-                                id
-                            };
-                            memo.insert((id, depth), res);
-                        }
-                        ExprTag::BVar
-                        | ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr => {
-                            memo.insert((id, depth), id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                        | ExprTag::Proj | ExprTag::MData => {
-                            push_children_depth(hot, id, depth, &memo, &mut stack);
-                        }
-                    }
-                }
-                DepthTask::Finish { orig, depth, hot } => {
-                    let res = finish_depth_task(self, orig, depth, hot, &memo);
-                    memo.insert((orig, depth), res);
-                }
-            }
-        }
-
-        let result = memo[&(expr, 0)];
-        self.recycle_depth_workspace(memo, stack);
-        result
+        self.transform::<true, false>(expr, 0, |pool, id, hot, depth| {
+            Some(match relative(FVarId(hot.a)) {
+                Some(index) => pool.mk_bvar(depth + index),
+                None => id,
+            })
+        })
+        .expect("ExprPool: invalid expression in depth traversal")
     }
 
     /// Substitute universe parameters `params[i] -> args[i]` across `expr`.
@@ -1796,121 +1515,44 @@ impl<'a> ExprPool<'a> {
             ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => {}
         }
 
-        let LevelWorkspace { mut memo, mut stack } = std::mem::take(&mut self.level_workspace);
-        stack.push(LevelTask::Enter(expr));
+        // Level parameters are independent of binder depth. Reuse the
+        // ordinary substitution stack, with a single memo entry per ID
+        // even for shared subtrees reached under different binders.
+        self.transform::<false, true>(expr, 0, |pool, id, hot, _| {
+            Some(if hot.tag == ExprTag::Sort {
+                let l = LevelId(hot.a);
+                let nl = pool.levels.instantiate_level_params(l, params, args);
+                if nl == l { id } else { pool.mk_sort(nl) }
+            } else {
+                debug_assert_eq!(hot.tag, ExprTag::Const);
+                pool.subst_const_levels(id, NameId(hot.a), params, args)
+            })
+        })
+        .expect("ExprPool: invalid expression in level substitution")
+    }
 
-        while let Some(task) = stack.pop() {
-            match task {
-                LevelTask::Enter(id) => {
-                    if memo.contains_key(&id) {
-                        continue;
-                    }
-                    let hot = self.get_expr_hot(id);
-                    if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                        memo.insert(id, id);
-                        continue;
-                    }
-                    match hot.tag {
-                        ExprTag::Sort => {
-                            let l = LevelId(hot.a);
-                            let nl = self.levels.instantiate_level_params(l, params, args);
-                            let res = if nl == l { id } else { self.mk_sort(nl) };
-                            memo.insert(id, res);
-                        }
-                        ExprTag::Const => {
-                            let res =
-                                self.subst_const_levels(id, NameId(hot.a), params, args);
-                            memo.insert(id, res);
-                        }
-                        ExprTag::BVar | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {
-                            memo.insert(id, id);
-                        }
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                            let c0 = ExprId(hot.a);
-                            let c1 = ExprId(hot.b);
-                            stack.push(LevelTask::Finish { orig: id, hot });
-                            if !memo.contains_key(&c1) {
-                                stack.push(LevelTask::Enter(c1));
-                            }
-                            if c0 != c1 && !memo.contains_key(&c0) {
-                                stack.push(LevelTask::Enter(c0));
-                            }
-                        }
-                        ExprTag::LetE => {
-                            let c0 = ExprId(hot.a);
-                            let c1 = ExprId(hot.b);
-                            let c2 = ExprId(hot.c);
-                            stack.push(LevelTask::Finish { orig: id, hot });
-                            if !memo.contains_key(&c2) {
-                                stack.push(LevelTask::Enter(c2));
-                            }
-                            if c1 != c2 && !memo.contains_key(&c1) {
-                                stack.push(LevelTask::Enter(c1));
-                            }
-                            if c0 != c1 && c0 != c2 && !memo.contains_key(&c0) {
-                                stack.push(LevelTask::Enter(c0));
-                            }
-                        }
-                        ExprTag::Proj => {
-                            let c0 = ExprId(hot.c);
-                            stack.push(LevelTask::Finish { orig: id, hot });
-                            if !memo.contains_key(&c0) {
-                                stack.push(LevelTask::Enter(c0));
-                            }
-                        }
-                        ExprTag::MData => {
-                            let c0 = ExprId(hot.a);
-                            stack.push(LevelTask::Finish { orig: id, hot });
-                            if !memo.contains_key(&c0) {
-                                stack.push(LevelTask::Enter(c0));
-                            }
-                        }
-                    }
-                }
-                LevelTask::Finish { orig, hot } => {
-                    let res = match hot.tag {
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                            let c0 = memo[&ExprId(hot.a)];
-                            let c1 = memo[&ExprId(hot.b)];
-                            self.rebuild_compound(orig, hot, c0, c1, ExprId::INVALID)
-                        }
-                        ExprTag::LetE => {
-                            let c0 = memo[&ExprId(hot.a)];
-                            let c1 = memo[&ExprId(hot.b)];
-                            let c2 = memo[&ExprId(hot.c)];
-                            self.rebuild_compound(orig, hot, c0, c1, c2)
-                        }
-                        ExprTag::Proj => {
-                            let c0 = memo[&ExprId(hot.c)];
-                            self.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
-                        }
-                        ExprTag::MData => {
-                            let c0 = memo[&ExprId(hot.a)];
-                            self.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
-                        }
-                        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
-                    };
-                    memo.insert(orig, res);
-                }
-            }
-        }
-
-        let result = memo[&expr];
-        retain_transform_buffers(&mut memo, &mut stack);
-        self.level_workspace = LevelWorkspace { memo, stack };
+    // Only a leaf transformation can start a nested shift. Keep the
+    // suspended traversal outside the pool until it returns, even on error.
+    #[inline]
+    fn transform<const ABSTRACT: bool, const LEVELS: bool>(
+        &mut self,
+        root: ExprId,
+        cutoff: u32,
+        leaf: impl FnMut(&mut Self, ExprId, ExprHot, u32) -> Option<ExprId>,
+    ) -> Option<ExprId> {
+        let mut work = self.depth_workspaces.pop().unwrap_or_default();
+        let result = work.walk::<ABSTRACT, LEVELS>(self, root, cutoff, leaf);
+        self.recycle_depth_workspace(work);
         result
     }
 
-    fn recycle_depth_workspace(
-        &mut self,
-        mut memo: FxHashMap<(ExprId, u32), ExprId>,
-        mut stack: Vec<DepthTask>,
-    ) {
-        // instantiate -> shift is the only nesting. Bound retained memory even
-        // if a large declaration needed unusually deep or wide traversals.
+    fn recycle_depth_workspace(&mut self, mut work: DepthWorkspace) {
+        // A nested shift uses its own buffers. Drop oversized stacks, also
+        // on early exits with partially evaluated children.
         if self.depth_workspaces.len() < 2 {
-            retain_transform_buffers(&mut memo, &mut stack);
-            self.depth_workspaces.push(DepthWorkspace { memo, stack });
+            work.direct.clear();
+            retain_transform_buffers(&mut work.memo, &mut work.stack);
+            self.depth_workspaces.push(work);
         }
     }
 
@@ -1957,16 +1599,49 @@ impl<'a> ExprPool<'a> {
     }
 }
 
-#[derive(Debug, Default)]
-struct DepthWorkspace {
-    memo: FxHashMap<(ExprId, u32), ExprId>,
-    stack: Vec<DepthTask>,
+// Most substitutions touch only a few compound nodes. Keep the first
+// two results in each pair of slots. A slot is never evicted, so a stale
+// generation in either probe proves the key cannot have spilled.
+#[derive(Debug)]
+struct DirectResults {
+    slots: Box<[(u32, ExprId, u32, ExprId); 128]>,
+    generation: u32,
+}
+
+impl Default for DirectResults {
+    fn default() -> Self {
+        Self {
+            slots: Box::new([(0, ExprId::INVALID, 0, ExprId::INVALID); 128]),
+            generation: 1,
+        }
+    }
+}
+
+impl DirectResults {
+    #[inline]
+    fn index(id: ExprId, depth: u32) -> usize {
+        // Mix the scratch bit and depth into the index. All hits still
+        // compare the full ID and depth, including saturated binder ranges.
+        (id.0.wrapping_mul(0x9e37_79b9).wrapping_add(depth.wrapping_mul(0x85eb_ca6b)) >> 25) as usize
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            for entry in self.slots.iter_mut() {
+                entry.0 = 0;
+            }
+            self.generation = 1;
+        }
+    }
 }
 
 #[derive(Debug, Default)]
-struct LevelWorkspace {
-    memo: FxHashMap<ExprId, ExprId>,
-    stack: Vec<LevelTask>,
+struct DepthWorkspace {
+    direct: DirectResults,
+    memo: FxHashMap<(ExprId, u32), ExprId>,
+    stack: Vec<DepthTask>,
 }
 
 fn retain_transform_buffers<K, T>(memo: &mut FxHashMap<K, ExprId>, stack: &mut Vec<T>)
@@ -1986,121 +1661,146 @@ where
 }
 
 #[derive(Debug)]
-enum LevelTask {
-    Enter(ExprId),
-    Finish { orig: ExprId, hot: ExprHot },
-}
-
-#[derive(Debug)]
 enum DepthTask {
-    Enter(ExprId, u32),
-    Finish {
-        orig: ExprId,
-        depth: u32,
-        hot: ExprHot,
-    },
+    AppFn(ExprId, ExprId),
+    AppArg(ExprId, ExprId),
+    First(ExprId),
+    Second(ExprId, ExprId),
+    LetBody(ExprId, ExprId, ExprId),
 }
 
-#[inline]
-fn push_children_depth(
-    hot: ExprHot,
-    id: ExprId,
-    depth: u32,
-    memo: &FxHashMap<(ExprId, u32), ExprId>,
-    stack: &mut Vec<DepthTask>,
-) {
-    stack.push(DepthTask::Finish {
-        orig: id,
-        depth,
-        hot,
-    });
-    match hot.tag {
-        ExprTag::App => {
-            let c0 = ExprId(hot.a);
-            let c1 = ExprId(hot.b);
-            if !memo.contains_key(&(c1, depth)) {
-                stack.push(DepthTask::Enter(c1, depth));
+impl DepthWorkspace {
+    #[inline]
+    fn lookup(&self, id: ExprId, depth: u32) -> Option<ExprId> {
+        let first = DirectResults::index(id, depth);
+        for index in [first, first ^ 1] {
+            let (stamp, key, at, value) = self.direct.slots[index];
+            if stamp != self.direct.generation {
+                return None;
             }
-            if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                stack.push(DepthTask::Enter(c0, depth));
+            if key == id && at == depth {
+                return Some(value);
             }
         }
-        ExprTag::Lam | ExprTag::ForallE => {
-            let c0 = ExprId(hot.a);
-            let c1 = ExprId(hot.b);
-            let next_d = depth.checked_add(1).expect("binder depth overflow");
-            if !memo.contains_key(&(c1, next_d)) {
-                stack.push(DepthTask::Enter(c1, next_d));
-            }
-            if !memo.contains_key(&(c0, depth)) {
-                stack.push(DepthTask::Enter(c0, depth));
-            }
-        }
-        ExprTag::LetE => {
-            let c0 = ExprId(hot.a);
-            let c1 = ExprId(hot.b);
-            let c2 = ExprId(hot.c);
-            let next_d = depth.checked_add(1).expect("binder depth overflow");
-            if !memo.contains_key(&(c2, next_d)) {
-                stack.push(DepthTask::Enter(c2, next_d));
-            }
-            if !memo.contains_key(&(c1, depth)) {
-                stack.push(DepthTask::Enter(c1, depth));
-            }
-            if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                stack.push(DepthTask::Enter(c0, depth));
-            }
-        }
-        ExprTag::Proj => {
-            let c0 = ExprId(hot.c);
-            if !memo.contains_key(&(c0, depth)) {
-                stack.push(DepthTask::Enter(c0, depth));
-            }
-        }
-        ExprTag::MData => {
-            let c0 = ExprId(hot.a);
-            if !memo.contains_key(&(c0, depth)) {
-                stack.push(DepthTask::Enter(c0, depth));
-            }
-        }
-        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+        self.memo.get(&(id, depth)).copied()
     }
-}
 
-#[inline]
-fn finish_depth_task(
-    pool: &mut ExprPool<'_>,
-    orig: ExprId,
-    depth: u32,
-    hot: ExprHot,
-    memo: &FxHashMap<(ExprId, u32), ExprId>,
-) -> ExprId {
-    match hot.tag {
-        ExprTag::App => {
-            let c0 = memo[&(ExprId(hot.a), depth)];
-            let c1 = memo[&(ExprId(hot.b), depth)];
-            pool.rebuild_compound(orig, hot, c0, c1, ExprId::INVALID)
+    #[inline]
+    fn remember(&mut self, orig: ExprId, depth: u32, value: ExprId) {
+        // A child may have filled either slot since entering the parent.
+        let first = DirectResults::index(orig, depth);
+        for index in [first, first ^ 1] {
+            let slot = &mut self.direct.slots[index];
+            if slot.0 != self.direct.generation {
+                *slot = (self.direct.generation, orig, depth, value);
+                return;
+            }
         }
-        ExprTag::Lam | ExprTag::ForallE => {
-            let c0 = memo[&(ExprId(hot.a), depth)];
-            let c1 = memo[&(ExprId(hot.b), depth + 1)];
-            pool.rebuild_compound(orig, hot, c0, c1, ExprId::INVALID)
+        self.memo.insert((orig, depth), value);
+    }
+
+    // Carry one result directly into its parent's frame. Children are visited
+    // in syntax order. Depth changes only across a binder's body edge, and
+    // is restored before recording the parent's (ID, depth) memo entry.
+    fn walk<'a, const ABSTRACT: bool, const LEVELS: bool>(
+        &mut self,
+        pool: &mut ExprPool<'a>,
+        mut id: ExprId,
+        cutoff: u32,
+        mut leaf: impl FnMut(&mut ExprPool<'a>, ExprId, ExprHot, u32) -> Option<ExprId>,
+    ) -> Option<ExprId> {
+        let variable = if ABSTRACT { ExprTag::FVar } else { ExprTag::BVar };
+        let mut depth = 0u32;
+        'visit: loop {
+            let hot = pool.get_expr(id)?;
+            let unchanged = if LEVELS {
+                hot.flags & expr_flags::HAS_LEVEL_PARAM == 0
+            } else if ABSTRACT {
+                hot.flags & expr_flags::HAS_FVAR == 0
+            } else {
+                hot.loose_bvar_range != u16::MAX
+                    && u32::from(hot.loose_bvar_range) <= cutoff.saturating_add(depth)
+            };
+            let mut value = if unchanged {
+                id
+            } else if !LEVELS && hot.tag == variable {
+                leaf(pool, id, hot, depth)?
+            } else if let Some(cached) = self.lookup(id, depth) {
+                cached
+            } else if LEVELS && matches!(hot.tag, ExprTag::Sort | ExprTag::Const) {
+                // Replacing a constant can itself traverse a DAG of levels.
+                let result = leaf(pool, id, hot, depth)?;
+                self.remember(id, depth, result);
+                result
+            } else {
+                match hot.tag {
+                    ExprTag::App => {
+                        self.stack.push(DepthTask::AppFn(id, ExprId(hot.b)));
+                        id = ExprId(hot.a);
+                        continue;
+                    }
+                    ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
+                    | ExprTag::Proj | ExprTag::MData => {
+                        self.stack.push(DepthTask::First(id));
+                        id = ExprId(if hot.tag == ExprTag::Proj { hot.c } else { hot.a });
+                        continue;
+                    }
+                    ExprTag::BVar | ExprTag::FVar | ExprTag::Sort | ExprTag::Const
+                    | ExprTag::LitNat | ExprTag::LitStr => id,
+                }
+            };
+
+            while let Some(frame) = self.stack.last_mut() {
+                let (orig, hot, c0, c1, c2) = match *frame {
+                    DepthTask::AppFn(orig, arg) => {
+                        *frame = DepthTask::AppArg(orig, value);
+                        id = arg;
+                        continue 'visit;
+                    }
+                    DepthTask::AppArg(orig, fun) => {
+                        (orig, pool.get_expr_hot(orig), fun, value, ExprId::INVALID)
+                    }
+                    DepthTask::First(orig) => {
+                        let hot = pool.get_expr_hot(orig);
+                        if !matches!(hot.tag, ExprTag::Proj | ExprTag::MData) {
+                            if !LEVELS && hot.tag != ExprTag::LetE {
+                                depth = depth.checked_add(1).expect("binder depth overflow");
+                            }
+                            *frame = DepthTask::Second(orig, value);
+                            id = ExprId(hot.b);
+                            continue 'visit;
+                        }
+                        (orig, hot, value, ExprId::INVALID, ExprId::INVALID)
+                    }
+                    DepthTask::Second(orig, first) => {
+                        let hot = pool.get_expr_hot(orig);
+                        if hot.tag == ExprTag::LetE {
+                            *frame = DepthTask::LetBody(orig, first, value);
+                            if !LEVELS {
+                                depth = depth.checked_add(1).expect("binder depth overflow");
+                            }
+                            id = ExprId(hot.c);
+                            continue 'visit;
+                        }
+                        if !LEVELS {
+                            depth -= 1;
+                        }
+                        (orig, hot, first, value, ExprId::INVALID)
+                    }
+                    DepthTask::LetBody(orig, ty, val) => {
+                        if !LEVELS {
+                            depth -= 1;
+                        }
+                        (orig, pool.get_expr_hot(orig), ty, val, value)
+                    }
+                };
+                self.stack.pop();
+                value = pool.rebuild_compound(orig, hot, c0, c1, c2);
+                self.remember(orig, depth, value);
+            }
+            debug_assert_eq!(depth, 0);
+            return Some(value);
         }
-        ExprTag::LetE => {
-            let c0 = memo[&(ExprId(hot.a), depth)];
-            let c1 = memo[&(ExprId(hot.b), depth)];
-            let c2 = memo[&(ExprId(hot.c), depth + 1)];
-            pool.rebuild_compound(orig, hot, c0, c1, c2)
-        }
-        ExprTag::Proj => {
-            let c0 = memo[&(ExprId(hot.c), depth)];
-            pool.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
-        }
-        ExprTag::MData => {
-            let c0 = memo[&(ExprId(hot.a), depth)];
-            pool.rebuild_compound(orig, hot, c0, ExprId::INVALID, ExprId::INVALID)
-        }
-        ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
     }
 }
 
@@ -2356,9 +2056,154 @@ mod tests {
             assert_eq!(specialized, pool.mk_lam(NameId::ANONYMOUS, sort, shifted, BinderInfo::Default));
             let abstracted = pool.abstract_fvar(shifted, FVarId(round));
             assert_eq!(abstracted, pool.mk_app(b0, b1));
-            assert!(pool.depth_workspaces.iter().all(|w| w.memo.is_empty() && w.stack.is_empty()));
-            assert!(pool.level_workspace.memo.is_empty() && pool.level_workspace.stack.is_empty());
+            assert!(pool.depth_workspaces.iter().all(|w| {
+                w.memo.is_empty() && w.stack.is_empty()
+            }));
+            assert_eq!(pool.depth_workspaces.len(), 2);
         }
+    }
+
+    #[test]
+    fn shared_children_keep_order_and_depth_when_returned_to_a_let() {
+        let mut arena = GlobalArena::new();
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "Example");
+        let mut pool = ExprPool::new(&arena);
+        let zero = pool.mk_bvar(0);
+        let one = pool.mk_bvar(1);
+        let pair = pool.mk_app(zero, one);
+        let projected = pool.mk_proj(name, 3, pair);
+        let wrapped = pool.mk_mdata(projected);
+        let val = pool.mk_app(wrapped, wrapped);
+        // The same node occurs in the type, twice in the value, and under
+        // one more binder in the body. Substitution differs at that depth.
+        let term = pool.mk_let(name, wrapped, val, wrapped, false);
+        let a = pool.mk_fvar(FVarId(1));
+        let b = pool.mk_fvar(FVarId(2));
+        let outer_pair = pool.mk_app(a, b);
+        let outer_proj = pool.mk_proj(name, 3, outer_pair);
+        let outer = pool.mk_mdata(outer_proj);
+        let value = pool.mk_app(outer, outer);
+        let inner_pair = pool.mk_app(zero, a);
+        let inner_proj = pool.mk_proj(name, 3, inner_pair);
+        let inner = pool.mk_mdata(inner_proj);
+        let expected = pool.mk_let(name, outer, value, inner, false);
+        assert_eq!(pool.try_instantiate_bvars(term, &[a, b]), Some(expected));
+        assert_eq!(pool.instantiate_bvars(term, &[a, b]), expected);
+    }
+
+    #[test]
+    fn nested_bodies_restore_depth_before_siblings_and_parent_memoization() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let name = NameId::ANONYMOUS;
+        let info = BinderInfo::Default;
+        let fv = pool.mk_fvar(FVarId(42));
+        let zero = pool.mk_bvar(0);
+        let one = pool.mk_bvar(1);
+        let two = pool.mk_bvar(2);
+        let three = pool.mk_bvar(3);
+        let inner = pool.mk_forall(name, fv, fv, info);
+        let middle = pool.mk_lam(name, fv, inner, info);
+        let left = pool.mk_let(name, inner, middle, middle, false);
+        let pair = pool.mk_app(left, inner);
+        let term = pool.mk_app(pair, left);
+        let at_zero = pool.mk_forall(name, zero, one, info);
+        let at_one = pool.mk_forall(name, one, two, info);
+        let at_two = pool.mk_forall(name, two, three, info);
+        let val = pool.mk_lam(name, zero, at_one, info);
+        let body = pool.mk_lam(name, one, at_two, info);
+        let expected_left = pool.mk_let(name, at_zero, val, body, false);
+        let expected_pair = pool.mk_app(expected_left, at_zero);
+        let expected = pool.mk_app(expected_pair, expected_left);
+        assert_eq!(pool.abstract_fvar(term, FVarId(42)), expected);
+        assert_eq!(pool.try_instantiate_bvar0(expected, fv), Some(term));
+        assert_eq!(pool.instantiate_bvars(expected, &[fv, one]), term);
+    }
+
+    #[test]
+    fn depth_collisions_and_generation_wrap_preserve_exact_results() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let x = pool.mk_bvar(0);
+        let y = pool.mk_bvar(1);
+        let mut dag = pool.mk_app(x, y);
+        let mut expected = pool.mk_app(y, x);
+        // More shared compounds than slots. Ancestors collide with descendants
+        // before they are rebuilt, and must remain memoized as well.
+        for _ in 0..512 {
+            dag = pool.mk_app(dag, dag);
+            expected = pool.mk_app(expected, expected);
+        }
+        assert_eq!(pool.instantiate_bvars(dag, &[y, x]), expected);
+        let work = pool.depth_workspaces.last_mut().unwrap();
+        work.direct.generation = u32::MAX;
+        work.direct.clear();
+        assert_eq!(work.direct.generation, 1);
+        assert_eq!(pool.try_instantiate_bvars(dag, &[x, y]), Some(dag));
+        assert_eq!(pool.instantiate_bvars(dag, &[y, x]), expected);
+    }
+
+    #[test]
+    fn level_walk_keeps_shared_dags_across_binders_and_separates_substitutions() {
+        let mut arena = GlobalArena::new();
+        let name = NameId::ANONYMOUS;
+        let u = arena.intern_name_str(name, "u");
+        let v = arena.intern_name_str(name, "v");
+        let a = arena.intern_level(LevelNode::Param(u));
+        let b = arena.intern_level(LevelNode::Param(v));
+        let f = arena.intern_name_str(name, "f");
+        let mut pool = ExprPool::new(&arena);
+        let bound = pool.mk_bvar(0);
+        let mut build = |a: LevelId, b: LevelId| {
+            let ty = pool.mk_sort(a);
+            let head = pool.mk_const(f, &[a, b]);
+            let mut shared = pool.mk_app(head, bound);
+            for _ in 0..256 {
+                shared = pool.mk_app(shared, shared);
+            }
+            let meta = pool.mk_mdata(shared);
+            let proj = pool.mk_proj(f, 0, meta);
+            let lam = pool.mk_lam(name, ty, proj, BinderInfo::Implicit);
+            let pi = pool.mk_forall(name, shared, lam, BinderInfo::Default);
+            pool.mk_let(name, pi, shared, shared, false)
+        };
+        let original = build(a, b);
+        let swapped = build(b, a);
+        let partial = build(LevelId::ZERO, b);
+        assert_eq!(pool.subst_levels(original, &[u, v], &[b, a]), swapped);
+        assert_eq!(pool.subst_levels(original, &[u], &[LevelId::ZERO]), partial);
+        assert_eq!(pool.subst_levels(swapped, &[u, v], &[b, a]), original);
+        assert_eq!(pool.subst_levels(original, &[u], &[a]), original);
+        assert_eq!(pool.depth_workspaces.len(), 1);
+        let work = &pool.depth_workspaces[0];
+        assert!(work.stack.is_empty() && work.memo.is_empty());
+    }
+
+    #[test]
+    fn partial_depth_results_are_discarded_on_shift_failure() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let zero = pool.mk_bvar(0);
+        let one = pool.mk_bvar(1);
+        let two = pool.mk_bvar(2);
+        let shared = pool.mk_app(two, one);
+        let term = pool.mk_app(shared, zero);
+        // The first child succeeds and both the memo and value stack are
+        // populated before the second child underflows.
+        assert_eq!(pool.try_shift_bvars(term, -1, 0), None);
+        assert!(pool.depth_workspaces.iter().all(|w| {
+            w.memo.is_empty() && w.stack.is_empty()
+        }));
+        let expected = pool.mk_app(one, zero);
+        assert_eq!(pool.try_shift_bvars(shared, -1, 0), Some(expected));
+        let mut dag = zero;
+        let mut shifted = one;
+        for _ in 0..256 {
+            dag = pool.mk_app(dag, dag);
+            shifted = pool.mk_app(shifted, shifted);
+        }
+        assert_eq!(pool.shift_bvars(dag, 1, 0), shifted);
+        assert_eq!(pool.try_shift_bvars(dag, 1, 0), Some(shifted));
     }
 
     #[test]
