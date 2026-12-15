@@ -6661,5 +6661,118 @@ fn closure_dag_cache_reuses_exact_proofs_across_fresh_handles_when_gated() {
     }
 }
 
+#[test]
+fn abandoning_congruence_preserves_caller_across_gc() {
+    let mut arena = GlobalArena::new();
+    let ty = arena.intern_sort(LevelId::ZERO);
+    let (_, mut tc) = setup_env(&arena);
+    let mut ds = DefEqValScratch::new();
+    let v1 = tc.nbe.alloc_val(NbeVal::LitNatSmall(101));
+    let v2 = tc.nbe.alloc_val(NbeVal::LitNatSmall(102));
+    let outer = tc.local_ctx.push_local(ty, BinderInfo::Default);
+    tc.scratch.defeq_val_pair_buf.push((v2, v1));
+    ds.stack.push(DefEqValFrame::CacheResult {
+        cache_key: (v1.0, v2.0),
+        expr_key: None,
+        epoch: ds.gc_epoch,
+    });
+
+    tc.scratch.defeq_val_pair_buf.push((v1, v2));
+    let pairs = PairSliceRef { start: 1, len: 1 };
+    ds.start_congruence(&tc, v1, v2, pairs, CongruenceKind::Closure);
+    ds.stack.push(DefEqValFrame::RestoreCtx { saved_len: 1 });
+    let abandoned = tc.local_ctx.push_local(ty, BinderInfo::Default);
+    tc.scratch.defeq_val_pair_buf.push((v1, v2));
+    ds.stack.push(DefEqValFrame::CacheResult {
+        cache_key: (v2.0, v2.0),
+        expr_key: Some((ty.0, ty.0)),
+        epoch: ds.gc_epoch,
+    });
+    ds.invalidate_after_gc();
+
+    assert!(matches!(
+        ds.abandon_congruence(&mut tc),
+        DefEqValState::CheckPairWhnfCore { v1: a, v2: b } if (a, b) == (v1, v2)
+    ));
+    assert!(ds.trial.is_none());
+    assert!(matches!(
+        ds.stack.as_slice(),
+        [DefEqValFrame::CacheResult { epoch: 0, .. }]
+    ));
+    assert_eq!(ds.gc_epoch, 1);
+    assert_eq!(tc.scratch.defeq_val_pair_buf, [(v2, v1)]);
+    assert_eq!(tc.local_ctx.len(), 1);
+    assert!(tc.local_ctx.get(outer).is_some());
+    assert!(tc.local_ctx.get(abandoned).is_none());
+    assert_ne!(tc.local_ctx.alloc_fvar(), abandoned);
+    assert!(tc.scratch.defeq_cache.get(&(ty.0, ty.0)).is_none());
+}
+
+#[test]
+fn defeq_repeated_shortcut_failures() {
+    let mut arena = GlobalArena::new();
+    let x = NameId::ANONYMOUS;
+    let nat = arena.intern_name_str(x, "Nat");
+    let keep = arena.intern_name_str(x, "keepFirst");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let sort = arena.intern_sort(l1);
+    let n = arena.intern_const(nat, &[]);
+    // K a b := (fun _ => a) b. Both arguments occur before beta reduction.
+    let unary = arena.intern_forall(x, n, n, BinderInfo::Default);
+    let binary = arena.intern_forall(x, n, unary, BinderInfo::Default);
+    let a = arena.intern_bvar(2);
+    let b = arena.intern_bvar(0);
+    let ignore = arena.intern_lam(x, n, a, BinderInfo::Default);
+    let body = arena.intern_app(ignore, b);
+    let inner = arena.intern_lam(x, n, body, BinderInfo::Default);
+    let val = arena.intern_lam(x, n, inner, BinderInfo::Default);
+    arena.push_decl(Decl::Axiom {
+        name: nat,
+        level_params: Box::new([]),
+        ty: sort,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: keep,
+        level_params: Box::new([]),
+        ty: binary,
+        val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([keep]),
+    });
+
+    // The first argument incurs one failed K comparison per layer, then
+    // reduces to 7. Comparing the five nested K applications in the second
+    // argument retries shorter prefixes. Before the last comparison this
+    // adds 14 failures, putting the two cases at 15 and 16 respectively.
+    for (prefix, expected) in [(1, Some(false)), (2, None)] {
+        let (env, mut tc) = setup_env(&arena);
+        let k = tc.pool.mk_const(keep, &[]);
+        let mut side = |v| {
+            let arg = tc.pool.mk_nat_u64(v);
+            let c = tc.pool.mk_nat_u64(3);
+            let seven = tc.pool.mk_nat_u64(7);
+            let mut apply = |a, b| {
+                let f = tc.pool.mk_app(k, a);
+                tc.pool.mk_app(f, b)
+            };
+            let result = (0..prefix).fold(seven, |r, _| apply(r, arg));
+            let hidden = (0..5).fold(arg, |r, _| apply(r, c));
+            let projected = apply(result, hidden);
+            let distinct = (0..5).fold(hidden, |r, _| apply(r, c));
+            (projected, hidden, distinct)
+        };
+        let (lhs, a, bad_lhs) = side(0);
+        let (rhs, b, bad_rhs) = side(1);
+        assert!(is_def_eq(&env, &mut tc, lhs, rhs).unwrap());
+        let key = (a.0.min(b.0), a.0.max(b.0));
+        // Only the completed mismatch may populate the pair cache.
+        assert_eq!(tc.scratch.defeq_cache.get(&key).copied(), expected);
+        // Keeping the differing number must still refute equality after fallback.
+        assert!(!is_def_eq(&env, &mut tc, bad_lhs, bad_rhs).unwrap());
+    }
+}
+
 
 
