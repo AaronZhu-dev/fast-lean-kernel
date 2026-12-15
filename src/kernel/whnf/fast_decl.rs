@@ -14,20 +14,19 @@ pub(super) fn get_or_analyze_fast_decl(
 ) -> FastDecl {
     let arena_id = env.arena.arena_id();
     let mutation_epoch = env.arena.mutation_epoch();
-    tc.scratch
-        .nbe_fast_cache
-        .ensure_arena(arena_id, mutation_epoch);
+    let cache = &mut tc.scratch.nbe_fast_cache;
+    cache.ensure_arena(arena_id, mutation_epoch);
     let idx = decl_id.0 as usize;
-    if idx < tc.scratch.nbe_fast_cache.decls.len() {
-        if let Some(fd) = tc.scratch.nbe_fast_cache.decls[idx] {
-            return fd;
+    if let Some(&slot) = cache.decl_index.get(idx) {
+        if slot != 0 {
+            return cache.decls[slot as usize - 1];
         }
+    } else {
+        cache.decl_index.resize(idx + 1, 0);
     }
     let fd = analyze_fast_decl(env, &tc.pool, decl_id, level_params, val_expr);
-    if idx >= tc.scratch.nbe_fast_cache.decls.len() {
-        tc.scratch.nbe_fast_cache.decls.resize(idx + 1, None);
-    }
-    tc.scratch.nbe_fast_cache.decls[idx] = Some(fd);
+    cache.decls.push(fd);
+    cache.decl_index[idx] = u32::try_from(cache.decls.len()).expect("too many analyzed definitions");
     fd
 }
 
@@ -205,7 +204,7 @@ pub(super) fn get_minor_lam_info(
 #[inline]
 pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLeaf {
     match *tc.nbe.get_val(val) {
-        NbeVal::LitNatSmall(n) => SmallValLeaf::Nat(n),
+        NbeVal::LitNatSmall(n) => SmallValLeaf::Nat(MemoNat(n.to_ne_bytes())),
         NbeVal::Sort(l) => SmallValLeaf::Sort(l),
         NbeVal::ConstLazy {
             name,
@@ -221,7 +220,7 @@ pub(super) fn canonicalize_val_leaf(tc: &TcState<'_>, val: ValId) -> SmallValLea
                     }
                     if hot.tag == ExprTag::LitNat && hot.c == 0 {
                         let n = (hot.a as u64) | ((hot.b as u64) << 32);
-                        return SmallValLeaf::Nat(n);
+                        return SmallValLeaf::Nat(MemoNat(n.to_ne_bytes()));
                     }
                     let ls = if (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
                         lsubst
@@ -499,7 +498,8 @@ pub(crate) fn rec_val_is_non_recursive(
                 let minor_val = tc.nbe.get_spine(cur_sp).arg;
                 let need = field_count as usize + 1;
                 let ok = match *tc.nbe.get_val(minor_val) {
-                    NbeVal::Lam { body, .. } => minor_expr_ih_unused(&tc.pool, body, need - 1),
+                    NbeVal::Lam { expr, .. } => lam_body(&tc.pool, expr)
+                        .is_some_and(|body| minor_expr_ih_unused(&tc.pool, body, need - 1)),
                     NbeVal::Thunk { expr, .. } => minor_expr_ih_unused(&tc.pool, expr, need),
                     NbeVal::Sort(_) | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
                 };

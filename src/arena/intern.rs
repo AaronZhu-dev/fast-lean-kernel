@@ -244,6 +244,7 @@ impl InternTable {
         start_base: usize,
         ckpt_len: usize,
         old_len: usize,
+        indexed: impl Fn(usize) -> bool,
         rehash_fn: impl Fn(u32) -> u64,
     ) {
         if old_len <= ckpt_len || self.len == 0 {
@@ -253,14 +254,21 @@ impl InternTable {
             self.clear_slots();
         } else {
             let delta = old_len - ckpt_len;
-            if delta.saturating_mul(2) >= self.len {
+            // Rebuilding scans the ID range, including any implicit entries.
+            if delta.saturating_mul(2) >= old_len - start_base {
                 self.clear_slots();
                 for id in start_base..ckpt_len {
+                    if !indexed(id) {
+                        continue;
+                    }
                     let h = rehash_fn(id as u32);
                     self.insert_unique(h, id as u32, &rehash_fn);
                 }
             } else {
                 for id in ckpt_len..old_len {
+                    if !indexed(id) {
+                        continue;
+                    }
                     let h = rehash_fn(id as u32);
                     self.remove(h, id as u32, &rehash_fn);
                 }
@@ -621,6 +629,53 @@ impl WellKnownNames {
     }
 }
 
+/// These constructors are identified by their tag and two ordered child
+/// IDs. Binder annotations are retained only on the first insertion.
+#[derive(Clone, Copy)]
+pub(crate) enum BinaryExpr {
+    App,
+    Lam(ColdBinder),
+    Forall(ColdBinder),
+}
+
+impl BinaryExpr {
+    #[inline]
+    pub(crate) fn tag(self) -> ExprTag {
+        match self {
+            Self::App => ExprTag::App,
+            Self::Lam(_) => ExprTag::Lam,
+            Self::Forall(_) => ExprTag::ForallE,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn record(
+        self,
+        left: ExprId,
+        right: ExprId,
+        a: ExprHot,
+        b: ExprHot,
+        binders: &mut Vec<ColdBinder>,
+    ) -> ExprHot {
+        let (range, c) = match self {
+            Self::App => (b.loose_bvar_range, 0),
+            Self::Lam(binder) | Self::Forall(binder) => {
+                let index = binders.len() as u32;
+                binders.push(binder);
+                (dec_loose(b.loose_bvar_range), index)
+            }
+        };
+        ExprHot {
+            tag: self.tag(),
+            flags: (a.flags | b.flags) & PROP_FLAGS,
+            loose_bvar_range: a.loose_bvar_range.max(range),
+            a: left.0,
+            b: right.0,
+            c,
+        }
+    }
+}
+
 /// Exact watermarks for `GlobalArena::checkpoint` / `GlobalArena::rollback`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct ArenaCheckpoint {
@@ -664,6 +719,10 @@ pub struct GlobalArena {
     name_table: InternTable,
     level_table: InternTable,
     expr_table: InternTable,
+    // Binary expressions immediately following their newest child have a unique
+    // implicit slot. Only trust positions assigned by intern_pair, never a
+    // raw record appended to the public expr_hot vector.
+    adjacent_pairs: Vec<u64>,
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
     /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
@@ -713,7 +772,10 @@ impl GlobalArena {
             format_version: None,
             name_table: InternTable::with_capacity(names_cap),
             level_table: InternTable::with_capacity(levels_cap),
-            expr_table: InternTable::with_capacity(exprs_cap),
+            // Most application and binder nodes in topological exports
+            // use their implicit slot. This is only a reservation hint.
+            expr_table: InternTable::with_capacity(exprs_cap / 5),
+            adjacent_pairs: Vec::new(),
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
         }
@@ -1155,35 +1217,62 @@ impl GlobalArena {
         )
     }
 
-    pub fn intern_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
-        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
-        let expr_hot = &self.expr_hot;
-        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
-        }) {
-            Ok(id) => return ExprId(id),
-            Err(idx) => idx,
-        };
-        let f = self.expr_hot[fn_id.0 as usize];
-        let a = self.expr_hot[arg_id.0 as usize];
-        let flags = (f.flags | a.flags) & PROP_FLAGS;
-        let loose = f.loose_bvar_range.max(a.loose_bvar_range);
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
-                tag: ExprTag::App,
-                flags,
-                loose_bvar_range: loose,
-                a: fn_id.0,
-                b: arg_id.0,
-                c: 0,
-            },
-        )
+    #[inline]
+    fn adjacent_pair(&self, index: usize, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
+        if self.adjacent_pairs.get(index / 64)? & (1 << (index % 64)) == 0 {
+            return None;
+        }
+        let e = self.expr_hot.get(index)?;
+        (e.tag == tag && e.a == left.0 && e.b == right.0).then_some(ExprId(index as u32))
     }
 
-    /// Intern `Lam`. Hash-Consing strictly ignores `binder_name` and `binder_info`!
+    #[inline]
+    fn intern_pair(&mut self, kind: BinaryExpr, left: ExprId, right: ExprId) -> ExprId {
+        // Child IDs precede every parent. If the newest child is the
+        // current tail, this pair cannot already have a parent of this tag.
+        // Otherwise check the unique adjacent candidate before hashing.
+        let next = left.0.max(right.0) as usize + 1;
+        let tag = kind.tag();
+        let probe = if next == self.expr_hot.len() {
+            None
+        } else {
+            if let Some(id) = self.adjacent_pair(next, tag, left, right) {
+                return id;
+            }
+            let h = hash_expr_u32_2(tag, left.0, right.0);
+            let exprs = &self.expr_hot;
+            match self.expr_table.find_or_slot(h, |slot| {
+                let e = exprs[slot as usize];
+                e.tag == tag && e.a == left.0 && e.b == right.0
+            }) {
+                Ok(id) => return ExprId(id),
+                Err(idx) => Some((idx, h)),
+            }
+        };
+        let hot = kind.record(
+            left,
+            right,
+            self.expr_hot[left.0 as usize],
+            self.expr_hot[right.0 as usize],
+            &mut self.cold_binders,
+        );
+        if let Some((idx, h)) = probe {
+            return self.push_new_expr_at(idx, h, hot);
+        }
+        assert!(next < MAX_GLOBAL_EXPR_ID, "GlobalArena ExprId space exhausted (>= 2^31)");
+        if next / 64 >= self.adjacent_pairs.len() {
+            self.adjacent_pairs.resize(next / 64 + 1, 0);
+        }
+        self.adjacent_pairs[next / 64] |= 1 << (next % 64);
+        self.expr_hot.push(hot);
+        ExprId(next as u32)
+    }
+
+    pub fn intern_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        self.intern_pair(BinaryExpr::App, fn_id, arg_id)
+    }
+
+    /// Intern `Lam` ignoring binder name and info for equality.
     pub fn intern_lam(
         &mut self,
         binder_name: NameId,
@@ -1191,39 +1280,14 @@ impl GlobalArena {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
-        let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
-        let expr_hot = &self.expr_hot;
-        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
-        }) {
-            Ok(id) => return ExprId(id),
-            Err(idx) => idx,
-        };
-        let dom = self.expr_hot[domain_ty.0 as usize];
-        let bod = self.expr_hot[body.0 as usize];
-        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
-        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
-        let cold_idx = self.cold_binders.len() as u32;
-        self.cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
-                tag: ExprTag::Lam,
-                flags,
-                loose_bvar_range: loose,
-                a: domain_ty.0,
-                b: body.0,
-                c: cold_idx,
-            },
+        self.intern_pair(
+            BinaryExpr::Lam(ColdBinder { name: binder_name, info: binder_info }),
+            domain_ty,
+            body,
         )
     }
 
-    /// Intern `ForallE`. Hash-Consing strictly ignores `binder_name` and `binder_info`!
+    /// Intern `ForallE` ignoring binder name and info for equality.
     pub fn intern_forall(
         &mut self,
         binder_name: NameId,
@@ -1231,35 +1295,10 @@ impl GlobalArena {
         body: ExprId,
         binder_info: BinderInfo,
     ) -> ExprId {
-        let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
-        let expr_hot = &self.expr_hot;
-        let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
-            let e = expr_hot[slot as usize];
-            e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
-        }) {
-            Ok(id) => return ExprId(id),
-            Err(idx) => idx,
-        };
-        let dom = self.expr_hot[domain_ty.0 as usize];
-        let bod = self.expr_hot[body.0 as usize];
-        let flags = (dom.flags | bod.flags) & PROP_FLAGS;
-        let loose = dom.loose_bvar_range.max(dec_loose(bod.loose_bvar_range));
-        let cold_idx = self.cold_binders.len() as u32;
-        self.cold_binders.push(ColdBinder {
-            name: binder_name,
-            info: binder_info,
-        });
-        self.push_new_expr_at(
-            empty_idx,
-            h,
-            ExprHot {
-                tag: ExprTag::ForallE,
-                flags,
-                loose_bvar_range: loose,
-                a: domain_ty.0,
-                b: body.0,
-                c: cold_idx,
-            },
+        self.intern_pair(
+            BinaryExpr::Forall(ColdBinder { name: binder_name, info: binder_info }),
+            domain_ty,
+            body,
         )
     }
 
@@ -1526,56 +1565,38 @@ impl GlobalArena {
     }
 
     #[inline]
-    pub fn lookup_app(&self, fn_id: ExprId, arg_id: ExprId) -> Option<ExprId> {
-        if (fn_id.0 as usize) >= self.expr_hot.len()
-            || (arg_id.0 as usize) >= self.expr_hot.len()
-        {
+    pub(crate) fn lookup_pair(&self, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
+        let child = left.0.max(right.0) as usize;
+        if child >= self.expr_hot.len().saturating_sub(1) {
             return None;
         }
-        let h = hash_expr_u32_2(ExprTag::App, fn_id.0, arg_id.0);
-        let expr_hot = &self.expr_hot;
+        if let Some(id) = self.adjacent_pair(child + 1, tag, left, right) {
+            return Some(id);
+        }
+        let h = hash_expr_u32_2(tag, left.0, right.0);
         self.expr_table
             .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::App && e.a == fn_id.0 && e.b == arg_id.0
+                let e = self.expr_hot[slot as usize];
+                e.tag == tag && e.a == left.0 && e.b == right.0
             })
             .map(ExprId)
     }
 
-    /// Read-only structural alpha-equivalence lookup for `Lam` (strictly ignores `binder_name` and `binder_info`).
+    #[inline]
+    pub fn lookup_app(&self, fn_id: ExprId, arg_id: ExprId) -> Option<ExprId> {
+        self.lookup_pair(ExprTag::App, fn_id, arg_id)
+    }
+
+    /// Read-only structural alpha-equivalence lookup for `Lam`, ignoring binder metadata.
     #[inline]
     pub fn lookup_lam(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
-        if (domain_ty.0 as usize) >= self.expr_hot.len()
-            || (body.0 as usize) >= self.expr_hot.len()
-        {
-            return None;
-        }
-        let h = hash_expr_u32_2(ExprTag::Lam, domain_ty.0, body.0);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::Lam && e.a == domain_ty.0 && e.b == body.0
-            })
-            .map(ExprId)
+        self.lookup_pair(ExprTag::Lam, domain_ty, body)
     }
 
-    /// Read-only structural alpha-equivalence lookup for `ForallE` (strictly ignores `binder_name` and `binder_info`).
+    /// Read-only structural alpha-equivalence lookup for `ForallE`, ignoring binder metadata.
     #[inline]
     pub fn lookup_forall(&self, domain_ty: ExprId, body: ExprId) -> Option<ExprId> {
-        if (domain_ty.0 as usize) >= self.expr_hot.len()
-            || (body.0 as usize) >= self.expr_hot.len()
-        {
-            return None;
-        }
-        let h = hash_expr_u32_2(ExprTag::ForallE, domain_ty.0, body.0);
-        let expr_hot = &self.expr_hot;
-        self.expr_table
-            .find(h, |slot| {
-                let e = expr_hot[slot as usize];
-                e.tag == ExprTag::ForallE && e.a == domain_ty.0 && e.b == body.0
-            })
-            .map(ExprId)
+        self.lookup_pair(ExprTag::ForallE, domain_ty, body)
     }
 
     /// Read-only lookup for `LetE` (ignores `binder_name`; preserves `non_dep`).
@@ -2112,14 +2133,14 @@ impl GlobalArena {
         let old_names_len = self.names.len();
         let names = &self.names;
         self.name_table
-            .rollback_range(1, ckpt.names_len, old_names_len, |slot| {
+            .rollback_range(1, ckpt.names_len, old_names_len, |_| true, |slot| {
                 hash_name_node(&names[slot as usize])
             });
 
         let old_levels_len = self.levels.len();
         let levels = &self.levels;
         self.level_table
-            .rollback_range(1, ckpt.levels_len, old_levels_len, |slot| {
+            .rollback_range(1, ckpt.levels_len, old_levels_len, |_| true, |slot| {
                 hash_level_node(levels[slot as usize])
             });
 
@@ -2128,10 +2149,16 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
-        self.expr_table
-            .rollback_range(0, ckpt.exprs_len, old_exprs_len, |slot| {
-                Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
-            });
+        let adjacent = &mut self.adjacent_pairs;
+        self.expr_table.rollback_range(
+            0, ckpt.exprs_len, old_exprs_len,
+            |id| !adjacent.get(id / 64).is_some_and(|word| word & (1 << (id % 64)) != 0),
+            |slot| Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot),
+        );
+        adjacent.truncate(ckpt.exprs_len.div_ceil(64));
+        if let Some(word) = adjacent.get_mut(ckpt.exprs_len / 64) {
+            *word &= (1 << (ckpt.exprs_len % 64)) - 1;
+        }
 
         let old_decls_len = self.decls.len();
         if old_decls_len > ckpt.decls_len {
@@ -2179,6 +2206,7 @@ impl GlobalArena {
         maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
+        maybe_shrink_vec(&mut self.adjacent_pairs, ckpt.exprs_len.div_ceil(64), 1024);
         maybe_shrink_vec(&mut self.cold_binders, ckpt.cold_binders_len, 16_384);
         maybe_shrink_vec(&mut self.cold_levels, ckpt.cold_levels_len, 16_384);
         maybe_shrink_vec(&mut self.cold_bignats, ckpt.cold_bignats_len, 4_096);
@@ -2200,6 +2228,79 @@ impl GlobalArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn implicit_pairs_preserve_order_tag_and_first_binder() {
+        let mut arena = GlobalArena::new();
+        let x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let y = arena.intern_name_str(NameId::ANONYMOUS, "y");
+        let dom = arena.intern_sort(LevelId::ZERO);
+        let mut pairs = Vec::new();
+        for i in 0..384 {
+            let b = arena.intern_bvar(i);
+            let lam = arena.intern_lam(x, dom, b, BinderInfo::Default);
+            let pi = arena.intern_forall(y, dom, b, BinderInfo::Implicit);
+            let app = arena.intern_app(dom, b);
+            let rev = arena.intern_app(b, dom);
+            assert_eq!(lam.0, b.0 + 1);
+            assert_eq!(arena.get_expr(lam).loose_bvar_range, i as u16);
+            assert_eq!(arena.get_expr(app).loose_bvar_range, i as u16 + 1);
+            assert_eq!(rev.0, lam.0 + 3);
+            pairs.push((b, lam, pi, app, rev));
+        }
+        let mark = arena.checkpoint();
+        for (b, lam, pi, app, rev) in pairs.into_iter().rev() {
+            assert_eq!(arena.lookup_lam(dom, b), Some(lam));
+            assert_eq!(arena.lookup_forall(dom, b), Some(pi));
+            assert_eq!(arena.lookup_app(dom, b), Some(app));
+            assert_eq!(arena.lookup_app(b, dom), Some(rev));
+            assert_eq!(arena.intern_lam(y, dom, b, BinderInfo::Implicit), lam);
+            assert_eq!(arena.intern_forall(x, dom, b, BinderInfo::Default), pi);
+            assert_eq!(arena.get_expr_binder(lam).unwrap().name, x);
+            assert_eq!(arena.get_expr_binder(pi).unwrap().info, BinderInfo::Implicit);
+        }
+        assert_eq!(arena.checkpoint(), mark);
+    }
+
+    #[test]
+    fn implicit_pairs_rollback_masks_reused_and_unregistered_positions() {
+        for n in [63, 64, 65, 127, 128, 129] {
+            let mut arena = GlobalArena::new();
+            let first = arena.intern_bvar(0);
+            let kept = arena.intern_app(first, first);
+            let other = arena.intern_app(first, kept);
+            let hashed = arena.intern_app(kept, first);
+            let mut tail = hashed;
+            while arena.num_exprs() < n {
+                tail = arena.intern_app(tail, first);
+            }
+            let mark = arena.checkpoint();
+            for extra in [1, 2 * n] {
+                let gone = arena.intern_app(tail, first);
+                let raw = arena.get_expr(gone);
+                let _ = arena.intern_app(first, tail);
+                for i in 0..extra {
+                    let _ = arena.intern_nat_u64(i as u64);
+                }
+                arena.rollback(mark);
+                assert_eq!(arena.lookup_app(first, first), Some(kept));
+                assert_eq!(arena.lookup_app(first, kept), Some(other));
+                assert_eq!(arena.lookup_app(kept, first), Some(hashed));
+                assert_eq!(arena.lookup_app(first, tail), None);
+                assert_eq!(arena.lookup_app(tail, first), None);
+                assert_eq!(arena.expr_table.len, 2);
+                // A public vector append must not inherit a discarded bit.
+                arena.expr_hot.push(raw);
+                assert_eq!(arena.lookup_app(tail, first), None);
+                arena.expr_hot.pop();
+                let new = arena.intern_forall(NameId::ANONYMOUS, tail, first, BinderInfo::Default);
+                assert_eq!(new, gone);
+                assert_eq!(arena.lookup_app(tail, first), None);
+                assert_eq!(arena.lookup_forall(tail, first), Some(new));
+                arena.rollback(mark);
+            }
+        }
+    }
 
     #[test]
     fn packed_fingerprints_filter_candidates_but_still_check_exact_ids() {
@@ -2245,7 +2346,7 @@ mod tests {
         }
         assert!(table.remove(hash(0x8000_0012), 0x8000_0012, hash));
         assert_eq!(table.find(hash(0x8000_0012), |id| id == 0x8000_0012), None);
-        table.rollback_range(0, 3, u32::MAX as usize, hash);
+        table.rollback_range(0, 3, u32::MAX as usize, |_| true, hash);
         assert_eq!(table.id_mask, PACKED_ID_MASK);
         assert_eq!(table.len, 3);
         for &id in &ids {
@@ -2641,7 +2742,7 @@ mod tests {
         let base_decl_by_name_len = arena.decl_by_name.len();
         assert_eq!(arena.name_table.len, ckpt.names_len - 1);
         assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
-        assert_eq!(arena.expr_table.len, ckpt.exprs_len);
+        assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
         assert_eq!(base_wk.nat, Some(n_nat));
         assert_eq!(base_wk.nat_add, Some(n_add));
         assert_eq!(base_wk.lean_trust_compiler, None);
@@ -2745,7 +2846,7 @@ mod tests {
             assert_eq!(arena.inductive_blocks.len(), ckpt.inductive_blocks_len);
             assert_eq!(arena.name_table.len, ckpt.names_len - 1);
             assert_eq!(arena.level_table.len, ckpt.levels_len - 1);
-            assert_eq!(arena.expr_table.len, ckpt.exprs_len);
+            assert_eq!(arena.expr_table.len + 1, ckpt.exprs_len); // app_base is implicit
             assert_eq!(arena.decl_by_name.len(), base_decl_by_name_len);
 
             // Rolled-back names/exprs/decls must be invisible (no dangling slots).

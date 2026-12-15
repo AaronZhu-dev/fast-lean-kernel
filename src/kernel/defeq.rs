@@ -51,9 +51,9 @@ pub(crate) struct DefEqValScratch {
     /// Open-expression `is_prop` fallback cache.
     expr_prop_cache: GenMap<ExprId, bool>,
     /// Session-scoped NbE memos swapped into `WhnfEvalScratch` across `is_def_eq_val` reductions.
-    pub(crate) thunk_delta_memo: GenMap<u64, ValId>,
-    pub(crate) val_app_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
-    pub(crate) rec_ih_memo: GenMap<super::whnf::ValAppMemoKey, ValId>,
+    pub(crate) thunk_delta_memo: GenMap<whnf::DeltaKey, ValId>,
+    pub(crate) val_app_memo: whnf::AppMemo,
+    pub(crate) rec_ih_memo: whnf::AppMemo,
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,
     /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
     pub(crate) gc_epoch: u32,
@@ -69,8 +69,8 @@ impl DefEqValScratch {
             val_type_prop_cache: GenMap::with_growable_pow2(1 << 5, 1 << 16),
             expr_prop_cache: GenMap::with_growable_pow2(1 << 6, 1 << 16),
             thunk_delta_memo: GenMap::with_growable_pow2(1 << 5, 1 << 16),
-            val_app_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
-            rec_ih_memo: GenMap::with_growable_pow2(1 << 5, 1 << 14),
+            val_app_memo: whnf::AppMemo::new(1 << 6, 1 << 13),
+            rec_ih_memo: whnf::AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             gc_epoch: 0,
         }
@@ -885,19 +885,11 @@ fn is_def_eq_val_loop<'a>(
 
                     // Same-head `NeutralProj` shortcut.
                     (
-                        NbeVal::NeutralProj {
-                            struct_name: s1,
-                            field_idx: f1,
-                            struct_val: sv1,
-                            spine: sp1,
-                        },
-                        NbeVal::NeutralProj {
-                            struct_name: s2,
-                            field_idx: f2,
-                            struct_val: sv2,
-                            spine: sp2,
-                        },
+                        NbeVal::NeutralProj { struct_name: s1, field_idx: f1, pair: p1 },
+                        NbeVal::NeutralProj { struct_name: s2, field_idx: f2, pair: p2 },
                     ) if s1 == s2 && f1 == f2 => {
+                        let whnf::NbeSpine { arg: sv1, prev: sp1 } = *tc.nbe.get_spine(p1);
+                        let whnf::NbeSpine { arg: sv2, prev: sp2 } = *tc.nbe.get_spine(p2);
                         let v_mark = tc.scratch.val_buf.len();
                         let a1_len = unwrap_val_spine_into(tc, sp1);
                         let a1_end = tc.scratch.val_buf.len();
@@ -1645,19 +1637,11 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (
-                        NbeVal::NeutralProj {
-                            struct_name: s1,
-                            field_idx: f1,
-                            struct_val: sv1,
-                            spine: sp1,
-                        },
-                        NbeVal::NeutralProj {
-                            struct_name: s2,
-                            field_idx: f2,
-                            struct_val: sv2,
-                            spine: sp2,
-                        },
+                        NbeVal::NeutralProj { struct_name: s1, field_idx: f1, pair: p1 },
+                        NbeVal::NeutralProj { struct_name: s2, field_idx: f2, pair: p2 },
                     ) if s1 == s2 && f1 == f2 => {
+                        let whnf::NbeSpine { arg: sv1, prev: sp1 } = *tc.nbe.get_spine(p1);
+                        let whnf::NbeSpine { arg: sv2, prev: sp2 } = *tc.nbe.get_spine(p2);
                         let v_mark = tc.scratch.val_buf.len();
                         let a1_len = unwrap_val_spine_into(tc, sp1);
                         let a1_end = tc.scratch.val_buf.len();

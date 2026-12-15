@@ -6,11 +6,11 @@ use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::NativeNatBinOp;
-use crate::arena::scratch::{GenMap, TypedBumpArena};
+use crate::arena::scratch::{hash_key, GenMap, Prehashed, NbeArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
-    big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64, mul_big_ref,
-    mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal,
+    big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64,
+    mul_big_small_ref, pow_big_u32_ref, rem_big_ref, shift_left_big_u32_checked, NatVal, SparseFactors,
 };
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;
@@ -456,10 +456,22 @@ struct MinorLamInfo {
     used_fields: u64,
 }
 
+/// Keep the full literal without imposing u64 alignment on every leaf
+/// in a closure key. Hash it exactly like the original integer.
+#[derive(Copy, Clone, Eq, PartialEq, Debug)]
+struct MemoNat([u8; 8]);
+
+impl std::hash::Hash for MemoNat {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        h.write_u64(u64::from_ne_bytes(self.0));
+    }
+}
+
 #[derive(Copy, Clone, Eq, PartialEq, Hash, Debug)]
 enum SmallValLeaf {
     Val(ValId),
-    Nat(u64),
+    Nat(MemoNat),
     Sort(LevelId),
     Const0(NameId, LevelSliceId),
     ClosedThunk(ExprId, LevelSubstId),
@@ -484,6 +496,8 @@ pub(crate) struct ValAppMemoKey {
     arity: u8,
     args: [SmallValKey; 4],
 }
+
+pub(crate) type AppMemo = crate::arena::scratch::DenseMemo<ValAppMemoKey, ValId>;
 
 impl ValAppMemoKey {
     #[inline]
@@ -588,7 +602,10 @@ pub(crate) enum DeclPropInfo {
 pub(crate) struct NbeFastCache {
     arena_id: u64,
     mutation_epoch: u64,
-    decls: Vec<Option<FastDecl>>,
+    /// Zero means unseen. Only the small index spans all declaration IDs.
+    /// Each worker stores full analysis only for definitions it unfolds.
+    decl_index: Vec<u32>,
+    decls: Vec<FastDecl>,
     /// Indexed by `DeclId`: pre-analyzed Prop / non-Prop return classification.
     decl_prop_info: Vec<DeclPropInfo>,
     /// Indexed by `DeclId`: `(start, len)` into `rec_rules`, or `(u32::MAX, 0)` if unanalyzed.
@@ -605,6 +622,7 @@ impl NbeFastCache {
         Self {
             arena_id: u64::MAX,
             mutation_epoch: u64::MAX,
+            decl_index: Vec::new(),
             decls: Vec::new(),
             decl_prop_info: Vec::new(),
             rec_spans: Vec::new(),
@@ -619,6 +637,7 @@ impl NbeFastCache {
         if self.arena_id != arena_id || self.mutation_epoch != mutation_epoch {
             self.arena_id = arena_id;
             self.mutation_epoch = mutation_epoch;
+            self.decl_index.clear();
             self.decls.clear();
             self.decl_prop_info.clear();
             self.rec_spans.clear();
@@ -638,73 +657,201 @@ impl NbeFastCache {
     }
 }
 
+/// Generation-stamped membership for consecutive blocks of 32 handles.
+/// A stale block is logically empty. Its first write must replace *all*
+/// old bits, as handles may already have been recycled by rollback or GC.
+#[derive(Debug, Default)]
+struct InternMarks {
+    blocks: Vec<(u32, u32)>,
+}
+
+impl InternMarks {
+    #[inline]
+    fn contains(&self, id: u32, generation: u32) -> bool {
+        self.blocks
+            .get((id >> 5) as usize)
+            .is_some_and(|&(stamp, bits)| stamp == generation && bits & (1 << (id & 31)) != 0)
+    }
+
+    #[inline]
+    fn mark(&mut self, id: u32, generation: u32) {
+        let index = (id >> 5) as usize;
+        if index >= self.blocks.len() {
+            self.blocks.resize(index + 1, (0, 0));
+        }
+        let block = &mut self.blocks[index];
+        let bits = if block.0 == generation { block.1 } else { 0 };
+        *block = (generation, bits | (1 << (id & 31)));
+    }
+
+    fn shrink_if_bloated(&mut self) {
+        // Keep the same bound in handles as the unpacked mark arrays.
+        if self.blocks.capacity() > (1 << 14) / 32 {
+            self.blocks = Vec::new();
+        }
+    }
+}
+
+/// Index immutable NbE nodes by handle. The low 16 hash bits suffice to
+/// relocate every entry on growth, since no table exceeds 2^16 buckets.
+/// They are only a filter: even an exact tag match must check the arena.
+/// GC and session rollback invalidate these indices before handle reuse.
+#[derive(Clone, Copy, Debug, Default)]
+struct InternSlot<I> {
+    id: I,
+    hash: u16,
+    generation: u16,
+}
+
+#[derive(Debug)]
+struct ArenaIndex<I> {
+    slots: Vec<InternSlot<I>>,
+    len: usize,
+    max: usize,
+    generation: u16,
+}
+
+impl<I: Copy + Default> ArenaIndex<I> {
+    fn new(cap: usize, max: usize) -> Self {
+        assert!(cap.is_power_of_two() && cap <= max);
+        assert!(max.is_power_of_two() && (128..=65536).contains(&max));
+        Self { slots: vec![InternSlot::default(); cap], len: 0, max, generation: 1 }
+    }
+
+    #[inline]
+    fn clear_o1(&mut self) {
+        self.len = 0;
+        self.generation = self.generation.wrapping_add(1);
+        if self.generation == 0 {
+            self.slots.fill(InternSlot::default());
+            self.generation = 1;
+        }
+    }
+
+    fn shrink_to_if_gt(&mut self, limit: usize, cap: usize) {
+        if self.slots.len() > limit {
+            *self = Self::new(cap, self.max);
+        }
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let cap = self.slots.len() * 2;
+        let mut slots = vec![InternSlot::default(); cap];
+        for &slot in &self.slots {
+            if slot.generation == self.generation {
+                let mut i = slot.hash as usize & (cap - 1);
+                while slots[i].generation == self.generation {
+                    i = (i + 1) & (cap - 1);
+                }
+                slots[i] = slot;
+            }
+        }
+        self.slots = slots;
+    }
+
+    /// Return the canonical handle and whether we allocated it. As with
+    /// GenMap, a hit at the load threshold must not grow or clear the table.
+    #[inline]
+    fn intern<A>(
+        &mut self,
+        arena: &mut A,
+        hash: u16,
+        matches: impl Fn(&A, I) -> bool,
+        alloc: impl FnOnce(&mut A) -> I,
+    ) -> (I, bool) {
+        let cap = self.slots.len();
+        let mut i = hash as usize & (cap - 1);
+        // At most 3/4 full, so the probe always reaches a vacancy.
+        loop {
+            let slot = self.slots[i];
+            if slot.generation != self.generation {
+                break;
+            }
+            if slot.hash == hash && matches(arena, slot.id) {
+                return (slot.id, false);
+            }
+            i = (i + 1) & (cap - 1);
+        }
+        if self.len * 2 >= cap {
+            if cap < self.max {
+                self.grow();
+                let mask = self.slots.len() - 1;
+                i = hash as usize & mask;
+                while self.slots[i].generation == self.generation {
+                    i = (i + 1) & mask;
+                }
+            } else if self.len * 4 >= cap * 3 {
+                self.clear_o1();
+                i = hash as usize & (cap - 1);
+            }
+        }
+        let id = alloc(arena);
+        self.slots[i] = InternSlot { id, hash, generation: self.generation };
+        self.len += 1;
+        (id, true)
+    }
+}
+
 /// Local structural hash-consing tables for NbE `NbeVal`, `NbeEnvFrame`, `NbeSpine`, and `Thunk`.
 /// Active during value-level `is_def_eq_val` (cleared in O(1) on GC or session rollback).
 #[derive(Debug)]
 pub(crate) struct NbeInternTables {
+    reintern: Option<Box<ReinternScratch>>,
     pub(crate) enabled: bool,
-    env_intern: GenMap<(ValId, EnvId), EnvId>,
-    spine_intern: GenMap<(ValId, SpineId), SpineId>,
+    env_intern: ArenaIndex<EnvId>,
+    spine_intern: ArenaIndex<SpineId>,
     thunk_intern: GenMap<(ExprId, EnvId, LevelSubstId), ValId>,
-    lam_intern: GenMap<(ExprId, EnvId, LevelSubstId), ValId>,
-    pi_intern: GenMap<(ExprId, EnvId, LevelSubstId), ValId>,
-    const_intern: GenMap<(NameId, LevelSliceId, SpineId), ValId>,
-    sort_intern: GenMap<LevelId, ValId>,
-    nat_small_intern: GenMap<u64, ValId>,
-    fvar_intern: GenMap<(FVarId, SpineId), ValId>,
-    bvar_intern: GenMap<(u32, SpineId), ValId>,
+    lam_intern: ArenaIndex<ValId>,
+    pi_intern: ArenaIndex<ValId>,
+    const_intern: ArenaIndex<ValId>,
+    sort_intern: ArenaIndex<ValId>,
+    nat_small_intern: ArenaIndex<ValId>,
+    fvar_intern: ArenaIndex<ValId>,
+    bvar_intern: ArenaIndex<ValId>,
     proj_intern: GenMap<(NameId, u32, ValId, SpineId), ValId>,
-    val_interned_gen: Vec<u32>,
-    env_interned_gen: Vec<u32>,
-    spine_interned_gen: Vec<u32>,
+    val_marks: InternMarks,
+    env_marks: InternMarks,
+    spine_marks: InternMarks,
     intern_gen: u32,
 }
 
 impl NbeInternTables {
     pub(crate) fn new() -> Self {
         Self {
+            reintern: None,
             enabled: true,
-            env_intern: GenMap::with_growable_pow2(64, 1 << 16),
-            spine_intern: GenMap::with_growable_pow2(64, 1 << 16),
+            env_intern: ArenaIndex::new(64, 1 << 16),
+            spine_intern: ArenaIndex::new(64, 1 << 16),
             thunk_intern: GenMap::with_growable_pow2(64, 1 << 16),
-            lam_intern: GenMap::with_growable_pow2(64, 1 << 15),
-            pi_intern: GenMap::with_growable_pow2(64, 1 << 15),
-            const_intern: GenMap::with_growable_pow2(64, 1 << 16),
-            sort_intern: GenMap::with_growable_pow2(32, 1 << 12),
-            nat_small_intern: GenMap::with_growable_pow2(64, 1 << 15),
-            fvar_intern: GenMap::with_growable_pow2(64, 1 << 15),
-            bvar_intern: GenMap::with_growable_pow2(32, 1 << 12),
+            lam_intern: ArenaIndex::new(64, 1 << 15),
+            pi_intern: ArenaIndex::new(64, 1 << 15),
+            const_intern: ArenaIndex::new(64, 1 << 16),
+            sort_intern: ArenaIndex::new(32, 1 << 12),
+            nat_small_intern: ArenaIndex::new(64, 1 << 15),
+            fvar_intern: ArenaIndex::new(64, 1 << 15),
+            bvar_intern: ArenaIndex::new(32, 1 << 12),
             proj_intern: GenMap::with_growable_pow2(32, 1 << 14),
-            val_interned_gen: Vec::new(),
-            env_interned_gen: Vec::new(),
-            spine_interned_gen: Vec::new(),
+            val_marks: InternMarks::default(),
+            env_marks: InternMarks::default(),
+            spine_marks: InternMarks::default(),
             intern_gen: 1,
         }
     }
 
     #[inline(always)]
     pub(crate) fn is_val_interned(&self, id: ValId) -> bool {
-        self.val_interned_gen
-            .get(id.0 as usize)
-            .is_some_and(|&g| g == self.intern_gen)
+        self.val_marks.contains(id.0, self.intern_gen)
     }
 
     #[inline(always)]
     pub(crate) fn mark_val_interned(&mut self, id: ValId) {
-        let idx = id.0 as usize;
-        if idx >= self.val_interned_gen.len() {
-            self.val_interned_gen.resize(idx + 1, 0);
-        }
-        self.val_interned_gen[idx] = self.intern_gen;
+        self.val_marks.mark(id.0, self.intern_gen);
     }
 
     #[inline(always)]
     pub(crate) fn is_env_interned(&self, id: EnvId) -> bool {
-        id == EMPTY_ENV
-            || self
-                .env_interned_gen
-                .get(id.0 as usize)
-                .is_some_and(|&g| g == self.intern_gen)
+        id == EMPTY_ENV || self.env_marks.contains(id.0, self.intern_gen)
     }
 
     #[inline(always)]
@@ -712,20 +859,12 @@ impl NbeInternTables {
         if id == EMPTY_ENV {
             return;
         }
-        let idx = id.0 as usize;
-        if idx >= self.env_interned_gen.len() {
-            self.env_interned_gen.resize(idx + 1, 0);
-        }
-        self.env_interned_gen[idx] = self.intern_gen;
+        self.env_marks.mark(id.0, self.intern_gen);
     }
 
     #[inline(always)]
     pub(crate) fn is_spine_interned(&self, id: SpineId) -> bool {
-        id == EMPTY_SPINE
-            || self
-                .spine_interned_gen
-                .get(id.0 as usize)
-                .is_some_and(|&g| g == self.intern_gen)
+        id == EMPTY_SPINE || self.spine_marks.contains(id.0, self.intern_gen)
     }
 
     #[inline(always)]
@@ -733,15 +872,15 @@ impl NbeInternTables {
         if id == EMPTY_SPINE {
             return;
         }
-        let idx = id.0 as usize;
-        if idx >= self.spine_interned_gen.len() {
-            self.spine_interned_gen.resize(idx + 1, 0);
-        }
-        self.spine_interned_gen[idx] = self.intern_gen;
+        self.spine_marks.mark(id.0, self.intern_gen);
     }
 
     #[inline]
     pub(crate) fn clear_o1(&mut self) {
+        // GC, declaration changes and session rollback can recycle handles.
+        if let Some(work) = self.reintern.as_mut() {
+            work.valid = false;
+        }
         self.env_intern.clear_o1();
         self.spine_intern.clear_o1();
         self.thunk_intern.clear_o1();
@@ -755,9 +894,9 @@ impl NbeInternTables {
         self.proj_intern.clear_o1();
         self.intern_gen = self.intern_gen.wrapping_add(1);
         if self.intern_gen == 0 {
-            self.val_interned_gen.fill(0);
-            self.env_interned_gen.fill(0);
-            self.spine_interned_gen.fill(0);
+            self.val_marks.blocks.fill((0, 0));
+            self.env_marks.blocks.fill((0, 0));
+            self.spine_marks.blocks.fill((0, 0));
             self.intern_gen = 1;
         }
     }
@@ -774,15 +913,9 @@ impl NbeInternTables {
         self.fvar_intern.shrink_to_if_gt(1 << 12, 64);
         self.bvar_intern.shrink_to_if_gt(1 << 10, 32);
         self.proj_intern.shrink_to_if_gt(1 << 11, 32);
-        if self.val_interned_gen.capacity() > (1 << 14) {
-            self.val_interned_gen = Vec::new();
-        }
-        if self.env_interned_gen.capacity() > (1 << 14) {
-            self.env_interned_gen = Vec::new();
-        }
-        if self.spine_interned_gen.capacity() > (1 << 14) {
-            self.spine_interned_gen = Vec::new();
-        }
+        self.val_marks.shrink_if_bloated();
+        self.env_marks.shrink_if_bloated();
+        self.spine_marks.shrink_if_bloated();
     }
 }
 
@@ -793,12 +926,14 @@ pub(crate) struct ValSliceRef {
     pub len: u32,
 }
 
-#[derive(Copy, Clone, Debug)]
+// A byte tag followed by the byte-sized delta mode leaves room for three
+// full-width handles. Keep alloc_delta first on both lazy variants.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub enum NbeVal {
     Sort(LevelId),
     Lam {
         expr: ExprId,
-        body: ExprId,
         env: EnvId,
         lsubst: LevelSubstId,
     },
@@ -815,10 +950,10 @@ pub enum NbeVal {
     /// Call-by-need lazy constant application (used by `SingleRecMinor` so unused recursive calls
     /// never execute while multi-use recursive calls like `List.brecOn` share their WHNF in-place).
     MemoConst {
+        alloc_delta: DeltaMode,
         name: NameId,
         levels: LevelSliceId,
         spine: SpineId,
-        alloc_delta: DeltaMode,
     },
     NeutralFVar {
         fvar: FVarId,
@@ -831,21 +966,62 @@ pub enum NbeVal {
         spine: SpineId,
     },
     NeutralProj {
+        // A nonempty spine whose head is the projected object. Its tail
+        // contains only arguments applied to the projection result.
+        pair: SpineId,
         struct_name: NameId,
         field_idx: u32,
-        struct_val: ValId,
-        spine: SpineId,
     },
     LitNatSmall(u64),
     /// Index into `ScratchArena::big_nats` (canonically strictly `> u64::MAX`).
     LitNatBig(u32),
     LitStr(ExprId),
     Thunk {
+        alloc_delta: DeltaMode,
         expr: ExprId,
         env: EnvId,
         lsubst: LevelSubstId,
-        alloc_delta: DeltaMode,
     },
+}
+
+#[inline]
+pub(crate) fn lam_body(pool: &ExprPool<'_>, expr: ExprId) -> Option<ExprId> {
+    let hot = pool.get_expr(expr)?;
+    (hot.tag == ExprTag::Lam).then_some(ExprId(hot.b))
+}
+
+#[inline]
+pub(crate) fn alloc_projection(
+    tc: &mut TcState<'_>,
+    struct_name: NameId,
+    field_idx: u32,
+    struct_val: ValId,
+    spine: SpineId,
+    intern: bool,
+) -> ValId {
+    let pair = if intern {
+        intern_spine(tc, struct_val, spine)
+    } else {
+        tc.nbe.alloc_spine(NbeSpine { arg: struct_val, prev: spine })
+    };
+    let val = NbeVal::NeutralProj { struct_name, field_idx, pair };
+    if intern {
+        intern_val(tc, val)
+    } else {
+        tc.nbe.alloc_val(val)
+    }
+}
+
+#[inline]
+fn alloc_projection_mode<const INTERN: bool>(
+    tc: &mut TcState<'_>,
+    struct_name: NameId,
+    field_idx: u32,
+    struct_val: ValId,
+    spine: SpineId,
+) -> ValId {
+    let intern = INTERN && tc.scratch.nbe_intern.enabled;
+    alloc_projection(tc, struct_name, field_idx, struct_val, spine, intern)
 }
 
 #[derive(Copy, Clone, Debug, Default)]
@@ -861,7 +1037,7 @@ pub struct NbeSpine {
     pub prev: SpineId,
 }
 
-const _: () = assert!(std::mem::size_of::<NbeVal>() <= 24);
+const _: () = assert!(std::mem::size_of::<NbeVal>() == 16);
 const _: () = assert!(std::mem::size_of::<NbeEnvFrame>() == 12);
 const _: () = assert!(std::mem::size_of::<NbeSpine>() == 8);
 
@@ -1676,6 +1852,11 @@ use readback::*;
 
 #[inline(always)]
 fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
+    if let NbeVal::LitNatSmall(n) = v {
+        if n < SMALL_NAT_COUNT as u64 {
+            return tc.nbe.alloc_small_nat(n);
+        }
+    }
     if !INTERN || !tc.scratch.nbe_intern.enabled {
         return tc.nbe.alloc_val(v);
     }
@@ -1684,110 +1865,61 @@ fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId 
 
 #[inline]
 pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
-    let id = match v {
-        NbeVal::Sort(lvl) => {
-            if let Some(&id) = tc.scratch.nbe_intern.sort_intern.get(&lvl) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.sort_intern.insert(lvl, id);
-            id
-        }
+    let tables = &mut tc.scratch.nbe_intern;
+    let (table, hash) = match v {
+        NbeVal::Sort(lvl) => (&mut tables.sort_intern, hash_key(&lvl)),
         NbeVal::LitNatSmall(n) => {
-            if let Some(&id) = tc.scratch.nbe_intern.nat_small_intern.get(&n) {
-                return id;
+            if n < SMALL_NAT_COUNT as u64 {
+                return tc.nbe.alloc_small_nat(n);
             }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.nat_small_intern.insert(n, id);
-            id
+            (&mut tables.nat_small_intern, hash_key(&n))
         }
-        NbeVal::ConstLazy {
-            name,
-            levels,
-            spine,
-        } => {
-            let key = (name, levels, spine);
-            if let Some(&id) = tc.scratch.nbe_intern.const_intern.get(&key) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.const_intern.insert(key, id);
-            id
+        NbeVal::ConstLazy { name, levels, spine } => {
+            (&mut tables.const_intern, hash_key(&(name, levels, spine)))
         }
-        NbeVal::Lam {
-            expr, env, lsubst, ..
-        } => {
-            let key = (expr, env, lsubst);
-            if let Some(&id) = tc.scratch.nbe_intern.lam_intern.get(&key) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.lam_intern.insert(key, id);
-            id
+        NbeVal::Lam { expr, env, lsubst } => {
+            (&mut tables.lam_intern, hash_key(&(expr, env, lsubst)))
         }
         NbeVal::Pi { expr, env, lsubst } => {
-            let key = (expr, env, lsubst);
-            if let Some(&id) = tc.scratch.nbe_intern.pi_intern.get(&key) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.pi_intern.insert(key, id);
-            id
+            (&mut tables.pi_intern, hash_key(&(expr, env, lsubst)))
         }
-        NbeVal::Thunk {
-            expr,
-            env,
-            lsubst,
-            alloc_delta,
-        } => {
+        NbeVal::NeutralFVar { fvar, spine } => (&mut tables.fvar_intern, hash_key(&(fvar, spine))),
+        NbeVal::NeutralBVar { idx, spine } => (&mut tables.bvar_intern, hash_key(&(idx, spine))),
+        // Forcing can overwrite a thunk in place. Keep its original key.
+        NbeVal::Thunk { expr, env, lsubst, alloc_delta } => {
             if alloc_delta != DeltaMode::Off {
                 return tc.nbe.alloc_val(v);
             }
             let key = (expr, env, lsubst);
-            if let Some(&id) = tc.scratch.nbe_intern.thunk_intern.get(&key) {
-                return id;
+            let (id, fresh) = tables.thunk_intern.get_or_insert_with(key, || tc.nbe.alloc_val(v));
+            if fresh {
+                tables.mark_val_interned(id);
             }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.thunk_intern.insert(key, id);
-            id
+            return id;
         }
-        NbeVal::NeutralFVar { fvar, spine } => {
-            let key = (fvar, spine);
-            if let Some(&id) = tc.scratch.nbe_intern.fvar_intern.get(&key) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.fvar_intern.insert(key, id);
-            id
-        }
-        NbeVal::NeutralBVar { idx, spine } => {
-            let key = (idx, spine);
-            if let Some(&id) = tc.scratch.nbe_intern.bvar_intern.get(&key) {
-                return id;
-            }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.bvar_intern.insert(key, id);
-            id
-        }
-        NbeVal::NeutralProj {
-            struct_name,
-            field_idx,
-            struct_val,
-            spine,
-        } => {
+        // Compare the projected object and tail even for distinct pair handles.
+        NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+            let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
             let key = (struct_name, field_idx, struct_val, spine);
-            if let Some(&id) = tc.scratch.nbe_intern.proj_intern.get(&key) {
-                return id;
+            let (id, fresh) = tables.proj_intern.get_or_insert_with(key, || tc.nbe.alloc_val(v));
+            if fresh {
+                tables.mark_val_interned(id);
             }
-            let id = tc.nbe.alloc_val(v);
-            tc.scratch.nbe_intern.proj_intern.insert(key, id);
-            id
+            return id;
         }
         NbeVal::MemoConst { .. } | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
             return tc.nbe.alloc_val(v);
         }
     };
-    tc.scratch.nbe_intern.mark_val_interned(id);
+    let (id, fresh) = table.intern(
+        &mut tc.nbe,
+        hash as u16,
+        |arena, id| *arena.get_val(id) == v,
+        |arena| arena.alloc_val(v),
+    );
+    if fresh {
+        tables.mark_val_interned(id);
+    }
     id
 }
 
@@ -1801,13 +1933,19 @@ fn alloc_env_mode<const INTERN: bool>(tc: &mut TcState<'_>, frame: NbeEnvFrame) 
 
 #[inline]
 pub(crate) fn intern_env(tc: &mut TcState<'_>, val: ValId, prev: EnvId, len: u32) -> EnvId {
-    let key = (val, prev);
-    if let Some(&id) = tc.scratch.nbe_intern.env_intern.get(&key) {
-        return id;
+    let tables = &mut tc.scratch.nbe_intern;
+    let (id, fresh) = tables.env_intern.intern(
+        &mut tc.nbe,
+        hash_key(&(val, prev)) as u16,
+        |arena, id| {
+            let node = arena.get_env(id);
+            node.val == val && node.prev == prev
+        },
+        |arena| arena.alloc_env(NbeEnvFrame { val, prev, len }),
+    );
+    if fresh {
+        tables.mark_env_interned(id);
     }
-    let id = tc.nbe.alloc_env(NbeEnvFrame { val, prev, len });
-    tc.scratch.nbe_intern.env_intern.insert(key, id);
-    tc.scratch.nbe_intern.mark_env_interned(id);
     id
 }
 
@@ -1821,13 +1959,19 @@ fn alloc_spine_mode<const INTERN: bool>(tc: &mut TcState<'_>, sp: NbeSpine) -> S
 
 #[inline]
 pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> SpineId {
-    let key = (arg, prev);
-    if let Some(&id) = tc.scratch.nbe_intern.spine_intern.get(&key) {
-        return id;
+    let tables = &mut tc.scratch.nbe_intern;
+    let (id, fresh) = tables.spine_intern.intern(
+        &mut tc.nbe,
+        hash_key(&(arg, prev)) as u16,
+        |arena, id| {
+            let node = arena.get_spine(id);
+            node.arg == arg && node.prev == prev
+        },
+        |arena| arena.alloc_spine(NbeSpine { arg, prev }),
+    );
+    if fresh {
+        tables.mark_spine_interned(id);
     }
-    let id = tc.nbe.alloc_spine(NbeSpine { arg, prev });
-    tc.scratch.nbe_intern.spine_intern.insert(key, id);
-    tc.scratch.nbe_intern.mark_spine_interned(id);
     id
 }
 
@@ -1862,273 +2006,303 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
         NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::Thunk { .. } => {}
     }
 
-    #[derive(Clone, Copy)]
-    enum Task {
-        VisitVal(ValId),
-        FinishVal(ValId),
-        VisitEnv(EnvId),
-        FinishEnv(EnvId),
-        VisitSpine(SpineId),
-        FinishSpine(SpineId),
+    let mut work = tc.scratch.nbe_intern.reintern.take().unwrap_or_default();
+    if tc.nbe.reintern_dirty() || !work.valid {
+        work.clear();
     }
+    let result = work.walk(tc, root, 262_144);
+    work.finish();
+    tc.nbe.mark_reintern_clean();
+    tc.scratch.nbe_intern.reintern = Some(work);
+    result
+}
 
-    const MAX_REINTERN_NODES: usize = 262_144;
-    let mut val_map: FxHashMap<ValId, ValId> = FxHashMap::default();
-    let mut env_map: FxHashMap<EnvId, EnvId> = FxHashMap::default();
-    let mut spine_map: FxHashMap<SpineId, SpineId> = FxHashMap::default();
-    let mut stack: Vec<Task> = Vec::with_capacity(64);
-    stack.push(Task::VisitVal(root));
-    let mut visited = 0usize;
+// Most walks touch short consecutive runs of arena handles. Index those
+// directly, keeping *all* collisions in the overflow map. Evicting a result
+// would change the visit budget and could turn a DAG into exponential work.
+#[derive(Debug)]
+struct ReinternMemo<T> {
+    occupied: u64,
+    slots: [(u32, T); 64],
+    overflow: FxHashMap<u32, T>,
+}
 
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::VisitVal(vid) => {
-                if val_map.contains_key(&vid) {
-                    continue;
-                }
-                if tc.scratch.nbe_intern.is_val_interned(vid) {
-                    val_map.insert(vid, vid);
-                    continue;
-                }
-                visited += 1;
-                if visited > MAX_REINTERN_NODES {
-                    return root;
-                }
-                match *tc.nbe.get_val(vid) {
-                    NbeVal::Sort(_) | NbeVal::LitNatSmall(_) => {
-                        let interned = intern_val(tc, *tc.nbe.get_val(vid));
-                        val_map.insert(vid, interned);
-                    }
-                    NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
-                        tc.scratch.nbe_intern.mark_val_interned(vid);
-                        val_map.insert(vid, vid);
-                    }
-                    NbeVal::ConstLazy { spine, .. }
-                    | NbeVal::MemoConst { spine, .. }
-                    | NbeVal::NeutralFVar { spine, .. }
-                    | NbeVal::NeutralBVar { spine, .. } => {
-                        stack.push(Task::FinishVal(vid));
-                        if spine != EMPTY_SPINE {
-                            stack.push(Task::VisitSpine(spine));
-                        }
-                    }
-                    NbeVal::Lam { env, .. }
-                    | NbeVal::Pi { env, .. }
-                    | NbeVal::Thunk { env, .. } => {
-                        stack.push(Task::FinishVal(vid));
-                        if env != EMPTY_ENV {
-                            stack.push(Task::VisitEnv(env));
-                        }
-                    }
-                    NbeVal::NeutralProj {
-                        struct_val, spine, ..
-                    } => {
-                        stack.push(Task::FinishVal(vid));
-                        stack.push(Task::VisitVal(struct_val));
-                        if spine != EMPTY_SPINE {
-                            stack.push(Task::VisitSpine(spine));
-                        }
-                    }
-                }
-            }
-            Task::FinishVal(vid) => {
-                if val_map.contains_key(&vid) {
-                    continue;
-                }
-                let mapped = match *tc.nbe.get_val(vid) {
-                    NbeVal::Sort(l) => intern_val(tc, NbeVal::Sort(l)),
-                    NbeVal::LitNatSmall(n) => intern_val(tc, NbeVal::LitNatSmall(n)),
-                    NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => vid,
-                    NbeVal::ConstLazy {
-                        name,
-                        levels,
-                        spine,
-                    }
-                    | NbeVal::MemoConst {
-                        name,
-                        levels,
-                        spine,
-                        ..
-                    } => {
-                        let sp = if spine == EMPTY_SPINE {
-                            EMPTY_SPINE
-                        } else {
-                            spine_map[&spine]
-                        };
-                        intern_val(
-                            tc,
-                            NbeVal::ConstLazy {
-                                name,
-                                levels,
-                                spine: sp,
-                            },
-                        )
-                    }
-                    NbeVal::Lam {
-                        expr,
-                        body,
-                        env,
-                        lsubst,
-                    } => {
-                        let e = if env == EMPTY_ENV {
-                            EMPTY_ENV
-                        } else {
-                            env_map[&env]
-                        };
-                        intern_val(
-                            tc,
-                            NbeVal::Lam {
-                                expr,
-                                body,
-                                env: e,
-                                lsubst,
-                            },
-                        )
-                    }
-                    NbeVal::Pi { expr, env, lsubst } => {
-                        let e = if env == EMPTY_ENV {
-                            EMPTY_ENV
-                        } else {
-                            env_map[&env]
-                        };
-                        intern_val(
-                            tc,
-                            NbeVal::Pi {
-                                expr,
-                                env: e,
-                                lsubst,
-                            },
-                        )
-                    }
-                    NbeVal::Thunk {
-                        expr, env, lsubst, ..
-                    } => {
-                        let e = if env == EMPTY_ENV {
-                            EMPTY_ENV
-                        } else {
-                            env_map[&env]
-                        };
-                        intern_val(
-                            tc,
-                            NbeVal::Thunk {
-                                expr,
-                                env: e,
-                                lsubst,
-                                alloc_delta: DeltaMode::Off,
-                            },
-                        )
-                    }
-                    NbeVal::NeutralFVar { fvar, spine } => {
-                        let sp = if spine == EMPTY_SPINE {
-                            EMPTY_SPINE
-                        } else {
-                            spine_map[&spine]
-                        };
-                        intern_val(tc, NbeVal::NeutralFVar { fvar, spine: sp })
-                    }
-                    NbeVal::NeutralBVar { idx, spine } => {
-                        let sp = if spine == EMPTY_SPINE {
-                            EMPTY_SPINE
-                        } else {
-                            spine_map[&spine]
-                        };
-                        intern_val(tc, NbeVal::NeutralBVar { idx, spine: sp })
-                    }
-                    NbeVal::NeutralProj {
-                        struct_name,
-                        field_idx,
-                        struct_val,
-                        spine,
-                    } => {
-                        let sv = val_map[&struct_val];
-                        let sp = if spine == EMPTY_SPINE {
-                            EMPTY_SPINE
-                        } else {
-                            spine_map[&spine]
-                        };
-                        intern_val(
-                            tc,
-                            NbeVal::NeutralProj {
-                                struct_name,
-                                field_idx,
-                                struct_val: sv,
-                                spine: sp,
-                            },
-                        )
-                    }
-                };
-                val_map.insert(vid, mapped);
-            }
-            Task::VisitEnv(eid) => {
-                if eid == EMPTY_ENV || env_map.contains_key(&eid) {
-                    continue;
-                }
-                if tc.scratch.nbe_intern.is_env_interned(eid) {
-                    env_map.insert(eid, eid);
-                    continue;
-                }
-                visited += 1;
-                if visited > MAX_REINTERN_NODES {
-                    return root;
-                }
-                let fr = *tc.nbe.get_env(eid);
-                stack.push(Task::FinishEnv(eid));
-                stack.push(Task::VisitVal(fr.val));
-                if fr.prev != EMPTY_ENV {
-                    stack.push(Task::VisitEnv(fr.prev));
-                }
-            }
-            Task::FinishEnv(eid) => {
-                if env_map.contains_key(&eid) {
-                    continue;
-                }
-                let fr = *tc.nbe.get_env(eid);
-                let v = val_map[&fr.val];
-                let p = if fr.prev == EMPTY_ENV {
-                    EMPTY_ENV
-                } else {
-                    env_map[&fr.prev]
-                };
-                let interned = intern_env(tc, v, p, fr.len);
-                env_map.insert(eid, interned);
-            }
-            Task::VisitSpine(sid) => {
-                if sid == EMPTY_SPINE || spine_map.contains_key(&sid) {
-                    continue;
-                }
-                if tc.scratch.nbe_intern.is_spine_interned(sid) {
-                    spine_map.insert(sid, sid);
-                    continue;
-                }
-                visited += 1;
-                if visited > MAX_REINTERN_NODES {
-                    return root;
-                }
-                let sp = *tc.nbe.get_spine(sid);
-                stack.push(Task::FinishSpine(sid));
-                stack.push(Task::VisitVal(sp.arg));
-                if sp.prev != EMPTY_SPINE {
-                    stack.push(Task::VisitSpine(sp.prev));
-                }
-            }
-            Task::FinishSpine(sid) => {
-                if spine_map.contains_key(&sid) {
-                    continue;
-                }
-                let sp = *tc.nbe.get_spine(sid);
-                let a = val_map[&sp.arg];
-                let p = if sp.prev == EMPTY_SPINE {
-                    EMPTY_SPINE
-                } else {
-                    spine_map[&sp.prev]
-                };
-                let interned = intern_spine(tc, a, p);
-                spine_map.insert(sid, interned);
-            }
+impl<T: Copy + Default> Default for ReinternMemo<T> {
+    fn default() -> Self {
+        Self {
+            occupied: 0,
+            slots: [(0, T::default()); 64],
+            overflow: FxHashMap::default(),
+        }
+    }
+}
+
+impl<T: Copy> ReinternMemo<T> {
+    #[inline]
+    fn get(&self, key: u32) -> Option<T> {
+        let i = (key & 63) as usize;
+        if self.occupied & (1 << i) == 0 {
+            None
+        } else if self.slots[i].0 == key {
+            Some(self.slots[i].1)
+        } else {
+            self.overflow.get(&key).copied()
         }
     }
 
-    val_map.get(&root).copied().unwrap_or(root)
+    #[inline]
+    fn insert(&mut self, key: u32, value: T) {
+        let i = (key & 63) as usize;
+        if self.occupied & (1 << i) == 0 {
+            self.occupied |= 1 << i;
+            self.slots[i] = (key, value);
+        } else {
+            self.overflow.insert(key, value);
+        }
+    }
+
+    fn trim(&mut self) {
+        if self.overflow.capacity() > 1024 {
+            self.overflow = FxHashMap::default();
+        }
+    }
+
+    fn clear(&mut self) {
+        self.occupied = 0;
+        self.trim();
+        self.overflow.clear();
+    }
+}
+
+#[derive(Debug, Default)]
+struct ReinternScratch {
+    valid: bool,
+    vals: ReinternMemo<ValId>,
+    envs: ReinternMemo<EnvId>,
+    spines: ReinternMemo<SpineId>,
+    stack: Vec<ReinternFrame>,
+}
+
+#[derive(Debug)]
+enum ReinternFrame {
+    Closure(ValId),
+    Head(ValId),
+    Projection(ValId, ValId),
+    Project(ValId, SpineId),
+    EnvTail(EnvId, ValId),
+    EnvValue(EnvId, EnvId),
+    SpineTail(SpineId, ValId),
+    SpineArg(SpineId, SpineId),
+}
+
+impl ReinternScratch {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.vals.clear();
+        self.envs.clear();
+        self.spines.clear();
+        self.stack.clear();
+    }
+
+    // Successive stuck reductions can return overlapping DAGs. Reuse exact
+    // translations until a thunk write, rollback or intern reset. Keep all
+    // collisions during a walk, then drop oversized maps at the old limit.
+    fn finish(&mut self) {
+        if self.stack.is_empty() {
+            // Short walks rarely overlap. Carrying them forward fills the
+            // direct slots and forces subsequent small walks into hash maps.
+            // Admit only walks with at least a direct table's worth of spills.
+            let spills = self.vals.overflow.len()
+                + self.envs.overflow.len()
+                + self.spines.overflow.len();
+            self.valid = spills >= self.vals.slots.len();
+            self.vals.trim();
+            self.envs.trim();
+            self.spines.trim();
+        } else {
+            // Budget exit: discard the entire partial traversal.
+            self.clear();
+        }
+        if self.stack.capacity() > 512 {
+            self.stack = Vec::new();
+        }
+    }
+
+    // Descend in the original order (tail before argument). A parent takes
+    // the returned handle directly, so only repeated visits need the memo.
+    fn walk(&mut self, tc: &mut TcState<'_>, root: ValId, mut remaining: usize) -> ValId {
+        use ReinternFrame::*;
+        enum Node {
+            Val(ValId),
+            Env(EnvId),
+            Spine(SpineId),
+        }
+        let mut next = Node::Val(root);
+        'visit: loop {
+            let mut result = match next {
+                Node::Val(id) if tc.scratch.nbe_intern.is_val_interned(id) => Node::Val(id),
+                Node::Env(id) if tc.scratch.nbe_intern.is_env_interned(id) => Node::Env(id),
+                Node::Spine(id) if tc.scratch.nbe_intern.is_spine_interned(id) => Node::Spine(id),
+                Node::Val(id) => {
+                    if let Some(v) = self.vals.get(id.0) {
+                        Node::Val(v)
+                    } else {
+                        if remaining == 0 {
+                            return root;
+                        }
+                        remaining -= 1;
+                        let val = *tc.nbe.get_val(id);
+                        match val {
+                            NbeVal::Sort(_) | NbeVal::LitNatSmall(_) => {
+                                let v = intern_val(tc, val);
+                                self.vals.insert(id.0, v);
+                                Node::Val(v)
+                            }
+                            NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => {
+                                tc.scratch.nbe_intern.mark_val_interned(id);
+                                Node::Val(id)
+                            }
+                            NbeVal::ConstLazy { spine, .. }
+                            | NbeVal::MemoConst { spine, .. }
+                            | NbeVal::NeutralFVar { spine, .. }
+                            | NbeVal::NeutralBVar { spine, .. } => {
+                                self.stack.push(Head(id));
+                                next = Node::Spine(spine);
+                                continue;
+                            }
+                            NbeVal::Lam { env, .. }
+                            | NbeVal::Pi { env, .. }
+                            | NbeVal::Thunk { env, .. } => {
+                                self.stack.push(Closure(id));
+                                next = Node::Env(env);
+                                continue;
+                            }
+                            NbeVal::NeutralProj { pair, .. } => {
+                                let sp = *tc.nbe.get_spine(pair);
+                                self.stack.push(Projection(id, sp.arg));
+                                next = Node::Spine(sp.prev);
+                                continue;
+                            }
+                        }
+                    }
+                }
+                Node::Env(id) => {
+                    if let Some(e) = self.envs.get(id.0) {
+                        Node::Env(e)
+                    } else {
+                        if remaining == 0 {
+                            return root;
+                        }
+                        remaining -= 1;
+                        let fr = *tc.nbe.get_env(id);
+                        self.stack.push(EnvTail(id, fr.val));
+                        next = Node::Env(fr.prev);
+                        continue;
+                    }
+                }
+                Node::Spine(id) => {
+                    if let Some(s) = self.spines.get(id.0) {
+                        Node::Spine(s)
+                    } else {
+                        if remaining == 0 {
+                            return root;
+                        }
+                        remaining -= 1;
+                        let sp = *tc.nbe.get_spine(id);
+                        self.stack.push(SpineTail(id, sp.arg));
+                        next = Node::Spine(sp.prev);
+                        continue;
+                    }
+                }
+            };
+            loop {
+                result = match (self.stack.pop(), result) {
+                    (None, Node::Val(v)) => return v,
+                    (Some(EnvTail(id, arg)), Node::Env(prev)) => {
+                        self.stack.push(EnvValue(id, prev));
+                        next = Node::Val(arg);
+                        continue 'visit;
+                    }
+                    (Some(EnvValue(id, prev)), Node::Val(v)) => {
+                        let len = tc.nbe.get_env(id).len;
+                        let e = intern_env(tc, v, prev, len);
+                        self.envs.insert(id.0, e);
+                        Node::Env(e)
+                    }
+                    (Some(SpineTail(id, arg)), Node::Spine(prev)) => {
+                        self.stack.push(SpineArg(id, prev));
+                        next = Node::Val(arg);
+                        continue 'visit;
+                    }
+                    (Some(SpineArg(id, prev)), Node::Val(v)) => {
+                        let s = intern_spine(tc, v, prev);
+                        self.spines.insert(id.0, s);
+                        Node::Spine(s)
+                    }
+                    (Some(Projection(id, obj)), Node::Spine(spine)) => {
+                        self.stack.push(Project(id, spine));
+                        next = Node::Val(obj);
+                        continue 'visit;
+                    }
+                    (Some(Project(id, spine)), Node::Val(obj)) => {
+                        let NbeVal::NeutralProj { struct_name, field_idx, .. } = *tc.nbe.get_val(id)
+                        else {
+                            unreachable!("projection frame");
+                        };
+                        let v = alloc_projection(tc, struct_name, field_idx, obj, spine, true);
+                        self.vals.insert(id.0, v);
+                        Node::Val(v)
+                    }
+                    (Some(Head(id)), Node::Spine(spine)) => {
+                        let val = match *tc.nbe.get_val(id) {
+                            NbeVal::ConstLazy { name, levels, .. }
+                            | NbeVal::MemoConst { name, levels, .. } => {
+                                NbeVal::ConstLazy { name, levels, spine }
+                            }
+                            NbeVal::NeutralFVar { fvar, .. } => NbeVal::NeutralFVar { fvar, spine },
+                            NbeVal::NeutralBVar { idx, .. } => NbeVal::NeutralBVar { idx, spine },
+                            NbeVal::Sort(_)
+                            | NbeVal::LitNatSmall(_)
+                            | NbeVal::LitNatBig(_)
+                            | NbeVal::LitStr(_)
+                            | NbeVal::Lam { .. }
+                            | NbeVal::Pi { .. }
+                            | NbeVal::Thunk { .. }
+                            | NbeVal::NeutralProj { .. } => unreachable!("application frame"),
+                        };
+                        let v = intern_val(tc, val);
+                        self.vals.insert(id.0, v);
+                        Node::Val(v)
+                    }
+                    (Some(Closure(id)), Node::Env(env)) => {
+                        let val = match *tc.nbe.get_val(id) {
+                            NbeVal::Lam { expr, lsubst, .. } => NbeVal::Lam { expr, lsubst, env },
+                            NbeVal::Pi { expr, lsubst, .. } => NbeVal::Pi { expr, lsubst, env },
+                            NbeVal::Thunk { expr, lsubst, .. } => NbeVal::Thunk {
+                                expr,
+                                lsubst,
+                                env,
+                                alloc_delta: DeltaMode::Off,
+                            },
+                            NbeVal::Sort(_)
+                            | NbeVal::LitNatSmall(_)
+                            | NbeVal::LitNatBig(_)
+                            | NbeVal::LitStr(_)
+                            | NbeVal::ConstLazy { .. }
+                            | NbeVal::MemoConst { .. }
+                            | NbeVal::NeutralFVar { .. }
+                            | NbeVal::NeutralBVar { .. }
+                            | NbeVal::NeutralProj { .. } => unreachable!("closure frame"),
+                        };
+                        let v = intern_val(tc, val);
+                        self.vals.insert(id.0, v);
+                        Node::Val(v)
+                    }
+                    _ => unreachable!("mismatched reintern continuation"),
+                };
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2211,22 +2385,10 @@ pub(crate) fn apply_val_to_arg_intern(
                 },
             ))
         }
-        NbeVal::NeutralProj {
-            struct_name,
-            field_idx,
-            struct_val,
-            spine,
-        } => {
+        NbeVal::NeutralProj { struct_name, field_idx, pair } => {
+            let NbeSpine { arg: struct_val, prev: spine } = *tc.nbe.get_spine(pair);
             let (combined, _) = concat_spines_mode::<true>(tc, spine, arg_sp, 1);
-            Some(intern_val(
-                tc,
-                NbeVal::NeutralProj {
-                    struct_name,
-                    field_idx,
-                    struct_val,
-                    spine: combined,
-                },
-            ))
+            Some(alloc_projection(tc, struct_name, field_idx, struct_val, combined, true))
         }
         NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => None,
     }
@@ -2278,7 +2440,7 @@ pub(crate) fn push_spine_to_val_buf(tc: &mut TcState<'_>, mut spine: SpineId) ->
 
 #[inline]
 fn push_spine_from_val_slice(
-    nbe: &mut TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine>,
+    nbe: &mut NbeArena,
     mut base: SpineId,
     slice: &[ValId],
 ) -> SpineId {
@@ -2338,6 +2500,31 @@ enum NatArg {
     Big(u32),
 }
 
+// A suspended evaluator owns a suffix of val_buf. Nested calls restore
+// their marks before returning, so only the suffix length has to travel
+// with a frame. Recover the slice before pushing any new arguments.
+#[derive(Copy, Clone, Debug)]
+struct FrameArgs(u32);
+
+impl FrameArgs {
+    #[inline]
+    fn save(slice: ValSliceRef, buf: &[ValId]) -> Self {
+        debug_assert!(slice.len == 0 || slice.start as usize + slice.len as usize == buf.len());
+        Self(slice.len)
+    }
+
+    #[inline]
+    fn restore(self, buf: &[ValId]) -> ValSliceRef {
+        if self.0 == 0 {
+            return EMPTY_VAL_SLICE;
+        }
+        let start = u32::try_from(buf.len() - self.0 as usize).expect("ScratchArena::val_buf overflow");
+        ValSliceRef { start, len: self.0 }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<WhnfFrame>() <= 20);
+
 #[derive(Copy, Clone, Debug)]
 enum WhnfFrame {
     MemoThunk {
@@ -2365,7 +2552,8 @@ enum WhnfFrame {
     },
     MemoLamNat {
         lam_val: ValId,
-        arg_nat: u64,
+        // Keep all 64 bits without imposing eight-byte alignment on every frame.
+        arg_nat: [u8; 8],
         prev_expr: ExprId,
     },
     ReduceProj {
@@ -2386,17 +2574,18 @@ enum WhnfFrame {
         const_ls: LevelSliceId,
         other_arg: ValId,
         arg1_first: bool,
-        trailing: ValSliceRef,
+        trailing: FrameArgs,
         prev_delta: DeltaMode,
     },
     NatBinOp2 {
         op: NativeNatBinOp,
         name: NameId,
         const_ls: LevelSliceId,
-        first_nat: NatArg,
+        // A forced Nat is immutable. Root its value and recover the
+        // arithmetic operand only when the other argument is ready.
         first_val: ValId,
         arg1_first: bool,
-        trailing: ValSliceRef,
+        trailing: FrameArgs,
         prev_delta: DeltaMode,
     },
     QuotReduce {
@@ -2409,15 +2598,15 @@ enum WhnfFrame {
     RecursorMajor {
         name: NameId,
         const_ls: LevelSliceId,
-        args: ValSliceRef,
-        major_idx: usize,
+        args: FrameArgs,
+        major_idx: u32,
         prev_delta: DeltaMode,
     },
     StringExpandRec {
         rec_name: NameId,
         const_ls: LevelSliceId,
-        args: ValSliceRef,
-        major_idx: usize,
+        args: FrameArgs,
+        major_idx: u32,
         prev_delta: DeltaMode,
     },
     StringExpandProj {
@@ -2441,20 +2630,20 @@ impl std::fmt::Debug for QuotRedKind {
 #[derive(Debug)]
 pub(crate) struct WhnfEvalScratch {
     stack: Vec<WhnfFrame>,
-    closed_memo: GenMap<u64, ValId>,
-    fvar_memo: GenMap<u64, ValId>,
+    closed_memo: GenMap<DeltaKey, ValId>,
+    fvar_memo: GenMap<DeltaKey, ValId>,
     /// Protects outer shared `ValId` thunks from in-place mutation during `DeltaMode::Full`
     /// sub-evaluations inside `is_def_eq_val`, while preserving O(1) sharing across the sub-eval.
-    thunk_delta_memo: GenMap<u64, ValId>,
+    thunk_delta_memo: GenMap<DeltaKey, ValId>,
     /// Canonical value-level memoization for recursive `FastDecl::PeeledBody` applications
     /// (`DeltaMode::Full` only, e.g. `List.brecOn`, `List.brecOn.go`, `List.get?Internal`).
-    val_app_memo: GenMap<ValAppMemoKey, ValId>,
+    val_app_memo: AppMemo,
     /// Side-stack holding `ValAppMemoKey` payloads for active `WhnfFrame::MemoApp` frames so
     /// `WhnfFrame` stays compact.
-    memo_app_keys: Vec<ValAppMemoKey>,
+    memo_app_keys: Vec<Prehashed<ValAppMemoKey>>,
     /// Session-local memoization for `SingleRecMinor` `MemoConst` induction hypotheses,
     /// cleared in O(1) before GC so recursive chains never stall ephemeron fixpoint rounds.
-    rec_ih_memo: GenMap<ValAppMemoKey, ValId>,
+    rec_ih_memo: AppMemo,
     /// Ephemeron-GC'd memoization for outermost single-argument `(NbeVal::Lam, LitNatSmall)`
     /// applications (`DeltaMode::Full` only), avoiding redundant walks over shared `brecOn` towers.
     lam_nat_memo: GenMap<(ValId, u64), ValId>,
@@ -2478,9 +2667,9 @@ impl WhnfEvalScratch {
             closed_memo: GenMap::with_growable_pow2(1 << 8, 1 << 20),
             fvar_memo: GenMap::with_growable_pow2(1 << 6, 1 << 18),
             thunk_delta_memo: GenMap::with_growable_pow2(1 << 5, 1 << 16),
-            val_app_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
+            val_app_memo: AppMemo::new(1 << 6, 1 << 13),
             memo_app_keys: Vec::with_capacity(16),
-            rec_ih_memo: GenMap::with_growable_pow2(1 << 5, 1 << 14),
+            rec_ih_memo: AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             active_memo_lam_expr: ExprId(u32::MAX),
             root_proj_extracted: false,
@@ -2521,19 +2710,36 @@ impl WhnfEvalScratch {
     }
 }
 
-#[inline(always)]
-fn closed_memo_key(expr: ExprId, delta: DeltaMode) -> u64 {
-    ((expr.0 as u64) << 2) | (delta as u64)
+/// Keep the entire handle, including the scratch bit. The mode has
+/// unused discriminants, so an optional (generation, key, value) slot
+/// fits in 16 bytes on x86-64 without a separate presence flag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct DeltaKey {
+    id: u32,
+    mode: DeltaMode,
+}
+
+impl std::hash::Hash for DeltaKey {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+        // Preserve the existing hash and probe order, including on growth.
+        h.write_u64((u64::from(self.id) << 2) | self.mode as u64);
+    }
 }
 
 #[inline(always)]
-fn fvar_memo_key(fvar: FVarId, delta: DeltaMode) -> u64 {
-    ((fvar.0 as u64) << 2) | (delta as u64)
+fn closed_memo_key(expr: ExprId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: expr.0, mode }
 }
 
 #[inline(always)]
-fn thunk_delta_key(val: ValId, delta: DeltaMode) -> u64 {
-    ((val.0 as u64) << 2) | (delta as u64)
+fn fvar_memo_key(fvar: FVarId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: fvar.0, mode }
+}
+
+#[inline(always)]
+fn thunk_delta_key(val: ValId, mode: DeltaMode) -> DeltaKey {
+    DeltaKey { id: val.0, mode }
 }
 
 enum EvalState {
@@ -2566,12 +2772,8 @@ enum EvalState {
 }
 
 #[inline]
-pub(crate) fn env_lookup(tc: &TcState<'_>, mut env: EnvId, mut idx: u32) -> ValId {
-    while idx > 0 {
-        env = tc.nbe.get_env(env).prev;
-        idx -= 1;
-    }
-    tc.nbe.get_env(env).val
+pub(crate) fn env_lookup(tc: &TcState<'_>, env: EnvId, idx: u32) -> ValId {
+    tc.nbe.envs.lookup(env, idx)
 }
 
 #[inline]
@@ -2665,7 +2867,7 @@ fn alloc_big_nat_val(tc: &mut TcState<'_>, b: BigUint) -> ValId {
 #[inline]
 fn alloc_nat_val(tc: &mut TcState<'_>, val: NatVal) -> ValId {
     match val {
-        NatVal::Small(n) => tc.nbe.alloc_val(NbeVal::LitNatSmall(n)),
+        NatVal::Small(n) => tc.nbe.alloc_small_nat(n),
         NatVal::Big(b) => alloc_big_nat_val(tc, b),
     }
 }
@@ -2824,6 +3026,21 @@ fn alloc_lazy_arg<const INTERN: bool>(
     lsubst: LevelSubstId,
     alloc_delta: DeltaMode,
 ) -> Result<ValId, KernelError> {
+    alloc_arg_with::<INTERN>(env, tc, arg_id, env_id, env_len, lsubst, alloc_delta, env_lookup)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(always)]
+fn alloc_arg_with<const INTERN: bool>(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    arg_id: ExprId,
+    env_id: EnvId,
+    env_len: u32,
+    lsubst: LevelSubstId,
+    alloc_delta: DeltaMode,
+    lookup: impl FnOnce(&TcState<'_>, EnvId, u32) -> ValId,
+) -> Result<ValId, KernelError> {
     let Some(ah) = tc.pool.get_expr(arg_id) else {
         return Err(KernelError::new(
             "INVALID_EXPR",
@@ -2831,7 +3048,7 @@ fn alloc_lazy_arg<const INTERN: bool>(
         ));
     };
     let val = match ah.tag {
-        ExprTag::BVar if ah.a < env_len => env_lookup(tc, env_id, ah.a),
+        ExprTag::BVar if ah.a < env_len => lookup(tc, env_id, ah.a),
         ExprTag::LitNat if ah.c == 0 => {
             let n = ((ah.b as u64) << 32) | (ah.a as u64);
             alloc_val_mode::<INTERN>(tc, NbeVal::LitNatSmall(n))
@@ -2855,7 +3072,6 @@ fn alloc_lazy_arg<const INTERN: bool>(
                 tc,
                 NbeVal::Lam {
                     expr: arg_id,
-                    body: ExprId(ah.b),
                     env: arg_env,
                     lsubst: arg_lsubst,
                 },

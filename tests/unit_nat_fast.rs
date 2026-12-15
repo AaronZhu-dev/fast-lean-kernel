@@ -904,6 +904,29 @@ fn differential_u64_limb_boundaries_all_ones_carry_chains_and_ntt() {
 }
 
 #[test]
+fn sparse_multiplication_overlapping_carries_and_reused_buffers() {
+    // Exercise each unrolled remainder with adjacent full-width rows,
+    // followed by gaps larger than the short operand. Alternate top
+    // digits and output lengths to catch stale high halves on reuse.
+    for short in [128, 3, 4, 5, 6, 7, 2, 31, 64, 127] {
+        let x = make_all_ones_limbs(short);
+        for long in [1025, 257, 513, 256] {
+            for top in [1, u32::MAX as u64, 1u64 << 32, u64::MAX] {
+                let mut digits = vec![0u32; 2 * long];
+                digits[2..16].fill(u32::MAX);
+                digits[2 * (long - 4)..].fill(u32::MAX);
+                digits[2 * long - 2] = top as u32;
+                digits[2 * long - 1] = (top >> 32) as u32;
+                let y = BigUint::from_slice(&digits);
+                let expected = &x * &y;
+                assert_eq!(mul_big_ref(&x, &y), expected);
+                assert_eq!(mul_big_ref(&y, &x), expected);
+            }
+        }
+    }
+}
+
+#[test]
 fn differential_sparse_unbalanced_gf3_and_mixed_mul() {
     let mut rng = SplitMix64::new(0x6F3_1781_2026);
 

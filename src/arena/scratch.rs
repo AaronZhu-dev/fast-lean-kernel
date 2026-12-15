@@ -5,7 +5,8 @@
 use crate::kernel::defeq::DefEqValScratch;
 use crate::kernel::infer::InferScratch;
 use crate::kernel::whnf::{
-    NbeFastCache, NbeInternTables, NbeLevelStore, ReadbackScratch, WhnfEvalScratch,
+    NbeEnvFrame, NbeFastCache, NbeInternTables, NbeLevelStore, NbeSpine, NbeVal, ReadbackScratch,
+    WhnfEvalScratch,
 };
 use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
 use num_bigint::BigUint;
@@ -14,7 +15,7 @@ use std::hash::{Hash, Hasher};
 
 /// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 open addressing.
 #[inline]
-fn hash_key<K: Hash>(key: &K) -> usize {
+pub(crate) fn hash_key<K: Hash>(key: &K) -> usize {
     let mut h = FxHasher::default();
     key.hash(&mut h);
     let mut x = h.finish();
@@ -24,6 +25,27 @@ fn hash_key<K: Hash>(key: &K) -> usize {
     x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
     x ^= x >> 31;
     x as usize
+}
+
+/// Carry a large key through a suspended computation without hashing it
+/// again on insertion. The hash is independent of capacity and generation.
+/// A probe always checks the full key, even after a resize or collision.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Prehashed<K> {
+    key: K,
+    hash: usize,
+}
+
+impl<K: Hash> Prehashed<K> {
+    #[inline]
+    pub(crate) fn new(key: K) -> Self {
+        Self { hash: hash_key(&key), key }
+    }
+
+    #[inline]
+    pub(crate) fn key(&self) -> &K {
+        &self.key
+    }
 }
 
 /// O(1)-clearable power-of-2 open-addressing hash map using `u32` generation counters.
@@ -143,47 +165,75 @@ impl<K: Eq, V> GenMap<K, V> {
 }
 
 impl<K: Eq + Hash, V> GenMap<K, V> {
-    /// Retain only current-generation entries satisfying `pred`, rebuilding open-addressing probe
-    /// chains only if at least one entry is removed.
+    /// Retain current entries in place. Only keys beyond a deletion in
+    /// the same probe cluster can need relocation.
     pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
         if self.len == 0 {
             return;
         }
-        let cur_gen = self.gen;
-        let mut any_dropped = false;
-        for (g, k, v) in self.slots.iter().flatten() {
-            if *g == cur_gen && !pred(k, v) {
-                any_dropped = true;
-                break;
-            }
-        }
-        if !any_dropped {
-            return;
-        }
+        let gen = self.gen;
         let mask = self.mask;
-        let mut survivors = Vec::with_capacity(self.len);
-        for slot in &mut self.slots {
-            if let Some((g, k, v)) = slot.take() {
-                if g == cur_gen && pred(&k, &v) {
-                    survivors.push((k, v));
+        let slots = &mut self.slots;
+        // Start after an existing gap, so even a cluster crossing slot zero
+        // is visited in probe order. A stale generation is also a gap.
+        let Some(gap) = slots.iter().rposition(|s| !matches!(s, Some((g, ..)) if *g == gen)) else {
+            // A full fixed table has no cluster boundary. Rebuild without
+            // invoking the normal insertion policy (which can evict entries).
+            if slots.iter().flatten().all(|(_, k, v)| pred(k, v)) {
+                return;
+            }
+            let survivors: Vec<_> = slots.iter_mut().filter_map(Option::take)
+                .filter(|(_, k, v)| pred(k, v)).collect();
+            self.len = 0;
+            for (_, k, v) in survivors {
+                let result = self.try_insert(k, v);
+                debug_assert!(matches!(result, Ok(None)));
+            }
+            return;
+        };
+
+        let mut dirty = false;
+        for offset in 1..slots.len() {
+            let i = (gap + offset) & mask;
+            let Some((g, key, value)) = &slots[i] else {
+                dirty = false;
+                continue;
+            };
+            if *g != gen {
+                dirty = false;
+            } else if !pred(key, value) {
+                slots[i] = None;
+                self.len -= 1;
+                dirty = true;
+            } else if dirty {
+                // This key was reachable before filtering. The first gap
+                // from its home through i is either a deletion or i itself.
+                let mut dst = hash_key(key) & mask;
+                while dst != i && matches!(&slots[dst], Some((g, ..)) if *g == gen) {
+                    dst = (dst + 1) & mask;
+                }
+                if dst != i {
+                    slots[dst] = slots[i].take();
                 }
             }
-        }
-        self.len = survivors.len();
-        for (k, v) in survivors {
-            let mut idx = hash_key(&k) & mask;
-            while self.slots[idx].is_some() {
-                idx = (idx + 1) & mask;
-            }
-            self.slots[idx] = Some((cur_gen, k, v));
         }
     }
 
     /// Look up `key` in the current generation.
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
+        self.probe(key, hash_key(key))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
+        self.probe(key.key(), key.hash)
+    }
+
+    #[inline]
+    fn probe(&self, key: &K, hash: usize) -> Option<&V> {
         let cap = self.slots.len();
-        let mut idx = hash_key(key) & self.mask;
+        let mut idx = hash & self.mask;
         for _ in 0..cap {
             match &self.slots[idx] {
                 Some((g, k, v)) if *g == self.gen => {
@@ -252,6 +302,52 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
         self.mask = new_mask;
     }
 
+    #[inline]
+    fn insert_would_rebuild(&self) -> bool {
+        let cap = self.slots.len();
+        if cap < self.max_cap {
+            self.len * 2 >= cap
+        } else {
+            cap > 64 && self.len * 4 >= cap * 3
+        }
+    }
+
+    /// Equivalent to a lookup followed by an insert on a miss. Return the
+    /// value and whether it was allocated. Hits must never trigger growth or
+    /// clear a generation, even at the load threshold.
+    #[inline]
+    pub(crate) fn get_or_insert_with(&mut self, key: K, make: impl FnOnce() -> V) -> (V, bool)
+    where
+        V: Copy,
+    {
+        let cap = self.slots.len();
+        let hash = hash_key(&key);
+        let mut idx = hash & self.mask;
+        for _ in 0..cap {
+            match &self.slots[idx] {
+                Some((g, k, v)) if *g == self.gen => {
+                    if *k == key {
+                        return (*v, false);
+                    }
+                    idx = (idx + 1) & self.mask;
+                }
+                _ => {
+                    if self.insert_would_rebuild() {
+                        break;
+                    }
+                    let value = make();
+                    self.slots[idx] = Some((self.gen, key, value));
+                    self.len += 1;
+                    return (value, true);
+                }
+            }
+        }
+        // Let insert handle growth, generation changes and full fixed tables.
+        let value = make();
+        self.insert_prehashed(Prehashed { key, hash }, value);
+        (value, true)
+    }
+
     /// Insert `(key, val)` into the current generation, returning the previous value if `key`
     /// already existed in this generation.
     ///
@@ -261,16 +357,21 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
     /// tables evict the home slot for `key` when 100% full.
     #[inline]
     pub fn insert(&mut self, key: K, val: V) -> Option<V> {
-        if self.slots.len() < self.max_cap && self.len * 2 >= self.slots.len() {
-            self.grow();
-        } else if self.slots.len() >= self.max_cap
-            && self.slots.len() > 64
-            && self.len * 4 >= self.slots.len() * 3
-        {
-            self.clear_o1();
+        self.insert_prehashed(Prehashed::new(key), val)
+    }
+
+    #[inline]
+    pub(crate) fn insert_prehashed(&mut self, entry: Prehashed<K>, val: V) -> Option<V> {
+        let Prehashed { key, hash } = entry;
+        if self.insert_would_rebuild() {
+            if self.slots.len() < self.max_cap {
+                self.grow();
+            } else {
+                self.clear_o1();
+            }
         }
         let cap = self.slots.len();
-        let start = hash_key(&key) & self.mask;
+        let start = hash & self.mask;
         let mut idx = start;
         for _ in 0..cap {
             match &mut self.slots[idx] {
@@ -314,6 +415,151 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
             }
         }
         Err((key, val))
+    }
+}
+
+/// A bounded memo for large, copyable keys. Only the eight-byte index
+/// is sparse. The collector scans a dense prefix of initialized entries.
+#[derive(Clone, Debug)]
+pub(crate) struct DenseMemo<K, V> {
+    slots: Vec<MemoSlot>,
+    entries: Vec<(K, V, u32)>,
+    max_cap: usize,
+    gen: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct MemoSlot {
+    gen: u32,
+    index: u16,
+    tag: u16,
+}
+
+impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
+    pub(crate) fn new(cap: usize, max_cap: usize) -> Self {
+        assert!(cap.is_power_of_two() && cap <= max_cap);
+        assert!(max_cap.is_power_of_two() && (128..=65536).contains(&max_cap));
+        Self {
+            slots: vec![MemoSlot::default(); cap],
+            entries: Vec::new(),
+            max_cap,
+            gen: 1,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn generation(&self) -> u32 {
+        self.gen
+    }
+
+    #[inline]
+    pub(crate) fn clear_o1(&mut self) {
+        self.entries.clear();
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(MemoSlot::default());
+            self.gen = 1;
+        }
+    }
+
+    pub(crate) fn shrink_to_if_gt(&mut self, limit: usize, target: usize) {
+        if self.slots.len() > limit {
+            *self = Self::new(target, self.max_cap);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn entries_current(&self) -> impl Iterator<Item = (&K, &V)> {
+        self.entries.iter().map(|(k, v, _)| (k, v))
+    }
+
+    pub(crate) fn retain_current(&mut self, pred: impl Fn(&K, &V) -> bool) {
+        let old_len = self.entries.len();
+        self.entries.retain(|(k, v, _)| pred(k, v));
+        if old_len != self.entries.len() {
+            // Suspended evaluations still own the current generation.
+            self.reindex(self.slots.len());
+        }
+    }
+
+    #[cold]
+    fn reindex(&mut self, capacity: usize) {
+        self.slots.clear();
+        self.slots.resize(capacity, MemoSlot::default());
+        let mask = capacity - 1;
+        for (index, &(_, _, hash)) in self.entries.iter().enumerate() {
+            let mut pos = hash as usize & mask;
+            while self.slots[pos].gen == self.gen {
+                pos = (pos + 1) & mask;
+            }
+            self.slots[pos] = MemoSlot {
+                gen: self.gen,
+                index: index as u16,
+                tag: (hash >> 16) as u16,
+            };
+        }
+    }
+
+    /// The table never exceeds 75% occupancy. At most 16 low hash bits
+    /// select the home slot, leaving 16 bits to reject most collisions
+    /// without loading a key. Equality always uses the complete key.
+    #[inline]
+    fn probe(&self, key: &Prehashed<K>) -> Result<usize, usize> {
+        let mask = self.slots.len() - 1;
+        let mut pos = key.hash & mask;
+        let tag = (key.hash >> 16) as u16;
+        loop {
+            let slot = self.slots[pos];
+            if slot.gen != self.gen {
+                return Err(pos);
+            }
+            let index = slot.index as usize;
+            if tag == slot.tag && self.entries[index].0 == key.key {
+                return Ok(index);
+            }
+            pos = (pos + 1) & mask;
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
+        self.probe(key).ok().map(|index| &self.entries[index].1)
+    }
+
+    #[inline]
+    pub(crate) fn insert_prehashed(&mut self, key: Prehashed<K>, value: V) -> Option<V> {
+        // Preserve GenMap's exact growth and generation boundaries, even
+        // for an update after a recursive lookup.
+        let cap = self.slots.len();
+        let len = self.entries.len();
+        if cap < self.max_cap && len * 2 >= cap {
+            self.reindex(cap * 2);
+        } else if cap == self.max_cap && len * 4 >= cap * 3 {
+            self.clear_o1();
+        }
+        match self.probe(&key) {
+            Ok(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
+            Err(pos) => {
+                let index = self.entries.len();
+                if index == self.entries.capacity() {
+                    // The last growth only needs three quarters of the
+                    // maximum slot count. Avoid doubling the large payload.
+                    let next = (index * 2).max(4).min(self.max_cap * 3 / 4);
+                    self.entries.reserve_exact(next - index);
+                }
+                self.entries.push((key.key, value, key.hash as u32));
+                self.slots[pos] = MemoSlot {
+                    gen: self.gen,
+                    index: index as u16,
+                    tag: (key.hash >> 16) as u16,
+                };
+                None
+            }
+        }
     }
 }
 
@@ -418,38 +664,328 @@ pub struct TypedBumpMark {
     pub spines: usize,
 }
 
+/// Environment storage can return either a borrowed frame or a decoded one.
+pub trait EnvStorage<E> {
+    type View<'a>: std::ops::Deref<Target = E> where Self: 'a, E: 'a;
+    fn reserve_empty(cap: usize) -> Self;
+    fn put(&mut self, slot: Option<u32>, frame: E) -> u32;
+    fn view(&self, id: u32) -> Self::View<'_>;
+    fn count(&self) -> usize;
+    fn reserved(&self) -> usize;
+    fn truncate_envs(&mut self, len: usize);
+    fn trim_empty(&mut self);
+}
+
+impl<E> EnvStorage<E> for ScratchPool<E> {
+    type View<'a> = &'a E where E: 'a;
+    fn reserve_empty(cap: usize) -> Self { Self::with_capacity(cap) }
+    #[inline]
+    fn put(&mut self, slot: Option<u32>, frame: E) -> u32 {
+        if let Some(id) = slot {
+            *self.get_mut(id) = frame;
+            id
+        } else {
+            self.alloc(frame)
+        }
+    }
+    #[inline]
+    fn view(&self, id: u32) -> &E { self.get(id) }
+    fn count(&self) -> usize { self.len() }
+    fn reserved(&self) -> usize { self.capacity() }
+    fn truncate_envs(&mut self, len: usize) { self.rollback(len); }
+    fn trim_empty(&mut self) { self.shrink_to_if_gt(65_536, 16_384); }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct EnvView(NbeEnvFrame);
+
+impl std::ops::Deref for EnvView {
+    type Target = NbeEnvFrame;
+    #[inline]
+    fn deref(&self) -> &Self::Target { &self.0 }
+}
+
+/// Each frame normally uses two words. Keep the full value handle and
+/// encode the predecessor below the depth (all low bits set means empty).
+/// If either field would overflow, split off the depths without relocating
+/// the links. Both layouts keep the original slot indices, including holes.
+#[derive(Clone, Debug)]
+pub struct EnvFrames {
+    links: Vec<(ValId, u32)>,
+    depths: Vec<u32>,
+}
+
+impl EnvFrames {
+    const SHIFT: u32 = 24;
+    const MASK: u32 = (1 << Self::SHIFT) - 1;
+
+    #[inline]
+    fn unpack_prev(link: u32) -> u32 {
+        let prev = link & Self::MASK;
+        if prev == Self::MASK { u32::MAX } else { prev }
+    }
+
+    /// The caller established index < depth, so no traversed link is
+    /// empty. Select the layout once and never fetch the depth column.
+    #[inline]
+    pub(crate) fn lookup(&self, env: EnvId, index: u32) -> ValId {
+        self.links[self.ancestor(env, index).0 as usize].0
+    }
+
+    #[inline]
+    pub(crate) fn ancestor(&self, env: EnvId, index: u32) -> EnvId {
+        let mask = if self.depths.is_empty() { Self::MASK } else { u32::MAX };
+        let mut id = env.0;
+        for _ in 0..index {
+            id = self.links[id as usize].1 & mask;
+        }
+        EnvId(id)
+    }
+
+    #[cold]
+    fn widen(&mut self) {
+        self.depths.reserve_exact(self.links.len() + 1);
+        for (_, link) in &mut self.links {
+            self.depths.push(*link >> Self::SHIFT);
+            *link = Self::unpack_prev(*link);
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize { self.links.len() }
+    pub fn is_empty(&self) -> bool { self.links.is_empty() }
+    pub fn capacity(&self) -> usize { self.links.capacity() }
+
+    #[inline(never)]
+    fn put_wide(&mut self, slot: Option<u32>, frame: NbeEnvFrame) -> u32 {
+        if self.depths.is_empty() {
+            self.widen();
+        }
+        let item = (frame.val, frame.prev.0);
+        if let Some(id) = slot {
+            self.links[id as usize] = item;
+            self.depths[id as usize] = frame.len;
+            id
+        } else {
+            let id = u32::try_from(self.links.len()).expect("EnvId space exhausted");
+            self.links.push(item);
+            self.depths.push(frame.len);
+            id
+        }
+    }
+}
+
+impl EnvStorage<NbeEnvFrame> for EnvFrames {
+    type View<'a> = EnvView;
+
+    fn reserve_empty(cap: usize) -> Self {
+        Self { links: Vec::with_capacity(cap), depths: Vec::new() }
+    }
+
+    #[inline]
+    fn put(&mut self, slot: Option<u32>, frame: NbeEnvFrame) -> u32 {
+        let prev = frame.prev.0.wrapping_add(1);
+        if !self.depths.is_empty() || prev > Self::MASK || frame.len > (u32::MAX >> Self::SHIFT) {
+            return self.put_wide(slot, frame);
+        }
+        let item = (frame.val, (frame.prev.0 & Self::MASK) | (frame.len << Self::SHIFT));
+        if let Some(id) = slot {
+            self.links[id as usize] = item;
+            id
+        } else {
+            let id = u32::try_from(self.links.len()).expect("EnvId space exhausted");
+            self.links.push(item);
+            id
+        }
+    }
+
+    #[inline]
+    fn view(&self, id: u32) -> EnvView {
+        let (val, link) = self.links[id as usize];
+        let (prev, len) = if self.depths.is_empty() {
+            (Self::unpack_prev(link), link >> Self::SHIFT)
+        } else {
+            (link, self.depths[id as usize])
+        };
+        EnvView(NbeEnvFrame { val, prev: EnvId(prev), len })
+    }
+
+    fn count(&self) -> usize { self.len() }
+    fn reserved(&self) -> usize { self.capacity().max(self.depths.capacity()) }
+    fn truncate_envs(&mut self, len: usize) {
+        self.links.truncate(len);
+        self.depths.truncate(len);
+    }
+    fn trim_empty(&mut self) {
+        if self.links.capacity() > 65_536 { self.links.shrink_to(16_384); }
+        if self.depths.is_empty() && self.depths.capacity() > 65_536 { self.depths = Vec::new(); }
+    }
+}
+
+pub type NbeArena = TypedBumpArena<NbeVal, NbeEnvFrame, NbeSpine, EnvFrames>;
+
 /// Generic lock-free thread-local bump arena for NbE `Val`/`Env`/`Spine` nodes.
 ///
 /// Parameterized over Role 2's concrete node types while vending frozen `ValId`/`EnvId`/`SpineId`
 /// handles from `crate::types`.
 #[derive(Clone, Debug)]
-pub struct TypedBumpArena<V, E, S> {
+pub struct TypedBumpArena<V, E, S, P = ScratchPool<E>> {
     pub vals: ScratchPool<V>,
-    pub envs: ScratchPool<E>,
+    pub envs: P,
+    marker: std::marker::PhantomData<E>,
     pub spines: ScratchPool<S>,
     reuse: ReuseSlots,
     prefix_writes: Vec<ValId>,
+    // None after a write or rollback. Otherwise, the exclusive upper bound
+    // of all spine IDs present at the end of the last re-interning walk.
+    reintern_spine_bound: Option<u32>,
     allocations: u64,
+}
+
+pub(crate) const SMALL_NAT_COUNT: usize = 32;
+
+/// Normal, immutable arena nodes pinned before any evaluator/rollback mark.
+/// TcState installs them once per worker and preserves them across resets. They carry
+/// no environment, universe substitution, delta mode, or mutable memo state.
+impl NbeArena {
+    pub(crate) fn init_small_nat_prefix(&mut self) {
+        assert!(self.vals.is_empty(), "numeric prefix requires an empty arena");
+        for n in 0..SMALL_NAT_COUNT as u64 {
+            let id = self.alloc_val(NbeVal::LitNatSmall(n));
+            debug_assert_eq!(id.0, n as u32);
+        }
+    }
+
+    /// Clear declaration-local nodes and metadata without rebuilding immutable
+    /// leaves. No retained value can refer into the cleared Env/Spine pools.
+    pub(crate) fn reset_small_nat_arena(&mut self) {
+        if self.vals.len() < SMALL_NAT_COUNT {
+            // A caller can also clear the public bump arena independently.
+            self.clear();
+            self.init_small_nat_prefix();
+        }
+        self.clear_preserving_values(SMALL_NAT_COUNT);
+        self.shrink_preserving_values(SMALL_NAT_COUNT);
+    }
+
+    #[inline]
+    pub(crate) fn alloc_small_nat(&mut self, n: u64) -> ValId {
+        // Never trust an index alone if a caller has cleared the public arena.
+        if n < SMALL_NAT_COUNT as u64
+            && matches!(self.vals.items.get(n as usize), Some(NbeVal::LitNatSmall(m)) if *m == n)
+            && (self.reuse.write_floor >= SMALL_NAT_COUNT || self.reuse.vals.is_empty())
+        {
+            return ValId(n as u32);
+        }
+        self.alloc_val(NbeVal::LitNatSmall(n))
+    }
+}
+
+/// Only groups containing reusable slots are stored. The highest set bit
+/// of the last group is the next handle, as in an ascending free-ID vector.
+/// Bases are absolute and can be unaligned at a nested invocation's floor.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FreeSlots {
+    blocks: Vec<(u32, u32)>,
+}
+
+impl FreeSlots {
+    #[inline]
+    pub(crate) fn push_word(&mut self, base: usize, dead: u64) {
+        let lo = dead as u32;
+        let hi = (dead >> 32) as u32;
+        if lo != 0 {
+            self.blocks.push((base as u32, lo));
+        }
+        if hi != 0 {
+            self.blocks.push(((base + 32) as u32, hi));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn top_word(&self) -> Option<(u32, u32)> {
+        self.blocks.last().copied()
+    }
+
+    /// The chain was allocated from the highest free bit down to head.
+    /// Its first `count` IDs must include all saved set bits in the next
+    /// `count` bit positions starting at head. Holes may reduce the number
+    /// we can return cheaply. Never recreate an exhausted group.
+    #[inline]
+    pub(crate) fn return_run(&mut self, (base, saved): (u32, u32), head: u32, count: u32) {
+        let Some((current, mask)) = self.blocks.last_mut() else { return };
+        let bit = head.wrapping_sub(base);
+        if *current == base && bit < 32 && saved & (1 << bit) != 0 {
+            let span = 1u32.checked_shl(count).unwrap_or(0).wrapping_sub(1);
+            *mask |= saved & (span << bit);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn pop(&mut self) -> Option<u32> {
+        let (base, mask) = self.blocks.last_mut()?;
+        let bit = 31 - mask.leading_zeros();
+        let id = *base + bit;
+        *mask ^= 1 << bit;
+        if *mask == 0 {
+            self.blocks.pop();
+        }
+        Some(id)
+    }
+
+    #[inline]
+    pub(crate) fn clear(&mut self) {
+        self.blocks.clear();
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.blocks.is_empty()
+    }
+
+    fn truncate_at(&mut self, limit: usize) {
+        while let Some((base, mask)) = self.blocks.last_mut() {
+            if (*base as usize) < limit {
+                let keep = limit - *base as usize;
+                if keep >= 32 {
+                    return;
+                }
+                *mask &= (1 << keep) - 1;
+                if *mask != 0 {
+                    return;
+                }
+            }
+            self.blocks.pop();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn contains(&self, id: &u32) -> bool {
+        self.blocks.iter().any(|&(base, mask)| {
+            let bit = id.wrapping_sub(base);
+            bit < 32 && mask & (1 << bit) != 0
+        })
+    }
 }
 
 /// Free handles belong to one evaluator invocation only. Nested evaluators
 /// suspend the outer lists so they cannot reuse slots below their rollback mark.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ReuseSlots {
-    pub vals: Vec<u32>,
-    pub envs: Vec<u32>,
-    pub spines: Vec<u32>,
+    pub vals: FreeSlots,
+    pub envs: FreeSlots,
+    pub spines: FreeSlots,
     write_floor: usize,
     write_start: usize,
 }
 
-impl<V, E, S> Default for TypedBumpArena<V, E, S> {
+impl<V, E, S, P: EnvStorage<E>> Default for TypedBumpArena<V, E, S, P> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<V, E, S> TypedBumpArena<V, E, S> {
+impl<V, E, S, P: EnvStorage<E>> TypedBumpArena<V, E, S, P> {
     pub fn new() -> Self {
         Self::with_capacities(1024, 512, 512)
     }
@@ -457,10 +993,12 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub fn with_capacities(vals_cap: usize, envs_cap: usize, spines_cap: usize) -> Self {
         Self {
             vals: ScratchPool::with_capacity(vals_cap),
-            envs: ScratchPool::with_capacity(envs_cap),
+            envs: P::reserve_empty(envs_cap),
+            marker: std::marker::PhantomData,
             spines: ScratchPool::with_capacity(spines_cap),
             reuse: ReuseSlots::default(),
             prefix_writes: Vec::new(),
+            reintern_spine_bound: None,
             allocations: 0,
         }
     }
@@ -481,6 +1019,7 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
 
     #[inline]
     pub fn get_val_mut(&mut self, id: ValId) -> &mut V {
+        self.reintern_spine_bound = None;
         // Forcing a thunk can create an old-to-new edge. Remember these writes
         // for all enclosing evaluators; environments and spines are immutable.
         if (id.0 as usize) < self.reuse.write_floor {
@@ -492,15 +1031,12 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
         self.allocations = self.allocations.wrapping_add(1);
-        EnvId(if let Some(id) = self.reuse.envs.pop() {
-            *self.envs.get_mut(id) = e;
-            id
-        } else { self.envs.alloc(e) })
+        EnvId(self.envs.put(self.reuse.envs.pop(), e))
     }
 
     #[inline]
-    pub fn get_env(&self, id: EnvId) -> &E {
-        self.envs.get(id.0)
+    pub fn get_env(&self, id: EnvId) -> P::View<'_> {
+        self.envs.view(id.0)
     }
 
     #[inline]
@@ -513,6 +1049,26 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     }
 
     pub(crate) fn allocations(&self) -> u64 { self.allocations }
+
+    #[inline]
+    pub(crate) fn reintern_dirty(&self) -> bool {
+        self.reintern_spine_bound.is_none()
+    }
+
+    #[inline]
+    pub(crate) fn mark_reintern_clean(&mut self) {
+        self.reintern_spine_bound = u32::try_from(self.spines.len()).ok();
+    }
+
+    #[inline]
+    pub(crate) fn rollback_spines(&mut self, floor: usize) {
+        // Popping only a newly allocated suffix cannot affect earlier DAGs.
+        // Invalidate before any older ID can be allocated again.
+        if self.reintern_spine_bound.is_some_and(|end| floor < end as usize) {
+            self.reintern_spine_bound = None;
+        }
+        self.spines.rollback(floor);
+    }
 
     pub(crate) fn begin_reuse_scope(&mut self) -> ReuseSlots {
         let previous = std::mem::take(&mut self.reuse);
@@ -555,13 +1111,14 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
     pub fn mark(&self) -> TypedBumpMark {
         TypedBumpMark {
             vals: self.vals.mark(),
-            envs: self.envs.mark(),
+            envs: self.envs.count(),
             spines: self.spines.mark(),
         }
     }
 
     #[inline]
     pub fn rollback(&mut self, mark: TypedBumpMark) {
+        self.reintern_spine_bound = None;
         let old_start = self.reuse.write_start.min(self.prefix_writes.len());
         let mut new_start = 0usize;
         let mut out = 0usize;
@@ -578,38 +1135,53 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
         self.prefix_writes.truncate(out);
         self.reuse.write_floor = self.reuse.write_floor.min(mark.vals);
         self.reuse.write_start = new_start;
-        self.reuse.vals.retain(|&id| (id as usize) < mark.vals);
-        self.reuse.envs.retain(|&id| (id as usize) < mark.envs);
-        self.reuse.spines.retain(|&id| (id as usize) < mark.spines);
+        self.reuse.vals.truncate_at(mark.vals);
+        self.reuse.envs.truncate_at(mark.envs);
+        self.reuse.spines.truncate_at(mark.spines);
         self.vals.rollback(mark.vals);
-        self.envs.rollback(mark.envs);
+        self.envs.truncate_envs(mark.envs);
         self.spines.rollback(mark.spines);
     }
 
     #[inline]
     pub fn clear(&mut self) {
+        self.clear_preserving_values(0);
+    }
+
+    // A nonempty prefix is permitted only for immutable scalar leaves with no
+    // cross-pool references, installed before any invocation-local marks.
+    #[inline]
+    fn clear_preserving_values(&mut self, keep: usize) {
+        self.reintern_spine_bound = None;
+        debug_assert!(keep <= self.vals.len());
         self.reuse.vals.clear();
         self.prefix_writes.clear();
         self.reuse.envs.clear();
         self.reuse.spines.clear();
         self.reuse.write_floor = 0;
         self.reuse.write_start = 0;
-        self.vals.clear();
-        self.envs.clear();
+        self.vals.rollback(keep);
+        self.envs.truncate_envs(0);
         self.spines.clear();
     }
 
     pub fn shrink_if_bloated(&mut self) {
+        self.shrink_preserving_values(0);
+    }
+
+    fn shrink_preserving_values(&mut self, keep: usize) {
         // If any backing pool exceeds the threshold and will be cleared/shrunk,
         // clear all three pools and reuse/journal metadata together so no surviving
         // Env/Spine/Val holds dangling cross-pool handles (`ValId`/`EnvId`/`SpineId`).
         if self.vals.capacity() > 65_536
-            || self.envs.capacity() > 65_536
+            || self.envs.reserved() > 65_536
             || self.spines.capacity() > 65_536
         {
-            self.clear();
-            self.vals.shrink_to_if_gt(65_536, 16_384);
-            self.envs.shrink_to_if_gt(65_536, 16_384);
+            self.clear_preserving_values(keep);
+            if self.vals.capacity() > 65_536 {
+                self.vals.items.shrink_to(16_384);
+            }
+            self.envs.trim_empty();
             self.spines.shrink_to_if_gt(65_536, 16_384);
         }
         if self.prefix_writes.capacity() > 65_536 {
@@ -618,9 +1190,9 @@ impl<V, E, S> TypedBumpArena<V, E, S> {
             self.prefix_writes.shrink_to(16_384);
         }
         for free in [&mut self.reuse.vals, &mut self.reuse.envs, &mut self.reuse.spines] {
-            if free.capacity() > 65_536 {
+            if free.blocks.capacity() > 2_048 {
                 free.clear();
-                free.shrink_to(16_384);
+                free.blocks.shrink_to(512);
             }
         }
     }
@@ -935,6 +1507,118 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dense_memo_matches_gen_map_on_collisions_and_reuse() {
+        #[derive(Copy, Clone, Eq, PartialEq)]
+        struct Collision(u32);
+        impl Hash for Collision {
+            fn hash<H: Hasher>(&self, h: &mut H) {
+                h.write_u32(self.0 % 3);
+            }
+        }
+
+        let mut dense = DenseMemo::new(4, 128);
+        let mut reference = GenMap::with_growable_pow2(4, 128);
+        for i in 0..480 {
+            let key = Prehashed::new(Collision((i * 17) % 113));
+            let old = reference.insert_prehashed(key, i);
+            assert_eq!(dense.insert_prehashed(key, i), old);
+            if i % 13 == 0 {
+                assert_eq!(dense.insert_prehashed(key, i + 1), reference.insert_prehashed(key, i + 1));
+            }
+            if i % 57 == 0 {
+                let keep = |k: &Collision, _: &u32| k.0 % 4 != 1;
+                dense.retain_current(keep);
+                reference.retain_current(keep);
+            }
+            assert_eq!(dense.generation(), reference.generation());
+            assert_eq!(dense.entries_current().count(), reference.len());
+            for n in 0..113 {
+                let query = Prehashed::new(Collision(n));
+                assert_eq!(dense.get_prehashed(&query), reference.get_prehashed(&query));
+            }
+        }
+        assert!(dense.generation() > 1);
+        dense.shrink_to_if_gt(64, 4);
+        assert_eq!(dense.slots.len(), 4);
+        assert!(dense.is_empty());
+        assert_eq!(dense.entries.capacity(), 0);
+    }
+
+    #[test]
+    fn dense_memo_wrap_and_reindex_cannot_revive_stale_slots() {
+        let mut map = DenseMemo::new(2, 128);
+        let first = Prehashed::new(1u32);
+        map.insert_prehashed(first, 11);
+        map.gen = u32::MAX;
+        map.clear_o1();
+        assert_eq!(map.generation(), 1);
+        assert_eq!(map.get_prehashed(&first), None);
+        for n in 2..70 {
+            map.insert_prehashed(Prehashed::new(n), n);
+        }
+        let generation = map.generation();
+        map.retain_current(|_, _| false);
+        assert_eq!(map.generation(), generation);
+        assert!(map.is_empty());
+        for n in 1..70 {
+            assert_eq!(map.get_prehashed(&Prehashed::new(n)), None);
+        }
+        assert_eq!(map.insert_prehashed(first, 22), None);
+        assert_eq!(map.get_prehashed(&first), Some(&22));
+    }
+
+    #[test]
+    fn retain_current_preserves_wrapping_clusters_and_stale_gaps() {
+        let keys: Vec<u32> = (0..).filter(|k| hash_key(k) & 7 == 6).take(8).collect();
+        let mut map = GenMap::with_capacity_pow2(8);
+        for n in 1..=8 {
+            for keep in 0..(1u32 << n) {
+                map.clear_o1();
+                for (i, &k) in keys.iter().take(n).enumerate() {
+                    map.insert(k, i);
+                }
+                let gen = map.generation();
+                map.retain_current(|_, &i| keep & (1 << i) != 0);
+                assert_eq!(map.generation(), gen);
+                assert_eq!(map.len(), keep.count_ones() as usize);
+                for (i, k) in keys.iter().enumerate() {
+                    assert_eq!(map.get(k).copied(), (keep & (1 << i) != 0).then_some(i));
+                }
+                for (i, &k) in keys.iter().enumerate() {
+                    assert_eq!(map.try_insert(k, i), Ok((keep & (1 << i) != 0).then_some(i)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prehashed_entries_survive_collisions_growth_and_clear() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Collision(u32);
+        impl std::hash::Hash for Collision {
+            fn hash<H: std::hash::Hasher>(&self, h: &mut H) {
+                h.write_u32(1);
+            }
+        }
+        let mut map = GenMap::with_growable_pow2(2, 128);
+        let delayed = Prehashed::new(Collision(100));
+        assert_eq!(map.get_prehashed(&delayed), None);
+        for i in 0..48 {
+            assert_eq!(map.insert(Collision(i), i), None);
+        }
+        assert_eq!(map.insert_prehashed(delayed, 1), None);
+        assert_eq!(map.insert_prehashed(delayed, 2), Some(1));
+        assert_eq!(map.get(&Collision(100)), Some(&2));
+        for i in 0..48 {
+            assert_eq!(map.get_prehashed(&Prehashed::new(Collision(i))), Some(&i));
+        }
+        map.clear_o1();
+        assert_eq!(map.get_prehashed(&delayed), None);
+        assert_eq!(map.insert_prehashed(delayed, 3), None);
+        assert_eq!(map.get(&Collision(100)), Some(&3));
+    }
+
+    #[test]
     fn gen_map_basic_insert_get_update_clear() {
         let mut map: GenMap<(u32, u32), bool> = GenMap::with_capacity_pow2(16);
         assert!(map.is_empty());
@@ -992,6 +1676,36 @@ mod tests {
         assert_eq!(map.get(&99), Some(&990));
         // Lookup of missing key terminates cleanly even when 100% full.
         assert_eq!(map.get(&12345), None);
+    }
+
+    #[test]
+    fn fused_lookup_matches_get_then_insert_across_capacity_boundaries() {
+        for (start, max) in [(1, 1), (4, 4), (2, 128)] {
+            let mut map = GenMap::with_growable_pow2(start, max);
+            let mut reference = GenMap::with_growable_pow2(start, max);
+            for i in 0..320u32 {
+                if i == 158 {
+                    map.clear_o1();
+                    reference.clear_o1();
+                }
+                let key = i % 113;
+                let expected = match reference.get(&key) {
+                    Some(&v) => (v, false),
+                    None => {
+                        reference.insert(key, i);
+                        (i, true)
+                    }
+                };
+                assert_eq!(map.get_or_insert_with(key, || i), expected);
+                assert_eq!(map.get_or_insert_with(key, || panic!("hit allocated")), (expected.0, false));
+                assert_eq!(map.generation(), reference.generation());
+                assert_eq!(map.capacity(), reference.capacity());
+                assert_eq!(map.len(), reference.len());
+                for k in 0..113 {
+                    assert_eq!(map.get(&k), reference.get(&k));
+                }
+            }
+        }
     }
 
     #[test]
@@ -1061,6 +1775,78 @@ mod tests {
     }
 
     #[test]
+    fn free_masks_match_ordered_handles_across_pop_and_rollback() {
+        for base in [0, 37, u32::MAX as usize - 255] {
+            for pattern in [0, 1, 1 << 63, 0x8000_0001_8000_0001, u64::MAX, 0x1234_5678_9abc_def0] {
+                let mut slots = FreeSlots::default();
+                let mut reference = Vec::new();
+                for (i, bits) in [pattern, 0, !pattern, pattern].into_iter().enumerate() {
+                    let start = base + i * 64;
+                    slots.push_word(start, bits);
+                    for bit in 0..64 {
+                        if bits & (1 << bit) != 0 {
+                            reference.push((start + bit) as u32);
+                        }
+                    }
+                }
+                for offset in [0, 1, 31, 32, 33, 63, 64, 65, 127, 128, 192, 224, 255] {
+                    let mut actual = slots.clone();
+                    let mut expected = reference.clone();
+                    for _ in 0..3 {
+                        assert_eq!(actual.pop(), expected.pop());
+                    }
+                    actual.truncate_at(base + offset);
+                    expected.retain(|&id| (id as usize) < base + offset);
+                    while let Some(id) = expected.pop() {
+                        assert_eq!(actual.pop(), Some(id));
+                    }
+                    assert_eq!(actual.pop(), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn returned_spine_bits_never_include_live_holes_or_other_allocations() {
+        for base in [0usize, 13, u32::MAX as usize - 64] {
+            for word in [u32::MAX, 0x9000_00af, 0x5555_5555, 0x8000_0003, 7] {
+                for taken in 1..=word.count_ones() {
+                    for count in [0, 1, 2, 3, 5, 31, 32, u32::MAX] {
+                        let mut free = FreeSlots::default();
+                        free.push_word(base, word as u64);
+                        let mark = free.top_word().unwrap();
+                        let mut consumed = Vec::new();
+                        for _ in 0..taken {
+                            consumed.push(free.pop().unwrap());
+                        }
+                        let head = *consumed.last().unwrap();
+                        // A later allocation is never part of the prefix.
+                        let other = free.pop();
+                        let before = free.clone();
+                        free.return_run(mark, head, count);
+                        let mut last = None;
+                        while let Some(id) = free.pop() {
+                            assert_ne!(Some(id), other);
+                            assert!(last.is_none_or(|prev| prev > id));
+                            assert!(before.contains(&id) ||
+                                consumed.iter().rev().take(count as usize).any(|&v| v == id));
+                            last = Some(id);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Crossing a group boundary must not restore the exhausted group.
+        let mut free = FreeSlots::default();
+        free.push_word(17, (3u64 << 32) | 7);
+        let mark = free.top_word().unwrap();
+        assert_eq!((free.pop(), free.pop()), (Some(50), Some(49)));
+        free.return_run(mark, 49, 2);
+        assert_eq!((free.pop(), free.pop(), free.pop(), free.pop()), (Some(19), Some(18), Some(17), None));
+    }
+
+    #[test]
     fn typed_bump_shrink_discards_free_handles_and_excess_capacity() {
         let mut bump: TypedBumpArena<u64, u32, u16> = TypedBumpArena::new();
         for i in 0..70_000 {
@@ -1071,17 +1857,77 @@ mod tests {
             assert_eq!(v.0, e.0);
             assert_eq!(v.0, s.0);
         }
-        bump.reuse.vals.extend(0..70_000);
-        bump.reuse.envs.extend(0..70_000);
-        bump.reuse.spines.extend(0..70_000);
+        for base in (0..70_000).step_by(64) {
+            let dead = u64::MAX >> 64usize.saturating_sub(70_000 - base);
+            bump.reuse.vals.push_word(base, dead);
+            bump.reuse.envs.push_word(base, dead);
+            bump.reuse.spines.push_word(base, dead);
+        }
         bump.shrink_if_bloated(); // Deliberately no preceding clear().
         assert!(bump.reuse.vals.is_empty() && bump.reuse.envs.is_empty() && bump.reuse.spines.is_empty());
-        assert!(bump.reuse.vals.capacity() <= 65_536);
-        assert!(bump.reuse.envs.capacity() <= 65_536);
-        assert!(bump.reuse.spines.capacity() <= 65_536);
+        assert!(bump.reuse.vals.blocks.capacity() <= 2_048);
+        assert!(bump.reuse.envs.blocks.capacity() <= 2_048);
+        assert!(bump.reuse.spines.blocks.capacity() <= 2_048);
         assert_eq!(bump.alloc_val(7).0, 0);
         assert_eq!(bump.alloc_env(8).0, 0);
         assert_eq!(bump.alloc_spine(9).0, 0);
+    }
+
+    #[test]
+    fn env_frames_keep_ids_across_widening_reuse_and_reset() {
+        fn check(a: &NbeArena, id: EnvId, expected: NbeEnvFrame) {
+            let f = *a.get_env(id);
+            assert_eq!((f.val, f.prev, f.len), (expected.val, expected.prev, expected.len));
+        }
+        let mut a = NbeArena::new();
+        let empty = a.mark();
+        let first = NbeEnvFrame { val: ValId(u32::MAX), prev: EnvId(u32::MAX), len: 1 };
+        let last = NbeEnvFrame { val: ValId(87), prev: EnvId(EnvFrames::MASK - 1), len: 255 };
+        let high = NbeEnvFrame { val: ValId(83), prev: EnvId(EnvFrames::MASK), len: 2 };
+        let deep = NbeEnvFrame { val: ValId(9), prev: EnvId(0), len: u32::MAX };
+        for wide in [high, deep] {
+            let a0 = a.alloc_env(first);
+            let a1 = a.alloc_env(last);
+            let saved = a.mark();
+            let a2 = a.alloc_env(first);
+            assert!(a.envs.depths.is_empty());
+            check(&a, a0, first);
+            check(&a, a1, last);
+            a.reuse.envs.push_word(a2.0 as usize, 1);
+            assert_eq!(a.alloc_env(wide), a2);
+            check(&a, a0, first);
+            check(&a, a1, last);
+            check(&a, a2, wide);
+            a.rollback(saved);
+            check(&a, a1, last);
+            assert_eq!(a.alloc_env(deep), a2);
+            check(&a, a2, deep);
+            a.rollback(empty);
+            assert!(a.envs.is_empty());
+            assert_eq!(a.alloc_env(wide), a0);
+            check(&a, a0, wide);
+            a.clear();
+        }
+    }
+
+    #[test]
+    fn env_chain_remains_traversable_after_depth_overflow() {
+        let mut a = NbeArena::new();
+        let mut id = EnvId(u32::MAX);
+        for len in 1..=4096 {
+            id = a.alloc_env(NbeEnvFrame { val: ValId(len * 31), prev: id, len });
+            if matches!(len, 1 | 255 | 256 | 257 | 4096) {
+                for index in 0..len {
+                    assert_eq!(a.envs.lookup(id, index), ValId((len - index) * 31));
+                }
+            }
+        }
+        for len in (1..=4096).rev() {
+            let frame = *a.get_env(id);
+            assert_eq!((frame.val, frame.len), (ValId(len * 31), len));
+            id = frame.prev;
+        }
+        assert_eq!(id, EnvId(u32::MAX));
     }
 
     #[test]
