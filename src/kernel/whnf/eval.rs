@@ -71,14 +71,11 @@ pub(crate) fn eval_val_to_whnf<'a>(
     let tc: &mut TcState<'a> = &mut _reentry_guard;
     let val_mark = tc.scratch.val_buf.len();
     let prev_intern = tc.scratch.nbe_intern.enabled;
-    // When called without an enclosing collector (e.g., from `defeq` type/prop helpers),
-    // open a nested reuse scope with a local `Collector` whose floor protects all outer
-    // handles so heavy sub-reductions still stay memory-bounded without ABA or root loss.
+    // This helper keeps its result in the enclosing arena. Let its short
+    // reductions use dead caller slots until a private GC scope is needed.
     let mut local_scope = if collector.is_none() {
-        let prev_reuse = tc.nbe.begin_reuse_scope();
         let prev_big_free = std::mem::take(&mut tc.scratch.big_nat_free);
-        let local_col = gc::Collector::new(tc);
-        Some((prev_reuse, prev_big_free, local_col))
+        Some((prev_big_free, gc::Collector::nested(tc)))
     } else {
         None
     };
@@ -89,7 +86,7 @@ pub(crate) fn eval_val_to_whnf<'a>(
         spine_len: 0,
     };
     let (eff_collector, mut eff_defeq_gc) = match (&mut local_scope, collector) {
-        (Some((_, _, lc)), _) => (Some(lc), None),
+        (Some((_, lc)), _) => (Some(lc), None),
         (None, col) => (col, defeq_gc),
     };
     swap_session_memos(&mut ws, &mut eff_defeq_gc);
@@ -126,8 +123,8 @@ pub(crate) fn eval_val_to_whnf<'a>(
         }
     });
     tc.scratch.return_whnf_eval_scratch(ws);
-    if let Some((prev_reuse, prev_big_free, _)) = local_scope {
-        tc.nbe.end_reuse_scope(prev_reuse);
+    if let Some((prev_big_free, local)) = local_scope {
+        local.finish_nested(tc);
         tc.scratch.big_nat_free = prev_big_free;
     }
     tc.scratch.val_buf.truncate(val_mark);
@@ -467,6 +464,86 @@ pub(crate) fn step_proj_val_once_whnf_core<'a>(
     } else {
         Ok(Some(next))
     }
+}
+
+/// Prove that forcing a recursor's major would rebuild an unchanged sequence
+/// of recursors. Only neutral leaves and visible, fully applied, multi-rule
+/// recursors qualify. No node on a successful path can be overwritten by
+/// thunk forcing. The table is weak and is discarded before handles are reused.
+fn blocked_major_chain(env: &KernelEnv<'_>, tc: &mut TcState<'_>, mut val: ValId) -> bool {
+    if !tc.temp_inds.is_empty() || !matches!(tc.nbe.get_val(val), NbeVal::ConstLazy { .. }) {
+        return false;
+    }
+    let start = tc.scratch.val_buf.len();
+    let mut depth = 0;
+    let blocked = loop {
+        let (name, levels, spine) = match *tc.nbe.get_val(val) {
+            NbeVal::ConstLazy {
+                name,
+                levels,
+                spine,
+            } => (name, levels, spine),
+            NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } => break true,
+            NbeVal::NeutralProj {
+                struct_name, pair, ..
+            } => {
+                let struct_val = tc.nbe.get_spine(pair).arg;
+                break is_proj_struct_irreducible(env, tc, struct_name, struct_val);
+            }
+            NbeVal::Sort(_)
+            | NbeVal::Lam { .. }
+            | NbeVal::Pi { .. }
+            | NbeVal::MemoConst { .. }
+            | NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::Thunk { .. } => break false,
+        };
+        if let Some(&answer) = tc.scratch.nbe_intern.stuck_chains.get(&val) {
+            break answer;
+        }
+        let Some(rec) = env.get_rec(tc.decl_cutoff, name) else {
+            break false;
+        };
+        if rec.rules.len() < 2
+            || rec.k
+            || rec.is_unsafe
+            || name != rec.name
+            || levels.len(&tc.scratch.nbe_levels) != rec.level_params.len()
+            || Some(name) == env.well_known.nat_succ
+            || env.well_known.nat_bin_op(name).is_some()
+            || env.has_ctor(tc.decl_cutoff, name)
+            || env.quot_lift(tc.decl_cutoff) == Some(name)
+            || env.quot_ind(tc.decl_cutoff) == Some(name)
+            || depth >= tc.nbe.vals.len()
+        {
+            break false;
+        }
+        let i = rec.num_params as u64
+            + rec.num_motives as u64
+            + rec.num_minors as u64
+            + rec.num_indices as u64;
+        if i >= u32::MAX as u64 {
+            break false;
+        }
+        let Some(next) = spine_exact_len_get(tc, spine, i as usize + 1, i as usize) else {
+            break false;
+        };
+        // Sample sparse checkpoints. In particular, remember failed walks
+        // through a long chain so the fallback is not quadratic.
+        if depth & 15 == 0 {
+            tc.scratch.val_buf.push(val);
+        }
+        val = next;
+        depth += 1;
+    };
+    if depth >= 16 {
+        for &id in &tc.scratch.val_buf[start..] {
+            tc.scratch.nbe_intern.stuck_chains.insert(id, blocked);
+        }
+    }
+    tc.scratch.val_buf.truncate(start);
+    blocked
 }
 
 /// Fetch the unwrapped node in the same pass that resolves its ID.
@@ -1396,7 +1473,12 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 let arg0 = sp0.arg;
                                 let sp1 = *tc.nbe.get_spine(sp0.prev);
                                 let arg1 = sp1.arg;
-                                if !is_manifestly_stuck_fvar(tc, arg0)
+                                // In full mode a symbolic minuend can still have a
+                                // huge subtrahend hidden under a let or a thunk.
+                                if (!is_manifestly_stuck_fvar(tc, arg0)
+                                    || (delta == DeltaMode::Full
+                                        && matches!(op, NativeNatBinOp::Sub)
+                                        && is_brec_sub(env, tc, name)))
                                     && !is_manifestly_stuck_fvar(tc, arg1)
                                 {
                                     let n0_opt = val_as_nat_arg(tc, env, arg0);
@@ -1780,10 +1862,16 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             } else {
                                 DeltaMode::Full
                             };
-                            state = EvalState::ApplySpine {
-                                val: major,
-                                spine: EMPTY_SPINE,
-                                spine_len: 0,
+                            state = if delta == DeltaMode::Full
+                                && blocked_major_chain(env, tc, major)
+                            {
+                                EvalState::ReturnVal(major)
+                            } else {
+                                EvalState::ApplySpine {
+                                    val: major,
+                                    spine: EMPTY_SPINE,
+                                    spine_len: 0,
+                                }
                             };
                             continue;
                         }
@@ -1990,7 +2078,16 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     used_args,
                                     body_has_lparam,
                                     memoize,
+                                    nat_cases,
                                 } if spine_len >= arity as u32 => {
+                                    if delta == DeltaMode::Full {
+                                        if let Some(next) = nat_cases.and_then(|rec_name| {
+                                            try_nat_cases(env, tc, rec_name, spine, spine_len)
+                                        }) {
+                                            state = next;
+                                            continue;
+                                        }
+                                    }
                                     let do_memo = memoize
                                         && delta == DeltaMode::Full
                                         && (1..=4).contains(&arity);
@@ -2329,7 +2426,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     if alloc_delta == prev_delta
                             ) {
                                 let forced = *tc.nbe.get_val(ret_val);
-                                *tc.nbe.get_val_mut(thunk_val) = forced;
+                                tc.scratch.nbe_intern.before_thunk_write(thunk_val);
+                                tc.nbe.overwrite_val_preserving_reintern(thunk_val, forced);
                                 if prev_delta == DeltaMode::Full {
                                     apply_val = thunk_val;
                                 }
@@ -2664,6 +2762,19 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     env, tc, op, (n0, v0), (n1, v1), &mut factors,
                                     (trailing.len == 0 && delta == DeltaMode::Full).then_some(&mut *stack),
                                 )
+                            }
+                            (None, Some(n1))
+                                if delta == DeltaMode::Full
+                                    && arg1_first
+                                    && matches!(op, NativeNatBinOp::Sub)
+                                    && exceeds_subtraction_spine(n1)
+                                    && is_brec_sub(env, tc, name) =>
+                            {
+                                // With a stuck lhs the Peano fallback would build
+                                // more predecessor frames than u32 handles allow.
+                                // Preserve the whole application for lazy delta
+                                // and congruence. Never guess a subtraction result.
+                                NativeNatEval::CapExceeded
                             }
                             _ => NativeNatEval::CannotEval,
                         };

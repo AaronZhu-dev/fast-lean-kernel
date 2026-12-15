@@ -14,7 +14,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
     ops::Deref,
-    path::{Path, PathBuf},
+    path::Path,
     sync::Mutex,
     time::Instant,
 };
@@ -60,7 +60,7 @@ pub(crate) fn open_sibling(public: &Path, extension: &str) -> Result<Option<(Fil
             .open(&path)
         {
             Ok(handle) => {
-                let fd = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+                let fd = std::path::PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
                 if let Ok(resolved) = fs::read_link(&fd) {
                     if resolved.parent() != public.parent() {
                         return Err(KernelError::new(
@@ -687,6 +687,7 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     fn views() -> (GlobalArena, GlobalArena) {
         let mut p = GlobalArena::new();
         let mut f = GlobalArena::new();

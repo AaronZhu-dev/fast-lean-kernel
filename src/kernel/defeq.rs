@@ -36,9 +36,33 @@ pub(crate) struct PairSliceRef {
 
 const EMPTY_PAIR_SLICE: PairSliceRef = PairSliceRef { start: 0, len: 0 };
 
+/// Comparing arguments can prove equality without unfolding a definition. A
+/// mismatch cannot disprove it, since reduction may discard those arguments.
+/// Nested trials share a failure allowance until the outermost one finishes.
+#[derive(Debug)]
+struct CongruenceTrial {
+    depth: usize,
+    ctx_len: usize,
+    failures: usize,
+}
+
+// Count failed shortcuts, not pairs. Deep successful congruences can avoid
+// evaluating a recursor on an arbitrarily large literal.
+const CONGRUENCE_FAILURE_LIMIT: usize = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CongruenceKind {
+    Definition,
+    Projection,
+    NatRec,
+    Closure,
+    Binder,
+}
+
 #[derive(Debug)]
 pub(crate) struct DefEqValScratch {
     stack: Vec<DefEqValFrame>,
+    trial: Option<CongruenceTrial>,
     /// Exact order-independent `(min(v1, v2), max(v1, v2)) -> bool` cache.
     /// Defense #1: NEVER use transitive Union-Find!
     val_defeq_cache: GenMap<(u32, u32), bool>,
@@ -72,12 +96,20 @@ impl DefEqValScratch {
         v1: ValId,
         v2: ValId,
     ) -> Result<(ExprId, ExprId), KernelError> {
-        whnf::canonical_readback_pair(tc, v1, v2, &mut self.canonical_readback)
+        whnf::try_canonical_readback_pair(
+            tc,
+            v1,
+            v2,
+            &mut self.canonical_readback,
+            whnf::CANONICAL_READBACK_MEMO_CAP,
+        )?
+        .ok_or_else(|| KernelError::new("READBACK_CAP", "canonical readback cap exceeded"))
     }
 
     pub(crate) fn new() -> Self {
         Self {
             stack: Vec::with_capacity(64),
+            trial: None,
             val_defeq_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
             canonical_readback: whnf::ReadbackScratch::new(),
             whnf_core_val_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
@@ -96,6 +128,7 @@ impl DefEqValScratch {
     #[inline]
     pub(crate) fn clear_o1(&mut self) {
         self.stack.clear();
+        self.trial = None;
         self.val_defeq_cache.clear_o1();
         self.canonical_readback.clear();
         self.whnf_core_val_cache.clear_o1();
@@ -138,16 +171,10 @@ impl DefEqValScratch {
                 | DefEqValFrame::AndList { .. }
                 | DefEqValFrame::StructEtaType { .. }
                 | DefEqValFrame::ProjArgsThen { .. } => {}
-                DefEqValFrame::DefShortcutArgs { cur1, cur2, .. }
-                | DefEqValFrame::ProjShortcutArgs { cur1, cur2, .. }
-                | DefEqValFrame::FVarShortcutArgs { cur1, cur2, .. }
-                | DefEqValFrame::ClosureEnvShortcut { cur1, cur2, .. } => {
+                DefEqValFrame::Congruence { cur1, cur2, .. }
+                | DefEqValFrame::FVarShortcutArgs { cur1, cur2, .. } => {
                     visit(whnf::NbeGcRoot::Val(cur1));
                     visit(whnf::NbeGcRoot::Val(cur2));
-                }
-                DefEqValFrame::RecShortcutArgs { t1, t2, .. } => {
-                    visit(whnf::NbeGcRoot::Val(t1));
-                    visit(whnf::NbeGcRoot::Val(t2));
                 }
                 DefEqValFrame::ForallDomVal {
                     env1,
@@ -333,31 +360,14 @@ enum DefEqValFrame {
         pairs: PairSliceRef,
         idx: usize,
     },
-    DefShortcutArgs {
-        cur1: ValId,
-        cur2: ValId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    ProjShortcutArgs {
+    Congruence {
+        kind: CongruenceKind,
         cur1: ValId,
         cur2: ValId,
         pairs: PairSliceRef,
         idx: usize,
     },
     FVarShortcutArgs {
-        cur1: ValId,
-        cur2: ValId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    RecShortcutArgs {
-        t1: ValId,
-        t2: ValId,
-        pairs: PairSliceRef,
-        idx: usize,
-    },
-    ClosureEnvShortcut {
         cur1: ValId,
         cur2: ValId,
         pairs: PairSliceRef,
@@ -664,6 +674,128 @@ fn unwrap_val_spine_into(tc: &mut TcState<'_>, mut spine: SpineId) -> usize {
     tc.scratch.val_buf.len() - start
 }
 
+impl CongruenceKind {
+    fn fallback(self, tc: &TcState<'_>, cur1: ValId, cur2: ValId) -> DefEqValState {
+        match self {
+            Self::Definition | Self::Projection => DefEqValState::ContinueLazyDelta { cur1, cur2 },
+            Self::NatRec | Self::Closure => DefEqValState::CheckPairWhnfCore { v1: cur1, v2: cur2 },
+            Self::Binder => match (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)) {
+                (
+                    NbeVal::Lam {
+                        expr: e1,
+                        env: env1,
+                        lsubst: ls1,
+                        ..
+                    },
+                    NbeVal::Lam {
+                        expr: e2,
+                        env: env2,
+                        lsubst: ls2,
+                        ..
+                    },
+                ) => {
+                    let env1_len = whnf::compute_env_len(tc, env1);
+                    let env2_len = whnf::compute_env_len(tc, env2);
+                    DefEqValState::LamValLoop {
+                        e1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        e2,
+                        env2,
+                        env2_len,
+                        ls2,
+                        saved_len: tc.local_ctx.len(),
+                    }
+                }
+                (
+                    NbeVal::Pi {
+                        expr: e1,
+                        env: env1,
+                        lsubst: ls1,
+                    },
+                    NbeVal::Pi {
+                        expr: e2,
+                        env: env2,
+                        lsubst: ls2,
+                    },
+                ) => {
+                    let env1_len = whnf::compute_env_len(tc, env1);
+                    let env2_len = whnf::compute_env_len(tc, env2);
+                    DefEqValState::ForallValLoop {
+                        e1,
+                        env1,
+                        env1_len,
+                        ls1,
+                        e2,
+                        env2,
+                        env2_len,
+                        ls2,
+                        saved_len: tc.local_ctx.len(),
+                    }
+                }
+                _ => DefEqValState::Return(false),
+            },
+        }
+    }
+}
+
+impl DefEqValScratch {
+    #[inline]
+    fn start_congruence(
+        &mut self,
+        tc: &TcState<'_>,
+        cur1: ValId,
+        cur2: ValId,
+        pairs: PairSliceRef,
+        kind: CongruenceKind,
+    ) -> DefEqValState {
+        if pairs.len == 0 {
+            return DefEqValState::Return(true);
+        }
+        // Keep the direct fast path for Nat.rec on large literals. Do not
+        // commit to evaluating its major just because its arguments are hard.
+        if self.trial.is_none() && kind != CongruenceKind::NatRec {
+            self.trial = Some(CongruenceTrial {
+                depth: self.stack.len(),
+                ctx_len: tc.local_ctx.len(),
+                failures: 0,
+            });
+        }
+        self.stack.push(DefEqValFrame::Congruence {
+            kind,
+            cur1,
+            cur2,
+            pairs,
+            idx: 1,
+        });
+        let (v1, v2) = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
+        DefEqValState::CheckPair { v1, v2 }
+    }
+
+    /// Abandon only the optional comparison. Its parent CacheResult stays
+    /// pending until normal reduction decides the original pair. Dropping
+    /// intervening frames also discards every unfinished sub-result.
+    #[cold]
+    fn abandon_congruence(&mut self, tc: &mut TcState<'_>) -> DefEqValState {
+        let trial = self.trial.take().expect("active congruence trial");
+        let DefEqValFrame::Congruence {
+            kind,
+            cur1,
+            cur2,
+            pairs,
+            ..
+        } = self.stack[trial.depth]
+        else {
+            unreachable!("active trial must retain its congruence frame");
+        };
+        self.stack.truncate(trial.depth);
+        tc.local_ctx.pop_to(trial.ctx_len);
+        pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
+        kind.fallback(tc, cur1, cur2)
+    }
+}
+
 fn is_def_eq_val_loop<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -680,6 +812,16 @@ fn is_def_eq_val_loop<'a>(
     loop {
         match state {
             DefEqValState::CheckPair { v1, v2 } => {
+                // Let successful returns finish without interruption, even
+                // after many failures inside the final argument.
+                if ds
+                    .trial
+                    .as_ref()
+                    .is_some_and(|t| t.failures >= CONGRUENCE_FAILURE_LIMIT)
+                {
+                    state = ds.abandon_congruence(tc);
+                    continue;
+                }
                 // Step 1: Structural hash-consed pointer equality fast-path.
                 if v1 == v2 {
                     state = DefEqValState::Return(true);
@@ -770,23 +912,25 @@ fn is_def_eq_val_loop<'a>(
                     };
                     if let Some(c1) = closure_expr(*tc.nbe.get_val(v1)) {
                         if closure_expr(*tc.nbe.get_val(v2)) == Some(c1) {
-                            let (e1, e2) = whnf::canonical_readback_pair(
+                            if let Some((e1, e2)) = whnf::try_canonical_readback_pair(
                                 tc,
                                 v1,
                                 v2,
                                 &mut ds.canonical_readback,
-                            )?;
-                            let key = if e1.0 <= e2.0 {
-                                (e1.0, e2.0)
-                            } else {
-                                (e2.0, e1.0)
-                            };
-                            if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
-                                ds.val_defeq_cache.insert(cache_key, true);
-                                state = DefEqValState::Return(true);
-                                continue;
+                                whnf::CANONICAL_READBACK_MEMO_CAP,
+                            )? {
+                                let key = if e1.0 <= e2.0 {
+                                    (e1.0, e2.0)
+                                } else {
+                                    (e2.0, e1.0)
+                                };
+                                if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
+                                    ds.val_defeq_cache.insert(cache_key, true);
+                                    state = DefEqValState::Return(true);
+                                    continue;
+                                }
+                                expr_key = Some(key);
                             }
-                            expr_key = Some(key);
                         }
                     }
                 }
@@ -800,42 +944,14 @@ fn is_def_eq_val_loop<'a>(
                 // Step 2.5: Positive-only pre-`whnf_core` structural congruence for same-head
                 // `Nat.rec` applications on large numeric majors (`LitNat >= 16`).
                 if let Some(pairs) = try_rec_shortcut_val(env, tc, v1, v2, ds)? {
-                    if pairs.len == 0 {
-                        state = DefEqValState::Return(true);
-                    } else {
-                        let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                        ds.stack.push(DefEqValFrame::RecShortcutArgs {
-                            t1: v1,
-                            t2: v2,
-                            pairs,
-                            idx: 1,
-                        });
-                        state = DefEqValState::CheckPair {
-                            v1: first.0,
-                            v2: first.1,
-                        };
-                    }
+                    state = ds.start_congruence(tc, v1, v2, pairs, CongruenceKind::NatRec);
                     continue;
                 }
 
                 // Step 2.6: Positive-only pre-`whnf_core` environment congruence for same-`ExprId`
                 // `Lam`/`Pi`/`Thunk` closures differing only in a handful of live env bindings.
                 if let Some(pairs) = try_same_expr_closure_env_shortcut(env, tc, v1, v2, ds) {
-                    if pairs.len == 0 {
-                        state = DefEqValState::Return(true);
-                    } else {
-                        let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                        ds.stack.push(DefEqValFrame::RecShortcutArgs {
-                            t1: v1,
-                            t2: v2,
-                            pairs,
-                            idx: 1,
-                        });
-                        state = DefEqValState::CheckPair {
-                            v1: first.0,
-                            v2: first.1,
-                        };
-                    }
+                    state = ds.start_congruence(tc, v1, v2, pairs, CongruenceKind::Closure);
                     continue;
                 }
 
@@ -944,21 +1060,13 @@ fn is_def_eq_val_loop<'a>(
                             if let Some(pairs) =
                                 try_same_expr_closure_env_shortcut(env, tc, cur1, cur2, ds)
                             {
-                                if pairs.len == 0 {
-                                    state = DefEqValState::Return(true);
-                                } else {
-                                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                                    ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
-                                        cur1,
-                                        cur2,
-                                        pairs,
-                                        idx: 1,
-                                    });
-                                    state = DefEqValState::CheckPair {
-                                        v1: first.0,
-                                        v2: first.1,
-                                    };
-                                }
+                                state = ds.start_congruence(
+                                    tc,
+                                    cur1,
+                                    cur2,
+                                    pairs,
+                                    CongruenceKind::Binder,
+                                );
                                 continue;
                             }
                         }
@@ -1044,21 +1152,13 @@ fn is_def_eq_val_loop<'a>(
                                     tc, env, prefix, v_mark, a1_end, a1_end, a2_end,
                                 );
                                 tc.scratch.val_buf.truncate(v_mark);
-                                if pairs.len == 0 {
-                                    state = DefEqValState::Return(true);
-                                    continue;
-                                }
-                                let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                                ds.stack.push(DefEqValFrame::ProjShortcutArgs {
+                                state = ds.start_congruence(
+                                    tc,
                                     cur1,
                                     cur2,
                                     pairs,
-                                    idx: 1,
-                                });
-                                state = DefEqValState::CheckPair {
-                                    v1: first.0,
-                                    v2: first.1,
-                                };
+                                    CongruenceKind::Projection,
+                                );
                                 continue;
                             }
                         }
@@ -1210,17 +1310,13 @@ fn is_def_eq_val_loop<'a>(
                                         tc, env, None, diff_mark, diff_end,
                                     );
                                     tc.scratch.val_buf.truncate(v_mark);
-                                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                                    ds.stack.push(DefEqValFrame::DefShortcutArgs {
+                                    state = ds.start_congruence(
+                                        tc,
                                         cur1,
                                         cur2,
                                         pairs,
-                                        idx: 1,
-                                    });
-                                    state = DefEqValState::CheckPair {
-                                        v1: first.0,
-                                        v2: first.1,
-                                    };
+                                        CongruenceKind::Definition,
+                                    );
                                     continue;
                                 }
                             }
@@ -1382,7 +1478,8 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (Some(prio1), Some(prio2)) => {
-                        if prio1 > prio2 {
+                        let order = delta_order_val(env, tc, cur1, cur2, prio1, prio2);
+                        if order.is_gt() {
                             let Some(next1) =
                                 step_delta_or_native_nat_val(env, tc, cur1, cur2, collector, ds)?
                             else {
@@ -1394,7 +1491,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur2,
                                 first_iter: false,
                             };
-                        } else if prio2 > prio1 {
+                        } else if order.is_lt() {
                             let Some(next2) =
                                 step_delta_or_native_nat_val(env, tc, cur2, cur1, collector, ds)?
                             else {
@@ -1907,47 +2004,32 @@ fn is_def_eq_val_loop<'a>(
                             };
                         }
                     }
-                    DefEqValFrame::DefShortcutArgs {
+                    DefEqValFrame::Congruence {
+                        kind,
                         cur1,
                         cur2,
                         pairs,
                         idx,
                     } => {
-                        if !res {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
-                        } else if idx >= pairs.len as usize {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::Return(true);
-                        } else {
-                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqValFrame::DefShortcutArgs {
-                                cur1,
-                                cur2,
-                                pairs,
-                                idx: idx + 1,
-                            });
-                            state = DefEqValState::CheckPair {
-                                v1: next.0,
-                                v2: next.1,
-                            };
+                        let finished = !res || idx >= pairs.len as usize;
+                        if let Some(trial) = &mut ds.trial {
+                            if finished && trial.depth == ds.stack.len() {
+                                ds.trial = None;
+                            } else if !res {
+                                trial.failures += 1;
+                            }
                         }
-                    }
-                    DefEqValFrame::ProjShortcutArgs {
-                        cur1,
-                        cur2,
-                        pairs,
-                        idx,
-                    } => {
-                        if !res {
+                        if finished {
                             pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
-                        } else if idx >= pairs.len as usize {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::Return(true);
+                            state = if res {
+                                DefEqValState::Return(true)
+                            } else {
+                                kind.fallback(tc, cur1, cur2)
+                            };
                         } else {
                             let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqValFrame::ProjShortcutArgs {
+                            ds.stack.push(DefEqValFrame::Congruence {
+                                kind,
                                 cur1,
                                 cur2,
                                 pairs,
@@ -1980,109 +2062,6 @@ fn is_def_eq_val_loop<'a>(
                         } else {
                             let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
                             ds.stack.push(DefEqValFrame::FVarShortcutArgs {
-                                cur1,
-                                cur2,
-                                pairs,
-                                idx: idx + 1,
-                            });
-                            state = DefEqValState::CheckPair {
-                                v1: next.0,
-                                v2: next.1,
-                            };
-                        }
-                    }
-                    DefEqValFrame::RecShortcutArgs { t1, t2, pairs, idx } => {
-                        if !res {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::CheckPairWhnfCore { v1: t1, v2: t2 };
-                        } else if idx >= pairs.len as usize {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::Return(true);
-                        } else {
-                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqValFrame::RecShortcutArgs {
-                                t1,
-                                t2,
-                                pairs,
-                                idx: idx + 1,
-                            });
-                            state = DefEqValState::CheckPair {
-                                v1: next.0,
-                                v2: next.1,
-                            };
-                        }
-                    }
-                    DefEqValFrame::ClosureEnvShortcut {
-                        cur1,
-                        cur2,
-                        pairs,
-                        idx,
-                    } => {
-                        if !res {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = match (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)) {
-                                (
-                                    NbeVal::Lam {
-                                        expr: e1,
-                                        env: env1,
-                                        lsubst: ls1,
-                                        ..
-                                    },
-                                    NbeVal::Lam {
-                                        expr: e2,
-                                        env: env2,
-                                        lsubst: ls2,
-                                        ..
-                                    },
-                                ) => {
-                                    let env1_len = whnf::compute_env_len(tc, env1);
-                                    let env2_len = whnf::compute_env_len(tc, env2);
-                                    DefEqValState::LamValLoop {
-                                        e1,
-                                        env1,
-                                        env1_len,
-                                        ls1,
-                                        e2,
-                                        env2,
-                                        env2_len,
-                                        ls2,
-                                        saved_len: tc.local_ctx.len(),
-                                    }
-                                }
-                                (
-                                    NbeVal::Pi {
-                                        expr: e1,
-                                        env: env1,
-                                        lsubst: ls1,
-                                    },
-                                    NbeVal::Pi {
-                                        expr: e2,
-                                        env: env2,
-                                        lsubst: ls2,
-                                    },
-                                ) => {
-                                    let env1_len = whnf::compute_env_len(tc, env1);
-                                    let env2_len = whnf::compute_env_len(tc, env2);
-                                    DefEqValState::ForallValLoop {
-                                        e1,
-                                        env1,
-                                        env1_len,
-                                        ls1,
-                                        e2,
-                                        env2,
-                                        env2_len,
-                                        ls2,
-                                        saved_len: tc.local_ctx.len(),
-                                    }
-                                }
-                                _ => DefEqValState::Return(false),
-                            };
-                        } else if idx >= pairs.len as usize {
-                            pop_val_pair_slice(&mut tc.scratch.defeq_val_pair_buf, pairs);
-                            state = DefEqValState::Return(true);
-                        } else {
-                            let next = tc.scratch.defeq_val_pair_buf[pairs.start as usize + idx];
-                            ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
                                 cur1,
                                 cur2,
                                 pairs,
@@ -2575,20 +2554,13 @@ fn try_structural_fast_paths_val(
         ) => {
             if e1 == e2 {
                 if let Some(pairs) = try_same_expr_closure_env_shortcut(env, tc, v1, v2, ds) {
-                    if pairs.len == 0 {
-                        return Ok(Some(DefEqValState::Return(true)));
-                    }
-                    let first = tc.scratch.defeq_val_pair_buf[pairs.start as usize];
-                    ds.stack.push(DefEqValFrame::ClosureEnvShortcut {
-                        cur1: v1,
-                        cur2: v2,
+                    return Ok(Some(ds.start_congruence(
+                        tc,
+                        v1,
+                        v2,
                         pairs,
-                        idx: 1,
-                    });
-                    return Ok(Some(DefEqValState::CheckPair {
-                        v1: first.0,
-                        v2: first.1,
-                    }));
+                        CongruenceKind::Binder,
+                    )));
                 }
             }
             let env1_len = whnf::compute_env_len(tc, env1);

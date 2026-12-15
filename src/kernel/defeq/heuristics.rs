@@ -735,14 +735,36 @@ pub(super) fn proj_val_head_should_reduce_before_delta(
     proj_val: ValId,
     other_val: ValId,
 ) -> bool {
-    let NbeVal::NeutralProj { struct_name, pair, .. } = *tc.nbe.get_val(proj_val)
+    use crate::kernel::quot::name_matches_str_path;
+    let NbeVal::NeutralProj {
+        struct_name,
+        field_idx,
+        pair,
+    } = *tc.nbe.get_val(proj_val)
     else {
         return false;
     };
-    let struct_val = tc.nbe.get_spine(pair).arg;
+    let whnf::NbeSpine {
+        arg: struct_val,
+        prev: spine,
+    } = *tc.nbe.get_spine(pair);
     if let Some(other_head) = unwrap_val_head_const(tc, other_val) {
         if Some(other_head) == env.well_known.nat_succ
             || env.well_known.nat_bin_op(other_head).is_some()
+        {
+            return true;
+        }
+        // For x - (n + 1) vs pred (x - n) the first projection of the
+        // course-of-values recursion exposes a matching pred. Unfolding
+        // pred first can force the entire predecessor chain. These names
+        // select the order of ordinary steps and never establish equality.
+        if field_idx == 0
+            && spine != EMPTY_SPINE
+            && name_matches_str_path(env.arena, struct_name, &["PProd"])
+            && name_matches_str_path(env.arena, other_head, &["Nat", "pred"])
+            && unwrap_val_head_const(tc, struct_val).is_some_and(|head| {
+                name_matches_str_path(env.arena, head, &["Nat", "brecOn", "go"])
+            })
         {
             return true;
         }
@@ -1188,6 +1210,40 @@ pub(super) fn delta_priority_val(
     };
     let spine_len = whnf::compute_spine_len(tc, spine) as usize;
     delta_priority_for_const(env, tc.decl_cutoff, name, spine_len)
+}
+
+/// Prefer a common application head over forcing an eliminator or abbreviation.
+/// For example, unfolding a definition with body `dite ...` against `dite ...`
+/// lets ordinary congruence compare the branches without evaluating its decision.
+/// Metadata affects the order of existing delta steps only.
+#[inline]
+pub(super) fn delta_order_val(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    cur1: ValId,
+    cur2: ValId,
+    prio1: (u8, u32, u8),
+    prio2: (u8, u32, u8),
+) -> std::cmp::Ordering {
+    let order = prio1.cmp(&prio2);
+    let (higher, lower) = match (prio1.0, prio2.0) {
+        (3, 2) => (cur1, cur2),
+        (2, 3) => (cur2, cur1),
+        _ => return order,
+    };
+    if let (NbeVal::ConstLazy { name: target, .. }, NbeVal::ConstLazy { name, spine, .. }) =
+        (*tc.nbe.get_val(higher), *tc.nbe.get_val(lower))
+    {
+        if let Some(did) = env.get_registered(tc.decl_cutoff, name) {
+            let meta = env.arena.get_decl_meta(did);
+            if meta.body_head == target
+                && whnf::compute_spine_len(tc, spine) >= u32::from(meta.lam_arity)
+            {
+                return order.reverse();
+            }
+        }
+    }
+    order
 }
 
 #[derive(Clone, Copy)]

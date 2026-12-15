@@ -12,6 +12,7 @@ use crate::types::{EnvId, ExprId, LevelId, SpineId, ValId};
 use num_bigint::BigUint;
 use rustc_hash::FxHasher;
 use std::hash::{Hash, Hasher};
+use std::num::NonZeroU32;
 
 /// SplitMix64 finalizer ensuring uniform entropy in low bits for power-of-2 open addressing.
 #[inline]
@@ -55,11 +56,13 @@ impl<K: Hash> Prehashed<K> {
 /// growable (`with_growable_pow2`) modes.
 #[derive(Clone, Debug)]
 pub struct GenMap<K, V> {
-    gen: u32,
+    gen: NonZeroU32,
     len: usize,
     mask: usize,
     max_cap: usize,
-    slots: Vec<Option<(u32, K, V)>>,
+    // Zero is never a live generation. Let Option use it for empty slots,
+    // avoiding a separate discriminant on maps of plain integer handles.
+    slots: Vec<Option<(NonZeroU32, K, V)>>,
 }
 
 impl<K: Eq, V> GenMap<K, V> {
@@ -85,7 +88,7 @@ impl<K: Eq, V> GenMap<K, V> {
         let mut slots = Vec::with_capacity(init_cap);
         slots.resize_with(init_cap, || None);
         Self {
-            gen: 1,
+            gen: NonZeroU32::MIN,
             len: 0,
             mask: init_cap - 1,
             max_cap,
@@ -97,15 +100,16 @@ impl<K: Eq, V> GenMap<K, V> {
     #[inline]
     pub fn clear_o1(&mut self) {
         self.len = 0;
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
+        if let Some(next) = self.gen.checked_add(1) {
+            self.gen = next;
+        } else {
             self.reset_on_wrap();
         }
     }
 
     #[cold]
     fn reset_on_wrap(&mut self) {
-        self.gen = 1;
+        self.gen = NonZeroU32::MIN;
         for s in &mut self.slots {
             *s = None;
         }
@@ -113,7 +117,7 @@ impl<K: Eq, V> GenMap<K, V> {
 
     #[inline]
     pub fn generation(&self) -> u32 {
-        self.gen
+        self.gen.get()
     }
 
     #[inline]
@@ -158,7 +162,7 @@ impl<K: Eq, V> GenMap<K, V> {
             slots.resize_with(cap, || None);
             self.slots = slots;
             self.mask = cap - 1;
-            self.gen = 1;
+            self.gen = NonZeroU32::MIN;
             self.len = 0;
         }
     }
@@ -1028,6 +1032,17 @@ impl<V, E, S, P: EnvStorage<E>> TypedBumpArena<V, E, S, P> {
         self.vals.get_mut(id.0)
     }
 
+    /// Overwrite an existing value slot after the caller has already checked
+    /// `NbeInternTables::before_thunk_write(id)`. Avoids invalidating unrelated
+    /// cached re-interning mappings on every thunk force.
+    #[inline]
+    pub(crate) fn overwrite_val_preserving_reintern(&mut self, id: ValId, val: V) {
+        if (id.0 as usize) < self.reuse.write_floor {
+            self.prefix_writes.push(id);
+        }
+        *self.vals.get_mut(id.0) = val;
+    }
+
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
         self.allocations = self.allocations.wrapping_add(1);
@@ -1709,16 +1724,32 @@ mod tests {
     }
 
     #[test]
+    fn gen_map_handle_slots_have_no_separate_option_tag() {
+        let infer = GenMap::<u32, u32>::with_capacity_pow2(1);
+        let closed = GenMap::<u64, ValId>::with_capacity_pow2(1);
+        let env = GenMap::<(ValId, EnvId), EnvId>::with_capacity_pow2(1);
+        assert_eq!(std::mem::size_of_val(&infer.slots[0]), 12);
+        assert_eq!(std::mem::size_of_val(&closed.slots[0]), 16);
+        assert_eq!(std::mem::size_of_val(&env.slots[0]), 16);
+    }
+
+    #[test]
     fn gen_map_generation_wraparound() {
         let mut map: GenMap<u32, u32> = GenMap::with_capacity_pow2(8);
-        map.gen = u32::MAX;
+        map.insert(3, 33);
+        map.gen = NonZeroU32::MAX;
+        assert_eq!(map.get(&3), None);
         map.insert(7, 77);
         assert_eq!(map.get(&7), Some(&77));
         // Wrapping u32::MAX -> 0 resets slots and sets gen = 1.
         map.clear_o1();
         assert_eq!(map.generation(), 1);
+        assert_eq!(map.get(&3), None);
         assert_eq!(map.get(&7), None);
         assert!(map.is_empty());
+        assert!(map.slots.iter().all(Option::is_none));
+        assert_eq!(map.insert(3, 44), None);
+        assert_eq!(map.get(&3), Some(&44));
     }
 
     #[test]

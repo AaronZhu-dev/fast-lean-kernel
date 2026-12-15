@@ -859,6 +859,10 @@ fn lean_path_splitting_empty_segments_duplicate_roots_and_missing_root_tolerance
     let file_root = OleanSearchPath::new([&reg_file, &root_a]);
     let file_err = file_root.resolve("Shared.Core").unwrap_err();
     assert_eq!(file_err.code, "olean_io");
+    let load_err =
+        load_module_closure_with_private(&file_root, &["Shared.Core"], LoadOptions::default(), 1)
+            .expect_err("loader must reject a regular file as a search root");
+    assert_eq!(load_err.code, "olean_io");
 
     // Invalid module components rejected uniformly.
     for bad in [

@@ -543,6 +543,241 @@ pub(crate) fn rec_expr_is_non_recursive(
     true
 }
 
+/// Match exactly `fun motive n z s => R.{u} motive z (fun k _ => s k) n`.
+/// Neither the wrapper name nor the recursor name grants reduction privileges.
+pub(super) fn nat_cases_rec_name(
+    pool: &ExprPool<'_>,
+    body: ExprId,
+    level_params: &[NameId],
+) -> Option<NameId> {
+    let [param] = level_params else { return None };
+    let node = |e| pool.get_expr(e);
+    let app = |e| {
+        let h = node(e)?;
+        (h.tag == ExprTag::App).then_some((ExprId(h.a), ExprId(h.b)))
+    };
+    let lam = |e| {
+        let h = node(e)?;
+        (h.tag == ExprTag::Lam).then_some(ExprId(h.b))
+    };
+    let bvar = |e, i| node(e).is_some_and(|h| h.tag == ExprTag::BVar && h.a == i);
+    let (f, major) = app(body)?;
+    let (f, step) = app(f)?;
+    let (f, zero) = app(f)?;
+    let (r, motive) = app(f)?;
+    let (successor, pred) = app(lam(lam(step)?)?)?;
+    let head = node(r)?;
+    if head.tag != ExprTag::Const
+        || !bvar(motive, 3)
+        || !bvar(major, 2)
+        || !bvar(zero, 1)
+        || !bvar(successor, 2)
+        || !bvar(pred, 1)
+    {
+        return None;
+    }
+    let [level] = pool.get_const_levels(r)? else {
+        return None;
+    };
+    (pool.get_level(*level) == Some(LevelNode::Param(*param))).then_some(NameId(head.a))
+}
+
+/// Check the reduction path of the course-of-values subtraction implementation.
+/// Defer expansion only. The matcher never justifies an arithmetic result.
+#[cold]
+pub(super) fn is_brec_sub(env: &KernelEnv<'_>, tc: &TcState<'_>, name: NameId) -> bool {
+    match_brec_sub(env, tc, name).is_some()
+}
+
+fn match_brec_sub(env: &KernelEnv<'_>, tc: &TcState<'_>, name: NameId) -> Option<()> {
+    use crate::kernel::quot::name_matches_str_path;
+
+    fn app<const N: usize>(pool: &ExprPool<'_>, mut e: ExprId) -> Option<(ExprId, [ExprId; N])> {
+        let mut args = [ExprId(0); N];
+        for a in args.iter_mut().rev() {
+            let node = pool.get_expr(pool.strip_mdata(e))?;
+            if node.tag != ExprTag::App {
+                return None;
+            }
+            *a = pool.strip_mdata(ExprId(node.b));
+            e = ExprId(node.a);
+        }
+        Some((pool.strip_mdata(e), args))
+    }
+
+    let pool = &tc.pool;
+    let lam = |mut e: ExprId, n| {
+        for _ in 0..n {
+            let node = pool.get_expr(pool.strip_mdata(e))?;
+            if node.tag != ExprTag::Lam {
+                return None;
+            }
+            e = ExprId(node.b);
+        }
+        Some(pool.strip_mdata(e))
+    };
+    let bvar = |e, i| {
+        pool.get_expr(e)
+            .is_some_and(|h| h.tag == ExprTag::BVar && h.a == i)
+    };
+    let fst = |e| {
+        let h = pool.get_expr(e)?;
+        (h.tag == ExprTag::Proj
+            && h.b == 0
+            && name_matches_str_path(env.arena, NameId(h.a), &["PProd"]))
+        .then(|| pool.strip_mdata(ExprId(h.c)))
+    };
+    let def = |n| {
+        let id = env.get_registered(tc.decl_cutoff, n)?;
+        let Decl::Definition {
+            val,
+            level_params,
+            safety: DefinitionSafety::Safe,
+            ..
+        } = env.arena.get_decl(id)
+        else {
+            return None;
+        };
+        Some((*val, level_params.as_ref()))
+    };
+    let named = |e, path: &[&str]| {
+        let h = pool.get_expr(e)?;
+        let n = NameId(h.a);
+        (h.tag == ExprTag::Const && name_matches_str_path(env.arena, n, path)).then_some(n)
+    };
+
+    // sub x y = brecOn.{1} motive y sub._f x
+    let (val, []) = def(name)? else { return None };
+    let (brec, [_, y, step, x]) = app(pool, lam(val, 2)?)?;
+    let [one] = pool.get_const_levels(brec)? else {
+        return None;
+    };
+    if !bvar(x, 1) || !bvar(y, 0) || pool.get_level(*one)? != LevelNode::Succ(LevelId::ZERO) {
+        return None;
+    }
+    let (brec_val, [u]) = def(named(brec, &["Nat", "brecOn"])?)? else {
+        return None;
+    };
+    let (step_val, []) = def(named(step, &["Nat", "sub", "_f"])?)? else {
+        return None;
+    };
+
+    // brecOn m n f = (brecOn.go.{u} m n f).1. Check the major argument of go itself.
+    let (go, [m, n, f]) = app(pool, fst(lam(brec_val, 3)?)?)?;
+    let [level] = pool.get_const_levels(go)? else {
+        return None;
+    };
+    if !bvar(m, 2) || !bvar(n, 1) || !bvar(f, 0) || pool.get_level(*level)? != LevelNode::Param(*u)
+    {
+        return None;
+    }
+    let (go_val, [v]) = def(named(go, &["Nat", "brecOn", "go"])?)? else {
+        return None;
+    };
+    let body = lam(go_val, 3)?;
+    let (rec, [_, _, minor, major]) = app(pool, body)?;
+    let info = env.get_rec(tc.decl_cutoff, named(rec, &["Nat", "rec"])?)?;
+    let [level] = pool.get_const_levels(rec)? else {
+        return None;
+    };
+    let LevelNode::Max(a, b) = pool.get_level(*level)? else {
+        return None;
+    };
+    if !bvar(major, 1)
+        || info.is_unsafe
+        || info.level_params.len() != 1
+        || info.all.as_ref() != [env.well_known.nat?]
+        || !((a == *one && pool.get_level(b)? == LevelNode::Param(*v))
+            || (b == *one && pool.get_level(a)? == LevelNode::Param(*v)))
+        || !body_reaches_recursive_rec(env, pool, tc.decl_cutoff, body)
+    {
+        return None;
+    }
+
+    // go (succ k) projects the call f (succ k) ih in the first field.
+    let (pair, [_, _, next, tail]) = app(pool, lam(minor, 2)?)?;
+    let (call_f, [successor, ih]) = app(pool, next)?;
+    let (ctor, [k]) = app(pool, successor)?;
+    let pair_name = named(pair, &["PProd", "mk"])?;
+    let product = env.get_ctor(tc.decl_cutoff, pair_name)?;
+    if product.is_unsafe
+        || product.name != pair_name
+        || product.cidx != 0
+        || product.num_params != 2
+        || product.num_fields != 2
+        || product.level_params.len() != 2
+        || pool.get_const_levels(pair)?.len() != 2
+        || !name_matches_str_path(env.arena, product.indep_ind, &["PProd"])
+        || named(ctor, &["Nat", "succ"])? != env.well_known.nat_succ?
+        || !bvar(call_f, 2)
+        || !bvar(k, 1)
+        || !bvar(ih, 0)
+        || !bvar(tail, 0)
+    {
+        return None;
+    }
+
+    // sub._f n below x matches x and n. Its successor arm must compute
+    // pred (below.1 x) using the captured recursive result.
+    let (matcher, [_, x, n, _, succ, below]) = app(pool, lam(step_val, 3)?)?;
+    let (pred, [call]) = app(pool, lam(succ, 3)?)?;
+    let (projection, [arg]) = app(pool, call)?;
+    let (pred_val, []) = def(named(pred, &["Nat", "pred"])?)? else {
+        return None;
+    };
+    let (mul_val, [mul_u]) = def(named(matcher, &["Nat", "mul", "match_1"])?)? else {
+        return None;
+    };
+    // The positive subtraction branch demands the previous result only if
+    // pred actually matches its argument. Check the two generated eliminators
+    // through casesOn, including the forwarded major and successor branches.
+    let (pow, [_, input, at_zero, at_succ]) = app(pool, lam(pred_val, 1)?)?;
+    let (pow_val, [pow_u]) = def(named(pow, &["Nat", "pow", "match_1"])?)? else {
+        return None;
+    };
+    let (cases, [_, second, zero_arm, succ_arm]) = app(pool, lam(mul_val, 5)?)?;
+    let (z, [zx]) = app(pool, zero_arm)?;
+    let (s, [sx, sk]) = app(pool, lam(succ_arm, 1)?)?;
+    let (pcases, [_, number, pzero, psucc]) = app(pool, lam(pow_val, 4)?)?;
+    let (pz, [unit]) = app(pool, pzero)?;
+    let (ps, [pk]) = app(pool, lam(psucc, 1)?)?;
+    let cases_name = named(cases, &["Nat", "casesOn"])?;
+    let (cases_val, case_params) = def(cases_name)?;
+    let forwards = |e, param| matches!(pool.get_const_levels(e), Some([l]) if pool.get_level(*l) == Some(LevelNode::Param(param)));
+    let dispatch = nat_cases_rec_name(pool, lam(cases_val, 4)?, case_params)?;
+    if dispatch != info.name
+        || named(pcases, &["Nat", "casesOn"])? != cases_name
+        || !forwards(cases, *mul_u)
+        || !forwards(pcases, *pow_u)
+        || !bvar(second, 2)
+        || !bvar(z, 1)
+        || !bvar(zx, 3)
+        || !bvar(s, 1)
+        || !bvar(sx, 4)
+        || !bvar(sk, 0)
+        || !bvar(number, 2)
+        || !bvar(pz, 1)
+        || named(unit, &["Unit", "unit"]).is_none()
+        || !bvar(ps, 1)
+        || !bvar(pk, 0)
+    {
+        return None;
+    }
+    (pool.get_const_levels(step)?.is_empty()
+        && pool.get_const_levels(pred)?.is_empty()
+        && pool.get_const_levels(matcher)? == [*one]
+        && pool.get_const_levels(pow)? == [*one]
+        && bvar(input, 0)
+        && pool.get_expr(lam(at_zero, 1)?)?.loose_bvar_range == 0
+        && bvar(lam(at_succ, 1)?, 0)
+        && bvar(x, 0)
+        && bvar(n, 2)
+        && bvar(below, 1)
+        && bvar(arg, 2)
+        && bvar(fst(projection)?, 0))
+    .then_some(())
+}
+
 #[cold]
 pub(super) fn analyze_fast_decl(
     env: &KernelEnv<'_>,
@@ -596,6 +831,7 @@ pub(super) fn analyze_fast_decl(
             used_args: meta.used_args,
             body_has_lparam: false,
             memoize: false,
+            nat_cases: None,
         };
     };
 
@@ -690,6 +926,11 @@ pub(super) fn analyze_fast_decl(
         used_args: meta.used_args,
         body_has_lparam,
         memoize,
+        nat_cases: if peeled == 4 && !memoize && meta.used_args == 15 && body_has_lparam {
+            nat_cases_rec_name(pool, body, level_params)
+        } else {
+            None
+        },
     }
 }
 

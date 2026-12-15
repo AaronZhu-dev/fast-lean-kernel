@@ -5857,6 +5857,7 @@ fn redteam_issue268_kproof_root_preserves_leading_whitespace_in_dir_path() {
 }
 
 
+#[cfg(target_os = "linux")]
 fn build_multi_decl_pure_kproof(mod_name: &str, count: usize) -> Vec<u8> {
     let mut b = KProofBuilder::new();
     let n_mod = b.name_path(&[mod_name]);

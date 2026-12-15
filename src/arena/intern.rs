@@ -37,11 +37,19 @@ struct InternTable {
     slots: Vec<u32>,
     len: usize,
     id_mask: u32,
+    // Unless EMPTY_SLOT, IDs are exactly dense_start..dense_start + len,
+    // each present once. Only consecutive appends and tail removals preserve it.
+    dense_start: u32,
 }
 
 impl Default for InternTable {
     fn default() -> Self {
-        Self { slots: Vec::new(), len: 0, id_mask: PACKED_ID_MASK }
+        Self {
+            slots: Vec::new(),
+            len: 0,
+            id_mask: PACKED_ID_MASK,
+            dense_start: EMPTY_SLOT,
+        }
     }
 }
 
@@ -59,9 +67,20 @@ impl InternTable {
             .expect("InternTable capacity overflow");
         Self {
             slots: vec![EMPTY_SLOT; cap],
-            len: 0,
-            id_mask: PACKED_ID_MASK,
+            ..Self::default()
         }
+    }
+
+    #[inline]
+    fn record_insert(&mut self, id: u32) {
+        if self.len == 0 {
+            self.dense_start = id;
+        } else if id.checked_sub(self.len as u32) != Some(self.dense_start) {
+            // A sparse or repeated ID invalidates the range even if a future
+            // insertion would make max - min + 1 equal to the entry count.
+            self.dense_start = EMPTY_SLOT;
+        }
+        self.len += 1;
     }
 
     #[inline]
@@ -109,7 +128,7 @@ impl InternTable {
         {
             debug_assert_eq!(self.slots[empty_idx], EMPTY_SLOT);
             self.slots[empty_idx] = id | (((hash >> 32) as u32) & !self.id_mask);
-            self.len += 1;
+            self.record_insert(id);
             return;
         }
         self.insert_unique(hash, id, rehash_fn);
@@ -117,9 +136,7 @@ impl InternTable {
 
     #[inline]
     fn drop_storage(&mut self) {
-        self.slots = Vec::new();
-        self.len = 0;
-        self.id_mask = PACKED_ID_MASK;
+        *self = Self::default();
     }
 
     #[inline]
@@ -136,7 +153,7 @@ impl InternTable {
         loop {
             if self.slots[idx] == EMPTY_SLOT {
                 self.slots[idx] = id | (((hash >> 32) as u32) & !self.id_mask);
-                self.len += 1;
+                self.record_insert(id);
                 return;
             }
             idx = (idx + 1) & mask;
@@ -165,15 +182,26 @@ impl InternTable {
         debug_assert!(new_cap.is_power_of_two());
         let mut new_slots = vec![EMPTY_SLOT; new_cap];
         let mask = new_cap - 1;
-        for &slot in &self.slots {
-            if slot != EMPTY_SLOT {
-                let id = slot & self.id_mask;
-                let h = rehash_fn(id);
-                let mut idx = (h as usize) & mask;
-                while new_slots[idx] != EMPTY_SLOT {
-                    idx = (idx + 1) & mask;
+        let mut reinsert = |id: u32| {
+            let h = rehash_fn(id);
+            let mut idx = (h as usize) & mask;
+            while new_slots[idx] != EMPTY_SLOT {
+                idx = (idx + 1) & mask;
+            }
+            new_slots[idx] = id | (((h >> 32) as u32) & !self.id_mask);
+        };
+
+        // Consecutive IDs let us read the arena sequentially, without first
+        // scanning the old table or chasing a random arena node per slot.
+        if self.dense_start != EMPTY_SLOT {
+            for offset in 0..self.len as u32 {
+                reinsert(self.dense_start + offset);
+            }
+        } else {
+            for &slot in &self.slots {
+                if slot != EMPTY_SLOT {
+                    reinsert(slot & self.id_mask);
                 }
-                new_slots[idx] = id | (((h >> 32) as u32) & !self.id_mask);
             }
         }
         self.slots = new_slots;
@@ -184,6 +212,7 @@ impl InternTable {
         self.slots.fill(EMPTY_SLOT);
         self.len = 0;
         self.id_mask = PACKED_ID_MASK;
+        self.dense_start = EMPTY_SLOT;
     }
 
     /// Remove `id` (hashed at `hash`) using backward-shift deletion so open-addressing
@@ -222,6 +251,9 @@ impl InternTable {
             cur = (cur + 1) & mask;
         }
         self.len -= 1;
+        if id.checked_sub(self.len as u32) != Some(self.dense_start) {
+            self.dense_start = EMPTY_SLOT;
+        }
         true
     }
 
@@ -265,7 +297,8 @@ impl InternTable {
                     self.insert_unique(h, id as u32, &rehash_fn);
                 }
             } else {
-                for id in ckpt_len..old_len {
+                // Pop the suffix in reverse so a dense prefix stays dense.
+                for id in (ckpt_len..old_len).rev() {
                     if !indexed(id) {
                         continue;
                     }
@@ -2228,6 +2261,60 @@ impl GlobalArena {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_grow_reads_ids_in_order_even_across_fingerprint_widening() {
+        let hash = |id: u32| mix64(u64::from(id));
+        let first = PACKED_ID_MASK - 16;
+        let end = PACKED_ID_MASK + 16;
+        let mut table = InternTable::default();
+        for id in first..end {
+            table.insert_unique(hash(id), id, hash);
+        }
+        let next = std::cell::Cell::new(first);
+        table.grow(128, |id| {
+            assert_eq!(id, next.get());
+            next.set(id + 1);
+            hash(id)
+        });
+        assert_eq!(next.get(), end);
+        for id in first..end {
+            assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
+        }
+    }
+
+    #[test]
+    fn grow_does_not_invent_ids_when_a_duplicate_hides_a_hole() {
+        let hash = |id: u32| mix64(u64::from(id));
+        let mut table = InternTable::default();
+        // A repeated ID paired with a hole defeats a min/max/count test.
+        for id in [1, 2, 2, 4] {
+            let empty = table.find_or_slot(hash(id), |_| false).unwrap_err();
+            table.insert_at_or_grow(empty, hash(id), id, hash);
+        }
+        table.grow(128, |id| {
+            assert_ne!(id, 3);
+            hash(id)
+        });
+        let mut ids: Vec<_> = table
+            .slots
+            .iter()
+            .copied()
+            .filter(|&slot| slot != EMPTY_SLOT)
+            .map(|slot| slot & table.id_mask)
+            .collect();
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2, 2, 4]);
+
+        table.clear_slots();
+        for id in 0..32 {
+            table.insert_unique(hash(id), id, hash);
+        }
+        table.rollback_range(0, 27, 32, |_| true, hash);
+        assert_eq!(table.dense_start, 0);
+        assert!(table.remove(hash(4), 4, hash));
+        assert_eq!(table.dense_start, EMPTY_SLOT);
+    }
 
     #[test]
     fn implicit_pairs_preserve_order_tag_and_first_binder() {

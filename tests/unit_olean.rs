@@ -1131,10 +1131,8 @@ fn issue249_kproof_rejects_leaf_symlink_via_o_nofollow() {
 
 #[test]
 fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
-    use fast_lean_kernel::io::check_file;
     use fast_lean_kernel::parse::ndjson::{parse_ndjson_file_bounded, read_ndjson_file_bounded};
     use fast_lean_kernel::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES;
-    use fast_lean_kernel::types::KernelOutcome;
 
     const {
         assert!(
@@ -1191,6 +1189,9 @@ fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
     //    FIFOs (direct or via symlink) remain rejected without blocking.
     #[cfg(unix)]
     {
+        use fast_lean_kernel::io::check_file;
+        use fast_lean_kernel::types::KernelOutcome;
+
         let link_file = tmp.join("alias.ndjson");
         std::os::unix::fs::symlink(&file, &link_file).expect("create file symlink");
         let ok_sym = read_ndjson_file_bounded(&link_file, 1024)

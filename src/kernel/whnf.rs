@@ -165,8 +165,14 @@ impl NbeLevelStore {
         }
         if self.substs.len() > mark.substs_len {
             self.substs.truncate(mark.substs_len);
-            let limit = mark.substs_len as u32;
-            self.subst_intern.retain_current(|_, id| id.0 <= limit);
+            if mark.substs_len == 0 {
+                // Empty substitutions are never interned. Top-level calls can discard
+                // every entry without scanning a table sized by a previous proof.
+                self.subst_intern.clear_o1();
+            } else {
+                let limit = mark.substs_len as u32;
+                self.subst_intern.retain_current(|_, id| id.0 <= limit);
+            }
         }
     }
 
@@ -441,6 +447,8 @@ enum FastDecl {
         /// (e.g. `List.brecOn`, `List.brecOn.go`, `List.get?Internal`, `Nat.brecOn.go`), enabling
         /// canonical value-level application memoization during `DeltaMode::Full`.
         memoize: bool,
+        /// Syntax-only candidate. The actual recursor is checked at the active cutoff.
+        nat_cases: Option<NameId>,
     },
     /// No leading lambdas (arity 0).
     ZeroArity {
@@ -814,6 +822,9 @@ pub(crate) struct NbeInternTables {
     env_marks: InternMarks,
     spine_marks: InternMarks,
     intern_gen: u32,
+    // Positive entries describe an immutable path ending at a neutral head.
+    // A negative entry is only a hint to run the general evaluator.
+    stuck_chains: GenMap<ValId, bool>,
 }
 
 impl NbeInternTables {
@@ -836,6 +847,7 @@ impl NbeInternTables {
             env_marks: InternMarks::default(),
             spine_marks: InternMarks::default(),
             intern_gen: 1,
+            stuck_chains: GenMap::with_growable_pow2(32, 1 << 14),
         }
     }
 
@@ -881,6 +893,7 @@ impl NbeInternTables {
         if let Some(work) = self.reintern.as_mut() {
             work.valid = false;
         }
+        self.stuck_chains.clear_o1();
         self.env_intern.clear_o1();
         self.spine_intern.clear_o1();
         self.thunk_intern.clear_o1();
@@ -901,7 +914,23 @@ impl NbeInternTables {
         }
     }
 
+    #[inline]
+    pub(crate) fn before_thunk_write(&mut self, source: ValId) {
+        // A mapped thunk can be reachable through any number of cached
+        // environments, spines and parents. Invalidate all three together.
+        // Newly allocated, unrelated thunks don't affect those mappings.
+        if let Some(work) = self.reintern.as_mut() {
+            if work.valid && work.vals.get(source.0).is_some() {
+                work.valid = false;
+            }
+        }
+    }
+
     pub(crate) fn shrink_if_bloated(&mut self) {
+        if let Some(work) = self.reintern.as_mut() {
+            work.shrink();
+        }
+        self.stuck_chains.shrink_to_if_gt(1 << 12, 32);
         self.env_intern.shrink_to_if_gt(1 << 13, 64);
         self.spine_intern.shrink_to_if_gt(1 << 13, 64);
         self.thunk_intern.shrink_to_if_gt(1 << 13, 64);
@@ -1102,6 +1131,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     tc.nbe.end_reuse_scope(previous);
     tc.scratch.big_nat_free = previous_big;
     tc.scratch.val_buf.truncate(val_mark);
+    tc.scratch.nbe_intern.stuck_chains.clear_o1();
     tc.nbe.rollback(nbe_mark);
     tc.scratch.nbe_levels.rollback(nbe_level_mark);
     tc.scratch.big_nats.truncate(big_nat_mark);
@@ -1844,7 +1874,7 @@ pub(crate) use eval::step_proj_val_once_whnf_core;
 use eval::*;
 use recursor::*;
 pub(crate) use readback::compute_env_len;
-pub(crate) use readback::canonical_readback_pair;
+pub(crate) use readback::{try_canonical_readback_pair, CANONICAL_READBACK_MEMO_CAP};
 pub(crate) use readback::ReadbackScratch;
 pub(crate) use readback::unwrap_app_spine_into;
 pub(crate) use readback::expand_lit_str;
@@ -2018,60 +2048,71 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
     result
 }
 
-// Most walks touch short consecutive runs of arena handles. Index those
-// directly, keeping *all* collisions in the overflow map. Evicting a result
-// would change the visit budget and could turn a DAG into exponential work.
+/// One entry per local handle within a stable interning generation.
+/// Never discard a child mapping until its parents have been processed.
+/// An unusually high handle goes into the sparse table instead of forcing
+/// a vector proportional to the size of the entire worker arena.
 #[derive(Debug)]
 struct ReinternMemo<T> {
-    occupied: u64,
-    slots: [(u32, T); 64],
-    overflow: FxHashMap<u32, T>,
+    dense: Vec<(u32, T)>,
+    sparse: FxHashMap<u32, T>,
+    stamp: u32,
 }
 
 impl<T: Copy + Default> Default for ReinternMemo<T> {
     fn default() -> Self {
         Self {
-            occupied: 0,
-            slots: [(0, T::default()); 64],
-            overflow: FxHashMap::default(),
+            dense: Vec::new(),
+            sparse: FxHashMap::default(),
+            stamp: 1,
         }
     }
 }
 
-impl<T: Copy> ReinternMemo<T> {
-    #[inline]
+impl<T: Copy + Default> ReinternMemo<T> {
+    // At most 4 MiB of indexed entries for each of the three handle types.
+    const LIMIT: usize = 1 << 19;
+
+    #[inline(always)]
     fn get(&self, key: u32) -> Option<T> {
-        let i = (key & 63) as usize;
-        if self.occupied & (1 << i) == 0 {
-            None
-        } else if self.slots[i].0 == key {
-            Some(self.slots[i].1)
-        } else {
-            self.overflow.get(&key).copied()
+        if (key as usize) >= Self::LIMIT {
+            return self.sparse.get(&key).copied();
         }
+        self.dense
+            .get(key as usize)
+            .and_then(|&(stamp, v)| (stamp == self.stamp).then_some(v))
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert(&mut self, key: u32, value: T) {
-        let i = (key & 63) as usize;
-        if self.occupied & (1 << i) == 0 {
-            self.occupied |= 1 << i;
-            self.slots[i] = (key, value);
-        } else {
-            self.overflow.insert(key, value);
+        if (key as usize) >= Self::LIMIT {
+            self.sparse.insert(key, value);
+            return;
         }
+        let idx = key as usize;
+        if idx >= self.dense.len() {
+            self.dense
+                .resize((idx + 1).next_power_of_two(), (0, T::default()));
+        }
+        self.dense[idx] = (self.stamp, value);
     }
 
-    fn trim(&mut self) {
-        if self.overflow.capacity() > 1024 {
-            self.overflow = FxHashMap::default();
+    fn shrink(&mut self) {
+        if self.dense.capacity() > 16384 {
+            self.dense = Vec::new();
+        }
+        if self.sparse.capacity() > 1024 {
+            self.sparse = FxHashMap::default();
         }
     }
 
     fn clear(&mut self) {
-        self.occupied = 0;
-        self.trim();
-        self.overflow.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.dense.clear();
+            self.stamp = 1;
+        }
+        self.sparse.clear();
     }
 }
 
@@ -2082,11 +2123,19 @@ struct ReinternScratch {
     envs: ReinternMemo<EnvId>,
     spines: ReinternMemo<SpineId>,
     stack: Vec<ReinternFrame>,
+    projected: Vec<ValId>,
 }
 
 #[derive(Debug)]
 enum ReinternFrame {
     Closure(ValId),
+    ClosureProj {
+        id: ValId,
+        mask: u64,
+        needed: u32,
+        start: u32,
+        done: u32,
+    },
     Head(ValId),
     Projection(ValId, ValId),
     Project(ValId, SpineId),
@@ -2103,30 +2152,59 @@ impl ReinternScratch {
         self.envs.clear();
         self.spines.clear();
         self.stack.clear();
+        self.projected.clear();
     }
 
-    // Successive stuck reductions can return overlapping DAGs. Reuse exact
-    // translations until a thunk write, rollback or intern reset. Keep all
-    // collisions during a walk, then drop oversized maps at the old limit.
-    fn finish(&mut self) {
-        if self.stack.is_empty() {
-            // Short walks rarely overlap. Carrying them forward fills the
-            // direct slots and forces subsequent small walks into hash maps.
-            // Admit only walks with at least a direct table's worth of spills.
-            let spills = self.vals.overflow.len()
-                + self.envs.overflow.len()
-                + self.spines.overflow.len();
-            self.valid = spills >= self.vals.slots.len();
-            self.vals.trim();
-            self.envs.trim();
-            self.spines.trim();
-        } else {
-            // Budget exit: discard the entire partial traversal.
-            self.clear();
-        }
+    fn shrink(&mut self) {
+        self.valid = false;
+        self.vals.shrink();
+        self.envs.shrink();
+        self.spines.shrink();
         if self.stack.capacity() > 512 {
             self.stack = Vec::new();
         }
+        if self.projected.capacity() > 512 {
+            self.projected = Vec::new();
+        }
+    }
+
+    // Successive stuck reductions can return overlapping DAGs. Reuse exact
+    // postorder translations until a mapped thunk write, rollback, or GC.
+    // On budget exit, keep already-completed subgraphs and clear only pending stacks.
+    fn finish(&mut self) {
+        self.valid = true;
+        self.stack.clear();
+        if self.stack.capacity() > 512 {
+            self.stack = Vec::new();
+        }
+        self.projected.clear();
+        if self.projected.capacity() > 512 {
+            self.projected = Vec::new();
+        }
+    }
+
+    #[inline]
+    fn intern_closure(tc: &mut TcState<'_>, id: ValId, env: EnvId) -> ValId {
+        let val = match *tc.nbe.get_val(id) {
+            NbeVal::Lam { expr, lsubst, .. } => NbeVal::Lam { expr, lsubst, env },
+            NbeVal::Pi { expr, lsubst, .. } => NbeVal::Pi { expr, lsubst, env },
+            NbeVal::Thunk { expr, lsubst, .. } => NbeVal::Thunk {
+                expr,
+                lsubst,
+                env,
+                alloc_delta: DeltaMode::Off,
+            },
+            NbeVal::Sort(_)
+            | NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::ConstLazy { .. }
+            | NbeVal::MemoConst { .. }
+            | NbeVal::NeutralFVar { .. }
+            | NbeVal::NeutralBVar { .. }
+            | NbeVal::NeutralProj { .. } => unreachable!("closure frame"),
+        };
+        intern_val(tc, val)
     }
 
     // Descend in the original order (tail before argument). A parent takes
@@ -2138,6 +2216,9 @@ impl ReinternScratch {
             Env(EnvId),
             Spine(SpineId),
         }
+        // Projections of different closures may reference the same env. Bound
+        // their total cost separately, then fall back to the shared env walk.
+        let mut projection_left = remaining;
         let mut next = Node::Val(root);
         'visit: loop {
             let mut result = match next {
@@ -2171,12 +2252,62 @@ impl ReinternScratch {
                                 next = Node::Spine(spine);
                                 continue;
                             }
-                            NbeVal::Lam { env, .. }
-                            | NbeVal::Pi { env, .. }
-                            | NbeVal::Thunk { env, .. } => {
-                                self.stack.push(Closure(id));
-                                next = Node::Env(env);
-                                continue;
+                            NbeVal::Lam { expr, env, .. }
+                            | NbeVal::Pi { expr, env, .. }
+                            | NbeVal::Thunk { expr, env, .. } => {
+                                // A few referenced variables can retain an entire recursion tree.
+                                // Only project environments with an exact mask and no unbound
+                                // indices, since changing their length shifts loose variables.
+                                if env != EMPTY_ENV {
+                                    let len = tc.nbe.get_env(env).len;
+                                    if let Some(mask) = get_expr_used_bvars(tc, expr) {
+                                        let needed = 64 - mask.leading_zeros();
+                                        if needed <= len
+                                            && mask.count_ones() < len
+                                            && needed as usize <= projection_left
+                                        {
+                                            projection_left -= needed as usize;
+                                            if needed == 0 {
+                                                let v = Self::intern_closure(tc, id, EMPTY_ENV);
+                                                self.vals.insert(id.0, v);
+                                                // Fall through to continuation loop with Node::Val(v).
+                                                Node::Val(v)
+                                            } else {
+                                                let start = self.projected.len() as u32;
+                                                let mut cur = env;
+                                                for i in 0..needed {
+                                                    let frame = *tc.nbe.get_env(cur);
+                                                    if mask & (1u64 << i) != 0 {
+                                                        self.projected.push(frame.val);
+                                                    }
+                                                    cur = frame.prev;
+                                                }
+                                                let first = self.projected[start as usize];
+                                                self.stack.push(ClosureProj {
+                                                    id,
+                                                    mask,
+                                                    needed,
+                                                    start,
+                                                    done: 0,
+                                                });
+                                                next = Node::Val(first);
+                                                continue;
+                                            }
+                                        } else {
+                                            self.stack.push(Closure(id));
+                                            next = Node::Env(env);
+                                            continue;
+                                        }
+                                    } else {
+                                        self.stack.push(Closure(id));
+                                        next = Node::Env(env);
+                                        continue;
+                                    }
+                                } else {
+                                    self.stack.push(Closure(id));
+                                    next = Node::Env(env);
+                                    continue;
+                                }
                             }
                             NbeVal::NeutralProj { pair, .. } => {
                                 let sp = *tc.nbe.get_spine(pair);
@@ -2276,26 +2407,47 @@ impl ReinternScratch {
                         Node::Val(v)
                     }
                     (Some(Closure(id)), Node::Env(env)) => {
-                        let val = match *tc.nbe.get_val(id) {
-                            NbeVal::Lam { expr, lsubst, .. } => NbeVal::Lam { expr, lsubst, env },
-                            NbeVal::Pi { expr, lsubst, .. } => NbeVal::Pi { expr, lsubst, env },
-                            NbeVal::Thunk { expr, lsubst, .. } => NbeVal::Thunk {
-                                expr,
-                                lsubst,
-                                env,
-                                alloc_delta: DeltaMode::Off,
-                            },
-                            NbeVal::Sort(_)
-                            | NbeVal::LitNatSmall(_)
-                            | NbeVal::LitNatBig(_)
-                            | NbeVal::LitStr(_)
-                            | NbeVal::ConstLazy { .. }
-                            | NbeVal::MemoConst { .. }
-                            | NbeVal::NeutralFVar { .. }
-                            | NbeVal::NeutralBVar { .. }
-                            | NbeVal::NeutralProj { .. } => unreachable!("closure frame"),
-                        };
-                        let v = intern_val(tc, val);
+                        let v = Self::intern_closure(tc, id, env);
+                        self.vals.insert(id.0, v);
+                        Node::Val(v)
+                    }
+                    (
+                        Some(ClosureProj {
+                            id,
+                            mask,
+                            needed,
+                            start,
+                            done,
+                        }),
+                        Node::Val(mapped),
+                    ) => {
+                        self.projected[(start + done) as usize] = mapped;
+                        let next_done = done + 1;
+                        if ((start + next_done) as usize) < self.projected.len() {
+                            let next_val = self.projected[(start + next_done) as usize];
+                            self.stack.push(ClosureProj {
+                                id,
+                                mask,
+                                needed,
+                                start,
+                                done: next_done,
+                            });
+                            next = Node::Val(next_val);
+                            continue 'visit;
+                        }
+                        let mut e = EMPTY_ENV;
+                        for i in (0..needed).rev() {
+                            let val = if mask & (1u64 << i) != 0 {
+                                self.projected.pop().expect("projected live slot")
+                            } else {
+                                // Keep the de Bruijn indices of live slots. The highest
+                                // bit is live, so a hole always has a preceding frame.
+                                tc.nbe.get_env(e).val
+                            };
+                            e = intern_env(tc, val, e, needed - i);
+                        }
+                        debug_assert_eq!(self.projected.len(), start as usize);
+                        let v = Self::intern_closure(tc, id, e);
                         self.vals.insert(id.0, v);
                         Node::Val(v)
                     }
@@ -2931,6 +3083,11 @@ fn is_manifestly_stuck_fvar(tc: &TcState<'_>, val: ValId) -> bool {
         }
         NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
     }
+}
+
+#[inline]
+fn exceeds_subtraction_spine(n: NatArg) -> bool {
+    !matches!(n, NatArg::Small(k) if u32::try_from(k).is_ok())
 }
 
 #[inline]

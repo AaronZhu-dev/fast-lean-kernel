@@ -161,7 +161,14 @@ fn drain_mark_queue(
     }
 }
 
+enum NestedReuse {
+    Enclosing,
+    Borrowed,
+    Suspended(crate::arena::scratch::ReuseSlots),
+}
+
 pub(crate) struct Collector {
+    reuse: NestedReuse,
     floor: TypedBumpMark,
     big_floor: usize,
     last: u64,
@@ -179,6 +186,7 @@ pub(crate) struct Collector {
 impl Collector {
     pub(crate) fn new(tc: &TcState<'_>) -> Self {
         Self {
+            reuse: NestedReuse::Enclosing,
             floor: tc.nbe.mark(),
             big_floor: tc.scratch.big_nats.len(),
             last: tc.nbe.allocations(),
@@ -191,6 +199,29 @@ impl Collector {
             spines_bits: Vec::new(),
             bigs_bits: Vec::new(),
             pending: Vec::new(),
+        }
+    }
+
+    /// A non-rolling-back type/prop helper can consume slots already known to
+    /// be dead in its caller. While borrowing these slots, no local collection
+    /// may recycle handles. A long-running helper switches to a private suffix
+    /// at its first collection boundary, protecting the entire prefix then in
+    /// use, including newly populated holes and their dependencies.
+    pub(super) fn nested(tc: &mut TcState<'_>) -> Self {
+        let free = tc.nbe.reuse_slots();
+        let reuse = if free.vals.is_empty() && free.envs.is_empty() && free.spines.is_empty() {
+            NestedReuse::Suspended(tc.nbe.begin_reuse_scope())
+        } else {
+            NestedReuse::Borrowed
+        };
+        let mut result = Self::new(tc);
+        result.reuse = reuse;
+        result
+    }
+
+    pub(super) fn finish_nested(self, tc: &mut TcState<'_>) {
+        if let NestedReuse::Suspended(previous) = self.reuse {
+            tc.nbe.end_reuse_scope(previous);
         }
     }
 
@@ -233,6 +264,15 @@ impl Collector {
         lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
         defeq_gc: Option<&mut DefEqGcRoots<'_>>,
     ) {
+        if matches!(self.reuse, NestedReuse::Borrowed) {
+            // A borrowed handle may point anywhere in the current pool. Set
+            // the floor *after* those writes, then suspend the unused holes
+            // before allocating the first collectable suffix node.
+            let previous = tc.nbe.begin_reuse_scope();
+            *self = Self::new(tc);
+            self.reuse = NestedReuse::Suspended(previous);
+            return;
+        }
         let n_vals = tc.nbe.vals.len() - self.floor.vals;
         let n_envs = tc.nbe.envs.len() - self.floor.envs;
         let n_spines = tc.nbe.spines.len() - self.floor.spines;
@@ -695,6 +735,209 @@ mod tests {
         }
         println!("SMALL_LIVE_SUFFIX collections={} samples={samples:?}", samples.len());
         tc.nbe.end_reuse_scope(previous);
+    }
+
+    fn collect_from_one_root(gc: &mut Collector, tc: &mut TcState<'_>, root: ValId) {
+        let empty = GenMap::with_capacity_pow2(16);
+        gc.collect(tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+    }
+
+    fn drain_free_slots(slots: &crate::arena::scratch::FreeSlots) -> Vec<u32> {
+        let mut copy = slots.clone();
+        let mut out = Vec::new();
+        while let Some(id) = copy.pop() {
+            out.push(id);
+        }
+        out.reverse();
+        out
+    }
+
+    #[test]
+    fn nested_short_helper_consumes_only_borrowed_handles() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut outer = Collector::new(&tc);
+        let root = tc.nbe.alloc_val(NbeVal::LitNatSmall(111));
+        let old_arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(112));
+        let old_spine = tc.nbe.alloc_spine(NbeSpine { arg: old_arg, prev: EMPTY_SPINE });
+        let old = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 1, spine: old_spine });
+        let canonical = reintern_val_dag(&mut tc, old);
+        let old_env = intern_env(&mut tc, old, EMPTY_ENV, 1);
+        intern_env(&mut tc, canonical, old_env, 2);
+        assert!(tc.scratch.nbe_intern.is_val_interned(canonical));
+
+        collect_from_one_root(&mut outer, &mut tc, root);
+        assert!(!tc.scratch.nbe_intern.is_val_interned(canonical));
+        assert!(!tc.scratch.nbe_intern.is_env_interned(old_env));
+        let mark = tc.nbe.mark();
+        let mut remaining = tc.nbe.reuse_slots().clone();
+        let child = Collector::nested(&mut tc);
+        assert!(matches!(child.reuse, NestedReuse::Borrowed));
+        let env = tc.nbe.alloc_env(NbeEnvFrame { val: root, prev: EMPTY_ENV, len: 1 });
+        let arg = tc.nbe.alloc_val(NbeVal::Thunk {
+            expr: tc.pool.mk_bvar(0),
+            env,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Full,
+        });
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
+        let result = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 2, spine });
+        child.finish_nested(&mut tc);
+        assert_eq!(tc.nbe.mark(), mark);
+        assert_eq!(remaining.envs.pop(), Some(env.0));
+        assert_eq!(remaining.vals.pop(), Some(arg.0));
+        assert_eq!(remaining.spines.pop(), Some(spine.0));
+        assert_eq!(remaining.vals.pop(), Some(result.0));
+        let free = tc.nbe.reuse_slots();
+        assert_eq!(drain_free_slots(&free.vals), drain_free_slots(&remaining.vals));
+        assert_eq!(drain_free_slots(&free.envs), drain_free_slots(&remaining.envs));
+        assert_eq!(drain_free_slots(&free.spines), drain_free_slots(&remaining.spines));
+        let mapped = reintern_val_dag(&mut tc, result);
+        assert!(matches!(tc.nbe.get_val(mapped), NbeVal::NeutralBVar { idx: 2, .. }));
+        collect_from_one_root(&mut outer, &mut tc, result);
+        assert_eq!(tc.nbe.get_spine(spine).arg, arg);
+        assert_eq!(tc.nbe.get_env(env).val, root);
+        assert!(matches!(tc.nbe.get_val(root), NbeVal::LitNatSmall(111)));
+        tc.nbe.end_reuse_scope(scope);
+    }
+
+    #[test]
+    fn nested_transition_tracks_writes_across_three_collectors() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let first = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let second = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut outer = Collector::new(&tc);
+        let root = tc.nbe.alloc_val(NbeVal::LitNatSmall(105));
+        let hole = tc.nbe.alloc_spine(NbeSpine { arg: root, prev: EMPTY_SPINE });
+        collect_from_one_root(&mut outer, &mut tc, root);
+        assert!(tc.nbe.reuse_slots().vals.is_empty());
+        assert!(tc.nbe.reuse_slots().envs.is_empty());
+
+        // An old spine slot can point at a value appended during the loan.
+        let mut child = Collector::nested(&mut tc);
+        let arg = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg, prev: EMPTY_SPINE });
+        assert_eq!(spine, hole);
+        *tc.nbe.get_val_mut(first) = NbeVal::NeutralBVar { idx: 3, spine };
+        collect_from_one_root(&mut child, &mut tc, root);
+        assert!(matches!(child.reuse, NestedReuse::Suspended(_)));
+        assert_eq!(child.floor, tc.nbe.mark());
+
+        // Only the journaled write to the newly protected arg keeps the tail alive.
+        let leaf = tc.nbe.alloc_val(NbeVal::LitNatSmall(107));
+        let frame = tc.nbe.alloc_env(NbeEnvFrame { val: leaf, prev: EMPTY_ENV, len: 1 });
+        *tc.nbe.get_val_mut(arg) = NbeVal::Thunk {
+            expr: tc.pool.mk_bvar(0),
+            env: frame,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Full,
+        };
+        let dead = tc.nbe.alloc_val(NbeVal::LitNatSmall(108));
+        collect_from_one_root(&mut child, &mut tc, root);
+        assert_eq!(drain_free_slots(&tc.nbe.reuse_slots().vals), vec![dead.0]);
+        assert!(tc.nbe.reuse_slots().envs.is_empty());
+
+        let mut grandchild = Collector::nested(&mut tc);
+        let recycled = tc.nbe.alloc_val(NbeVal::LitNatSmall(109));
+        assert_eq!(recycled, dead);
+        collect_from_one_root(&mut grandchild, &mut tc, root);
+        let edge = tc.nbe.alloc_spine(NbeSpine { arg: recycled, prev: EMPTY_SPINE });
+        *tc.nbe.get_val_mut(second) = NbeVal::NeutralBVar { idx: 4, spine: edge };
+        collect_from_one_root(&mut grandchild, &mut tc, root);
+        grandchild.finish_nested(&mut tc);
+        collect_from_one_root(&mut child, &mut tc, root);
+        child.finish_nested(&mut tc);
+
+        // The outer roots have no path to either graph except the prefix writes.
+        for _ in 0..2 {
+            collect_from_one_root(&mut outer, &mut tc, root);
+            assert_eq!(tc.nbe.get_spine(spine).arg, arg);
+            assert_eq!(tc.nbe.get_env(frame).val, leaf);
+            assert!(matches!(tc.nbe.get_val(leaf), NbeVal::LitNatSmall(107)));
+            assert_eq!(tc.nbe.get_spine(edge).arg, recycled);
+            assert!(matches!(tc.nbe.get_val(recycled), NbeVal::LitNatSmall(109)));
+        }
+        tc.nbe.end_reuse_scope(scope);
+        assert_eq!(tc.nbe.mutation_mark(), 0);
+    }
+
+    #[test]
+    fn nested_byte_boundary_protects_borrowed_environment_and_cold_value() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let prefix = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut outer = Collector::new(&tc);
+        let root = tc.nbe.alloc_val(NbeVal::LitNatSmall(105));
+        let hole = tc.nbe.alloc_env(NbeEnvFrame { val: root, prev: EMPTY_ENV, len: 1 });
+        let large = BigUint::from(1u64) << 128usize;
+        let old = tc.scratch.alloc_big_nat(large.clone());
+        collect_from_one_root(&mut outer, &mut tc, root);
+        assert_eq!(tc.scratch.big_nat_free, vec![old]);
+        let previous = std::mem::take(&mut tc.scratch.big_nat_free);
+        let mut child = Collector::nested(&mut tc);
+        child.big_budget = 1;
+        let big = tc.scratch.alloc_big_nat(large.clone());
+        assert_ne!(big, old);
+        let value = tc.nbe.alloc_val(NbeVal::LitNatBig(big));
+        let env = tc.nbe.alloc_env(NbeEnvFrame { val: value, prev: EMPTY_ENV, len: 1 });
+        assert_eq!(env, hole);
+        *tc.nbe.get_val_mut(prefix) = NbeVal::Thunk {
+            expr: tc.pool.mk_bvar(0),
+            env,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Full,
+        };
+        assert!(child.due(&tc));
+        collect_from_one_root(&mut child, &mut tc, root);
+        assert!(!child.due(&tc));
+        assert_eq!(child.big_floor, tc.scratch.big_nats.len());
+        let dead = tc.scratch.alloc_big_nat(large.clone());
+        collect_from_one_root(&mut child, &mut tc, root);
+        assert_eq!(tc.scratch.big_nat_free, vec![dead]);
+        child.finish_nested(&mut tc);
+        tc.scratch.big_nat_free = previous;
+        assert_eq!(tc.scratch.alloc_big_nat(large.clone()), old);
+        collect_from_one_root(&mut outer, &mut tc, root);
+        assert_eq!(tc.nbe.get_env(env).val, value);
+        assert_eq!(tc.scratch.big_nats[big as usize], large);
+        assert_eq!(tc.scratch.big_nats[dead as usize].bits(), 0);
+        tc.nbe.end_reuse_scope(scope);
+    }
+
+    #[test]
+    fn nested_eval_error_restores_caller_scratch_and_free_lists() {
+        let arena = GlobalArena::new();
+        let env = KernelEnv::new(&arena);
+        let mut tc = TcState::new(&arena);
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut outer = Collector::new(&tc);
+        let lit = tc.pool.mk_nat_u64(300);
+        let bad = tc.pool.mk_app(lit, lit);
+        let root = tc.nbe.alloc_val(NbeVal::Thunk {
+            expr: bad,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+            alloc_delta: DeltaMode::Full,
+        });
+        let cold = tc.scratch.alloc_big_nat(BigUint::from(1u64) << 96usize);
+        tc.nbe.alloc_val(NbeVal::LitNatSmall(99));
+        tc.scratch.val_buf.push(root);
+        collect_from_one_root(&mut outer, &mut tc, root);
+        tc.scratch.nbe_intern.enabled = true;
+        let error = eval_val_to_whnf(&env, &mut tc, root, DeltaMode::Full, None, None).unwrap_err();
+        assert_eq!(error.code, "APP_NON_FUNCTION");
+        assert!(tc.scratch.nbe_intern.enabled);
+        assert_eq!(tc.scratch.val_buf, vec![root]);
+        assert_eq!(tc.scratch.big_nat_free, vec![cold]);
+        assert!(tc.nbe.reuse_slots().vals.is_empty());
+        collect_from_one_root(&mut outer, &mut tc, root);
+        assert!(matches!(tc.nbe.get_val(root), NbeVal::Thunk { .. }));
+        assert_eq!(drain_free_slots(&tc.nbe.reuse_slots().vals).len(), 1);
+        tc.nbe.end_reuse_scope(scope);
     }
 
     #[test]
