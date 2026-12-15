@@ -1744,6 +1744,60 @@ fn defeq_p3b_is_ground_value_non_eta_ctor_app_and_nat_shortcut() {
 }
 
 #[test]
+fn delta_order_keeps_course_of_values_projections_lazy() {
+    let mut arena = GlobalArena::new();
+    let anon = NameId::ANONYMOUS;
+    let nat = arena.intern_name_str(anon, "Nat");
+    let pred = arena.intern_name_str(nat, "pred");
+    let brec = arena.intern_name_str(nat, "brecOn");
+    let go = arena.intern_name_str(brec, "go");
+    let prod = arena.intern_name_str(anon, "PProd");
+    let wrapper = arena.intern_name_str(anon, "wrap");
+    let n = arena.intern_const(nat, &[]);
+    let b = arena.intern_bvar(0);
+    let head = arena.intern_const(brec, &[]);
+    let app = arena.intern_app(head, b);
+    let val = arena.intern_lam(anon, n, app, BinderInfo::Default);
+    let ty = arena.intern_forall(anon, n, n, BinderInfo::Default);
+    arena.push_decl(Decl::Definition {
+        name: wrapper,
+        level_params: Box::new([]),
+        ty,
+        val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([wrapper]),
+    });
+    let (env, mut tc) = setup_env(&arena);
+    let k = tc.nbe.alloc_val(NbeVal::LitNatSmall(1 << 40));
+    let sp = whnf::intern_spine(&mut tc, k, EMPTY_SPINE);
+    let constant = |name, spine| NbeVal::ConstLazy {
+        name,
+        levels: whnf::EMPTY_LEVEL_SLICE,
+        spine,
+    };
+    let wrapped = tc.nbe.alloc_val(constant(wrapper, sp));
+    let bare = tc.nbe.alloc_val(constant(wrapper, EMPTY_SPINE));
+    let high = tc.nbe.alloc_val(constant(brec, sp));
+    let regular = (2, 1, 1);
+    let abbrev = (3, u32::MAX, 1);
+    assert!(delta_order_val(&env, &tc, wrapped, high, regular, abbrev).is_gt());
+    assert!(delta_order_val(&env, &tc, high, wrapped, abbrev, regular).is_lt());
+    assert!(delta_order_val(&env, &tc, bare, high, regular, abbrev).is_lt());
+
+    let struct_val = tc.nbe.alloc_val(constant(go, sp));
+    let rhs = tc.nbe.alloc_val(constant(pred, sp));
+    for (field_idx, spine, expected) in [(0, sp, true), (1, sp, false), (0, EMPTY_SPINE, false)] {
+        let lhs = whnf::alloc_projection(&mut tc, prod, field_idx, struct_val, spine, false);
+        assert_eq!(
+            proj_val_head_should_reduce_before_delta(&env, &mut tc, lhs, rhs),
+            expected
+        );
+        assert!(!proj_val_head_should_reduce_before_delta(&env, &mut tc, lhs, high));
+    }
+}
+
+#[test]
 fn defeq_p5b_delta_priority_non_rec_elim_wrapper() {
     let mut arena = GlobalArena::new();
     let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -2281,6 +2335,26 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         });
     }
 
+    // A regular definition whose head is a saturated nonrecursive eliminator.
+    let n_wrapped = arena.intern_name_str(NameId::ANONYMOUS, "wrappedAnd");
+    let wrapped_val = {
+        let chain = arena.intern_const(*chain_names.last().unwrap(), &[]);
+        let major = arena.intern_app(chain, b0);
+        let head = arena.intern_const(n_and, &[]);
+        let app = arena.intern_app(head, major);
+        let body = arena.intern_app(app, true_c);
+        arena.intern_lam(nx, nat_c, body, BinderInfo::Default)
+    };
+    decls.push(Decl::Definition {
+        name: n_wrapped,
+        level_params: Box::new([]),
+        ty: nat_to_bool,
+        val: wrapped_val,
+        hints: ReducibilityHints::Regular(chain_names.len() as u32 + 2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([n_wrapped]),
+    });
+
     let arena = finalize_arena(arena, decls);
     let (mut env, mut tc) = setup_env(&arena);
     env.ind_metas.insert(
@@ -2449,6 +2523,28 @@ fn defeq_elim_wrapper_used_mask_val_closures_and_short_circuit() {
         allocs_delta < 80,
         "false && chain_79 must short-circuit without expanding 80-deep chain (allocs_delta={allocs_delta})"
     );
+
+    // Unfold wrappedAnd before lazyAnd to keep the shared, expensive major lazy.
+    // Fresh locals avoid an order-independent defeq cache hit in the reverse check.
+    let wrapped = tc.pool.mk_const(n_wrapped, &[]);
+    for reverse in [false, true] {
+        let x = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+        let x = tc.pool.mk_fvar(x);
+        let lhs = tc.pool.mk_app(wrapped, x);
+        let major = tc.pool.mk_app(chain_top_c, x);
+        let partial = tc.pool.mk_app(and_c, major);
+        let rhs = tc.pool.mk_app(partial, true_c);
+        let (a, b) = if reverse { (rhs, lhs) } else { (lhs, rhs) };
+        let before = tc.nbe.allocations();
+        assert!(is_def_eq(&env, &mut tc, a, b).unwrap());
+        let cost = tc.nbe.allocations() - before;
+        assert!(
+            cost < chain_names.len() as u64,
+            "forced major ({cost} allocations)"
+        );
+        let different = tc.pool.mk_app(partial, false_c);
+        assert!(!is_def_eq(&env, &mut tc, lhs, different).unwrap());
+    }
 
     // Nested `lazyAnd (lazyAnd false (other p)) (chain_79 p)` == `lazyAnd (lazyAnd false (other p)) (other p)`.
     let nested_false_expr = {

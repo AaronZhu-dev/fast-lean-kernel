@@ -1382,7 +1382,8 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (Some(prio1), Some(prio2)) => {
-                        if prio1 > prio2 {
+                        let order = delta_order_val(env, tc, cur1, cur2, prio1, prio2);
+                        if order.is_gt() {
                             let Some(next1) =
                                 step_delta_or_native_nat_val(env, tc, cur1, cur2, collector, ds)?
                             else {
@@ -1394,7 +1395,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur2,
                                 first_iter: false,
                             };
-                        } else if prio2 > prio1 {
+                        } else if order.is_lt() {
                             let Some(next2) =
                                 step_delta_or_native_nat_val(env, tc, cur2, cur1, collector, ds)?
                             else {
