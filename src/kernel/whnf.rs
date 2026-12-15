@@ -914,7 +914,22 @@ impl NbeInternTables {
         }
     }
 
+    #[inline]
+    pub(crate) fn before_thunk_write(&mut self, source: ValId) {
+        // A mapped thunk can be reachable through any number of cached
+        // environments, spines and parents. Invalidate all three together.
+        // Newly allocated, unrelated thunks don't affect those mappings.
+        if let Some(work) = self.reintern.as_mut() {
+            if work.valid && work.vals.get(source.0).is_some() {
+                work.valid = false;
+            }
+        }
+    }
+
     pub(crate) fn shrink_if_bloated(&mut self) {
+        if let Some(work) = self.reintern.as_mut() {
+            work.shrink();
+        }
         self.stuck_chains.shrink_to_if_gt(1 << 12, 32);
         self.env_intern.shrink_to_if_gt(1 << 13, 64);
         self.spine_intern.shrink_to_if_gt(1 << 13, 64);
@@ -2033,60 +2048,71 @@ pub(super) fn reintern_val_dag(tc: &mut TcState<'_>, root: ValId) -> ValId {
     result
 }
 
-// Most walks touch short consecutive runs of arena handles. Index those
-// directly, keeping *all* collisions in the overflow map. Evicting a result
-// would change the visit budget and could turn a DAG into exponential work.
+/// One entry per local handle within a stable interning generation.
+/// Never discard a child mapping until its parents have been processed.
+/// An unusually high handle goes into the sparse table instead of forcing
+/// a vector proportional to the size of the entire worker arena.
 #[derive(Debug)]
 struct ReinternMemo<T> {
-    occupied: u64,
-    slots: [(u32, T); 64],
-    overflow: FxHashMap<u32, T>,
+    dense: Vec<(u32, T)>,
+    sparse: FxHashMap<u32, T>,
+    stamp: u32,
 }
 
 impl<T: Copy + Default> Default for ReinternMemo<T> {
     fn default() -> Self {
         Self {
-            occupied: 0,
-            slots: [(0, T::default()); 64],
-            overflow: FxHashMap::default(),
+            dense: Vec::new(),
+            sparse: FxHashMap::default(),
+            stamp: 1,
         }
     }
 }
 
-impl<T: Copy> ReinternMemo<T> {
-    #[inline]
+impl<T: Copy + Default> ReinternMemo<T> {
+    // At most 4 MiB of indexed entries for each of the three handle types.
+    const LIMIT: usize = 1 << 19;
+
+    #[inline(always)]
     fn get(&self, key: u32) -> Option<T> {
-        let i = (key & 63) as usize;
-        if self.occupied & (1 << i) == 0 {
-            None
-        } else if self.slots[i].0 == key {
-            Some(self.slots[i].1)
-        } else {
-            self.overflow.get(&key).copied()
+        if (key as usize) >= Self::LIMIT {
+            return self.sparse.get(&key).copied();
         }
+        self.dense
+            .get(key as usize)
+            .and_then(|&(stamp, v)| (stamp == self.stamp).then_some(v))
     }
 
-    #[inline]
+    #[inline(always)]
     fn insert(&mut self, key: u32, value: T) {
-        let i = (key & 63) as usize;
-        if self.occupied & (1 << i) == 0 {
-            self.occupied |= 1 << i;
-            self.slots[i] = (key, value);
-        } else {
-            self.overflow.insert(key, value);
+        if (key as usize) >= Self::LIMIT {
+            self.sparse.insert(key, value);
+            return;
         }
+        let idx = key as usize;
+        if idx >= self.dense.len() {
+            self.dense
+                .resize((idx + 1).next_power_of_two(), (0, T::default()));
+        }
+        self.dense[idx] = (self.stamp, value);
     }
 
-    fn trim(&mut self) {
-        if self.overflow.capacity() > 1024 {
-            self.overflow = FxHashMap::default();
+    fn shrink(&mut self) {
+        if self.dense.capacity() > 16384 {
+            self.dense = Vec::new();
+        }
+        if self.sparse.capacity() > 1024 {
+            self.sparse = FxHashMap::default();
         }
     }
 
     fn clear(&mut self) {
-        self.occupied = 0;
-        self.trim();
-        self.overflow.clear();
+        self.stamp = self.stamp.wrapping_add(1);
+        if self.stamp == 0 {
+            self.dense.clear();
+            self.stamp = 1;
+        }
+        self.sparse.clear();
     }
 }
 
@@ -2129,25 +2155,25 @@ impl ReinternScratch {
         self.projected.clear();
     }
 
-    // Successive stuck reductions can return overlapping DAGs. Reuse exact
-    // translations until a thunk write, rollback or intern reset. Keep all
-    // collisions during a walk, then drop oversized maps at the old limit.
-    fn finish(&mut self) {
-        if self.stack.is_empty() {
-            // Short walks rarely overlap. Carrying them forward fills the
-            // direct slots and forces subsequent small walks into hash maps.
-            // Admit only walks with at least a direct table's worth of spills.
-            let spills = self.vals.overflow.len()
-                + self.envs.overflow.len()
-                + self.spines.overflow.len();
-            self.valid = spills >= self.vals.slots.len();
-            self.vals.trim();
-            self.envs.trim();
-            self.spines.trim();
-        } else {
-            // Budget exit: discard the entire partial traversal.
-            self.clear();
+    fn shrink(&mut self) {
+        self.valid = false;
+        self.vals.shrink();
+        self.envs.shrink();
+        self.spines.shrink();
+        if self.stack.capacity() > 512 {
+            self.stack = Vec::new();
         }
+        if self.projected.capacity() > 512 {
+            self.projected = Vec::new();
+        }
+    }
+
+    // Successive stuck reductions can return overlapping DAGs. Reuse exact
+    // postorder translations until a mapped thunk write, rollback, or GC.
+    // On budget exit, keep already-completed subgraphs and clear only pending stacks.
+    fn finish(&mut self) {
+        self.valid = true;
+        self.stack.clear();
         if self.stack.capacity() > 512 {
             self.stack = Vec::new();
         }

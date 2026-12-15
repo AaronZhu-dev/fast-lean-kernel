@@ -1032,6 +1032,17 @@ impl<V, E, S, P: EnvStorage<E>> TypedBumpArena<V, E, S, P> {
         self.vals.get_mut(id.0)
     }
 
+    /// Overwrite an existing value slot after the caller has already checked
+    /// `NbeInternTables::before_thunk_write(id)`. Avoids invalidating unrelated
+    /// cached re-interning mappings on every thunk force.
+    #[inline]
+    pub(crate) fn overwrite_val_preserving_reintern(&mut self, id: ValId, val: V) {
+        if (id.0 as usize) < self.reuse.write_floor {
+            self.prefix_writes.push(id);
+        }
+        *self.vals.get_mut(id.0) = val;
+    }
+
     #[inline]
     pub fn alloc_env(&mut self, e: E) -> EnvId {
         self.allocations = self.allocations.wrapping_add(1);

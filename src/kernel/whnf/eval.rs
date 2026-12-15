@@ -2426,7 +2426,8 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     if alloc_delta == prev_delta
                             ) {
                                 let forced = *tc.nbe.get_val(ret_val);
-                                *tc.nbe.get_val_mut(thunk_val) = forced;
+                                tc.scratch.nbe_intern.before_thunk_write(thunk_val);
+                                tc.nbe.overwrite_val_preserving_reintern(thunk_val, forced);
                                 if prev_delta == DeltaMode::Full {
                                     apply_val = thunk_val;
                                 }
