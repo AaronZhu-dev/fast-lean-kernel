@@ -71,14 +71,11 @@ pub(crate) fn eval_val_to_whnf<'a>(
     let tc: &mut TcState<'a> = &mut _reentry_guard;
     let val_mark = tc.scratch.val_buf.len();
     let prev_intern = tc.scratch.nbe_intern.enabled;
-    // When called without an enclosing collector (e.g., from `defeq` type/prop helpers),
-    // open a nested reuse scope with a local `Collector` whose floor protects all outer
-    // handles so heavy sub-reductions still stay memory-bounded without ABA or root loss.
+    // This helper keeps its result in the enclosing arena. Let its short
+    // reductions use dead caller slots until a private GC scope is needed.
     let mut local_scope = if collector.is_none() {
-        let prev_reuse = tc.nbe.begin_reuse_scope();
         let prev_big_free = std::mem::take(&mut tc.scratch.big_nat_free);
-        let local_col = gc::Collector::new(tc);
-        Some((prev_reuse, prev_big_free, local_col))
+        Some((prev_big_free, gc::Collector::nested(tc)))
     } else {
         None
     };
@@ -89,7 +86,7 @@ pub(crate) fn eval_val_to_whnf<'a>(
         spine_len: 0,
     };
     let (eff_collector, mut eff_defeq_gc) = match (&mut local_scope, collector) {
-        (Some((_, _, lc)), _) => (Some(lc), None),
+        (Some((_, lc)), _) => (Some(lc), None),
         (None, col) => (col, defeq_gc),
     };
     swap_session_memos(&mut ws, &mut eff_defeq_gc);
@@ -126,8 +123,8 @@ pub(crate) fn eval_val_to_whnf<'a>(
         }
     });
     tc.scratch.return_whnf_eval_scratch(ws);
-    if let Some((prev_reuse, prev_big_free, _)) = local_scope {
-        tc.nbe.end_reuse_scope(prev_reuse);
+    if let Some((prev_big_free, local)) = local_scope {
+        local.finish_nested(tc);
         tc.scratch.big_nat_free = prev_big_free;
     }
     tc.scratch.val_buf.truncate(val_mark);
