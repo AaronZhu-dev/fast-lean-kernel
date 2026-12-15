@@ -1396,7 +1396,12 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 let arg0 = sp0.arg;
                                 let sp1 = *tc.nbe.get_spine(sp0.prev);
                                 let arg1 = sp1.arg;
-                                if !is_manifestly_stuck_fvar(tc, arg0)
+                                // In full mode a symbolic minuend can still have a
+                                // huge subtrahend hidden under a let or a thunk.
+                                if (!is_manifestly_stuck_fvar(tc, arg0)
+                                    || (delta == DeltaMode::Full
+                                        && matches!(op, NativeNatBinOp::Sub)
+                                        && is_brec_sub(env, tc, name)))
                                     && !is_manifestly_stuck_fvar(tc, arg1)
                                 {
                                     let n0_opt = val_as_nat_arg(tc, env, arg0);
@@ -1990,7 +1995,16 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     used_args,
                                     body_has_lparam,
                                     memoize,
+                                    nat_cases,
                                 } if spine_len >= arity as u32 => {
+                                    if delta == DeltaMode::Full {
+                                        if let Some(next) = nat_cases.and_then(|rec_name| {
+                                            try_nat_cases(env, tc, rec_name, spine, spine_len)
+                                        }) {
+                                            state = next;
+                                            continue;
+                                        }
+                                    }
                                     let do_memo = memoize
                                         && delta == DeltaMode::Full
                                         && (1..=4).contains(&arity);
@@ -2664,6 +2678,19 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                     env, tc, op, (n0, v0), (n1, v1), &mut factors,
                                     (trailing.len == 0 && delta == DeltaMode::Full).then_some(&mut *stack),
                                 )
+                            }
+                            (None, Some(n1))
+                                if delta == DeltaMode::Full
+                                    && arg1_first
+                                    && matches!(op, NativeNatBinOp::Sub)
+                                    && exceeds_subtraction_spine(n1)
+                                    && is_brec_sub(env, tc, name) =>
+                            {
+                                // With a stuck lhs the Peano fallback would build
+                                // more predecessor frames than u32 handles allow.
+                                // Preserve the whole application for lazy delta
+                                // and congruence. Never guess a subtraction result.
+                                NativeNatEval::CapExceeded
                             }
                             _ => NativeNatEval::CannotEval,
                         };

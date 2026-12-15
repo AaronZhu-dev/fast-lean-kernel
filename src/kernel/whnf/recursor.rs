@@ -528,6 +528,88 @@ pub(super) fn dispatch_fast_rec_rule<const INTERN: bool>(
     }
 }
 
+/// Fuse the wrapper's beta step with the existing literal Nat recursor rule.
+/// Only the Full evaluator calls this after checking the wrapper's safety,
+/// visibility and universe arity. The wrapper forwards its single universe,
+/// so the recursor cannot trigger a monomorphic native Nat operation.
+pub(super) fn try_nat_cases(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    rec_name: NameId,
+    spine: SpineId,
+    spine_len: u32,
+) -> Option<EvalState> {
+    if spine_len < 4 || !tc.temp_inds.is_empty() {
+        return None;
+    }
+    let major = *tc.nbe.get_spine(tc.nbe.get_spine(spine).prev);
+    let NbeVal::LitNatSmall(n) = *tc.nbe.get_val(major.arg) else {
+        return None;
+    };
+    let rec = env.get_rec(tc.decl_cutoff, rec_name)?;
+    let [z, s] = rec.rules.as_ref() else {
+        return None;
+    };
+    if rec.name != rec_name
+        || rec.k
+        || rec.is_unsafe
+        || rec.num_params != 0
+        || rec.num_motives != 1
+        || rec.num_minors != 2
+        || rec.num_indices != 0
+        || rec.level_params.len() != 1
+        || rec.all.as_ref() != [env.well_known.nat?]
+        || z.ctor != env.well_known.nat_zero?
+        || z.nfields != 0
+        || s.ctor != env.well_known.nat_succ?
+        || s.nfields != 1
+        || env.quot_lift(tc.decl_cutoff) == Some(rec_name)
+        || env.quot_ind(tc.decl_cutoff) == Some(rec_name)
+    {
+        return None;
+    }
+    // Verify the same rule bodies used by generic iota reduction. A recursor
+    // with the right constructor names alone is insufficient.
+    if !matches!(
+        get_or_analyze_fast_rec_rule(env, tc, rec, 0),
+        FastRecRule::DirectMinor {
+            minor_arg_idx: 1,
+            field_count: 0
+        }
+    ) || !matches!(
+        get_or_analyze_fast_rec_rule(env, tc, rec, 1),
+        FastRecRule::SingleRecMinor {
+            minor_arg_idx: 2,
+            field_count: 1,
+            rec_field_idx: 0,
+        }
+    ) {
+        return None;
+    }
+    let zero = *tc.nbe.get_spine(major.prev);
+    let succ = *tc.nbe.get_spine(zero.prev);
+    // The recursive hypothesis is unused. Forward the remaining arguments
+    // unchanged after selecting zero or applying the successor to n-1.
+    if n == 0 {
+        Some(EvalState::ApplySpine {
+            val: zero.arg,
+            spine: succ.prev,
+            spine_len: spine_len - 4,
+        })
+    } else {
+        let pred = tc.nbe.alloc_small_nat(n - 1);
+        let spine = tc.nbe.alloc_spine(NbeSpine {
+            arg: pred,
+            prev: succ.prev,
+        });
+        Some(EvalState::ApplySpine {
+            val: succ.arg,
+            spine,
+            spine_len: spine_len - 3,
+        })
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_reduce_recursor_with_major<'a, const INTERN: bool>(
     env: &KernelEnv<'a>,

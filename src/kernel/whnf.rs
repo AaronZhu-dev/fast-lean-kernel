@@ -165,8 +165,14 @@ impl NbeLevelStore {
         }
         if self.substs.len() > mark.substs_len {
             self.substs.truncate(mark.substs_len);
-            let limit = mark.substs_len as u32;
-            self.subst_intern.retain_current(|_, id| id.0 <= limit);
+            if mark.substs_len == 0 {
+                // Empty substitutions are never interned. Top-level calls can discard
+                // every entry without scanning a table sized by a previous proof.
+                self.subst_intern.clear_o1();
+            } else {
+                let limit = mark.substs_len as u32;
+                self.subst_intern.retain_current(|_, id| id.0 <= limit);
+            }
         }
     }
 
@@ -441,6 +447,8 @@ enum FastDecl {
         /// (e.g. `List.brecOn`, `List.brecOn.go`, `List.get?Internal`, `Nat.brecOn.go`), enabling
         /// canonical value-level application memoization during `DeltaMode::Full`.
         memoize: bool,
+        /// Syntax-only candidate. The actual recursor is checked at the active cutoff.
+        nat_cases: Option<NameId>,
     },
     /// No leading lambdas (arity 0).
     ZeroArity {
@@ -2082,11 +2090,19 @@ struct ReinternScratch {
     envs: ReinternMemo<EnvId>,
     spines: ReinternMemo<SpineId>,
     stack: Vec<ReinternFrame>,
+    projected: Vec<ValId>,
 }
 
 #[derive(Debug)]
 enum ReinternFrame {
     Closure(ValId),
+    ClosureProj {
+        id: ValId,
+        mask: u64,
+        needed: u32,
+        start: u32,
+        done: u32,
+    },
     Head(ValId),
     Projection(ValId, ValId),
     Project(ValId, SpineId),
@@ -2103,6 +2119,7 @@ impl ReinternScratch {
         self.envs.clear();
         self.spines.clear();
         self.stack.clear();
+        self.projected.clear();
     }
 
     // Successive stuck reductions can return overlapping DAGs. Reuse exact
@@ -2127,6 +2144,34 @@ impl ReinternScratch {
         if self.stack.capacity() > 512 {
             self.stack = Vec::new();
         }
+        self.projected.clear();
+        if self.projected.capacity() > 512 {
+            self.projected = Vec::new();
+        }
+    }
+
+    #[inline]
+    fn intern_closure(tc: &mut TcState<'_>, id: ValId, env: EnvId) -> ValId {
+        let val = match *tc.nbe.get_val(id) {
+            NbeVal::Lam { expr, lsubst, .. } => NbeVal::Lam { expr, lsubst, env },
+            NbeVal::Pi { expr, lsubst, .. } => NbeVal::Pi { expr, lsubst, env },
+            NbeVal::Thunk { expr, lsubst, .. } => NbeVal::Thunk {
+                expr,
+                lsubst,
+                env,
+                alloc_delta: DeltaMode::Off,
+            },
+            NbeVal::Sort(_)
+            | NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::ConstLazy { .. }
+            | NbeVal::MemoConst { .. }
+            | NbeVal::NeutralFVar { .. }
+            | NbeVal::NeutralBVar { .. }
+            | NbeVal::NeutralProj { .. } => unreachable!("closure frame"),
+        };
+        intern_val(tc, val)
     }
 
     // Descend in the original order (tail before argument). A parent takes
@@ -2138,6 +2183,9 @@ impl ReinternScratch {
             Env(EnvId),
             Spine(SpineId),
         }
+        // Projections of different closures may reference the same env. Bound
+        // their total cost separately, then fall back to the shared env walk.
+        let mut projection_left = remaining;
         let mut next = Node::Val(root);
         'visit: loop {
             let mut result = match next {
@@ -2171,12 +2219,62 @@ impl ReinternScratch {
                                 next = Node::Spine(spine);
                                 continue;
                             }
-                            NbeVal::Lam { env, .. }
-                            | NbeVal::Pi { env, .. }
-                            | NbeVal::Thunk { env, .. } => {
-                                self.stack.push(Closure(id));
-                                next = Node::Env(env);
-                                continue;
+                            NbeVal::Lam { expr, env, .. }
+                            | NbeVal::Pi { expr, env, .. }
+                            | NbeVal::Thunk { expr, env, .. } => {
+                                // A few referenced variables can retain an entire recursion tree.
+                                // Only project environments with an exact mask and no unbound
+                                // indices, since changing their length shifts loose variables.
+                                if env != EMPTY_ENV {
+                                    let len = tc.nbe.get_env(env).len;
+                                    if let Some(mask) = get_expr_used_bvars(tc, expr) {
+                                        let needed = 64 - mask.leading_zeros();
+                                        if needed <= len
+                                            && mask.count_ones() < len
+                                            && needed as usize <= projection_left
+                                        {
+                                            projection_left -= needed as usize;
+                                            if needed == 0 {
+                                                let v = Self::intern_closure(tc, id, EMPTY_ENV);
+                                                self.vals.insert(id.0, v);
+                                                // Fall through to continuation loop with Node::Val(v).
+                                                Node::Val(v)
+                                            } else {
+                                                let start = self.projected.len() as u32;
+                                                let mut cur = env;
+                                                for i in 0..needed {
+                                                    let frame = *tc.nbe.get_env(cur);
+                                                    if mask & (1u64 << i) != 0 {
+                                                        self.projected.push(frame.val);
+                                                    }
+                                                    cur = frame.prev;
+                                                }
+                                                let first = self.projected[start as usize];
+                                                self.stack.push(ClosureProj {
+                                                    id,
+                                                    mask,
+                                                    needed,
+                                                    start,
+                                                    done: 0,
+                                                });
+                                                next = Node::Val(first);
+                                                continue;
+                                            }
+                                        } else {
+                                            self.stack.push(Closure(id));
+                                            next = Node::Env(env);
+                                            continue;
+                                        }
+                                    } else {
+                                        self.stack.push(Closure(id));
+                                        next = Node::Env(env);
+                                        continue;
+                                    }
+                                } else {
+                                    self.stack.push(Closure(id));
+                                    next = Node::Env(env);
+                                    continue;
+                                }
                             }
                             NbeVal::NeutralProj { pair, .. } => {
                                 let sp = *tc.nbe.get_spine(pair);
@@ -2276,26 +2374,47 @@ impl ReinternScratch {
                         Node::Val(v)
                     }
                     (Some(Closure(id)), Node::Env(env)) => {
-                        let val = match *tc.nbe.get_val(id) {
-                            NbeVal::Lam { expr, lsubst, .. } => NbeVal::Lam { expr, lsubst, env },
-                            NbeVal::Pi { expr, lsubst, .. } => NbeVal::Pi { expr, lsubst, env },
-                            NbeVal::Thunk { expr, lsubst, .. } => NbeVal::Thunk {
-                                expr,
-                                lsubst,
-                                env,
-                                alloc_delta: DeltaMode::Off,
-                            },
-                            NbeVal::Sort(_)
-                            | NbeVal::LitNatSmall(_)
-                            | NbeVal::LitNatBig(_)
-                            | NbeVal::LitStr(_)
-                            | NbeVal::ConstLazy { .. }
-                            | NbeVal::MemoConst { .. }
-                            | NbeVal::NeutralFVar { .. }
-                            | NbeVal::NeutralBVar { .. }
-                            | NbeVal::NeutralProj { .. } => unreachable!("closure frame"),
-                        };
-                        let v = intern_val(tc, val);
+                        let v = Self::intern_closure(tc, id, env);
+                        self.vals.insert(id.0, v);
+                        Node::Val(v)
+                    }
+                    (
+                        Some(ClosureProj {
+                            id,
+                            mask,
+                            needed,
+                            start,
+                            done,
+                        }),
+                        Node::Val(mapped),
+                    ) => {
+                        self.projected[(start + done) as usize] = mapped;
+                        let next_done = done + 1;
+                        if ((start + next_done) as usize) < self.projected.len() {
+                            let next_val = self.projected[(start + next_done) as usize];
+                            self.stack.push(ClosureProj {
+                                id,
+                                mask,
+                                needed,
+                                start,
+                                done: next_done,
+                            });
+                            next = Node::Val(next_val);
+                            continue 'visit;
+                        }
+                        let mut e = EMPTY_ENV;
+                        for i in (0..needed).rev() {
+                            let val = if mask & (1u64 << i) != 0 {
+                                self.projected.pop().expect("projected live slot")
+                            } else {
+                                // Keep the de Bruijn indices of live slots. The highest
+                                // bit is live, so a hole always has a preceding frame.
+                                tc.nbe.get_env(e).val
+                            };
+                            e = intern_env(tc, val, e, needed - i);
+                        }
+                        debug_assert_eq!(self.projected.len(), start as usize);
+                        let v = Self::intern_closure(tc, id, e);
                         self.vals.insert(id.0, v);
                         Node::Val(v)
                     }
@@ -2931,6 +3050,11 @@ fn is_manifestly_stuck_fvar(tc: &TcState<'_>, val: ValId) -> bool {
         }
         NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) => false,
     }
+}
+
+#[inline]
+fn exceeds_subtraction_spine(n: NatArg) -> bool {
+    !matches!(n, NatArg::Small(k) if u32::try_from(k).is_ok())
 }
 
 #[inline]
