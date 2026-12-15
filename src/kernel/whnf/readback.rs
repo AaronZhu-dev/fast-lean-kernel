@@ -121,26 +121,52 @@ impl ReadbackScratch {
     }
 }
 
+/// Maximum number of weak `ValId -> ExprId` entries retained across
+/// `try_canonical_readback_pair` calls between GC cycles. Once reached,
+/// uncached pairs bail out cleanly instead of clearing and thrashing on
+/// giant closure DAGs.
+pub(crate) const CANONICAL_READBACK_MEMO_CAP: usize = 65_536;
+
+/// Per-call stack-pop budget for bounded canonical readback so adversarial
+/// wide-fanout DAGs cannot stall even before `memo_cap` is reached.
+const CANONICAL_READBACK_MAX_STEPS: usize = 262_144;
+
 /// Reify related closures without repeatedly traversing their shared environments.
 /// Memoized expressions remain definitionally equal after in-place thunk forcing;
 /// callers must clear this weak handle memo on GC and at the end of the session.
-pub(crate) fn canonical_readback_pair(
+///
+/// Returns `Ok(None)` without discarding previously completed entries when reifying
+/// `(v1, v2)` would exceed `memo_cap` or the per-call traversal step budget.
+pub(crate) fn try_canonical_readback_pair(
     tc: &mut TcState<'_>,
     v1: ValId,
     v2: ValId,
     rs: &mut ReadbackScratch,
-) -> Result<(ExprId, ExprId), KernelError> {
-    if rs.memo.len() > 16_384 {
-        rs.clear();
+    memo_cap: usize,
+) -> Result<Option<(ExprId, ExprId)>, KernelError> {
+    if let (Some(&e1), Some(&e2)) = (rs.memo.get(&v1), rs.memo.get(&v2)) {
+        return Ok(Some((e1, e2)));
+    }
+    if rs.memo.len() >= memo_cap {
+        return Ok(None);
     }
     let mark = tc.scratch.val_buf.len();
-    let res = match readback_val_inner(tc, v1, rs) {
-        Ok(e1) => match readback_val_inner(tc, v2, rs) {
-            Ok(e2) => Ok((e1, e2)),
+    let mut steps_left = CANONICAL_READBACK_MAX_STEPS;
+    let res = match readback_val_inner_bounded(tc, v1, rs, Some((memo_cap, &mut steps_left))) {
+        Ok(Some(e1)) => match readback_val_inner_bounded(
+            tc,
+            v2,
+            rs,
+            Some((memo_cap, &mut steps_left)),
+        ) {
+            Ok(Some(e2)) => Ok(Some((e1, e2))),
+            Ok(None) => Ok(None),
             Err(err) => Err(err),
         },
+        Ok(None) => Ok(None),
         Err(err) => Err(err),
     };
+    rs.stack.clear();
     tc.scratch.val_buf.truncate(mark);
     res
 }
@@ -392,11 +418,34 @@ pub(super) fn readback_val_inner<'a>(
     root_val: ValId,
     rs: &mut ReadbackScratch,
 ) -> Result<ExprId, KernelError> {
+    match readback_val_inner_bounded(tc, root_val, rs, None)? {
+        Some(expr) => Ok(expr),
+        None => unreachable!("unbounded readback cannot exhaust budget"),
+    }
+}
+
+fn readback_val_inner_bounded<'a>(
+    tc: &mut TcState<'a>,
+    root_val: ValId,
+    rs: &mut ReadbackScratch,
+    mut budget: Option<(usize, &mut usize)>,
+) -> Result<Option<ExprId>, KernelError> {
+    if let Some(&e) = rs.memo.get(&root_val) {
+        return Ok(Some(e));
+    }
     let stack = &mut rs.stack;
     let memo = &mut rs.memo;
+    stack.clear();
     stack.push(RbTask::Enter(root_val));
 
     while let Some(task) = stack.pop() {
+        if let Some((memo_cap, ref mut steps_left)) = budget {
+            if **steps_left == 0 || memo.len() >= memo_cap {
+                stack.clear();
+                return Ok(None);
+            }
+            **steps_left -= 1;
+        }
         match task {
             RbTask::Enter(vid) => {
                 if memo.contains_key(&vid) {
@@ -747,7 +796,7 @@ pub(super) fn readback_val_inner<'a>(
         }
     }
 
-    Ok(memo[&root_val])
+    Ok(Some(memo[&root_val]))
 }
 
 pub(super) fn subst_expr_with_id(

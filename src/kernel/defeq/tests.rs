@@ -6774,5 +6774,70 @@ fn defeq_repeated_shortcut_failures() {
     }
 }
 
+#[test]
+fn canonical_readback_pair_bails_cleanly_at_memo_cap_without_thrashing() {
+    let mut arena = GlobalArena::new();
+    let f_name = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let arena = finalize_arena(arena, vec![]);
+    let (_env, mut tc) = setup_env(&arena);
+
+    let mut ds = DefEqValScratch::new();
+    let a = tc.nbe.alloc_val(NbeVal::LitNatSmall(1));
+    let b = tc.nbe.alloc_val(NbeVal::LitNatSmall(2));
+    let c = tc.nbe.alloc_val(NbeVal::LitNatSmall(3));
+    let d = tc.nbe.alloc_val(NbeVal::LitNatSmall(4));
+    let sp1 = tc.nbe.alloc_spine(whnf::NbeSpine {
+        arg: c,
+        prev: EMPTY_SPINE,
+    });
+    let sp2 = tc.nbe.alloc_spine(whnf::NbeSpine { arg: d, prev: sp1 });
+    let big = tc.nbe.alloc_val(NbeVal::ConstLazy {
+        name: f_name,
+        levels: whnf::EMPTY_LEVEL_SLICE,
+        spine: sp2,
+    });
+
+    // Seed val_buf with a sentinel to verify bailout restores the caller's slice exactly.
+    tc.scratch.val_buf.push(a);
+    let mark = tc.scratch.val_buf.len();
+
+    // First pair fits within cap=2.
+    let hit = whnf::try_canonical_readback_pair(&mut tc, a, b, &mut ds.canonical_readback, 2)
+        .unwrap();
+    assert_eq!(hit, Some((tc.pool.mk_nat_u64(1), tc.pool.mk_nat_u64(2))));
+    assert_eq!(tc.scratch.val_buf.len(), mark);
+
+    // Uncached DAG exceeds cap=2 and must bail out cleanly without clearing cached entries.
+    let bailed =
+        whnf::try_canonical_readback_pair(&mut tc, big, big, &mut ds.canonical_readback, 2)
+            .unwrap();
+    assert_eq!(bailed, None);
+    assert_eq!(tc.scratch.val_buf.len(), mark);
+
+    // Already-memoized pairs still hit O(1) even while the memo sits at cap=2.
+    let cached_hit =
+        whnf::try_canonical_readback_pair(&mut tc, a, b, &mut ds.canonical_readback, 2).unwrap();
+    assert_eq!(
+        cached_hit,
+        Some((tc.pool.mk_nat_u64(1), tc.pool.mk_nat_u64(2)))
+    );
+
+    // Mid-traversal bailout on cap=3 (c and d fit, `big` overflows) must also restore val_buf.
+    ds.invalidate_after_gc();
+    let mid_bail =
+        whnf::try_canonical_readback_pair(&mut tc, big, big, &mut ds.canonical_readback, 2)
+            .unwrap();
+    assert_eq!(mid_bail, None);
+    assert_eq!(tc.scratch.val_buf.len(), mark);
+
+    // Once GC clears the memo and cap is sufficient, `big` succeeds cleanly.
+    ds.invalidate_after_gc();
+    let ok = whnf::try_canonical_readback_pair(&mut tc, big, big, &mut ds.canonical_readback, 4)
+        .unwrap();
+    assert!(ok.is_some());
+    assert_eq!(tc.scratch.val_buf.len(), mark);
+    tc.scratch.val_buf.pop();
+}
+
 
 

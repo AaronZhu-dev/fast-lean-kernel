@@ -96,7 +96,14 @@ impl DefEqValScratch {
         v1: ValId,
         v2: ValId,
     ) -> Result<(ExprId, ExprId), KernelError> {
-        whnf::canonical_readback_pair(tc, v1, v2, &mut self.canonical_readback)
+        whnf::try_canonical_readback_pair(
+            tc,
+            v1,
+            v2,
+            &mut self.canonical_readback,
+            whnf::CANONICAL_READBACK_MEMO_CAP,
+        )?
+        .ok_or_else(|| KernelError::new("READBACK_CAP", "canonical readback cap exceeded"))
     }
 
     pub(crate) fn new() -> Self {
@@ -905,23 +912,25 @@ fn is_def_eq_val_loop<'a>(
                     };
                     if let Some(c1) = closure_expr(*tc.nbe.get_val(v1)) {
                         if closure_expr(*tc.nbe.get_val(v2)) == Some(c1) {
-                            let (e1, e2) = whnf::canonical_readback_pair(
+                            if let Some((e1, e2)) = whnf::try_canonical_readback_pair(
                                 tc,
                                 v1,
                                 v2,
                                 &mut ds.canonical_readback,
-                            )?;
-                            let key = if e1.0 <= e2.0 {
-                                (e1.0, e2.0)
-                            } else {
-                                (e2.0, e1.0)
-                            };
-                            if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
-                                ds.val_defeq_cache.insert(cache_key, true);
-                                state = DefEqValState::Return(true);
-                                continue;
+                                whnf::CANONICAL_READBACK_MEMO_CAP,
+                            )? {
+                                let key = if e1.0 <= e2.0 {
+                                    (e1.0, e2.0)
+                                } else {
+                                    (e2.0, e1.0)
+                                };
+                                if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
+                                    ds.val_defeq_cache.insert(cache_key, true);
+                                    state = DefEqValState::Return(true);
+                                    continue;
+                                }
+                                expr_key = Some(key);
                             }
-                            expr_key = Some(key);
                         }
                     }
                 }

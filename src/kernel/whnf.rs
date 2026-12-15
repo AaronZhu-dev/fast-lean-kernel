@@ -1874,7 +1874,7 @@ pub(crate) use eval::step_proj_val_once_whnf_core;
 use eval::*;
 use recursor::*;
 pub(crate) use readback::compute_env_len;
-pub(crate) use readback::canonical_readback_pair;
+pub(crate) use readback::{try_canonical_readback_pair, CANONICAL_READBACK_MEMO_CAP};
 pub(crate) use readback::ReadbackScratch;
 pub(crate) use readback::unwrap_app_spine_into;
 pub(crate) use readback::expand_lit_str;
