@@ -822,6 +822,9 @@ pub(crate) struct NbeInternTables {
     env_marks: InternMarks,
     spine_marks: InternMarks,
     intern_gen: u32,
+    // Positive entries describe an immutable path ending at a neutral head.
+    // A negative entry is only a hint to run the general evaluator.
+    stuck_chains: GenMap<ValId, bool>,
 }
 
 impl NbeInternTables {
@@ -844,6 +847,7 @@ impl NbeInternTables {
             env_marks: InternMarks::default(),
             spine_marks: InternMarks::default(),
             intern_gen: 1,
+            stuck_chains: GenMap::with_growable_pow2(32, 1 << 14),
         }
     }
 
@@ -889,6 +893,7 @@ impl NbeInternTables {
         if let Some(work) = self.reintern.as_mut() {
             work.valid = false;
         }
+        self.stuck_chains.clear_o1();
         self.env_intern.clear_o1();
         self.spine_intern.clear_o1();
         self.thunk_intern.clear_o1();
@@ -910,6 +915,7 @@ impl NbeInternTables {
     }
 
     pub(crate) fn shrink_if_bloated(&mut self) {
+        self.stuck_chains.shrink_to_if_gt(1 << 12, 32);
         self.env_intern.shrink_to_if_gt(1 << 13, 64);
         self.spine_intern.shrink_to_if_gt(1 << 13, 64);
         self.thunk_intern.shrink_to_if_gt(1 << 13, 64);
@@ -1110,6 +1116,7 @@ fn eval_and_readback_with_rollback_impl<'a>(
     tc.nbe.end_reuse_scope(previous);
     tc.scratch.big_nat_free = previous_big;
     tc.scratch.val_buf.truncate(val_mark);
+    tc.scratch.nbe_intern.stuck_chains.clear_o1();
     tc.nbe.rollback(nbe_mark);
     tc.scratch.nbe_levels.rollback(nbe_level_mark);
     tc.scratch.big_nats.truncate(big_nat_mark);

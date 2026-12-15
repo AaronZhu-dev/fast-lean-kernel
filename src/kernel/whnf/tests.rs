@@ -6193,3 +6193,114 @@ fn symbolic_large_subtraction_preserves_operands_and_trailing_spine() {
         *val = saved;
     }
 }
+
+#[test]
+fn repeated_open_recursors_preserve_the_major_and_bound_allocations() {
+    let mut arena = dec13_nat_rec_fixture();
+    let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let name = arena.intern_name_str(nat, "rec");
+    let ty = arena.intern_const(nat, &[]);
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let mot = arena.intern_lam(NameId::ANONYMOUS, ty, ty, BinderInfo::Default);
+    let b1 = arena.intern_bvar(1);
+    let inner = arena.intern_lam(NameId::ANONYMOUS, ty, b1, BinderInfo::Default);
+    let step = arena.intern_lam(NameId::ANONYMOUS, ty, inner, BinderInfo::Default);
+    let (env, mut tc) = setup_env(&arena);
+    let levels = tc.scratch.nbe_levels.intern_levels(&[l1]);
+    let fv = tc.local_ctx.push_local(ty, BinderInfo::Default);
+    let base = intern_val(
+        &mut tc,
+        NbeVal::NeutralFVar {
+            fvar: fv,
+            spine: EMPTY_SPINE,
+        },
+    );
+    let z = intern_val(&mut tc, NbeVal::LitNatSmall(0));
+    let m = intern_val(
+        &mut tc,
+        NbeVal::Lam {
+            expr: mot,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+        },
+    );
+    let s = intern_val(
+        &mut tc,
+        NbeVal::Lam {
+            expr: step,
+            env: EMPTY_ENV,
+            lsubst: EMPTY_LEVEL_SUBST,
+        },
+    );
+    let mut root = base;
+    for _ in 0..512 {
+        let mut spine = EMPTY_SPINE;
+        for v in [root, s, z, m] {
+            spine = intern_spine(&mut tc, v, spine);
+        }
+        root = intern_val(
+            &mut tc,
+            NbeVal::ConstLazy {
+                name,
+                levels,
+                spine,
+            },
+        );
+    }
+    let start = tc.nbe.allocations();
+    for _ in 0..512 {
+        let ret = eval_val_to_whnf(&env, &mut tc, root, DeltaMode::Off, None, None).unwrap();
+        let NbeVal::ConstLazy { name: c, spine, .. } = *tc.nbe.get_val(ret) else {
+            panic!("expected a stuck recursor")
+        };
+        assert_eq!(name, c);
+        root = spine_exact_len_get(&tc, spine, 4, 3).unwrap();
+    }
+    assert_eq!(root, base);
+    assert!(tc.nbe.allocations() - start < 512 * 10);
+    assert!(!tc.scratch.nbe_intern.stuck_chains.is_empty());
+    tc.scratch.nbe_intern.clear_o1();
+    assert!(tc.scratch.nbe_intern.stuck_chains.is_empty());
+}
+
+#[test]
+fn blocked_major_does_not_bypass_reduction_or_invalid_universe_arity() {
+    let mut arena = dec13_nat_rec_fixture();
+    let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let name = arena.intern_name_str(nat, "rec");
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let (env, mut tc) = setup_env(&arena);
+    let levels = tc.scratch.nbe_levels.intern_levels(&[l1]);
+    let z = intern_val(&mut tc, NbeVal::LitNatSmall(0));
+    let mk = |tc: &mut TcState<'_>, major: ValId, ls: LevelSliceId| {
+        let mut spine = EMPTY_SPINE;
+        for v in [major, z, z, z] {
+            spine = intern_spine(tc, v, spine);
+        }
+        intern_val(
+            tc,
+            NbeVal::ConstLazy {
+                name,
+                levels: ls,
+                spine,
+            },
+        )
+    };
+    let mut val = z;
+    for _ in 0..32 {
+        val = mk(&mut tc, val, levels);
+    }
+    let out = eval_val_to_whnf(&env, &mut tc, val, DeltaMode::Off, None, None).unwrap();
+    assert!(matches!(tc.nbe.get_val(out), NbeVal::LitNatSmall(0)));
+    let neutral = intern_val(
+        &mut tc,
+        NbeVal::NeutralBVar {
+            idx: 0,
+            spine: EMPTY_SPINE,
+        },
+    );
+    let bad = mk(&mut tc, neutral, EMPTY_LEVEL_SLICE);
+    let nested = mk(&mut tc, bad, levels);
+    let err = eval_val_to_whnf(&env, &mut tc, nested, DeltaMode::Off, None, None).unwrap_err();
+    assert_eq!(err.code, "CONST_LEVEL_ARITY");
+}

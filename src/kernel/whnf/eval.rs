@@ -469,6 +469,86 @@ pub(crate) fn step_proj_val_once_whnf_core<'a>(
     }
 }
 
+/// Prove that forcing a recursor's major would rebuild an unchanged sequence
+/// of recursors. Only neutral leaves and visible, fully applied, multi-rule
+/// recursors qualify. No node on a successful path can be overwritten by
+/// thunk forcing. The table is weak and is discarded before handles are reused.
+fn blocked_major_chain(env: &KernelEnv<'_>, tc: &mut TcState<'_>, mut val: ValId) -> bool {
+    if !tc.temp_inds.is_empty() || !matches!(tc.nbe.get_val(val), NbeVal::ConstLazy { .. }) {
+        return false;
+    }
+    let start = tc.scratch.val_buf.len();
+    let mut depth = 0;
+    let blocked = loop {
+        let (name, levels, spine) = match *tc.nbe.get_val(val) {
+            NbeVal::ConstLazy {
+                name,
+                levels,
+                spine,
+            } => (name, levels, spine),
+            NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } => break true,
+            NbeVal::NeutralProj {
+                struct_name, pair, ..
+            } => {
+                let struct_val = tc.nbe.get_spine(pair).arg;
+                break is_proj_struct_irreducible(env, tc, struct_name, struct_val);
+            }
+            NbeVal::Sort(_)
+            | NbeVal::Lam { .. }
+            | NbeVal::Pi { .. }
+            | NbeVal::MemoConst { .. }
+            | NbeVal::LitNatSmall(_)
+            | NbeVal::LitNatBig(_)
+            | NbeVal::LitStr(_)
+            | NbeVal::Thunk { .. } => break false,
+        };
+        if let Some(&answer) = tc.scratch.nbe_intern.stuck_chains.get(&val) {
+            break answer;
+        }
+        let Some(rec) = env.get_rec(tc.decl_cutoff, name) else {
+            break false;
+        };
+        if rec.rules.len() < 2
+            || rec.k
+            || rec.is_unsafe
+            || name != rec.name
+            || levels.len(&tc.scratch.nbe_levels) != rec.level_params.len()
+            || Some(name) == env.well_known.nat_succ
+            || env.well_known.nat_bin_op(name).is_some()
+            || env.has_ctor(tc.decl_cutoff, name)
+            || env.quot_lift(tc.decl_cutoff) == Some(name)
+            || env.quot_ind(tc.decl_cutoff) == Some(name)
+            || depth >= tc.nbe.vals.len()
+        {
+            break false;
+        }
+        let i = rec.num_params as u64
+            + rec.num_motives as u64
+            + rec.num_minors as u64
+            + rec.num_indices as u64;
+        if i >= u32::MAX as u64 {
+            break false;
+        }
+        let Some(next) = spine_exact_len_get(tc, spine, i as usize + 1, i as usize) else {
+            break false;
+        };
+        // Sample sparse checkpoints. In particular, remember failed walks
+        // through a long chain so the fallback is not quadratic.
+        if depth & 15 == 0 {
+            tc.scratch.val_buf.push(val);
+        }
+        val = next;
+        depth += 1;
+    };
+    if depth >= 16 {
+        for &id in &tc.scratch.val_buf[start..] {
+            tc.scratch.nbe_intern.stuck_chains.insert(id, blocked);
+        }
+    }
+    tc.scratch.val_buf.truncate(start);
+    blocked
+}
+
 /// Fetch the unwrapped node in the same pass that resolves its ID.
 /// Keep the final ID even on a miss for the bounds diagnostic.
 #[inline]
@@ -1785,10 +1865,16 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             } else {
                                 DeltaMode::Full
                             };
-                            state = EvalState::ApplySpine {
-                                val: major,
-                                spine: EMPTY_SPINE,
-                                spine_len: 0,
+                            state = if delta == DeltaMode::Full
+                                && blocked_major_chain(env, tc, major)
+                            {
+                                EvalState::ReturnVal(major)
+                            } else {
+                                EvalState::ApplySpine {
+                                    val: major,
+                                    spine: EMPTY_SPINE,
+                                    spine_len: 0,
+                                }
                             };
                             continue;
                         }

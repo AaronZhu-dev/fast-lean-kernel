@@ -801,12 +801,12 @@ fn defeq_rec_shortcut_congruence_and_fallback() {
     let succ_ty = arena.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
     let motive_ty = arena.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
     let z_ty = arena.intern_app(b0, zero_c);
-    let succ_b0 = arena.intern_app(succ_c, b0);
-    let m_succ_b0 = arena.intern_app(b2, succ_b0);
-    let m_b1 = arena.intern_app(b1, b0);
-    let s_inner = arena.intern_forall(ny, m_b1, m_succ_b0, BinderInfo::Default);
+    let succ_b1 = arena.intern_app(succ_c, b1);
+    let m_succ_b1 = arena.intern_app(b3, succ_b1);
+    let m_b1 = arena.intern_app(b2, b0);
+    let s_inner = arena.intern_forall(ny, m_b1, m_succ_b1, BinderInfo::Default);
     let s_ty = arena.intern_forall(nx, nat_c, s_inner, BinderInfo::Default);
-    let m_b0 = arena.intern_app(b2, b0);
+    let m_b0 = arena.intern_app(b3, b0);
     let rec_t4 = arena.intern_forall(nx, nat_c, m_b0, BinderInfo::Default);
     let rec_t3 = arena.intern_forall(nx, s_ty, rec_t4, BinderInfo::Default);
     let rec_t2 = arena.intern_forall(nx, z_ty, rec_t3, BinderInfo::Default);
@@ -934,6 +934,27 @@ fn defeq_rec_shortcut_congruence_and_fallback() {
     let f3 = tc.pool.mk_app(f2, step);
     let rec_two = tc.pool.mk_app(f3, lit2);
     assert!(is_def_eq(&env, &mut tc, rec_two, lit2).unwrap());
+
+    // Both expressions represent a chain of stuck Nat.rec calls. At each
+    // level, the zero branches differ syntactically but are definitionally equal.
+    let x = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+    let y = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
+    let mut a = tc.pool.mk_fvar(x);
+    let mut b = a;
+    let mut c = tc.pool.mk_fvar(y);
+    for _ in 0..1024 {
+        a = tc.pool.mk_app(lhs3, a);
+        b = tc.pool.mk_app(rhs3, b);
+        c = tc.pool.mk_app(rhs3, c);
+    }
+    let start = tc.nbe.allocations();
+    assert!(is_def_eq(&env, &mut tc, a, b).unwrap());
+    // Keep the bound loose across collector settings while ruling out
+    // rebuilding and interning all suffixes of the chain on each comparison.
+    assert!(tc.nbe.allocations() - start < 1024 * 256);
+    let start = tc.nbe.allocations();
+    assert!(!is_def_eq(&env, &mut tc, a, c).unwrap());
+    assert!(tc.nbe.allocations() - start < 1024 * 256);
 }
 
 #[test]
