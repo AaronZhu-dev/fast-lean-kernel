@@ -829,7 +829,7 @@ pub(crate) struct NbeInternTables {
     pub(crate) enabled: bool,
     env_intern: ArenaIndex<EnvId>,
     spine_intern: ArenaIndex<SpineId>,
-    thunk_intern: GenMap<(ExprId, EnvId, LevelSubstId), ValId>,
+    thunk_intern: ArenaIndex<(ExprId, EnvId, LevelSubstId, ValId)>,
     lam_intern: ArenaIndex<ValId>,
     pi_intern: ArenaIndex<ValId>,
     const_intern: ArenaIndex<ValId>,
@@ -854,7 +854,7 @@ impl NbeInternTables {
             enabled: true,
             env_intern: ArenaIndex::new(64, 1 << 16),
             spine_intern: ArenaIndex::new(64, 1 << 16),
-            thunk_intern: GenMap::with_growable_pow2(64, 1 << 16),
+            thunk_intern: ArenaIndex::new(64, 1 << 16),
             lam_intern: ArenaIndex::new(64, 1 << 15),
             pi_intern: ArenaIndex::new(64, 1 << 15),
             const_intern: ArenaIndex::new(64, 1 << 16),
@@ -1923,6 +1923,37 @@ fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId 
     intern_val(tc, v)
 }
 
+/// A thunk may be forced in place. Store the original closure in the
+/// index, even after its handle points to a different value. The tag is
+/// only a probe filter and suffices for relocation at every capacity.
+#[inline]
+fn intern_thunk(
+    tc: &mut TcState<'_>,
+    expr: ExprId,
+    env: EnvId,
+    lsubst: LevelSubstId,
+) -> ValId {
+    let tables = &mut tc.scratch.nbe_intern;
+    let ((_, _, _, id), fresh) = tables.thunk_intern.intern(
+        &mut tc.nbe,
+        triple_tag(expr.0, env.0, lsubst.0),
+        |_, (e, ctx, ls, _)| e == expr && ctx == env && ls == lsubst,
+        |arena| {
+            let id = arena.alloc_val(NbeVal::Thunk {
+                expr,
+                env,
+                lsubst,
+                alloc_delta: DeltaMode::Off,
+            });
+            (expr, env, lsubst, id)
+        },
+    );
+    if fresh {
+        tables.mark_val_interned(id);
+    }
+    id
+}
+
 #[inline]
 pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
     let tables = &mut tc.scratch.nbe_intern;
@@ -1950,12 +1981,7 @@ pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
             if alloc_delta != DeltaMode::Off {
                 return tc.nbe.alloc_val(v);
             }
-            let key = (expr, env, lsubst);
-            let (id, fresh) = tables.thunk_intern.get_or_insert_with(key, || tc.nbe.alloc_val(v));
-            if fresh {
-                tables.mark_val_interned(id);
-            }
-            return id;
+            return intern_thunk(tc, expr, env, lsubst);
         }
         // Compare the projected object and tail even for distinct pair handles.
         NbeVal::NeutralProj { struct_name, field_idx, pair } => {
@@ -3337,15 +3363,16 @@ fn alloc_arg_with<const INTERN: bool>(
             } else {
                 lsubst
             };
-            alloc_val_mode::<INTERN>(
-                tc,
-                NbeVal::Thunk {
+            if INTERN && tc.scratch.nbe_intern.enabled && alloc_delta == DeltaMode::Off {
+                intern_thunk(tc, arg_id, arg_env, arg_lsubst)
+            } else {
+                tc.nbe.alloc_val(NbeVal::Thunk {
                     expr: arg_id,
                     env: arg_env,
                     lsubst: arg_lsubst,
                     alloc_delta,
-                },
-            )
+                })
+            }
         }
     };
     Ok(val)

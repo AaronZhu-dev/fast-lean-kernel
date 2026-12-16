@@ -248,6 +248,32 @@ fn arena_index_preserves_collisions_threshold_hits_and_recycled_handles() {
 }
 
 #[test]
+fn forced_thunk_keys_survive_growth_and_tag_collisions() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let mut seen = FxHashMap::default();
+    let mut saved = Vec::new();
+    let mut collision = false;
+    for i in 1..=2048 {
+        let expr = ExprId(i);
+        let env = EnvId(i.rotate_left(18));
+        let ls = LevelSubstId(u32::MAX - i);
+        let hash = triple_tag(expr.0, env.0, ls.0);
+        collision |= seen.insert(hash, i).is_some();
+        let id = intern_thunk(&mut tc, expr, env, ls);
+        *tc.nbe.get_val_mut(id) = NbeVal::LitNatSmall(u64::from(i));
+        saved.push((expr, env, ls, id));
+    }
+    assert!(collision);
+    for (expr, env, ls, id) in saved {
+        assert_eq!(intern_thunk(&mut tc, expr, env, ls), id);
+        assert_eq!(*tc.nbe.get_val(id), NbeVal::LitNatSmall(u64::from(expr.0)));
+        let full = NbeVal::Thunk { expr, env, lsubst: ls, alloc_delta: DeltaMode::Full };
+        assert_ne!(intern_val(&mut tc, full), id);
+    }
+}
+
+#[test]
 fn arena_index_keeps_full_width_values_and_original_thunk_keys() {
     let arena = GlobalArena::new();
     let mut tc = TcState::new(&arena);
