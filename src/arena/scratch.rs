@@ -226,6 +226,11 @@ impl<K: Eq + Hash, V> GenMap<K, V> {
     /// Look up `key` in the current generation.
     #[inline]
     pub fn get(&self, key: &K) -> Option<&V> {
+        // The first descent can visit many nodes before any result is
+        // ready to cache. No key can match in an empty generation.
+        if self.is_empty() {
+            return None;
+        }
         self.probe(key, hash_key(key))
     }
 
@@ -1723,6 +1728,27 @@ mod tests {
         assert_eq!(map.get_prehashed(&delayed), None);
         assert_eq!(map.insert_prehashed(delayed, 3), None);
         assert_eq!(map.get(&Collision(100)), Some(&3));
+    }
+
+    #[test]
+    fn empty_generation_skips_hashing_even_after_last_removal() {
+        #[derive(PartialEq, Eq)]
+        struct Key(u32);
+        impl std::hash::Hash for Key {
+            fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+                assert_ne!(self.0, 0, "unexpected probe of an empty map");
+                state.write_u32(self.0);
+            }
+        }
+        let mut map = GenMap::with_capacity_pow2(8);
+        assert_eq!(map.get(&Key(0)), None);
+        map.insert(Key(1), 42);
+        assert_eq!(map.get(&Key(1)), Some(&42));
+        map.retain_current(|_, _| false);
+        assert_eq!(map.get(&Key(0)), None);
+        map.insert(Key(2), 17);
+        map.clear_o1();
+        assert_eq!(map.get(&Key(0)), None);
     }
 
     #[test]

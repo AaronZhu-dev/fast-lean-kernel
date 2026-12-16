@@ -619,12 +619,25 @@ struct ArgPath {
 impl ArgPath {
     const STEP: u32 = 32;
 
-    #[inline]
-    fn lookup(&mut self, tc: &TcState<'_>, env: EnvId, index: u32) -> ValId {
-        if index < 2 * Self::STEP {
-            return env_lookup(tc, env, index);
+    // Applications are visited right to left, often with consecutive
+    // de Bruijn indices. Save the next link of the frame just read.
+    // The cursor belongs to one descent with a fixed environment.
+    #[inline(always)]
+    fn lookup(
+        &mut self, tc: &TcState<'_>, env: EnvId, index: u32, cursor: &mut (u32, EnvId),
+    ) -> ValId {
+        if index >= 2 * Self::STEP {
+            return self.distant(tc, env, index);
         }
-        self.distant(tc, env, index)
+        let (offset, tail) = *cursor;
+        let (start, steps) = if index >= offset {
+            (tail, index - offset)
+        } else {
+            (env, index)
+        };
+        let frame = tc.nbe.get_env(tc.nbe.envs.ancestor(start, steps));
+        *cursor = (index + 1, frame.prev);
+        frame.val
     }
 
     #[cold]
@@ -783,7 +796,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             // projection's mode and pending arguments, just as ReduceProj does.
                             let val = alloc_arg_with::<INTERN>(
                                 env, tc, field, env_id, env_len, lsubst, delta,
-                                |tc, root, index| args.lookup(tc, root, index),
+                                |tc, root, index| args.lookup(tc, root, index, &mut (0, root)),
                             )?;
                             stack.pop();
                             if stack.is_empty() {
@@ -872,10 +885,11 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     if !INTERN || delta != DeltaMode::Off {
                         fresh_floor = private_spine_mark(tc);
                     }
+                    let mut cursor = (0, env_id);
                     loop {
                         let arg = alloc_arg_with::<INTERN>(
                             env, tc, ExprId(hot.b), env_id, env_len, lsubst, delta,
-                            |tc, root, index| args.lookup(tc, root, index),
+                            |tc, root, index| args.lookup(tc, root, index, &mut cursor),
                         )?;
                         direct_arg = Some((arg, ExprId(hot.b)));
                         spine = alloc_spine_mode::<INTERN>(tc, NbeSpine { arg, prev: spine });

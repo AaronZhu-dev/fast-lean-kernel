@@ -782,10 +782,12 @@ impl<'a> ExprPool<'a> {
         // A tree with 16 leaves has 15 applications. One bit per visit
         // bounds even repeated visits to a shared DAG. One denotes App.
         const LEAVES: usize = 16;
+        // Pending left subtrees grow from the front. Resolved leaves
+        // grow from the back, already in replay order. Both together
+        // have at most one slot per leaf of the expanded tree.
         let mut stack = [ExprId::INVALID; LEAVES];
-        let mut leaves = [ExprId::INVALID; LEAVES];
         let mut pending = 1;
-        let mut count = 0;
+        let mut read = LEAVES;
         let mut plan = 1u32;
         stack[0] = ExprId(root.a);
         let mut next = ExprId(root.b);
@@ -796,7 +798,7 @@ impl<'a> ExprPool<'a> {
                 next
             } else if hot.tag == ExprTag::BVar {
                 var(self, next, hot.a)?
-            } else if hot.tag == ExprTag::App && pending + count + 1 < LEAVES {
+            } else if hot.tag == ExprTag::App && pending + 1 < read {
                 plan |= 1;
                 stack[pending] = ExprId(hot.a);
                 pending += 1;
@@ -805,8 +807,8 @@ impl<'a> ExprPool<'a> {
             } else {
                 return None;
             };
-            leaves[count] = leaf;
-            count += 1;
+            read -= 1;
+            stack[read] = leaf;
             if pending == 0 {
                 break;
             }
@@ -814,19 +816,23 @@ impl<'a> ExprPool<'a> {
             next = stack[pending];
         }
 
+        // A push consumes one unread leaf and a reduction frees one
+        // slot, so the output frontier never overtakes the input.
         let mut len = 0;
-        while plan != 0 {
-            if plan & 1 == 0 {
-                count -= 1;
-                stack[len] = leaves[count];
-                len += 1;
-            } else {
-                len -= 1;
-                stack[len - 1] = self.mk_app(stack[len - 1], stack[len]);
-            }
+        while read < LEAVES {
+            let mut expr = stack[read];
+            read += 1;
             plan >>= 1;
+            while plan & 1 != 0 {
+                len -= 1;
+                expr = self.mk_app(stack[len], expr);
+                plan >>= 1;
+            }
+            stack[len] = expr;
+            len += 1;
         }
         debug_assert_eq!(len, 1);
+        debug_assert_eq!(plan, 0);
         Some(stack[0])
     }
 
@@ -2112,6 +2118,41 @@ mod tests {
         assert_eq!(pool.instantiate_app(pool.get_expr_hot(dag), &[b]), None);
         assert_eq!(pool.try_instantiate_bvar0(dag, b), Some(expected));
         assert_eq!(pool.instantiate_bvar0(dag, b), expected);
+    }
+
+    #[test]
+    fn application_replay_keeps_unread_leaves_on_mixed_branch_shapes() {
+        let mut arena = GlobalArena::new();
+        let x = arena.intern_bvar(0);
+        let y = arena.intern_bvar(1);
+        let mut pool = ExprPool::new(&arena);
+        let a = pool.mk_bvar(8);
+        let b = pool.mk_sort(LevelId::ZERO);
+        // Build every binary shape through eight leaves. Form expected
+        // results bottom up, without using substitution or replay.
+        let mut shapes = vec![Vec::new(), vec![(x, a)]];
+        for n in 2..=8 {
+            let mut level = Vec::new();
+            for split in 1..n {
+                for &(left, l) in &shapes[split] {
+                    for &(right, r) in &shapes[n - split] {
+                        let (right, r) = if n - split == 1 { (y, b) } else { (right, r) };
+                        let root = pool.mk_app(left, right);
+                        let expected = pool.mk_app(l, r);
+                        let hot = pool.get_expr_hot(root);
+                        assert_eq!(pool.instantiate_app(hot, &[a, b]), Some(expected));
+                        level.push((root, expected));
+                    }
+                }
+            }
+            shapes.push(level);
+        }
+        assert_eq!(shapes[8].len(), 429);
+        for &(tree, result) in &shapes[8] {
+            let doubled = pool.mk_app(tree, tree);
+            let expected = pool.mk_app(result, result);
+            assert_eq!(pool.instantiate_app(pool.get_expr_hot(doubled), &[a, b]), Some(expected));
+        }
     }
 
     #[test]

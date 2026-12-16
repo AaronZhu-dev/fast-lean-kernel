@@ -1180,6 +1180,56 @@ fn bound_variable_closure_projects_without_extending_the_environment() {
 }
 
 #[test]
+fn application_argument_walk_handles_restarts_gaps_and_collection() {
+    // In traversal order. Cross the distant block boundary, then return
+    // to the short path and revisit earlier indices.
+    let indices = [0, 1, 2, 4, 5, 5, 3, 63, 64, 65, 0, 2, 3, 6, 62, 63, 1];
+    let arena = GlobalArena::new();
+    for (depth, mode) in [(66, DeltaMode::Off), (300, DeltaMode::Full)] {
+        let (env, mut tc) = setup_env(&arena);
+        let mut expr = tc.pool.mk_fvar(FVarId(14));
+        for index in indices.into_iter().rev() {
+            let arg = tc.pool.mk_bvar(index);
+            expr = tc.pool.mk_app(expr, arg);
+        }
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut root = EMPTY_ENV;
+        let mut values = Vec::new();
+        for len in 1..=depth {
+            let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(u64::from(len)));
+            values.push(val);
+            // Interleave unrelated frames so adjacency cannot imply ancestry.
+            tc.nbe.alloc_env(NbeEnvFrame { val, prev: EMPTY_ENV, len: 1 });
+            root = tc.nbe.alloc_env(NbeEnvFrame { val, prev: root, len });
+        }
+        let mut gc = gc::Collector::new(&tc);
+        // Collect in the middle of the application, after the third argument.
+        for _ in 0..65_533 {
+            tc.nbe.alloc_val(NbeVal::LitNatSmall(42));
+        }
+        assert!(!gc.due(&tc));
+        let initial = EvalState::EvalExpr {
+            expr, env: root, env_len: depth, lsubst: EMPTY_LEVEL_SUBST,
+            spine: EMPTY_SPINE, spine_len: 0,
+        };
+        let value = eval_state_to_val::<true>(
+            &env, &mut tc, mode, initial, false, Some(&mut gc), &mut WhnfEvalScratch::new(), None,
+        ).unwrap();
+        assert!(!tc.nbe.reuse_slots().vals.is_empty());
+        let NbeVal::NeutralFVar { fvar: FVarId(14), mut spine } = *tc.nbe.get_val(value) else {
+            panic!("expected an application of the original head");
+        };
+        for i in indices.into_iter().rev() {
+            let node = tc.nbe.get_spine(spine);
+            assert_eq!(node.arg, values[(depth - 1 - i) as usize]);
+            spine = node.prev;
+        }
+        assert_eq!(spine, EMPTY_SPINE);
+        tc.nbe.end_reuse_scope(scope);
+    }
+}
+
+#[test]
 fn immediate_beta_releases_only_private_spine_nodes() {
     let mut arena = GlobalArena::new();
     let prop = arena.intern_sort(LevelId::ZERO);
