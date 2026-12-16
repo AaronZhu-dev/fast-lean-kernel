@@ -687,8 +687,30 @@ impl<'a> Check<'a> {
     /// Allocate an unconditionally unique local variable (inductive/alpha paths).
     #[inline]
     pub(crate) fn local(&mut self, ty: V) -> V {
-        self.h.unique = self.h.unique.checked_add(1).expect("unique local counter overflow");
-        self.v(Val::Local(ABS | self.h.unique, ty))
+        let next = self
+            .h
+            .unique
+            .checked_add(1)
+            .expect("unique local counter overflow");
+        assert!(
+            next < ABS,
+            "unique local counter exceeded 31-bit tag space"
+        );
+        self.h.unique = next;
+        self.v(Val::Local(ABS | next, ty))
+    }
+
+    /// Fallible unique local allocation returning `Declined` instead of panicking on 31-bit exhaustion.
+    #[inline]
+    pub(crate) fn try_local(&mut self, ty: V) -> R<V> {
+        let Some(next) = self.h.unique.checked_add(1) else {
+            return Err(V2Error::declined("unique local counter limit"));
+        };
+        if next >= ABS {
+            return Err(V2Error::declined("unique local counter limit"));
+        }
+        self.h.unique = next;
+        Ok(self.v(Val::Local(ABS | next, ty)))
     }
 
     /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
@@ -929,8 +951,9 @@ impl<'a> Check<'a> {
     #[inline(never)]
     fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         self.start()?;
-        let v = self.eval_call(node, env)?;
+        let res = self.eval_call(node, env);
         self.depth -= 1;
+        let v = res?;
         self.h.eval.put(e, key, v);
         Ok(v)
     }
@@ -999,68 +1022,60 @@ impl<'a> Check<'a> {
         if node.tag() == TAG_LET {
             return self.eval_let_chain(e, env, key);
         }
+        if node.tag() == TAG_FVAR {
+            if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
+                self.h.eval.put(e, key, v);
+                return Ok(v);
+            }
+            return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
+        }
         self.start()?;
-        let val = match node.tag() {
+        let res: R<Val> = (|| match node.tag() {
             TAG_CONST => {
                 let d = self.decl(a)?;
                 let sub = self.h.env[env as usize].sub;
                 if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
-                    self.depth -= 1;
                     return Err(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("incorrect universe arity for {}", self.p.display_name(a)),
                     ));
                 }
                 let us = self.h.levels.apply(self.p, b, sub)?;
-                Val::Const(a, us)
+                Ok(Val::Const(a, us))
             }
             TAG_SORT => {
                 let u = self
                     .h
                     .levels
                     .instantiate(self.p, b, self.h.env[env as usize].sub)?;
-                Val::Sort(u)
+                Ok(Val::Sort(u))
             }
             TAG_LAM => {
                 let dom = self.eval(a, env)?;
                 let scope = self.capture(b, env)?;
-                Val::Lam(dom, scope)
+                Ok(Val::Lam(dom, scope))
             }
             TAG_PI => {
                 let dom = self.eval(a, env)?;
                 let scope = self.capture(b, env)?;
-                Val::Pi(dom, scope)
+                Ok(Val::Pi(dom, scope))
             }
             TAG_NAT => match a {
-                NAT_INLINE_U32 => Val::Small(u64::from(b)),
-                NAT_TABLE_U64 => Val::Small(self.p.nat64s[b as usize]),
-                NAT_COLD_BIG => Val::Big(b | ABS),
-                _ => {
-                    self.depth -= 1;
-                    return Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding"));
-                }
+                NAT_INLINE_U32 => Ok(Val::Small(u64::from(b))),
+                NAT_TABLE_U64 => Ok(Val::Small(self.p.nat64s[b as usize])),
+                NAT_COLD_BIG => Ok(Val::Big(b | ABS)),
+                _ => Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
             },
-            TAG_STR => Val::Str(b),
+            TAG_STR => Ok(Val::Str(b)),
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[a as usize];
                 let inner = self.eval(b, env)?;
-                Val::Proj(n, idx, inner)
+                Ok(Val::Proj(n, idx, inner))
             }
-            TAG_FVAR => {
-                if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
-                    self.depth -= 1;
-                    self.h.eval.put(e, key, v);
-                    return Ok(v);
-                }
-                self.depth -= 1;
-                return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
-            }
-            _ => {
-                self.depth -= 1;
-                return Err(V2Error::invalid("INVALID_EXPR", "missing expression"));
-            }
-        };
+            _ => Err(V2Error::invalid("INVALID_EXPR", "missing expression")),
+        })();
         self.depth -= 1;
+        let val = res?;
         let v = self.v(val);
         if matches!(node.tag(), TAG_LAM | TAG_PI) && self.h.memo[v as usize].src == u32::MAX {
             self.h.memo[v as usize].src = e;
@@ -1088,10 +1103,14 @@ impl<'a> Check<'a> {
                 }
             }
             self.start()?;
-            let (ty_e, val_e) = self.p.lets[node.a() as usize];
-            let ty_v = self.eval(ty_e, cur_env)?;
-            let val_v = self.eval(val_e, cur_env)?;
+            let res: R<(V, V)> = (|| {
+                let (ty_e, val_e) = self.p.lets[node.a() as usize];
+                let ty_v = self.eval(ty_e, cur_env)?;
+                let val_v = self.eval(val_e, cur_env)?;
+                Ok((ty_v, val_v))
+            })();
             self.depth -= 1;
+            let (ty_v, val_v) = res?;
             chain.push((cur_e, cur_key, ty_v, val_v));
             cur_env = self.push(cur_env, val_v);
             cur_e = node.b();
@@ -3355,7 +3374,12 @@ impl V2Session {
 
     /// Begin an RAII transaction over `(self, arena)` that automatically rolls back both
     /// `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
+    ///
+    /// If `self` already has an uncommitted `pending_delta`, the returned transaction is marked
+    /// unusable (`ensure_tx_ready` / `verify_delta_with_policy` fail with `PENDING_DELTA`,
+    /// `commit()` becomes a safe no-op rollback, and `Drop` preserves the pre-existing session delta).
     pub fn begin_tx<'a>(&'a mut self, arena: &'a mut GlobalArena) -> V2Transaction<'a> {
+        let preexisting_pending_delta = self.pending_delta.is_some();
         let arena_ckpt = arena.checkpoint();
         let v2_ckpt = self.checkpoint(arena);
         V2Transaction {
@@ -3365,8 +3389,26 @@ impl V2Session {
             v2_ckpt,
             by_name_undo: Vec::new(),
             decl_upgrade_undo: Vec::new(),
+            preexisting_pending_delta,
+            tx_delta_verified: false,
+            tx_delta_failed: false,
             committed: false,
         }
+    }
+
+    /// Fallible variant of `begin_tx` that immediately rejects starting a transaction
+    /// while `self` holds an uncommitted `pending_delta`.
+    pub fn try_begin_tx<'a>(
+        &'a mut self,
+        arena: &'a mut GlobalArena,
+    ) -> Result<V2Transaction<'a>, KernelError> {
+        if self.pending_delta.is_some() {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot begin V2Transaction while session has an uncommitted pending delta; call rollback_delta() first",
+            ));
+        }
+        Ok(self.begin_tx(arena))
     }
 
     /// Convenience wrapper over `check_delta_with_policy` using the session's configured policy.
@@ -4551,7 +4593,7 @@ impl Check<'_> {
                     .expect("fvar_vals initialized")
                     .insert(decl.fvar_id.0, val_v);
             } else {
-                let lv = self.local(ty_v);
+                let lv = self.try_local(ty_v)?;
                 let Val::Local(raw_id, _) = self.node(lv) else {
                     unreachable!("local returns Val::Local")
                 };
@@ -4588,6 +4630,9 @@ pub struct V2Transaction<'a> {
     v2_ckpt: V2Checkpoint,
     by_name_undo: Vec<(u32, u32)>,
     decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+    preexisting_pending_delta: bool,
+    tx_delta_verified: bool,
+    tx_delta_failed: bool,
     committed: bool,
 }
 
@@ -4603,6 +4648,18 @@ impl<'a> V2Transaction<'a> {
     }
 
     fn ensure_tx_ready(&mut self) -> Result<(), KernelError> {
+        if self.preexisting_pending_delta {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot use V2Transaction while session has an uncommitted pending delta; call rollback_delta() first",
+            ));
+        }
+        if self.tx_delta_failed {
+            return Err(KernelError::new(
+                "TX_DELTA_FAILED",
+                "transaction delta verification failed; roll back this transaction before retrying",
+            ));
+        }
         if self.session.failed {
             return Err(KernelError::new(
                 "SESSION_FAILED",
@@ -4780,6 +4837,7 @@ impl<'a> V2Transaction<'a> {
     fn verify_appended_tx_slice(
         &mut self,
         decl_start: usize,
+        sub_names_cutoff: u32,
         sub_arena_ckpt: ArenaCheckpoint,
         sub_owned_ckpt: OwnedFullCheckpoint,
         sub_by_name_len: usize,
@@ -4845,6 +4903,10 @@ impl<'a> V2Transaction<'a> {
         })();
 
         if res.is_err() {
+            for decl in &self.arena.decls[decl_start..] {
+                self.session.naturals.remove_name(decl.name().0);
+            }
+            self.session.naturals.retain_names_below(sub_names_cutoff);
             let mut tail_by_name = self.by_name_undo.split_off(sub_by_name_len);
             let mut empty_upgrades = Vec::new();
             self.session
@@ -4877,6 +4939,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         let decl_start = self.arena.decls.len();
+        let sub_names_cutoff = self.arena.names.len() as u32;
         let sub_arena_ckpt = self.arena.checkpoint();
         let sub_owned_ckpt = self.session.owned.full_checkpoint();
         let sub_by_name_len = self.by_name_undo.len();
@@ -4885,6 +4948,7 @@ impl<'a> V2Transaction<'a> {
         let id = self.arena.push_decl(decl);
         self.verify_appended_tx_slice(
             decl_start,
+            sub_names_cutoff,
             sub_arena_ckpt,
             sub_owned_ckpt,
             sub_by_name_len,
@@ -4915,6 +4979,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         let decl_start = self.arena.decls.len();
+        let sub_names_cutoff = self.arena.names.len() as u32;
         let sub_arena_ckpt = self.arena.checkpoint();
         let sub_owned_ckpt = self.session.owned.full_checkpoint();
         let sub_by_name_len = self.by_name_undo.len();
@@ -4947,6 +5012,7 @@ impl<'a> V2Transaction<'a> {
 
         self.verify_appended_tx_slice(
             decl_start,
+            sub_names_cutoff,
             sub_arena_ckpt,
             sub_owned_ckpt,
             sub_by_name_len,
@@ -4962,20 +5028,73 @@ impl<'a> V2Transaction<'a> {
         upgraded_indices: &[usize],
         wave_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
-        self.session.check_delta_with_policy(
+        if let Err(err) = self.ensure_tx_ready() {
+            return (KernelOutcome::Rejected(err), CheckStats::default());
+        }
+        if self.tx_delta_verified || self.session.pending_delta.is_some() {
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "PENDING_DELTA",
+                    "verify_delta_with_policy already called in this transaction; commit or roll back first",
+                )),
+                CheckStats::default(),
+            );
+        }
+        let (outcome, stats) = self.session.check_delta_with_policy(
             self.arena,
             num_threads,
             extra_theorems,
             upgraded_indices,
             wave_policy,
-        )
+        );
+        if matches!(outcome, KernelOutcome::Accepted) {
+            self.tx_delta_verified = true;
+        } else {
+            // Immediately undo session mutations so rejected/declined declarations can never
+            // linger in `session.owned` or be committed by a subsequent `commit()`.
+            self.session.rollback_delta();
+            self.tx_delta_failed = true;
+        }
+        (outcome, stats)
     }
 
-    pub fn commit(mut self) {
+    /// Commit verified transaction mutations, returning an error (and rolling back on `Drop`)
+    /// if the transaction failed delta verification, has unverified arena declarations, or
+    /// started on a session with an uncommitted `pending_delta`.
+    pub fn try_commit(mut self) -> Result<(), KernelError> {
+        if self.preexisting_pending_delta {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot commit V2Transaction created over an uncommitted pending delta",
+            ));
+        }
+        if self.tx_delta_failed {
+            return Err(KernelError::new(
+                "TX_DELTA_FAILED",
+                "cannot commit V2Transaction after rejected or declined delta verification",
+            ));
+        }
+        if self.arena.decls.len() != self.session.verified_decl_len {
+            return Err(KernelError::new(
+                "UNVERIFIED_TX_DECLS",
+                format!(
+                    "cannot commit V2Transaction with unverified arena declarations (arena={}, verified={})",
+                    self.arena.decls.len(),
+                    self.session.verified_decl_len
+                ),
+            ));
+        }
         self.session.pending_delta = None;
         self.by_name_undo.clear();
         self.decl_upgrade_undo.clear();
         self.committed = true;
+        Ok(())
+    }
+
+    /// Commit verified transaction mutations; safely rolls back on `Drop` if any delta failed
+    /// or unverified declarations are present in the arena.
+    pub fn commit(self) {
+        let _ = self.try_commit();
     }
 
     pub fn rollback(self) {
@@ -4986,11 +5105,21 @@ impl<'a> V2Transaction<'a> {
 impl Drop for V2Transaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
+            if self.preexisting_pending_delta {
+                // Preserve the pre-existing session delta untouched; only restore arena mutations
+                // made inside this invalid transaction handle.
+                self.arena.rollback(self.arena_ckpt);
+                return;
+            }
             if self.session.pending_delta.is_some() {
                 self.session.rollback_delta();
             }
             for &(_, old_entry) in &self.decl_upgrade_undo {
                 self.session.naturals.remove_name(old_entry.name);
+            }
+            let base_decls = self.v2_ckpt.verified_decl_len.min(self.arena.decls.len());
+            for decl in &self.arena.decls[base_decls..] {
+                self.session.naturals.remove_name(decl.name().0);
             }
             self.session
                 .naturals
@@ -5678,5 +5807,140 @@ mod tests {
         }
         assert_eq!(arena.decls.len(), 4);
         assert_eq!(session.verified_decl_len(), 4);
+    }
+
+    #[test]
+    fn issue321_v2_tx_rollback_naturals_rejected_delta_commit_and_unique_limit() {
+        use crate::types::{DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let a_n = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+        arena.push_decl(Decl::Axiom {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let (session_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session_res.expect("base session valid");
+
+        // 1. Failed `add_decl` rolls back cleanly and `try_commit` rejects unverified decls.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let bad_n = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadDef");
+            let err = tx
+                .add_decl(Decl::Definition {
+                    name: bad_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    val: type0, // ill-typed: Type 0 : Type 1 != Type 0
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([bad_n]),
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "TYPE_MISMATCH");
+            let unverified_n = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Unverified");
+            tx.arena_mut().push_decl(Decl::Axiom {
+                name: unverified_n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let err = tx.try_commit().unwrap_err();
+            assert_eq!(err.code, "UNVERIFIED_TX_DECLS");
+        }
+        assert_eq!(arena.decls.len(), 1);
+        assert_eq!(session.verified_decl_len(), 1);
+
+        // 2. Rejected `verify_delta_with_policy` must immediately roll back `session` and block `commit()`.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let bad_delta = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadDelta");
+            tx.arena_mut().push_decl(Decl::Definition {
+                name: bad_delta,
+                level_params: Box::new([]),
+                ty: prop,
+                val: type0, // invalid!
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([bad_delta]),
+            });
+            let (out, _) = tx.verify_delta_with_policy(1, &[], &[], CheckPolicy::StrictArena);
+            assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
+            // Calling `commit()` after rejection MUST NOT commit the rejected decl!
+            tx.commit();
+        }
+        assert_eq!(arena.decls.len(), 1, "rejected delta must not survive commit()");
+        assert_eq!(session.verified_decl_len(), 1);
+        assert!(session.pending_delta.is_none());
+
+        // 3. `begin_tx` / `try_begin_tx` while `session.pending_delta.is_some()` must refuse cleanly
+        //    without corrupting the pre-existing delta.
+        let ok_n = arena.intern_name_str(NameId::ANONYMOUS, "PendingOk");
+        let ckpt = arena.checkpoint();
+        arena.push_decl(Decl::Axiom {
+            name: ok_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let (out, _) =
+            session.check_delta_with_policy(&arena, 1, &[], &[], CheckPolicy::StrictArena);
+        assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+        assert!(session.pending_delta.is_some());
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "PENDING_DELTA"
+        );
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let err = tx
+                .add_decl(Decl::Axiom {
+                    name: a_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    is_unsafe: false,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "PENDING_DELTA");
+            tx.commit();
+        }
+        // Pre-existing pending delta is preserved untouched until explicit `rollback_delta()`.
+        assert!(session.pending_delta.is_some());
+        session.rollback_delta();
+        arena.rollback(ckpt);
+        assert_eq!(arena.decls.len(), 1);
+        assert_eq!(session.verified_decl_len(), 1);
+
+        // 4. `try_local` rejects 31-bit tag-space exhaustion cleanly without wrapping into `ABS | 0`.
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let p_val = c.v(Val::Sort(0));
+        c.h.unique = ABS - 1;
+        let err = c.try_local(p_val).unwrap_err();
+        assert!(matches!(err.into_outcome(), KernelOutcome::Declined(_)));
+
+        // 5. Error paths in `evaluate` / `eval_app` must never leak `self.depth`.
+        let bad_fvar = arena.intern_fvar(FVarId(777));
+        let owned2 = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view2 = owned2.view(&arena);
+        let prim2 = Primitives::new(&view2);
+        let mut c2 = Check::new(&view2, prim2, &nats);
+        assert!(c2.eval(bad_fvar.0, 0).is_err());
+        assert_eq!(c2.depth, 0, "eval error must not leak Check::depth");
     }
 }
