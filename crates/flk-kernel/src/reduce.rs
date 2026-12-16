@@ -5,7 +5,9 @@
 
 use super::nat::NatStep;
 use super::source::{DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_LAM};
-use super::{Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use super::{
+    Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V,
+};
 use crate::types::QuotKind;
 
 enum CoreStep {
@@ -64,10 +66,37 @@ impl Check<'_> {
         if cached != 0 {
             return Ok(cached);
         }
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.whnf_core_iter(root, false);
+        match self.node(root) {
+            Val::Let(..) | Val::Proj(..) | Val::App(..) => {
+                if self.depth >= NATIVE_DEPTH_LIMIT {
+                    return self.reduce_iter(root, false);
+                }
+                self.core_inner(root)
+            }
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => {
+                self.h.memo[root as usize].core = root;
+                Ok(root)
+            }
         }
-        self.start()?;
+    }
+
+    #[inline(always)]
+    fn charge_step(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
+        Ok(())
+    }
+
+    fn core_inner(&mut self, root: V) -> R<V> {
         let mut t = root;
         let v = loop {
             let c = self.h.memo[t as usize].core;
@@ -78,7 +107,6 @@ impl Check<'_> {
                 Val::Let(_, _, b) => {
                     self.steps += 1;
                     if self.steps >= self.budget {
-                        self.depth -= 1;
                         return Err(V2Error::BudgetExhausted);
                     }
                     t = b;
@@ -92,7 +120,6 @@ impl Check<'_> {
                             if let Some(ctor) = self.p.ctor(k) {
                                 let args = self.args(a);
                                 let Some(&field) = args.get((ctor.params + i) as usize) else {
-                                    self.depth -= 1;
                                     return Err(V2Error::invalid(
                                         "PROJ_MISSING_FIELD",
                                         "constructor field missing",
@@ -100,7 +127,6 @@ impl Check<'_> {
                                 };
                                 self.steps += 1;
                                 if self.steps >= self.budget {
-                                    self.depth -= 1;
                                     return Err(V2Error::BudgetExhausted);
                                 }
                                 t = field;
@@ -125,7 +151,6 @@ impl Check<'_> {
                     CoreStep::Continue(next) => {
                         self.steps += 1;
                         if self.steps >= self.budget {
-                            self.depth -= 1;
                             return Err(V2Error::BudgetExhausted);
                         }
                         t = next;
@@ -142,7 +167,6 @@ impl Check<'_> {
                 | Val::Str(_) => break t,
             }
         };
-        self.depth -= 1;
         self.h.memo[root as usize].core = v;
         if t != root && self.h.memo[t as usize].core == 0 {
             self.h.memo[t as usize].core = v;
@@ -406,11 +430,29 @@ impl Check<'_> {
         if cached != 0 {
             return Ok(cached);
         }
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            return self.whnf_core_iter(t, true);
+        match self.node(t) {
+            Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..) => {
+                if self.depth >= NATIVE_DEPTH_LIMIT {
+                    return self.reduce_iter(t, true);
+                }
+                self.with_depth_guard(|this| this.whnf_inner(t))
+            }
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => {
+                self.h.memo[t as usize].wh = t;
+                Ok(t)
+            }
         }
-        self.start()?;
-        let mut v = self.core(t)?;
+    }
+
+    #[inline]
+    fn whnf_inner(&mut self, t: V) -> R<V> {
+        let mut v = self.core_inner(t)?;
         let mut anchor = v;
         let mut steps = 0u64;
         loop {
@@ -433,7 +475,7 @@ impl Check<'_> {
             if next == v {
                 break;
             }
-            v = self.core(next)?;
+            v = self.core_inner(next)?;
             if v == anchor {
                 break;
             }
@@ -442,198 +484,198 @@ impl Check<'_> {
                 anchor = v;
             }
         }
-        self.depth -= 1;
         self.h.memo[t as usize].wh = v;
         Ok(v)
     }
 
-    /// Heap-backed iterative `whnf` / `core` engine triggered when `self.depth >= NATIVE_DEPTH_LIMIT`.
-    /// Eliminates all native stack recursion across `Proj -> whnf`, `iota -> whnf`, `Quot -> whnf`,
-    /// `reduce_app -> core`, and `whnf -> delta -> core`, guaranteeing O(1) OS stack up to
-    /// `MAX_SEMANTIC_DEPTH`.
+    /// Finish a recursor application once its `major` premise has been reduced.
+    fn finish_iota(
+        &mut self,
+        t: V,
+        d: DeclEntry,
+        r: &RecEntry,
+        us: List,
+        pos: usize,
+        major: V,
+    ) -> R<CoreStep> {
+        let Val::Const(k, _) = self.node(self.head(major)) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let fields = self.args(major);
+        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
+            return Ok(CoreStep::Done(t));
+        };
+        let xs = self.args(t);
+        self.apply_rule(
+            rule,
+            us,
+            d,
+            &xs[..pos - r.indices as usize],
+            &fields[start..],
+            &xs[pos + 1..],
+        )
+    }
+
+    /// Heap-backed iterative `core`/`whnf` fallback triggered when `self.depth >= NATIVE_DEPTH_LIMIT`.
+    /// Eliminates OS-stack recursion across arbitrarily deep `Proj` / `Quot` / `App` / `iota` / `whnf` chains.
     #[cold]
-    fn whnf_core_iter(&mut self, root: V, full_whnf: bool) -> R<V> {
+    fn reduce_iter(&mut self, root: V, want_whnf: bool) -> R<V> {
+        self.with_depth_guard(|this| this.reduce_iter_inner(root, want_whnf))
+    }
+
+    #[cold]
+    fn reduce_iter_inner(&mut self, root: V, want_whnf: bool) -> R<V> {
+        enum Goal {
+            Core { root: V, cur: V },
+            Whnf(V),
+        }
+
         enum Frame {
-            CoreFinish {
-                orig: V,
-                last_t: V,
-            },
-            WhnfAfterInitCore {
-                orig: V,
-            },
-            WhnfAfterStepCore {
+            WhnfStep {
                 orig: V,
                 anchor: V,
                 steps: u64,
+                initialized: bool,
             },
-            Proj {
-                t: V,
-                field_idx: u32,
+            CoreProj {
+                root: V,
+                cur: V,
+                idx: u32,
             },
-            Quot {
-                t: V,
-                f_arg: V,
-                tail: SmallArgs,
+            CoreQuot {
+                root: V,
+                cur: V,
+                pos: usize,
             },
-            AppHead {
-                t: V,
-                xs: SmallArgs,
+            CoreAppHead {
+                root: V,
+                cur: V,
                 idx: usize,
             },
-            IotaMajor {
-                t: V,
+            CoreIotaMajor {
+                root: V,
+                cur: V,
                 d: DeclEntry,
                 rec_idx: u32,
                 us: List,
+                pos: usize,
                 item: V,
-                second_pass: bool,
             },
-            IotaKType {
-                t: V,
+            CoreIotaStructType {
+                root: V,
+                cur: V,
                 d: DeclEntry,
                 rec_idx: u32,
                 us: List,
-                item: V,
+                pos: usize,
                 major: V,
+                ctor_name: Name,
+            },
+            CoreIotaKType {
+                root: V,
+                cur: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                pos: usize,
+                item: V,
+                ctor_name: Name,
+            },
+            CoreIotaKMajor {
+                root: V,
+                cur: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                pos: usize,
             },
         }
 
-        enum Work {
-            CoreStart(V),
-            CoreStep(V),
-            WhnfStart(V),
-            WhnfLoop {
-                orig: V,
-                v: V,
-                anchor: V,
-                steps: u64,
-            },
-            Deliver(V),
-        }
-
-        let mut stack: Vec<Frame> = Vec::with_capacity(128);
-        let mut work = if full_whnf {
-            Work::WhnfStart(root)
+        let mut stack: Vec<Frame> = Vec::new();
+        let mut goal = if want_whnf {
+            Goal::Whnf(root)
         } else {
-            Work::CoreStart(root)
+            Goal::Core { root, cur: root }
         };
+        let mut result: V;
 
-        loop {
+        'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
-            }
-            self.steps += 1;
-            if self.steps >= self.budget {
-                return Err(V2Error::BudgetExhausted);
+                return Err(self.semantic_depth_exceeded());
             }
 
-            match work {
-                Work::WhnfStart(t) => {
+            match goal {
+                Goal::Whnf(t) => {
                     let cached = self.h.memo[t as usize].wh;
                     if cached != 0 {
-                        work = Work::Deliver(cached);
-                        continue;
+                        result = cached;
+                    } else if !matches!(
+                        self.node(t),
+                        Val::Const(..) | Val::App(..) | Val::Let(..) | Val::Proj(..)
+                    ) {
+                        self.h.memo[t as usize].wh = t;
+                        result = t;
+                    } else {
+                        stack.push(Frame::WhnfStep {
+                            orig: t,
+                            anchor: 0,
+                            steps: 0,
+                            initialized: false,
+                        });
+                        goal = Goal::Core { root: t, cur: t };
+                        continue 'dispatch;
                     }
-                    stack.push(Frame::WhnfAfterInitCore { orig: t });
-                    work = Work::CoreStart(t);
                 }
-
-                Work::WhnfLoop {
-                    orig,
-                    v,
-                    anchor,
-                    steps,
+                Goal::Core {
+                    root: croot,
+                    mut cur,
                 } => {
-                    let prev = self.h.memo[v as usize].wh;
-                    if prev != 0 {
-                        self.h.memo[orig as usize].wh = prev;
-                        work = Work::Deliver(prev);
-                        continue;
-                    }
-                    match self.reduce_nat(v)? {
-                        NatStep::Reduced(n) => {
-                            self.h.memo[orig as usize].wh = n;
-                            work = Work::Deliver(n);
-                            continue;
-                        }
-                        NatStep::DeferDelta => {
-                            self.h.memo[orig as usize].wh = v;
-                            work = Work::Deliver(v);
-                            continue;
-                        }
-                        NatStep::Fallback => {}
-                    }
-                    let next = self.delta(v)?;
-                    if next == v {
-                        self.h.memo[orig as usize].wh = v;
-                        work = Work::Deliver(v);
-                        continue;
-                    }
-                    stack.push(Frame::WhnfAfterStepCore {
-                        orig,
-                        anchor,
-                        steps,
-                    });
-                    work = Work::CoreStart(next);
-                }
-
-                Work::CoreStart(orig) => {
-                    let cached = self.h.memo[orig as usize].core;
-                    if cached != 0 {
-                        work = Work::Deliver(cached);
-                        continue;
-                    }
-                    stack.push(Frame::CoreFinish { orig, last_t: orig });
-                    work = Work::CoreStep(orig);
-                }
-
-                Work::CoreStep(mut t) => {
-                    // Peel Let / cached steps inline without pushing frames.
-                    loop {
-                        let c = self.h.memo[t as usize].core;
+                    result = loop {
+                        let c = self.h.memo[cur as usize].core;
                         if c != 0 {
-                            if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
-                                *last_t = t;
-                            }
-                            work = Work::Deliver(c);
-                            break;
+                            self.h.memo[croot as usize].core = c;
+                            break c;
                         }
-                        match self.node(t) {
+                        match self.node(cur) {
                             Val::Let(_, _, b) => {
                                 self.steps += 1;
                                 if self.steps >= self.budget {
                                     return Err(V2Error::BudgetExhausted);
                                 }
-                                t = b;
+                                cur = b;
                                 continue;
                             }
-                            Val::Proj(_, i, x) => {
-                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
-                                    *last_t = t;
-                                }
-                                stack.push(Frame::Proj { t, field_idx: i });
-                                work = Work::WhnfStart(x);
-                                break;
+                            Val::Proj(_, idx, x) => {
+                                stack.push(Frame::CoreProj {
+                                    root: croot,
+                                    cur,
+                                    idx,
+                                });
+                                goal = Goal::Whnf(x);
+                                continue 'dispatch;
                             }
                             Val::App(..) => {
-                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
-                                    *last_t = t;
-                                }
-                                let head = self.head(t);
+                                let head = self.head(cur);
                                 match self.node(head) {
-                                    Val::Const(n, args) => {
+                                    Val::Const(n, us) => {
                                         let d = self.decl(n)?;
                                         match d.kind {
-                                            DeclKind::Rec(ri) => {
-                                                let xs = self.args(t);
-                                                let r = &self.p.recs[ri as usize];
+                                            DeclKind::Rec(rec_idx) => {
+                                                let r = &self.p.recs[rec_idx as usize];
                                                 let pos = r.major();
+                                                let xs = self.args(cur);
                                                 if pos >= xs.len() {
-                                                    work = Work::Deliver(t);
-                                                    break;
+                                                    self.h.memo[croot as usize].core = cur;
+                                                    if cur != croot {
+                                                        self.h.memo[cur as usize].core = cur;
+                                                    }
+                                                    break cur;
                                                 }
                                                 let item = xs[pos];
-                                                // Structure-eta fast path (matches `iota`).
+                                                // Fast structure-eta shortcut (identical to `iota`).
                                                 if let [rule] = r.rules.as_ref() {
                                                     let already_ctor = matches!(
                                                         self.node(self.head(item)),
@@ -642,75 +684,126 @@ impl Check<'_> {
                                                     if !r.k && !already_ctor {
                                                         if let Some(c) = self.p.ctor(rule.ctor) {
                                                             if self.structure(c.induct).is_some() {
-                                                                if let Some(fam) = self.p.get(c.induct) {
+                                                                if let Some(fam) =
+                                                                    self.p.get(c.induct)
+                                                                {
                                                                     if self.p.returns_type(fam.ty)
                                                                         && d.group == fam.group
                                                                     {
-                                                                        let mut fields = SmallArgs::new();
-                                                                        for fi in 0..rule.fields {
-                                                                            fields.push(self.v(Val::Proj(
-                                                                                c.induct, fi, item,
-                                                                            )));
+                                                                        let mut fields =
+                                                                            SmallArgs::new();
+                                                                        for i in 0..rule.fields {
+                                                                            fields.push(self.v(
+                                                                                Val::Proj(
+                                                                                    c.induct, i,
+                                                                                    item,
+                                                                                ),
+                                                                            ));
                                                                         }
-                                                                        let CoreStep::Continue(next) =
-                                                                            self.apply_rule(
-                                                                                *rule,
-                                                                                args,
-                                                                                d,
-                                                                                &xs[..pos],
-                                                                                &fields,
-                                                                                &xs[pos + 1..],
-                                                                            )?
-                                                                        else {
-                                                                            work = Work::Deliver(t);
-                                                                            break;
-                                                                        };
-                                                                        t = next;
-                                                                        continue;
+                                                                        match self.apply_rule(
+                                                                            *rule,
+                                                                            us,
+                                                                            d,
+                                                                            &xs[..pos],
+                                                                            &fields,
+                                                                            &xs[pos + 1..],
+                                                                        )? {
+                                                                            CoreStep::Done(res) => {
+                                                                                self.h.memo[croot
+                                                                                    as usize]
+                                                                                    .core = res;
+                                                                                if cur != croot {
+                                                                                    self.h.memo
+                                                                                        [cur as usize]
+                                                                                        .core = res;
+                                                                                }
+                                                                                break res;
+                                                                            }
+                                                                            CoreStep::Continue(
+                                                                                next,
+                                                                            ) => {
+                                                                                self.steps += 1;
+                                                                                if self.steps
+                                                                                    >= self.budget
+                                                                                {
+                                                                                    return Err(V2Error::BudgetExhausted);
+                                                                                }
+                                                                                cur = next;
+                                                                                continue;
+                                                                            }
+                                                                        }
                                                                     }
                                                                 }
                                                             }
                                                         }
                                                     }
                                                 }
-                                                if r.k && r.rules.len() == 1 {
-                                                    // K-reduction inspects type first without forcing `item`.
-                                                    let ty = self.known_type(item)?;
-                                                    stack.push(Frame::IotaKType {
-                                                        t,
+                                                if !r.k {
+                                                    stack.push(Frame::CoreIotaMajor {
+                                                        root: croot,
+                                                        cur,
                                                         d,
-                                                        rec_idx: ri,
-                                                        us: args,
+                                                        rec_idx,
+                                                        us,
+                                                        pos,
                                                         item,
-                                                        major: item,
                                                     });
-                                                    work = Work::WhnfStart(ty);
-                                                    break;
+                                                    goal = Goal::Whnf(item);
+                                                    continue 'dispatch;
                                                 }
-                                                stack.push(Frame::IotaMajor {
-                                                    t,
+                                                // K-reduction path: normalize major's type iteratively on our heap stack.
+                                                if r.rules.len() == 1 {
+                                                    let ctor_name = r.rules[0].ctor;
+                                                    if self.p.ctor(ctor_name).is_none() {
+                                                        return Err(V2Error::invalid(
+                                                            "BAD_REC_CTOR",
+                                                            "recursor for non-constructor",
+                                                        ));
+                                                    }
+                                                    let ty = self.known_type(item)?;
+                                                    stack.push(Frame::CoreIotaKType {
+                                                        root: croot,
+                                                        cur,
+                                                        d,
+                                                        rec_idx,
+                                                        us,
+                                                        pos,
+                                                        item,
+                                                        ctor_name,
+                                                    });
+                                                    goal = Goal::Whnf(ty);
+                                                    continue 'dispatch;
+                                                }
+                                                stack.push(Frame::CoreIotaKMajor {
+                                                    root: croot,
+                                                    cur,
                                                     d,
-                                                    rec_idx: ri,
-                                                    us: args,
-                                                    item,
-                                                    second_pass: false,
+                                                    rec_idx,
+                                                    us,
+                                                    pos,
                                                 });
-                                                work = Work::WhnfStart(item);
-                                                break;
+                                                goal = Goal::Whnf(item);
+                                                continue 'dispatch;
                                             }
-                                            DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
-                                                let xs = self.args(t);
+                                            DeclKind::Quot(
+                                                qk @ (QuotKind::Lift | QuotKind::Ind),
+                                            ) => {
+                                                let xs = self.args(cur);
                                                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
                                                 if xs.len() <= pos {
-                                                    work = Work::Deliver(t);
-                                                    break;
+                                                    self.h.memo[croot as usize].core = cur;
+                                                    if cur != croot {
+                                                        self.h.memo[cur as usize].core = cur;
+                                                    }
+                                                    break cur;
                                                 }
-                                                let f_arg = xs[3];
-                                                let q_arg = xs[pos];
-                                                let tail = SmallArgs::from_slice(&xs[pos + 1..]);
-                                                stack.push(Frame::Quot { t, f_arg, tail });
-                                                work = Work::WhnfStart(q_arg);
-                                                break;
+                                                stack.push(Frame::CoreQuot {
+                                                    root: croot,
+                                                    cur,
+                                                    pos,
+                                                });
+                                                goal = Goal::Whnf(xs[pos]);
+                                                continue 'dispatch;
                                             }
                                             DeclKind::Axiom
                                             | DeclKind::Def { .. }
@@ -719,20 +812,25 @@ impl Check<'_> {
                                             | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
                                             | DeclKind::Ind(_)
                                             | DeclKind::Ctor(_) => {
-                                                work = Work::Deliver(t);
-                                                break;
+                                                self.h.memo[croot as usize].core = cur;
+                                                if cur != croot {
+                                                    self.h.memo[cur as usize].core = cur;
+                                                }
+                                                break cur;
                                             }
                                         }
                                     }
                                     Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
-                                        let xs = self.args(t);
-                                        if xs.is_empty() {
-                                            t = head;
-                                            continue;
-                                        }
-                                        stack.push(Frame::AppHead { t, xs, idx: 0 });
-                                        work = Work::CoreStart(head);
-                                        break;
+                                        stack.push(Frame::CoreAppHead {
+                                            root: croot,
+                                            cur,
+                                            idx: 0,
+                                        });
+                                        goal = Goal::Core {
+                                            root: head,
+                                            cur: head,
+                                        };
+                                        continue 'dispatch;
                                     }
                                     Val::Sort(_)
                                     | Val::Local(..)
@@ -741,8 +839,11 @@ impl Check<'_> {
                                     | Val::Small(_)
                                     | Val::Big(_)
                                     | Val::Str(_) => {
-                                        work = Work::Deliver(t);
-                                        break;
+                                        self.h.memo[croot as usize].core = cur;
+                                        if cur != croot {
+                                            self.h.memo[cur as usize].core = cur;
+                                        }
+                                        break cur;
                                     }
                                 }
                             }
@@ -754,122 +855,171 @@ impl Check<'_> {
                             | Val::Small(_)
                             | Val::Big(_)
                             | Val::Str(_) => {
-                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
-                                    *last_t = t;
+                                self.h.memo[croot as usize].core = cur;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = cur;
                                 }
-                                work = Work::Deliver(t);
-                                break;
+                                break cur;
                             }
                         }
-                    }
-                }
-
-                Work::Deliver(res) => {
-                    let Some(frame) = stack.pop() else {
-                        return Ok(res);
                     };
-                    match frame {
-                        Frame::CoreFinish { orig, last_t } => {
-                            self.h.memo[orig as usize].core = res;
-                            if last_t != orig && self.h.memo[last_t as usize].core == 0 {
-                                self.h.memo[last_t as usize].core = res;
-                            }
-                            work = Work::Deliver(res);
-                        }
-                        Frame::WhnfAfterInitCore { orig } => {
-                            work = Work::WhnfLoop {
-                                orig,
-                                v: res,
-                                anchor: res,
-                                steps: 0,
-                            };
-                        }
-                        Frame::WhnfAfterStepCore {
-                            orig,
-                            mut anchor,
-                            mut steps,
-                        } => {
-                            if res == anchor {
-                                self.h.memo[orig as usize].wh = res;
-                                work = Work::Deliver(res);
+                }
+            }
+
+            // Deliver `result` up the continuation stack.
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    Frame::WhnfStep {
+                        orig,
+                        mut anchor,
+                        mut steps,
+                        initialized,
+                    } => {
+                        let v = result;
+                        if !initialized {
+                            anchor = v;
+                        } else {
+                            if v == anchor {
+                                self.h.memo[orig as usize].wh = v;
+                                result = v;
                                 continue;
                             }
                             steps += 1;
                             if steps.is_power_of_two() {
-                                anchor = res;
-                            }
-                            work = Work::WhnfLoop {
-                                orig,
-                                v: res,
-                                anchor,
-                                steps,
-                            };
-                        }
-                        Frame::Proj { t, field_idx } => {
-                            let a = self.expand_literal(res)?;
-                            match self.node(self.head(a)) {
-                                Val::Const(k, _) => {
-                                    if let Some(ctor) = self.p.ctor(k) {
-                                        let args = self.args(a);
-                                        let Some(&field) =
-                                            args.get((ctor.params + field_idx) as usize)
-                                        else {
-                                            return Err(V2Error::invalid(
-                                                "PROJ_MISSING_FIELD",
-                                                "constructor field missing",
-                                            ));
-                                        };
-                                        work = Work::CoreStep(field);
-                                        continue;
-                                    }
-                                    work = Work::Deliver(t);
-                                }
-                                Val::Sort(_)
-                                | Val::Local(..)
-                                | Val::App(..)
-                                | Val::Pi(..)
-                                | Val::Lam(..)
-                                | Val::Let(..)
-                                | Val::Proj(..)
-                                | Val::Small(_)
-                                | Val::Big(_)
-                                | Val::Str(_) => {
-                                    work = Work::Deliver(t);
-                                }
+                                anchor = v;
                             }
                         }
-                        Frame::Quot { t, f_arg, tail } => {
-                            if let Val::Const(name, _) = self.node(self.head(res)) {
-                                if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor))
-                                {
-                                    if let [_, _, a] = *self.slice(res) {
-                                        let f = self.app(f_arg, a);
-                                        let next = self.apps(f, &tail);
-                                        work = Work::CoreStep(next);
-                                        continue;
-                                    }
+                        let prev = self.h.memo[v as usize].wh;
+                        if prev != 0 {
+                            self.h.memo[orig as usize].wh = prev;
+                            result = prev;
+                            continue;
+                        }
+                        match self.reduce_nat(v)? {
+                            NatStep::Reduced(n) => {
+                                self.h.memo[orig as usize].wh = n;
+                                result = n;
+                                continue;
+                            }
+                            NatStep::DeferDelta => {
+                                self.h.memo[orig as usize].wh = v;
+                                result = v;
+                                continue;
+                            }
+                            NatStep::Fallback => {}
+                        }
+                        let next = self.delta(v)?;
+                        if next == v {
+                            self.h.memo[orig as usize].wh = v;
+                            result = v;
+                            continue;
+                        }
+                        self.charge_step()?;
+                        stack.push(Frame::WhnfStep {
+                            orig,
+                            anchor,
+                            steps,
+                            initialized: true,
+                        });
+                        goal = Goal::Core {
+                            root: next,
+                            cur: next,
+                        };
+                        continue 'dispatch;
+                    }
+                    Frame::CoreProj {
+                        root: croot,
+                        cur,
+                        idx,
+                    } => {
+                        let a = self.expand_literal(result)?;
+                        if let Val::Const(k, _) = self.node(self.head(a)) {
+                            if let Some(ctor) = self.p.ctor(k) {
+                                let args = self.args(a);
+                                let Some(&field) = args.get((ctor.params + idx) as usize) else {
+                                    return Err(V2Error::invalid(
+                                        "PROJ_MISSING_FIELD",
+                                        "constructor field missing",
+                                    ));
+                                };
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: field,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                        self.h.memo[croot as usize].core = cur;
+                        if cur != croot {
+                            self.h.memo[cur as usize].core = cur;
+                        }
+                        result = cur;
+                    }
+                    Frame::CoreQuot {
+                        root: croot,
+                        cur,
+                        pos,
+                    } => {
+                        if let Val::Const(name, _) = self.node(self.head(result)) {
+                            let kind = self.decl(name)?.kind;
+                            if matches!(kind, DeclKind::Quot(QuotKind::Ctor)) {
+                                if let [_, _, a] = *self.slice(result) {
+                                    let xs = self.args(cur);
+                                    let f = self.app(xs[3], a);
+                                    let r = self.apps(f, &xs[pos + 1..]);
+                                    self.charge_step()?;
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: r,
+                                    };
+                                    continue 'dispatch;
                                 }
                             }
-                            work = Work::Deliver(t);
                         }
-                        Frame::AppHead { t, xs, idx } => match self.node(res) {
+                        self.h.memo[croot as usize].core = cur;
+                        if cur != croot {
+                            self.h.memo[cur as usize].core = cur;
+                        }
+                        result = cur;
+                    }
+                    Frame::CoreAppHead {
+                        root: croot,
+                        cur,
+                        idx,
+                    } => {
+                        let xs = self.args(cur);
+                        match self.node(result) {
                             Val::Lam(_, s) if (s.0 & ABS) == 0 => {
                                 let env = self.extend(s.1, xs[idx], s.0);
-                                let next = self.apply_source(s.0, env, &xs[idx + 1..])?;
-                                work = Work::CoreStep(next);
+                                let y = self.apply_source(s.0, env, &xs[idx + 1..])?;
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: y,
+                                };
+                                continue 'dispatch;
                             }
                             Val::Lam(_, s) => {
-                                let f = self.inst(s, xs[idx])?;
+                                let next_f = self.inst(s, xs[idx])?;
+                                self.charge_step()?;
                                 if idx + 1 < xs.len() {
-                                    stack.push(Frame::AppHead {
-                                        t,
-                                        xs,
+                                    stack.push(Frame::CoreAppHead {
+                                        root: croot,
+                                        cur,
                                         idx: idx + 1,
                                     });
-                                    work = Work::CoreStart(f);
+                                    goal = Goal::Core {
+                                        root: next_f,
+                                        cur: next_f,
+                                    };
                                 } else {
-                                    work = Work::CoreStep(f);
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: next_f,
+                                    };
                                 }
+                                continue 'dispatch;
                             }
                             Val::Sort(_)
                             | Val::Local(..)
@@ -881,161 +1031,226 @@ impl Check<'_> {
                             | Val::Small(_)
                             | Val::Big(_)
                             | Val::Str(_) => {
-                                let r = self.apps(res, &xs[idx..]);
-                                if r == t {
-                                    work = Work::Deliver(t);
-                                } else {
-                                    work = Work::CoreStep(r);
-                                }
-                            }
-                        },
-                        Frame::IotaMajor {
-                            t,
-                            d,
-                            rec_idx,
-                            us,
-                            item,
-                            second_pass,
-                        } => {
-                            let major = if second_pass {
-                                res
-                            } else {
-                                self.expand_literal(res)?
-                            };
-                            let r = &self.p.recs[rec_idx as usize];
-                            if !second_pass
-                                && r.rules.len() == 1
-                                && !matches!(
-                                    self.node(self.head(major)),
-                                    Val::Const(n, _) if self.p.ctor(n).is_some()
-                                )
-                            {
-                                let name = r.rules[0].ctor;
-                                let ind = self
-                                    .p
-                                    .ctor(name)
-                                    .ok_or_else(|| {
-                                        V2Error::invalid("UNKNOWN_CTOR", "missing constructor")
-                                    })?
-                                    .induct;
-                                if r.k || self.structure(ind).is_some() {
-                                    let ty = self.known_type(item)?;
-                                    stack.push(Frame::IotaKType {
-                                        t,
-                                        d,
-                                        rec_idx,
-                                        us,
-                                        item,
-                                        major,
-                                    });
-                                    work = Work::WhnfStart(ty);
-                                    continue;
-                                }
-                            }
-                            work = match self.iota_apply_major_iter(t, d, rec_idx, us, major)? {
-                                WhnfWork::CoreStep(next) => Work::CoreStep(next),
-                                WhnfWork::Deliver(v) => Work::Deliver(v),
-                            };
-                        }
-                        Frame::IotaKType {
-                            t,
-                            d,
-                            rec_idx,
-                            us,
-                            item,
-                            mut major,
-                        } => {
-                            let r = &self.p.recs[rec_idx as usize];
-                            let name = r.rules[0].ctor;
-                            let info = self.p.ctor(name).ok_or_else(|| {
-                                V2Error::invalid("UNKNOWN_CTOR", "missing constructor")
-                            })?;
-                            let ind = info.induct;
-                            let ty = res;
-                            if let Val::Const(owner, ls) = self.node(self.head(ty)) {
-                                if owner == ind {
-                                    let args = self.args(ty);
-                                    let ctor = self.v(Val::Const(name, ls));
-                                    let Some(params) = args.get(..info.params as usize) else {
-                                        return Err(V2Error::invalid(
-                                            "UNSATURATED_MAJOR",
-                                            "unsaturated major premise type",
-                                        ));
-                                    };
-                                    let mut c = self.apps(ctor, params);
-                                    if r.k {
-                                        let ct = self.known_type(c)?;
-                                        if self.eq(ct, ty)? {
-                                            major = c;
-                                        }
-                                    } else if !self.prop(ty)? {
-                                        for fi in 0..info.fields {
-                                            let p = self.v(Val::Proj(ind, fi, major));
-                                            c = self.app(c, p);
-                                        }
-                                        major = c;
+                                let r = self.apps(result, &xs[idx..]);
+                                if r == cur {
+                                    self.h.memo[croot as usize].core = cur;
+                                    if cur != croot {
+                                        self.h.memo[cur as usize].core = cur;
                                     }
+                                    result = cur;
+                                } else {
+                                    self.charge_step()?;
+                                    goal = Goal::Core {
+                                        root: croot,
+                                        cur: r,
+                                    };
+                                    continue 'dispatch;
                                 }
                             }
-                            if r.k && major == item {
-                                stack.push(Frame::IotaMajor {
-                                    t,
+                        }
+                    }
+                    Frame::CoreIotaMajor {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                        item,
+                    } => {
+                        let major = self.expand_literal(result)?;
+                        let r = &self.p.recs[rec_idx as usize];
+                        if r.rules.len() == 1
+                            && !matches!(
+                                self.node(self.head(major)),
+                                Val::Const(n, _) if self.p.ctor(n).is_some()
+                            )
+                        {
+                            let ctor_name = r.rules[0].ctor;
+                            let info = self.p.ctor(ctor_name).ok_or_else(|| {
+                                V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor")
+                            })?;
+                            if self.structure(info.induct).is_some() {
+                                let ty = self.known_type(item)?;
+                                stack.push(Frame::CoreIotaStructType {
+                                    root: croot,
+                                    cur,
                                     d,
                                     rec_idx,
                                     us,
-                                    item,
-                                    second_pass: true,
+                                    pos,
+                                    major,
+                                    ctor_name,
                                 });
-                                work = Work::WhnfStart(item);
-                                continue;
+                                goal = Goal::Whnf(ty);
+                                continue 'dispatch;
                             }
-                            work = match self.iota_apply_major_iter(t, d, rec_idx, us, major)? {
-                                WhnfWork::CoreStep(next) => Work::CoreStep(next),
-                                WhnfWork::Deliver(v) => Work::Deliver(v),
-                            };
+                        }
+                        match self.finish_iota(cur, d, r, us, pos, major)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                    }
+                    Frame::CoreIotaStructType {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                        mut major,
+                        ctor_name,
+                    } => {
+                        let ty = result;
+                        let info = self.p.ctor(ctor_name).ok_or_else(|| {
+                            V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor")
+                        })?;
+                        let ind = info.induct;
+                        if let Val::Const(owner, ls) = self.node(self.head(ty)) {
+                            if owner == ind {
+                                let args = self.args(ty);
+                                let ctor = self.v(Val::Const(ctor_name, ls));
+                                let Some(params) = args.get(..info.params as usize) else {
+                                    return Err(V2Error::invalid(
+                                        "UNSATURATED_MAJOR",
+                                        "unsaturated major premise type",
+                                    ));
+                                };
+                                let mut c = self.apps(ctor, params);
+                                if !self.prop(ty)? {
+                                    for i in 0..info.fields {
+                                        let p = self.v(Val::Proj(ind, i, major));
+                                        c = self.app(c, p);
+                                    }
+                                    major = c;
+                                }
+                            }
+                        }
+                        let r = &self.p.recs[rec_idx as usize];
+                        match self.finish_iota(cur, d, r, us, pos, major)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                    }
+                    Frame::CoreIotaKType {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                        item,
+                        ctor_name,
+                    } => {
+                        let ty = result;
+                        let info = self.p.ctor(ctor_name).ok_or_else(|| {
+                            V2Error::invalid("BAD_REC_CTOR", "recursor for non-constructor")
+                        })?;
+                        let mut major = item;
+                        if let Val::Const(owner, ls) = self.node(self.head(ty)) {
+                            if owner == info.induct {
+                                let args = self.args(ty);
+                                let ctor = self.v(Val::Const(ctor_name, ls));
+                                let Some(params) = args.get(..info.params as usize) else {
+                                    return Err(V2Error::invalid(
+                                        "UNSATURATED_MAJOR",
+                                        "unsaturated major premise type",
+                                    ));
+                                };
+                                let c = self.apps(ctor, params);
+                                let ct = self.known_type(c)?;
+                                if self.eq(ct, ty)? {
+                                    major = c;
+                                }
+                            }
+                        }
+                        if major == item {
+                            stack.push(Frame::CoreIotaKMajor {
+                                root: croot,
+                                cur,
+                                d,
+                                rec_idx,
+                                us,
+                                pos,
+                            });
+                            goal = Goal::Whnf(item);
+                            continue 'dispatch;
+                        }
+                        let r = &self.p.recs[rec_idx as usize];
+                        match self.finish_iota(cur, d, r, us, pos, major)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
+                        }
+                    }
+                    Frame::CoreIotaKMajor {
+                        root: croot,
+                        cur,
+                        d,
+                        rec_idx,
+                        us,
+                        pos,
+                    } => {
+                        let r = &self.p.recs[rec_idx as usize];
+                        match self.finish_iota(cur, d, r, us, pos, result)? {
+                            CoreStep::Done(res) => {
+                                self.h.memo[croot as usize].core = res;
+                                if cur != croot {
+                                    self.h.memo[cur as usize].core = res;
+                                }
+                                result = res;
+                            }
+                            CoreStep::Continue(next) => {
+                                self.charge_step()?;
+                                goal = Goal::Core {
+                                    root: croot,
+                                    cur: next,
+                                };
+                                continue 'dispatch;
+                            }
                         }
                     }
                 }
             }
+            return Ok(result);
         }
     }
-
-    fn iota_apply_major_iter(
-        &mut self,
-        t: V,
-        d: DeclEntry,
-        rec_idx: u32,
-        us: List,
-        major: V,
-    ) -> R<WhnfWork> {
-        let Val::Const(k, _) = self.node(self.head(major)) else {
-            return Ok(WhnfWork::Deliver(t));
-        };
-        let r = &self.p.recs[rec_idx as usize];
-        let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
-            return Ok(WhnfWork::Deliver(t));
-        };
-        let fields = self.args(major);
-        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
-            return Ok(WhnfWork::Deliver(t));
-        };
-        let xs = self.args(t);
-        let pos = r.major();
-        match self.apply_rule(
-            rule,
-            us,
-            d,
-            &xs[..pos - r.indices as usize],
-            &fields[start..],
-            &xs[pos + 1..],
-        )? {
-            CoreStep::Done(v) => Ok(WhnfWork::Deliver(v)),
-            CoreStep::Continue(next) => Ok(WhnfWork::CoreStep(next)),
-        }
-    }
-}
-
-enum WhnfWork {
-    CoreStep(V),
-    Deliver(V),
 }
