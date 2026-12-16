@@ -1849,4 +1849,114 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_and_bad_ind_blocks() {
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: 0,
+            modules: &["RedTeam.Snap".to_string()],
+            provenance: &[],
+            threads: 1,
+        };
+
+        // 1. Tampered `expr_uses` (clear free-bvar bit on BVar(0)) re-signed with valid Merkle root.
+        {
+            let mut arena = sample_rich_arena(true);
+            let b0_idx = arena
+                .expr_hot
+                .iter()
+                .position(|e| e.tag == ExprTag::BVar)
+                .unwrap();
+            arena.expr_uses[b0_idx] = 0;
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("expr_uses"), "{err}");
+        }
+
+        // 2. Tampered `loose_bvar_range` (forge open term as closed) re-signed with valid Merkle root.
+        {
+            let mut arena = sample_rich_arena(true);
+            let b0_idx = arena
+                .expr_hot
+                .iter()
+                .position(|e| e.tag == ExprTag::BVar)
+                .unwrap();
+            arena.expr_hot[b0_idx].loose_bvar_range = 0;
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("loose_bvar_range"), "{err}");
+        }
+
+        // 3. Tampered `ExprHot::flags` (strip HAS_LEVEL_PARAM or HAS_FVAR) re-signed with valid Merkle root.
+        {
+            let mut arena = sample_rich_arena(true);
+            let sort_param_idx = arena
+                .expr_hot
+                .iter()
+                .position(|e| e.tag == ExprTag::Sort && e.flags != 0)
+                .unwrap();
+            arena.expr_hot[sort_param_idx].flags = 0;
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("flags"), "{err}");
+        }
+
+        // 4. Tampered `decl_meta` (forge `used_args = 0` on `my_id = fun x => x`).
+        {
+            let mut arena = sample_rich_arena(true);
+            let def_idx = arena
+                .decls
+                .iter()
+                .position(|d| matches!(d, Decl::Definition { .. }))
+                .unwrap();
+            arena.decl_meta[def_idx].used_args = 0;
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("decl_meta"), "{err}");
+        }
+
+        // 5. Duplicate declaration name inside `decls`.
+        {
+            let mut arena = sample_rich_arena(true);
+            let dup = arena.decls[0].clone();
+            arena.push_decl(dup);
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("duplicate declaration name"), "{err}");
+        }
+
+        // 6. Malformed `inductive_blocks` span covering an Axiom instead of Decl::Inductive.
+        {
+            let mut arena = sample_rich_arena(true);
+            arena.inductive_blocks.push(InductiveBlockSpan {
+                types_start: 0,
+                types_end: 1,
+                ctors_start: 1,
+                ctors_end: 1,
+                recs_start: 1,
+                recs_end: 1,
+            });
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("non-Inductive"), "{err}");
+        }
+
+        // 7. Non-theorem entry smuggled into `extra_theorems`.
+        {
+            let mut arena = sample_rich_arena(true);
+            let ax = arena.decls[0].clone();
+            arena.extra_theorems.push(ax);
+            let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
+            let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("non-theorem"), "{err}");
+        }
+    }
 }

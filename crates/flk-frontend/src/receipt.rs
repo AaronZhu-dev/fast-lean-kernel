@@ -240,6 +240,7 @@ pub enum VerificationTaint {
     SorryAxiomsPresent,
     PermittedExtraAxioms,
     LazyProofsPartial,
+    SnapshotLoadedBase,
 }
 
 impl VerificationTaint {
@@ -251,6 +252,7 @@ impl VerificationTaint {
             Self::SorryAxiomsPresent => "sorry_axioms_present",
             Self::PermittedExtraAxioms => "permitted_extra_axioms",
             Self::LazyProofsPartial => "lazy_proofs_partial",
+            Self::SnapshotLoadedBase => "snapshot_loaded_base",
         }
     }
 
@@ -262,6 +264,7 @@ impl VerificationTaint {
             "sorry_axioms_present" => Some(Self::SorryAxiomsPresent),
             "permitted_extra_axioms" => Some(Self::PermittedExtraAxioms),
             "lazy_proofs_partial" => Some(Self::LazyProofsPartial),
+            "snapshot_loaded_base" => Some(Self::SnapshotLoadedBase),
             _ => None,
         }
     }
@@ -992,8 +995,10 @@ impl ReceiptV1 {
             })
         };
         let is_tainting_flag = |flag: &str| {
-            matches!(flag, "--allow-unsafe" | "--public-only" | "--lazy-proofs")
-                || flag_permits_extra_axiom(flag)
+            matches!(
+                flag,
+                "--allow-unsafe" | "--public-only" | "--lazy-proofs" | "--snapshot-in"
+            ) || flag_permits_extra_axiom(flag)
         };
         match self.verdict {
             Verdict::Verified => {
@@ -1073,6 +1078,15 @@ impl ReceiptV1 {
                 {
                     return Err(
                         "verdict=tainted_verified missing lazy_proofs_partial taint".to_string()
+                    );
+                }
+                if self.verifier.flags.iter().any(|f| f == "--snapshot-in")
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::SnapshotLoadedBase)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing snapshot_loaded_base taint".to_string(),
                     );
                 }
                 if (self.trust_axioms > 0
@@ -2501,6 +2515,7 @@ mod tests {
             "--allow-unsafe",
             "--public-only",
             "--lazy-proofs",
+            "--snapshot-in",
             "--allowed-axioms=propext,Evil.ax",
         ] {
             let mut r = sample_clean_receipt();
@@ -2536,6 +2551,31 @@ mod tests {
             .flags
             .push("--lazy-proofs".to_string());
         assert!(r_missing_flag_taint.validate_invariants().is_err());
+
+        let mut r_missing_snap_taint = sample_clean_receipt();
+        r_missing_snap_taint.verdict = Verdict::TaintedVerified;
+        r_missing_snap_taint
+            .taint_reasons
+            .push(VerificationTaint::PublicOnlySkippedPrivate);
+        r_missing_snap_taint
+            .verifier
+            .flags
+            .push("--snapshot-in".to_string());
+        assert!(r_missing_snap_taint.validate_invariants().is_err());
+
+        r_missing_snap_taint
+            .taint_reasons
+            .push(VerificationTaint::SnapshotLoadedBase);
+        assert!(r_missing_snap_taint.validate_invariants().is_ok());
+        let snap_roundtrip =
+            ReceiptV1::from_json_str(&r_missing_snap_taint.to_json_pretty()).unwrap();
+        assert_eq!(snap_roundtrip, r_missing_snap_taint);
+        let snap_diff = diff_receipts(&sample_clean_receipt(), &snap_roundtrip);
+        assert!(snap_diff.has_regressions());
+        assert!(snap_diff
+            .tier_a
+            .iter()
+            .any(|s| s == "added_taint_reason: snapshot_loaded_base"));
 
         // 4. Failure verdicts must carry non-null failure_kind and non-empty failure_reason.
         for v in [Verdict::Rejected, Verdict::Declined, Verdict::ToolError] {

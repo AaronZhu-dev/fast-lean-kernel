@@ -8,15 +8,16 @@
 description: |
   **fast-lean-kernel** is an independent Lean 4 proof checker written in pure Rust
   with a 100% `#![forbid(unsafe_code)]` library core (verified zero-I/O on
-  `wasm32-unknown-unknown --no-default-features` with 4 pure-Rust core crates and
-  zero `build.rs` / proc-macros).
+  `wasm32-unknown-unknown --no-default-features` across its pure-Rust core crates
+  with zero `build.rs` / proc-macros in core `--no-default-features` builds; the
+  native CLI binary optionally enables `mimalloc` via `libmimalloc-sys`).
 
   Key architectural components:
 
   - **Unified single-value-domain `Val` engine**: bidirectional type checking
     (`check`/`infer`), weak-head reduction (`core`/`whnf`/`iota`/`Quot`),
     definitional equality (`eq`/`compute`), and inductive/quotient verification
-    all execute directly in one hash-consed `Val` space with flat 20-byte
+    all execute directly in one hash-consed `Val` space with flat 24-byte
     zero-hash `Memo[v]` slots and hybrid inline/heap-backed stack execution.
   - **Hot/cold structural arena**: cache-aligned 16-byte `ExprHot` terms, universe
     levels, and hierarchical names interned in a shared `GlobalArena`, projected
@@ -40,12 +41,13 @@ description: |
 language: rust
 url: https://github.com/goldbach-proofs-resources/fast-lean-kernel
 ref: main
-# Update `rev` to the target 40-char release commit SHA before submitting the upstream PR.
-rev: 8d58c2dc18d2df836c052f33e22ccd45688d2aa2
+# Pending release rev: update to the exact 40-char `git rev-parse HEAD` SHA right before
+# submitting the upstream leanprover/lean-kernel-arena PR.
+rev: e8b76eac47234ec0837f8d41c4fe235b60acfdb3
 # Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`
 # (mirrors `gruszka`, `nano-lean`, and `con-ron` to avoid oversubscribing CI hosts).
 threads: 4
 # Native CPU target + standard-library Init PGO (falls back cleanly to native cargo release
-# if `leanexport` or matching `llvm-profdata` is unavailable in the build container).
+# if `lean4export`/`leanexport`, matching `llvm-profdata`, or any PGO stage fails).
 build: bash scripts/arena_build.sh --train-init
 run: ./target/release/fast-lean-kernel --strict-arena -j 4 -- "$IN"

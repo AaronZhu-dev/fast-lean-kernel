@@ -696,6 +696,7 @@ struct RunReport<'a> {
     policy: CheckPolicy,
     public_only: bool,
     lazy_proofs: bool,
+    snapshot_loaded: bool,
     verifier_flags: &'a [String],
     load_summary: Option<&'a ModuleClosureSummary>,
     lazy_stats: Option<&'a LazyRunStats>,
@@ -849,6 +850,9 @@ fn build_receipt_and_sidecar(r: &RunReport<'_>) -> (ReceiptV1, TimingSidecarV1) 
     }
     if r.lazy_proofs {
         taint.insert(VerificationTaint::LazyProofsPartial);
+    }
+    if r.snapshot_loaded {
+        taint.insert(VerificationTaint::SnapshotLoadedBase);
     }
     if r.stats.trust_axioms > 0
         || r.receipt_axioms
@@ -2497,6 +2501,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut effective_modules: Vec<String> = cli.olean_modules.clone();
     let mut snapshot_provenance: Vec<SnapshotInputProvenance> = Vec::new();
     let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
+    let mut loaded_snapshot_flags: u32 = 0;
 
     let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
         if let Some(snap_path) = cli.snapshot_in.as_deref() {
@@ -2528,6 +2533,21 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 );
             }
+            if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0
+                && !cli.kproof_files.is_empty()
+            {
+                let total_wall = wall_start.elapsed();
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF",
+                        "cannot overlay --kproof onto a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
+                    )),
+                    CheckStats::default(),
+                    empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    ReceiptData::default(),
+                    total_wall,
+                );
+            }
             if cli.verify_snapshot_inputs {
                 let search = build_search_path(&cli.lean_paths);
                 if let Err(err) = verify_snapshot_inputs(
@@ -2547,6 +2567,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
             policy = cli.policy.unwrap_or(loaded_snap.meta.policy);
             loaded_snapshot_policy = Some(loaded_snap.meta.policy);
+            loaded_snapshot_flags = loaded_snap.meta.flags;
             effective_modules = loaded_snap.meta.modules;
             snapshot_provenance = loaded_snap.meta.provenance;
             arena = loaded_snap.arena;
@@ -3181,6 +3202,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         (outcome, stats, audit, receipt_data, total_wall)
     })();
 
+    let effective_public_only =
+        cli.public_only || (loaded_snapshot_flags & SNAPSHOT_FLAG_PUBLIC_ONLY) != 0;
+    let effective_lazy_proofs =
+        cli.lazy_proofs || (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
+
     if let Some(out_path) = cli.snapshot_out.as_deref() {
         if matches!(outcome, KernelOutcome::Accepted) {
             let prov: Vec<SnapshotInputProvenance> = if !snapshot_provenance.is_empty() {
@@ -3191,11 +3217,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     .map(SnapshotInputProvenance::from)
                     .collect()
             };
-            let mut snap_flags = 0u32;
-            if cli.lazy_proofs {
+            let mut snap_flags = loaded_snapshot_flags
+                & (SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS | SNAPSHOT_FLAG_PUBLIC_ONLY);
+            if effective_lazy_proofs {
                 snap_flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
             }
-            if cli.public_only {
+            if effective_public_only {
                 snap_flags |= SNAPSHOT_FLAG_PUBLIC_ONLY;
             }
             let save_opts = SnapshotSaveOptions {
@@ -3225,8 +3252,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         kproof_parse_ms,
         threads: eff_threads,
         policy,
-        public_only: cli.public_only,
-        lazy_proofs: cli.lazy_proofs,
+        public_only: effective_public_only,
+        lazy_proofs: effective_lazy_proofs,
+        snapshot_loaded: cli.snapshot_in.is_some(),
         verifier_flags: &verifier_flags,
         load_summary: load_summary.as_ref(),
         lazy_stats: lazy_stats.as_ref(),
@@ -4130,6 +4158,12 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
                 "cannot load an OleanLibrary .flksnap under --strict-arena",
             )));
         }
+        if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+            exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
+                "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
+                "cannot load a --lazy-proofs .flksnap in --serve-kproof mode (elided proof dependency graph is not preserved in snapshots)",
+            )));
+        }
         if cli.verify_snapshot_inputs {
             let search = build_search_path(&cli.lean_paths);
             if let Err(err) =
@@ -4652,6 +4686,7 @@ pub fn run_cli() {
         policy,
         public_only: cli.public_only,
         lazy_proofs: cli.lazy_proofs,
+        snapshot_loaded: false,
         verifier_flags: &verifier_flags,
         load_summary: None,
         lazy_stats: None,
@@ -4896,6 +4931,7 @@ mod tests {
             policy: CheckPolicy::OleanLibrary,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -4948,6 +4984,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -5003,6 +5040,7 @@ mod tests {
             policy: CheckPolicy::OleanLibrary,
             public_only: false,
             lazy_proofs: true,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: Some(&lazy_meta),
@@ -5340,6 +5378,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -5380,6 +5419,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: true,
             lazy_proofs: true,
+            snapshot_loaded: true,
             stats: &unsafe_stats,
             receipt_axioms: &extra_axioms,
             receipt_sorry_declarations: &sorry_decls,
@@ -5395,6 +5435,7 @@ mod tests {
             VerificationTaint::SorryAxiomsPresent,
             VerificationTaint::PermittedExtraAxioms,
             VerificationTaint::LazyProofsPartial,
+            VerificationTaint::SnapshotLoadedBase,
         ] {
             assert!(
                 tainted_receipt.taint_reasons.contains(&expected),
