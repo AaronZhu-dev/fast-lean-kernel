@@ -195,6 +195,95 @@ impl ScalarPrimsCache {
     }
 }
 
+/// Weak entries survive only until the next copying collection. Keep the
+/// full keys densely packed and probe a small array of fingerprints and
+/// 16-bit offsets. A fingerprint is never sufficient to reuse a thunk.
+#[derive(Debug, Default)]
+struct WeakThunks {
+    index: Vec<u32>,
+    entries: Vec<([u32; 4], T)>,
+}
+
+impl WeakThunks {
+    const LIMIT: usize = 1 << 16;
+    const TAG: u32 = 0xffff_0000;
+
+    #[inline]
+    fn hash([e, x, y, z]: [u32; 4]) -> u32 {
+        let a = (u64::from(e) << 32) | u64::from(x);
+        let b = (u64::from(y) << 32) | u64::from(z);
+        let h = a ^ b.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let h = (h ^ (h >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+        // Zero denotes an empty slot, including for entry zero.
+        ((h >> 32) as u32) | (1 << 31)
+    }
+
+    #[cold]
+    fn grow(&mut self) {
+        let size = (self.index.len() * 2).max(32);
+        let mut index = vec![0; size];
+        for (i, &(key, _)) in self.entries.iter().enumerate() {
+            let hash = Self::hash(key);
+            let mut p = hash as usize & (size - 1);
+            while index[p] != 0 {
+                p = (p + 1) & (size - 1);
+            }
+            index[p] = (hash & Self::TAG) | i as u32;
+        }
+        self.index = index;
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            self.index.fill(0);
+            self.entries.clear();
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, key: [u32; 4], hash: u32) -> Result<T, usize> {
+        let mask = self.index.len() - 1;
+        let mut p = hash as usize & mask;
+        loop {
+            let slot = self.index[p];
+            if slot == 0 {
+                return Err(p);
+            }
+            if (slot ^ hash) & Self::TAG == 0 {
+                let (saved, t) = self.entries[slot as u16 as usize];
+                if saved == key {
+                    return Ok(t);
+                }
+            }
+            p = (p + 1) & mask;
+        }
+    }
+
+    #[inline]
+    fn get_or_insert(&mut self, key: [u32; 4], make: impl FnOnce() -> Option<T>) -> Option<T> {
+        let hash = Self::hash(key);
+        if self.index.is_empty() {
+            self.grow();
+        }
+        let mut p = match self.lookup(key, hash) {
+            Ok(t) => return Some(t),
+            Err(p) => p,
+        };
+        let t = make()?;
+        let i = self.entries.len();
+        if i < Self::LIMIT {
+            if i * 2 == self.index.len() {
+                self.grow();
+                p = self.lookup(key, hash).unwrap_err();
+            }
+            self.entries.push((key, t));
+            self.index[p] = (hash & Self::TAG) | i as u32;
+        }
+        Some(t)
+    }
+}
+
 /// Reusable heap & stack buffers for `ScalarMachine`, avoiding per-call allocations.
 #[derive(Debug, Default)]
 pub(crate) struct ScalarEvalScratch {
@@ -204,7 +293,7 @@ pub(crate) struct ScalarEvalScratch {
     args: Vec<T>,
     frames: Vec<Frame>,
     closed: FxHashMap<ExprId, T>,
-    weak: FxHashMap<[u32; 4], T>,
+    weak: WeakThunks,
     captured: FxHashMap<(ExprId, T), T>,
     lengths: FxHashMap<T, u32>,
     mask_cache: FxHashMap<ExprId, u32>,
@@ -249,8 +338,8 @@ impl ScalarEvalScratch {
         if self.closed.capacity() > 4_096 {
             self.closed = FxHashMap::default();
         }
-        if self.weak.capacity() > 4_096 {
-            self.weak = FxHashMap::default();
+        if self.weak.entries.capacity() > 4_096 {
+            self.weak = WeakThunks::default();
         }
         if self.captured.capacity() > 1_024 {
             self.captured = FxHashMap::default();
@@ -1103,17 +1192,9 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                             return Some(t);
                         }
                     }
-                    use std::collections::hash_map::Entry;
-                    let cache = self.s.weak.len() < 65_536;
-                    let vacant = match self.s.weak.entry(key) {
-                        Entry::Occupied(hit) => return Some(*hit.get()),
-                        Entry::Vacant(slot) => slot,
-                    };
-                    let t = Self::push_cell(&mut self.s.cells, Cell::Thunk(e, env))?;
-                    if cache {
-                        vacant.insert(t);
-                    }
-                    return Some(t);
+                    return self.s.weak.get_or_insert(key, || {
+                        Self::push_cell(&mut self.s.cells, Cell::Thunk(e, env))
+                    });
                 }
                 self.alloc(Cell::Thunk(e, env))
             }
@@ -4707,6 +4788,39 @@ mod tests {
     }
 
     #[test]
+    fn weak_thunks_keep_full_keys_across_collisions_growth_and_saturation() {
+        let mut table = WeakThunks::default();
+        let key = |i: u32| [i.rotate_left(16), NUM | i, SYM | (i ^ 127), i + 1];
+        assert_eq!(table.get_or_insert(key(0), || None), None);
+        // Generate two distinct keys with an identical full hash.
+        let a = [7, NUM | 3, 0, 0];
+        let mix = 0x9e37_79b9_7f4a_7c15u64;
+        let b = [a[0] ^ (mix >> 32) as u32, a[1] ^ mix as u32, 0, 1];
+        assert_eq!(WeakThunks::hash(a), WeakThunks::hash(b));
+        assert_eq!(table.get_or_insert(a, || Some(5)), Some(5));
+        assert_eq!(table.get_or_insert(b, || Some(6)), Some(6));
+        assert_eq!(table.get_or_insert(a, || None), Some(5));
+        assert_eq!(table.get_or_insert(b, || None), Some(6));
+        table.clear();
+        for i in 0..WeakThunks::LIMIT as u32 {
+            let k = key(i);
+            assert_eq!(table.get_or_insert(k, || Some(i + 1)), Some(i + 1));
+        }
+        assert_eq!(table.entries.len(), WeakThunks::LIMIT);
+        let extra = key(WeakThunks::LIMIT as u32);
+        assert_eq!(table.get_or_insert(extra, || Some(19)), Some(19));
+        assert_eq!(table.get_or_insert(extra, || Some(37)), Some(37));
+        for i in (0..WeakThunks::LIMIT as u32).rev() {
+            assert_eq!(table.get_or_insert(key(i), || None), Some(i + 1));
+        }
+        table.clear();
+        assert!(table.entries.is_empty());
+        for i in 0..128 {
+            assert_eq!(table.get_or_insert(key(i), || Some(i + 99)), Some(i + 99));
+        }
+    }
+
+    #[test]
     fn sparse_capture_walk_uses_gaps_and_keeps_original_environment() {
         let mut a = GlobalArena::new();
         let b0 = a.intern_bvar(0);
@@ -4725,7 +4839,8 @@ mod tests {
             tail = m.alloc(Cell::Slot(NUM | i, tail)).unwrap();
         }
         let t = m.suspend(expr, tail).unwrap();
-        assert_eq!(m.s.weak.get(&[expr.0, NUM, NUM | 3, NUM | 13]), Some(&t));
+        let key = [expr.0, NUM, NUM | 3, NUM | 13];
+        assert_eq!(m.s.weak.lookup(key, WeakThunks::hash(key)), Ok(t));
         assert!(matches!(m.s.cells[t as usize], Cell::Thunk(e, root) if e == expr && root == tail));
         let length = m.s.cells.len();
         assert_eq!(m.suspend(expr, tail), Some(t));
@@ -4733,6 +4848,19 @@ mod tests {
         assert_eq!(m.suspend(expr, 0), None);
         let different = m.alloc(Cell::Slot(NUM | 99, tail)).unwrap();
         assert_ne!(m.suspend(expr, different), Some(t));
+
+        // The weak table must neither root the closure nor reuse a
+        // stale handle when the copying collector renumbers cells.
+        let mut control = Atom(NUM);
+        m.collect(&mut control).unwrap();
+        assert_eq!(m.s.cells.len(), 1);
+        assert!(m.s.weak.entries.is_empty());
+        let mut fresh = 0;
+        for i in (0..14).rev() {
+            fresh = m.alloc(Cell::Slot(NUM | i, fresh)).unwrap();
+        }
+        let v = m.suspend(expr, fresh).unwrap();
+        assert!(matches!(m.s.cells[v as usize], Cell::Thunk(e, root) if e == expr && root == fresh));
     }
 
     #[test]
