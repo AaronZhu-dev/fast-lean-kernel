@@ -1169,7 +1169,7 @@ impl<'a> ExprPool<'a> {
             return Some(expr);
         }
 
-        self.transform::<false, false>(expr, cutoff, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(expr, cutoff, |pool, id, hot, depth| {
             if (hot.a as u64) < u64::from(cutoff) + u64::from(depth) {
                 return Some(id);
             }
@@ -1197,7 +1197,7 @@ impl<'a> ExprPool<'a> {
             return expr;
         }
 
-        self.transform::<false, false>(expr, cutoff, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(expr, cutoff, |pool, id, hot, depth| {
             if (hot.a as u64) < u64::from(cutoff) + u64::from(depth) {
                 return Some(id);
             }
@@ -1237,7 +1237,7 @@ impl<'a> ExprPool<'a> {
         }
         let subst_closed = subst_hot.loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
-        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(body, 0, |pool, id, hot, depth| {
             Some(if hot.a < depth {
                 id
             } else if hot.a > depth {
@@ -1307,8 +1307,37 @@ impl<'a> ExprPool<'a> {
                 return Some(result);
             }
         }
+        self.instantiate_closure::<SUBST_VARS>(body, len, resolve, &[], &[])
+    }
+
+    pub(super) fn try_instantiate_closure(
+        &mut self,
+        body: ExprId,
+        len: usize,
+        resolve: impl Fn(usize) -> Option<ExprId>,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> Option<ExprId> {
+        if params.is_empty() || args.is_empty() {
+            return self.try_instantiate_from(body, len, resolve);
+        }
+        self.instantiate_closure::<SUBST_CLOSURE>(body, len, resolve, params, args)
+    }
+
+    fn instantiate_closure<const MODE: u8>(
+        &mut self,
+        body: ExprId,
+        len: usize,
+        resolve: impl Fn(usize) -> Option<ExprId>,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> Option<ExprId> {
+        let n_args = u32::try_from(len).ok()?;
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+        self.transform::<MODE>(body, 0, |pool, id, hot, depth| {
+            if MODE == SUBST_CLOSURE && hot.tag != ExprTag::BVar {
+                return Some(pool.subst_level_leaf(id, hot, params, args));
+            }
             let Some(rel) = hot.a.checked_sub(depth) else {
                 return Some(id);
             };
@@ -1352,7 +1381,7 @@ impl<'a> ExprPool<'a> {
         }
         let subst_closed = self.get_expr_hot(subst).loose_bvar_range == 0;
         let mut shifted_subst_cache: FxHashMap<u32, ExprId> = FxHashMap::default();
-        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(body, 0, |pool, id, hot, depth| {
             Some(if hot.a < depth {
                 id
             } else if hot.a > depth {
@@ -1432,7 +1461,7 @@ impl<'a> ExprPool<'a> {
         }
 
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(body, 0, |pool, id, hot, depth| {
             let Some(rel) = hot.a.checked_sub(depth) else {
                 return Some(id);
             };
@@ -1471,7 +1500,7 @@ impl<'a> ExprPool<'a> {
                 return result;
             }
         }
-        self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
+        self.transform::<SUBST_VARS>(body, 0, |pool, id, hot, depth| {
             let Some(rel) = hot.a.checked_sub(depth) else {
                 return Some(id);
             };
@@ -1509,7 +1538,7 @@ impl<'a> ExprPool<'a> {
                 None => expr,
             };
         }
-        self.transform::<true, false>(expr, 0, |pool, id, hot, depth| {
+        self.transform::<ABSTRACT_VARS>(expr, 0, |pool, id, hot, depth| {
             Some(match relative(FVarId(hot.a)) {
                 Some(index) => pool.mk_bvar(depth + index),
                 None => id,
@@ -1548,30 +1577,40 @@ impl<'a> ExprPool<'a> {
         // Level parameters are independent of binder depth. Reuse the
         // ordinary substitution stack, with a single memo entry per ID
         // even for shared subtrees reached under different binders.
-        self.transform::<false, true>(expr, 0, |pool, id, hot, _| {
-            Some(if hot.tag == ExprTag::Sort {
-                let l = LevelId(hot.a);
-                let nl = pool.levels.instantiate_level_params(l, params, args);
-                if nl == l { id } else { pool.mk_sort(nl) }
-            } else {
-                debug_assert_eq!(hot.tag, ExprTag::Const);
-                pool.subst_const_levels(id, NameId(hot.a), params, args)
-            })
+        self.transform::<SUBST_LEVELS>(expr, 0, |pool, id, hot, _| {
+            Some(pool.subst_level_leaf(id, hot, params, args))
         })
         .expect("ExprPool: invalid expression in level substitution")
+    }
+
+    fn subst_level_leaf(
+        &mut self,
+        id: ExprId,
+        hot: ExprHot,
+        params: &[NameId],
+        args: &[LevelId],
+    ) -> ExprId {
+        if hot.tag == ExprTag::Sort {
+            let l = LevelId(hot.a);
+            let nl = self.levels.instantiate_level_params(l, params, args);
+            if nl == l { id } else { self.mk_sort(nl) }
+        } else {
+            debug_assert_eq!(hot.tag, ExprTag::Const);
+            self.subst_const_levels(id, NameId(hot.a), params, args)
+        }
     }
 
     // Only a leaf transformation can start a nested shift. Keep the
     // suspended traversal outside the pool until it returns, even on error.
     #[inline]
-    fn transform<const ABSTRACT: bool, const LEVELS: bool>(
+    fn transform<const MODE: u8>(
         &mut self,
         root: ExprId,
         cutoff: u32,
         leaf: impl FnMut(&mut Self, ExprId, ExprHot, u32) -> Option<ExprId>,
     ) -> Option<ExprId> {
         let mut work = self.depth_workspaces.pop().unwrap_or_default();
-        let result = work.walk::<ABSTRACT, LEVELS>(self, root, cutoff, leaf);
+        let result = work.walk::<MODE>(self, root, cutoff, leaf);
         self.recycle_depth_workspace(work);
         result
     }
@@ -1699,6 +1738,13 @@ enum DepthTask {
     LetBody(ExprId, ExprId, ExprId),
 }
 
+// Keep the traversal specialized for each operation. Only closure
+// readback transforms both bound variables and universe levels.
+const SUBST_VARS: u8 = 0;
+const ABSTRACT_VARS: u8 = 1;
+const SUBST_LEVELS: u8 = 2;
+const SUBST_CLOSURE: u8 = 3;
+
 impl DepthWorkspace {
     #[inline]
     fn lookup(&self, id: ExprId, depth: u32) -> Option<ExprId> {
@@ -1732,35 +1778,49 @@ impl DepthWorkspace {
     // Carry one result directly into its parent's frame. Children are visited
     // in syntax order. Depth changes only across a binder's body edge, and
     // is restored before recording the parent's (ID, depth) memo entry.
-    fn walk<'a, const ABSTRACT: bool, const LEVELS: bool>(
+    fn walk<'a, const MODE: u8>(
         &mut self,
         pool: &mut ExprPool<'a>,
         mut id: ExprId,
         cutoff: u32,
         mut leaf: impl FnMut(&mut ExprPool<'a>, ExprId, ExprHot, u32) -> Option<ExprId>,
     ) -> Option<ExprId> {
-        let variable = if ABSTRACT { ExprTag::FVar } else { ExprTag::BVar };
+        let variable = if MODE == ABSTRACT_VARS { ExprTag::FVar } else { ExprTag::BVar };
+        let levels = MODE == SUBST_LEVELS || MODE == SUBST_CLOSURE;
+        // When no variable can be substituted, only the universe pass
+        // remains. Share its result across depths, including in shared
+        // subtrees reached through different numbers of binders.
+        let memo_depth = |hot: ExprHot, depth: u32| {
+            if MODE == SUBST_CLOSURE && hot.loose_bvar_range != u16::MAX
+                && u32::from(hot.loose_bvar_range) <= depth
+            {
+                u32::MAX
+            } else {
+                depth
+            }
+        };
         let mut depth = 0u32;
         'visit: loop {
             let hot = pool.get_expr(id)?;
-            let unchanged = if LEVELS {
+            let unchanged = if MODE == SUBST_LEVELS {
                 hot.flags & expr_flags::HAS_LEVEL_PARAM == 0
-            } else if ABSTRACT {
+            } else if MODE == ABSTRACT_VARS {
                 hot.flags & expr_flags::HAS_FVAR == 0
             } else {
                 hot.loose_bvar_range != u16::MAX
                     && u32::from(hot.loose_bvar_range) <= cutoff.saturating_add(depth)
+                    && (!levels || hot.flags & expr_flags::HAS_LEVEL_PARAM == 0)
             };
             let mut value = if unchanged {
                 id
-            } else if !LEVELS && hot.tag == variable {
+            } else if MODE != SUBST_LEVELS && hot.tag == variable {
                 leaf(pool, id, hot, depth)?
-            } else if let Some(cached) = self.lookup(id, depth) {
+            } else if let Some(cached) = self.lookup(id, memo_depth(hot, depth)) {
                 cached
-            } else if LEVELS && matches!(hot.tag, ExprTag::Sort | ExprTag::Const) {
+            } else if levels && matches!(hot.tag, ExprTag::Sort | ExprTag::Const) {
                 // Replacing a constant can itself traverse a DAG of levels.
                 let result = leaf(pool, id, hot, depth)?;
-                self.remember(id, depth, result);
+                self.remember(id, memo_depth(hot, depth), result);
                 result
             } else {
                 match hot.tag {
@@ -1793,7 +1853,7 @@ impl DepthWorkspace {
                     DepthTask::First(orig) => {
                         let hot = pool.get_expr_hot(orig);
                         if !matches!(hot.tag, ExprTag::Proj | ExprTag::MData) {
-                            if !LEVELS && hot.tag != ExprTag::LetE {
+                            if MODE != SUBST_LEVELS && hot.tag != ExprTag::LetE {
                                 depth = depth.checked_add(1).expect("binder depth overflow");
                             }
                             *frame = DepthTask::Second(orig, value);
@@ -1806,19 +1866,19 @@ impl DepthWorkspace {
                         let hot = pool.get_expr_hot(orig);
                         if hot.tag == ExprTag::LetE {
                             *frame = DepthTask::LetBody(orig, first, value);
-                            if !LEVELS {
+                            if MODE != SUBST_LEVELS {
                                 depth = depth.checked_add(1).expect("binder depth overflow");
                             }
                             id = ExprId(hot.c);
                             continue 'visit;
                         }
-                        if !LEVELS {
+                        if MODE != SUBST_LEVELS {
                             depth -= 1;
                         }
                         (orig, hot, first, value, ExprId::INVALID)
                     }
                     DepthTask::LetBody(orig, ty, val) => {
-                        if !LEVELS {
+                        if MODE != SUBST_LEVELS {
                             depth -= 1;
                         }
                         (orig, pool.get_expr_hot(orig), ty, val, value)
@@ -1826,7 +1886,7 @@ impl DepthWorkspace {
                 };
                 self.stack.pop();
                 value = pool.rebuild_compound(orig, hot, c0, c1, c2);
-                self.remember(orig, depth, value);
+                self.remember(orig, memo_depth(hot, depth), value);
             }
             debug_assert_eq!(depth, 0);
             return Some(value);
@@ -2256,6 +2316,84 @@ mod tests {
         assert_eq!(work.direct.generation, 1);
         assert_eq!(pool.try_instantiate_bvars(dag, &[x, y]), Some(dag));
         assert_eq!(pool.instantiate_bvars(dag, &[y, x]), expected);
+    }
+
+    #[test]
+    fn closure_walk_matches_staged_substitution_at_shared_depths() {
+        let mut arena = GlobalArena::new();
+        let name = NameId::ANONYMOUS;
+        let u = arena.intern_name_str(name, "u");
+        let v = arena.intern_name_str(name, "v");
+        let a = arena.intern_level(LevelNode::Param(u));
+        let b = arena.intern_level(LevelNode::Param(v));
+        let mut pool = ExprPool::new(&arena);
+        for (from, to) in [(a, b), (b, a)] {
+            pool.clear_scratch();
+            let sort = pool.mk_sort(from);
+            let head = pool.mk_const(u, &[from, to]);
+            let x = pool.mk_bvar(0);
+            let y = pool.mk_bvar(1);
+            let far = pool.mk_bvar(u16::MAX as u32 + 3);
+            let open = pool.mk_app(sort, x);
+            let mut shared = pool.mk_app(head, y);
+            for _ in 0..128 {
+                shared = pool.mk_app(shared, shared);
+            }
+            // The same subterm sees an argument at depths zero and one,
+            // and a bound index at depth two. Captures keep their levels.
+            let proj = pool.mk_proj(v, 0, shared);
+            let meta = pool.mk_mdata(proj);
+            let pi = pool.mk_forall(v, shared, meta, BinderInfo::Implicit);
+            let lam = pool.mk_lam(u, meta, pi, BinderInfo::Default);
+            let body = pool.mk_let(u, lam, shared, far, false);
+            for levels in [&[to, from][..], &[LevelId::ZERO][..], &[]] {
+                let staged = pool.subst_levels(body, &[u, v], levels);
+                for env in [&[open, sort][..], &[open][..], &[]] {
+                    let expected = pool.try_instantiate_bvars(staged, env);
+                    assert!(expected.is_some());
+                    assert_eq!(
+                        pool.try_instantiate_closure(
+                            body, env.len(), |i| env.get(i).copied(), &[u, v], levels,
+                        ),
+                        expected
+                    );
+                }
+            }
+            assert_eq!(
+                pool.try_instantiate_closure(body, 2, |_| None, &[u], &[to]),
+                None
+            );
+            let staged = pool.subst_levels(body, &[u], &[to]);
+            let expected = pool.try_instantiate_bvars(staged, &[open, sort]);
+            assert_eq!(
+                pool.try_instantiate_closure(body, 2, |i| Some([open, sort][i]), &[u], &[to]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn closure_walk_does_not_build_a_level_only_intermediate_spine() {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let a = arena.intern_level(LevelNode::Param(u));
+        let sort = arena.intern_sort(a);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let x = arena.intern_bvar(0);
+        let mut body = arena.intern_app(sort, x);
+        for _ in 0..2048 {
+            body = arena.intern_app(body, x);
+        }
+        let mut pool = ExprPool::new(&arena);
+        let result = pool
+            .try_instantiate_closure(body, 1, |_| Some(sort), &[u], &[LevelId::ZERO])
+            .unwrap();
+        assert_eq!(pool.scratch_len(), 2049);
+        let mut expected = pool.mk_app(prop, sort);
+        for _ in 0..2048 {
+            expected = pool.mk_app(expected, sort);
+        }
+        assert_eq!(result, expected);
     }
 
     #[test]

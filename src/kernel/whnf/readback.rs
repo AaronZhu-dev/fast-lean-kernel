@@ -634,15 +634,28 @@ fn readback_val_inner_bounded<'a>(
                 lsubst,
             } => {
                 let values = get_val_slice(&tc.scratch.val_buf, env_vals);
-                // Substitute levels in the original syntax only. Traverse
-                // the entire closure at depth zero so the shared DAG walker
-                // handles domains, nested bodies and lifting of open arguments.
-                let e1 = subst_expr_with_id(&mut tc.pool, &tc.scratch.nbe_levels, expr, lsubst);
-                let res = tc.pool
-                    .try_instantiate_from(e1, values.len(), |i| memo.get(&values[i]).copied())
-                    .ok_or_else(|| {
-                        KernelError::new("INVALID_EXPR", "out-of-bounds ExprId in closure readback")
-                    });
+                // Do both substitutions on the original syntax. Captured
+                // arguments can be lifted, but never receive these levels.
+                let resolve = |i: usize| memo.get(&values[i]).copied();
+                let res = if lsubst.is_empty()
+                    || tc.pool.get_expr(expr).is_some_and(|h| {
+                        h.flags & expr_flags::HAS_LEVEL_PARAM == 0
+                    })
+                {
+                    tc.pool.try_instantiate_from(expr, values.len(), resolve)
+                } else {
+                    let store = &tc.scratch.nbe_levels;
+                    let (lp, la) = store.get_subst(lsubst);
+                    let args = store.get_levels(la);
+                    with_name_slice_from_levels(store, lp, |params| {
+                        tc.pool.try_instantiate_closure(
+                            expr, values.len(), resolve, params, args.as_slice(),
+                        )
+                    })
+                }
+                .ok_or_else(|| {
+                    KernelError::new("INVALID_EXPR", "out-of-bounds ExprId in closure readback")
+                });
                 pop_val_slice(&mut tc.scratch.val_buf, env_vals);
                 memo.insert(val_id, res?);
             }
