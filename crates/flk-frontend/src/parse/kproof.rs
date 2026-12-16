@@ -543,7 +543,11 @@ pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProof
         let est_exprs = (bytes.len() / 8).clamp(16, 1 << 22);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 18);
-        let mut staged = GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls);
+        let mut staged = if arena.is_uninterned_exprs() {
+            GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls)
+        } else {
+            GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls)
+        };
         staged.copy_arena_id_from(arena);
         let stats = load_kproof_into(&mut cursor, n_names, bytes.len(), &mut staged, start)?;
         staged.format_version = arena.format_version.take();
@@ -641,34 +645,65 @@ fn load_kproof_into(
     }
     let mut exprs = Vec::with_capacity(cursor.capped_prealloc(n_exprs, 2));
     let mut levels_scratch: Vec<LevelId> = Vec::with_capacity(16);
+    let uninterned = arena.is_uninterned_exprs();
     for _ in 0..n_exprs {
         let tag = cursor.read_byte()?;
         let eid = match tag {
-            0 => arena.intern_bvar(cursor.read_var_u32()?),
-            1 => arena.intern_sort(cursor.read_level_idx(&levels, "sort level")?),
+            0 => {
+                let idx = cursor.read_var_u32()?;
+                if uninterned {
+                    arena.push_uninterned_bvar(idx)
+                } else {
+                    arena.intern_bvar(idx)
+                }
+            }
+            1 => {
+                let lv = cursor.read_level_idx(&levels, "sort level")?;
+                if uninterned {
+                    arena.push_uninterned_sort(lv)
+                } else {
+                    arena.intern_sort(lv)
+                }
+            }
             2 => {
                 let nm = cursor.read_name_idx(&names, "const name")?;
                 cursor.read_indexed_list(&levels, "const level", &mut levels_scratch)?;
-                arena.intern_const(nm, &levels_scratch)
+                if uninterned {
+                    arena.push_uninterned_const(nm, &levels_scratch)
+                } else {
+                    arena.intern_const(nm, &levels_scratch)
+                }
             }
             3 => {
                 let f = cursor.read_expr_idx(&exprs, "app fn")?;
                 let a = cursor.read_expr_idx(&exprs, "app arg")?;
-                arena.intern_app(f, a)
+                if uninterned {
+                    arena.push_uninterned_app(f, a)
+                } else {
+                    arena.intern_app(f, a)
+                }
             }
             4 => {
                 let nm = cursor.read_name_idx(&names, "lam binder")?;
                 let ty = cursor.read_expr_idx(&exprs, "lam type")?;
                 let bd = cursor.read_expr_idx(&exprs, "lam body")?;
                 let bi = cursor.read_binder_info()?;
-                arena.intern_lam(nm, ty, bd, bi)
+                if uninterned {
+                    arena.push_uninterned_lam(nm, ty, bd, bi)
+                } else {
+                    arena.intern_lam(nm, ty, bd, bi)
+                }
             }
             5 => {
                 let nm = cursor.read_name_idx(&names, "forall binder")?;
                 let ty = cursor.read_expr_idx(&exprs, "forall type")?;
                 let bd = cursor.read_expr_idx(&exprs, "forall body")?;
                 let bi = cursor.read_binder_info()?;
-                arena.intern_forall(nm, ty, bd, bi)
+                if uninterned {
+                    arena.push_uninterned_forall(nm, ty, bd, bi)
+                } else {
+                    arena.intern_forall(nm, ty, bd, bi)
+                }
             }
             6 => {
                 let nm = cursor.read_name_idx(&names, "let binder")?;
@@ -676,18 +711,45 @@ fn load_kproof_into(
                 let vl = cursor.read_expr_idx(&exprs, "let val")?;
                 let bd = cursor.read_expr_idx(&exprs, "let body")?;
                 let nd = cursor.read_bool()?;
-                arena.intern_let(nm, ty, vl, bd, nd)
+                if uninterned {
+                    arena.push_uninterned_let(nm, ty, vl, bd, nd)
+                } else {
+                    arena.intern_let(nm, ty, vl, bd, nd)
+                }
             }
             7 => match cursor.read_big_nat()? {
-                BigNatVal::U64(v) => arena.intern_nat_u64(v),
-                BigNatVal::Big(big) => arena.intern_nat_big(&big),
+                BigNatVal::U64(v) => {
+                    if uninterned {
+                        arena.push_uninterned_nat_u64(v)
+                    } else {
+                        arena.intern_nat_u64(v)
+                    }
+                }
+                BigNatVal::Big(big) => {
+                    if uninterned {
+                        arena.push_uninterned_nat_big(&big)
+                    } else {
+                        arena.intern_nat_big(&big)
+                    }
+                }
             },
-            8 => arena.intern_str(cursor.read_str()?),
+            8 => {
+                let s = cursor.read_str()?;
+                if uninterned {
+                    arena.push_uninterned_str(s)
+                } else {
+                    arena.intern_str(s)
+                }
+            }
             9 => {
                 let tn = cursor.read_name_idx(&names, "proj type")?;
                 let idx = cursor.read_var_u32()?;
                 let st = cursor.read_expr_idx(&exprs, "proj struct")?;
-                arena.intern_proj(tn, idx, st)
+                if uninterned {
+                    arena.push_uninterned_proj(tn, idx, st)
+                } else {
+                    arena.intern_proj(tn, idx, st)
+                }
             }
             _ => {
                 return Err(cursor.err(
