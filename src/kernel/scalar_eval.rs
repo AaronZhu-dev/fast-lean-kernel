@@ -566,6 +566,38 @@ struct ActivePrims {
     option_some: Option<NameId>,
 }
 
+/// Decoded argument syntax, scoped to one machine with a fixed declaration
+/// cutoff. No heap handles or captured values survive in these instructions.
+#[derive(Clone, Copy)]
+enum ArgPlan {
+    Slot(u32),
+    Immediate(T),
+    Wide(ExprId),
+    Shared(ExprId),
+    Closed(ExprId),
+    Open(ExprId),
+    Capture(ExprId, u16),
+}
+
+const RUN: usize = 8;
+const APP_SLOTS: usize = 256;
+
+#[derive(Clone, Copy)]
+enum AppHead {
+    Code(ExprId),
+    Slot(u32),
+    Symbol(T),
+    Binary(NativeNatBinOp, ExprId),
+}
+
+struct AppPlan {
+    root: ExprId,
+    standalone: bool,
+    head: AppHead,
+    len: usize,
+    args: [ArgPlan; RUN],
+}
+
 struct ScalarMachine<'a, 'b> {
     env: &'a KernelEnv<'a>,
     tc: &'b TcState<'a>,
@@ -1107,9 +1139,8 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         t
     }
 
-    #[inline(always)]
-    fn suspend(&mut self, mut e: ExprId, env: T) -> Option<T> {
-        e = self.tc.pool.strip_mdata(e);
+    fn decode_arg(&self, e: ExprId) -> Option<ArgPlan> {
+        let e = self.tc.pool.strip_mdata(e);
         let hot = self.tc.pool.get_expr(e)?;
         if (hot.flags & expr_flags::HAS_FVAR) != 0 {
             return None;
@@ -1129,7 +1160,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                                 self.env.arena.get_decl(did),
                                 Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Axiom { .. }
                             ) {
-                                return Some(0);
+                                return Some(ArgPlan::Immediate(0));
                             }
                         }
                     }
@@ -1138,10 +1169,14 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             }
         }
         match hot.tag {
-            ExprTag::BVar => self.slot(env, hot.a),
+            ExprTag::BVar => Some(ArgPlan::Slot(hot.a)),
             ExprTag::LitNat if hot.c == 0 => {
                 let n = (hot.a as u64) | ((hot.b as u64) << 32);
-                self.num(n)
+                Some(if n <= ID as u64 {
+                    ArgPlan::Immediate(NUM | n as T)
+                } else {
+                    ArgPlan::Wide(e)
+                })
             }
             ExprTag::Const => {
                 let name = NameId(hot.a);
@@ -1154,9 +1189,9 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                     decl,
                     Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Axiom { .. }
                 ) {
-                    return Some(0);
+                    return Some(ArgPlan::Immediate(0));
                 }
-                sym_of_name(name)
+                sym_of_name(name).map(ArgPlan::Immediate)
             }
             ExprTag::App
             | ExprTag::Lam
@@ -1170,48 +1205,153 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             | ExprTag::FVar => {
                 let uses = self.expr_uses_mask(e);
                 if uses == 0 && (e.0 & SCRATCH_EXPR_BIT) == 0 {
-                    return self.shared(e);
+                    return Some(ArgPlan::Shared(e));
                 }
                 if (uses & (expr_uses::LOW_MASK | expr_uses::HIGH)) == 0 {
-                    return self.alloc(Cell::Thunk(e, 0));
+                    return Some(ArgPlan::Closed(e));
                 }
                 if hot.tag == ExprTag::App
                     && (uses & (expr_uses::OPEN_LEVELS | expr_uses::HIGH)) == 0
                     && uses.count_ones() <= 3
                 {
-                    let mut key = [e.0, 0, 0, 0];
-                    let mut mask = uses & expr_uses::LOW_MASK;
-                    let mut k = 1usize;
-                    // Resolve captures in increasing index order. The tail
-                    // already points past the previous capture, so walk only
-                    // the gap. Preserve the original environment for misses.
-                    let mut tail = env;
-                    while mask != 0 {
-                        let skip = mask.trailing_zeros();
-                        let (v, rest) = self.slot_tail(tail, skip)?;
-                        tail = rest;
-                        if !self.same_atom(v, v) {
-                            return self.alloc(Cell::Thunk(e, env));
-                        }
-                        key[k] = v;
-                        k += 1;
-                        mask = ((mask as u32) >> (skip + 1)) as u16;
-                    }
-                    if k == 2 {
-                        if let Some(&t) = self.s.captured.get(&(e, key[1])) {
-                            return Some(t);
-                        }
-                        if self.s.captured.len() < 512 && self.threshold <= INITIAL_CELL_THRESHOLD {
-                            let t = self.alloc(Cell::Thunk(e, env))?;
-                            self.s.captured.insert((e, key[1]), t);
-                            return Some(t);
-                        }
-                    }
-                    return self.s.weak.get_or_insert(key, || {
-                        Self::push_cell(&mut self.s.cells, Cell::Thunk(e, env))
-                    });
+                    return Some(ArgPlan::Capture(e, uses));
                 }
-                self.alloc(Cell::Thunk(e, env))
+                Some(ArgPlan::Open(e))
+            }
+        }
+    }
+
+    // Preserve the original batch boundary. In particular, a head reached
+    // after exactly RUN applications belongs to the next fuel step.
+    fn decode_app(
+        &mut self,
+        root: ExprId,
+        standalone: bool,
+        a: ExprId,
+        b: ExprId,
+    ) -> Option<AppPlan> {
+        let mut plan = AppPlan {
+            root,
+            standalone,
+            head: AppHead::Code(a),
+            len: 1,
+            args: [ArgPlan::Immediate(0); RUN],
+        };
+        // Only an application with no pending arguments can start a
+        // binary operation. This bit is part of the plan key.
+        if standalone {
+            if let Some(lh) = self.tc.pool.get_expr(self.tc.pool.strip_mdata(a)) {
+                if lh.tag == ExprTag::App {
+                    let bin_fn = self.tc.pool.strip_mdata(ExprId(lh.a));
+                    if (bin_fn.0 & SCRATCH_EXPR_BIT) == 0
+                        && self.expr_uses_mask(bin_fn) == 0
+                        && self.tc.pool.get_expr(bin_fn).is_some_and(|fh| {
+                            matches!(fh.tag, ExprTag::App | ExprTag::Const)
+                                && fh.flags & (expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM) == 0
+                        })
+                    {
+                        if let Some(op) = self.resolve_binary(bin_fn) {
+                            plan.args[0] = self.decode_arg(b)?;
+                            plan.head = AppHead::Binary(op, ExprId(lh.b));
+                            return Some(plan);
+                        }
+                    }
+                }
+            }
+        }
+        plan.args[0] = self.decode_arg(b)?;
+        let mut f = a;
+        while plan.len < RUN {
+            f = self.tc.pool.strip_mdata(f);
+            let fh = self.tc.pool.get_expr(f)?;
+            if fh.flags & expr_flags::HAS_FVAR != 0 {
+                return None;
+            }
+            match fh.tag {
+                ExprTag::App => {
+                    plan.args[plan.len] = self.decode_arg(ExprId(fh.b))?;
+                    plan.len += 1;
+                    f = ExprId(fh.a);
+                }
+                ExprTag::Const => {
+                    let name = NameId(fh.a);
+                    let did = self.env.get_registered(self.tc.decl_cutoff, name)?;
+                    let decl = self.env.arena.get_decl(did);
+                    if fh.c as usize != decl_level_param_count(decl) {
+                        return None;
+                    }
+                    plan.head = AppHead::Symbol(sym_of_name(name)?);
+                    return Some(plan);
+                }
+                ExprTag::BVar => {
+                    plan.head = AppHead::Slot(fh.a);
+                    return Some(plan);
+                }
+                ExprTag::Sort
+                | ExprTag::Lam
+                | ExprTag::ForallE
+                | ExprTag::LetE
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::Proj
+                | ExprTag::MData
+                | ExprTag::FVar => break,
+            }
+        }
+        plan.head = AppHead::Code(f);
+        Some(plan)
+    }
+
+    #[inline]
+    fn suspend(&mut self, e: ExprId, env: T) -> Option<T> {
+        let plan = self.decode_arg(e)?;
+        self.execute_arg(plan, env)
+    }
+
+    #[inline(always)]
+    fn execute_arg(&mut self, plan: ArgPlan, env: T) -> Option<T> {
+        match plan {
+            ArgPlan::Slot(i) => self.slot(env, i),
+            ArgPlan::Immediate(t) => Some(t),
+            ArgPlan::Wide(e) => {
+                let hot = self.tc.pool.get_expr(e)?;
+                self.num((hot.a as u64) | ((hot.b as u64) << 32))
+            }
+            ArgPlan::Shared(e) => self.shared(e),
+            ArgPlan::Closed(e) => self.alloc(Cell::Thunk(e, 0)),
+            ArgPlan::Open(e) => self.alloc(Cell::Thunk(e, env)),
+            ArgPlan::Capture(e, uses) => {
+                let mut key = [e.0, 0, 0, 0];
+                let mut mask = uses & expr_uses::LOW_MASK;
+                let mut k = 1usize;
+                // Resolve captures in increasing index order. The tail
+                // already points past the previous capture, so walk only
+                // the gap. Preserve the original environment for misses.
+                let mut tail = env;
+                while mask != 0 {
+                    let skip = mask.trailing_zeros();
+                    let (v, rest) = self.slot_tail(tail, skip)?;
+                    tail = rest;
+                    if !self.same_atom(v, v) {
+                        return self.alloc(Cell::Thunk(e, env));
+                    }
+                    key[k] = v;
+                    k += 1;
+                    mask = ((mask as u32) >> (skip + 1)) as u16;
+                }
+                if k == 2 {
+                    if let Some(&t) = self.s.captured.get(&(e, key[1])) {
+                        return Some(t);
+                    }
+                    if self.s.captured.len() < 512 && self.threshold <= INITIAL_CELL_THRESHOLD {
+                        let t = self.alloc(Cell::Thunk(e, env))?;
+                        self.s.captured.insert((e, key[1]), t);
+                        return Some(t);
+                    }
+                }
+                self.s.weak.get_or_insert(key, || {
+                    Self::push_cell(&mut self.s.cells, Cell::Thunk(e, env))
+                })
             }
         }
     }
@@ -2367,7 +2507,9 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     }
 
     fn drive<const SYMBOLIC: bool>(&mut self, initial: Control) -> Option<ScalarResult> {
-        const RUN: usize = 8;
+        // Plans observe immutable syntax and registrations for this run only.
+        // Collection can move values, so read every slot again on execution.
+        let mut plans: Vec<Option<AppPlan>> = Vec::new();
         let batch = !SYMBOLIC;
         let mut next = initial;
 
@@ -2415,80 +2557,41 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                         ExprTag::App => {
                             let a = ExprId(hot.a);
                             let b = ExprId(hot.b);
-                            // Binary typeclass wrapper shortcut (`HAdd.hAdd`, `HMul.hMul`, `HAnd.hAnd`, ...).
-                            if !SYMBOLIC && self.s.args.len() == self.base {
-                                let left_e = self.tc.pool.strip_mdata(a);
-                                if let Some(lh) = self.tc.pool.get_expr(left_e) {
-                                    if lh.tag == ExprTag::App {
-                                        let bin_fn = self.tc.pool.strip_mdata(ExprId(lh.a));
-                                        if (bin_fn.0 & SCRATCH_EXPR_BIT) == 0
-                                            && self.expr_uses_mask(bin_fn) == 0
-                                        {
-                                            if let Some(fh) = self.tc.pool.get_expr(bin_fn) {
-                                                if matches!(fh.tag, ExprTag::App | ExprTag::Const)
-                                                    && (fh.flags
-                                                        & (expr_flags::HAS_FVAR
-                                                            | expr_flags::HAS_LEVEL_PARAM))
-                                                        == 0
-                                                {
-                                                    if let Some(op) = self.resolve_binary(bin_fn) {
-                                                        let right = self.suspend(b, env)?;
-                                                        self.s.args.push(right);
-                                                        self.need(Need::Left(op));
-                                                        next = Code(ExprId(lh.b), env);
-                                                        continue;
-                                                    }
-                                                }
-                                            }
-                                        }
+                            if !batch {
+                                let arg = self.suspend(b, env)?;
+                                self.s.args.push(arg);
+                                Code(a, env)
+                            } else {
+                                let standalone = self.s.args.len() == self.base;
+                                // Don't allocate a table for short reductions.
+                                let short;
+                                let plan = if self.fuel < 1024 {
+                                    short = self.decode_app(e, standalone, a, b)?;
+                                    &short
+                                } else {
+                                    if plans.is_empty() {
+                                        plans.resize_with(APP_SLOTS, || None);
+                                    }
+                                    let slot = &mut plans[e.0 as usize & (APP_SLOTS - 1)];
+                                    match slot {
+                                        Some(p) if p.root == e && p.standalone == standalone => p,
+                                        _ => slot.insert(self.decode_app(e, standalone, a, b)?),
+                                    }
+                                };
+                                for &arg in &plan.args[..plan.len] {
+                                    let cell = self.execute_arg(arg, env)?;
+                                    self.s.args.push(cell);
+                                }
+                                match plan.head {
+                                    AppHead::Symbol(t) => Atom(t),
+                                    AppHead::Slot(i) => Atom(self.slot(env, i)?),
+                                    AppHead::Code(f) => Code(f, env),
+                                    AppHead::Binary(op, left) => {
+                                        self.need(Need::Left(op));
+                                        Code(left, env)
                                     }
                                 }
                             }
-                            let arg = self.suspend(b, env)?;
-                            self.s.args.push(arg);
-                            let mut f = a;
-                            if batch {
-                                for _ in 1..RUN {
-                                    f = self.tc.pool.strip_mdata(f);
-                                    let fh = self.tc.pool.get_expr(f)?;
-                                    if (fh.flags & expr_flags::HAS_FVAR) != 0 {
-                                        return None;
-                                    }
-                                    match fh.tag {
-                                        ExprTag::App => {
-                                            let a_cell = self.suspend(ExprId(fh.b), env)?;
-                                            self.s.args.push(a_cell);
-                                            f = ExprId(fh.a);
-                                        }
-                                        ExprTag::Const => {
-                                            let name = NameId(fh.a);
-                                            let did = self
-                                                .env
-                                                .get_registered(self.tc.decl_cutoff, name)?;
-                                            let decl = self.env.arena.get_decl(did);
-                                            if (fh.c as usize) != decl_level_param_count(decl) {
-                                                return None;
-                                            }
-                                            next = Atom(sym_of_name(name)?);
-                                            continue 'run;
-                                        }
-                                        ExprTag::BVar => {
-                                            next = Atom(self.slot(env, fh.a)?);
-                                            continue 'run;
-                                        }
-                                        ExprTag::Sort
-                                        | ExprTag::Lam
-                                        | ExprTag::ForallE
-                                        | ExprTag::LetE
-                                        | ExprTag::LitNat
-                                        | ExprTag::LitStr
-                                        | ExprTag::Proj
-                                        | ExprTag::MData
-                                        | ExprTag::FVar => break,
-                                    }
-                                }
-                            }
-                            Code(f, env)
                         }
                         ExprTag::Lam => {
                             if self.s.args.len() == self.base {
@@ -5067,6 +5170,74 @@ mod tests {
         assert!(table.entries.is_empty());
         for i in 0..128 {
             assert_eq!(table.get_or_insert(key(i), || Some(i + 99)), Some(i + 99));
+        }
+    }
+
+    #[test]
+    fn decoded_application_preserves_order_batch_boundary_and_current_slots() {
+        let mut a = GlobalArena::new();
+        let slot = a.intern_bvar(0);
+        let wide = a.intern_nat_u64(u64::MAX);
+        let inner = a.intern_app(slot, wide);
+        let marked = a.intern_mdata(slot);
+        let root = a.intern_app(inner, marked);
+        let mut chain = slot;
+        let mut left = slot;
+        for _ in 0..RUN {
+            left = chain;
+            chain = a.intern_app(left, slot);
+        }
+        let env = KernelEnv::new(&a);
+        let tc = TcState::new(&a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 4096);
+        let p = m.decode_app(root, true, inner, marked).unwrap();
+        assert_eq!(p.len, 2);
+        assert!(matches!(p.head, AppHead::Slot(0)));
+        for n in [3, 17] {
+            let scope = m.bind(NUM | n, 0).unwrap();
+            assert_eq!(m.execute_arg(p.args[0], scope), Some(NUM | n));
+            let cell = m.execute_arg(p.args[1], scope).unwrap();
+            assert_eq!(m.small(cell), Some(u64::MAX));
+            m.collect(&mut Atom(NUM)).unwrap();
+        }
+        assert_eq!(m.execute_arg(p.args[0], 0), None);
+        let p = m.decode_app(chain, false, left, slot).unwrap();
+        assert_eq!(p.len, RUN);
+        assert!(matches!(p.head, AppHead::Code(e) if e == slot));
+    }
+
+    #[test]
+    fn decoded_application_respects_registration_and_universe_arity() {
+        let mut a = build_nat_bool_arena();
+        let name = mk_name(&mut a, &["Nat", "succ"]);
+        let good = a.intern_expr(ExprInput::Const { name, levels: &[] });
+        let bad = a.intern_expr(ExprInput::Const { name, levels: &[LevelId::ZERO] });
+        let arg = a.intern_nat_u64(7);
+        let root = a.intern_app(good, arg);
+        // Force the outer and inner applications into the same plan slot.
+        for n in 1..APP_SLOTS {
+            a.intern_nat_u64(100_000 + n as u64);
+        }
+        let collision = a.intern_app(good, root);
+        assert_eq!(collision.0 - root.0, APP_SLOTS as u32);
+        let malformed = a.intern_app(bad, arg);
+        let penv = ParallelEnv::new(&a);
+        let env = KernelEnv::new_parallel(&a, &penv, None, crate::kernel::CheckPolicy::StrictArena);
+        let mut tc = TcState::new(&a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        for cutoff in [a.decls.len() as u32, 0] {
+            tc.set_decl_context(cutoff, DeclId(cutoff));
+            let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 4096);
+            assert!(m.decode_app(malformed, true, bad, arg).is_none());
+            assert_eq!(m.decode_app(root, true, good, arg).is_some(), cutoff != 0);
+            m.fuel = 1024;
+            assert_eq!(
+                m.drive::<false>(Code(collision, 0)),
+                (cutoff != 0).then_some(ScalarResult::NatSmall(9))
+            );
         }
     }
 
