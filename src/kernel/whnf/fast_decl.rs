@@ -114,6 +114,10 @@ pub(crate) fn get_expr_used_bvars(tc: &mut TcState<'_>, expr: ExprId) -> Option<
         return None;
     }
     if (expr.0 & SCRATCH_EXPR_BIT) == 0 {
+        let uses = tc.pool.arena().get_expr_uses(expr);
+        if (uses & crate::arena::intern::expr_uses::HIGH) == 0 {
+            return Some(u64::from(uses & crate::arena::intern::expr_uses::LOW_MASK));
+        }
         tc.scratch
             .nbe_fast_cache
             .ensure_arena(tc.pool.arena().arena_id(), tc.pool.arena().mutation_epoch());

@@ -1477,8 +1477,8 @@ pub fn whnf<'a>(
     if let Some(fast) = is_already_whnf_fast(env, &tc, DeltaMode::Full, e) {
         return Ok(fast);
     }
-    if let Some(&cached) = tc.scratch.whnf_cache.get(&e.0) {
-        return Ok(ExprId(cached));
+    if let Some(cached) = tc.lookup_whnf_cache(e) {
+        return Ok(cached);
     }
     let session_key = env.session_cache.filter(|_| tc.temp_inds.is_empty()).and_then(|sc| {
         let ce = ClosedExprId::try_from_arena(env.arena, e)?;
@@ -1497,11 +1497,11 @@ pub fn whnf<'a>(
         }
     }
     if let Some(beta_fast) = try_fast_beta_whnf(env, &mut tc, DeltaMode::Full, e) {
-        tc.scratch.whnf_cache.insert(e.0, beta_fast.0);
+        tc.insert_whnf_cache(e, beta_fast);
         return Ok(beta_fast);
     }
     let res = eval_and_readback_with_rollback(env, &mut tc, DeltaMode::Full, e)?;
-    tc.scratch.whnf_cache.insert(e.0, res.0);
+    tc.insert_whnf_cache(e, res);
     if tc.temp_inds.is_empty() {
         if let Some((sc, ce)) = session_key {
             if res != e {

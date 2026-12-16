@@ -2,6 +2,7 @@ pub mod builtins_pin;
 pub mod expr_pool;
 pub mod level;
 pub mod nat_fast;
+pub mod scalar_eval;
 pub mod whnf;
 pub mod defeq;
 pub mod infer;
@@ -1453,9 +1454,31 @@ pub struct TcState<'a> {
     pub current_decl_id: DeclId,
     /// Cross-module `whnf <-> defeq <-> infer` reentry nesting depth (guarded by `ReentryGuard`).
     pub(crate) reentry_depth: u32,
+    /// Last declaration prefix cutoff for which persistent worker caches are valid.
+    last_persist_cutoff: u32,
+    /// Last `current_decl_id.0` for which persistent worker caches are valid (monotonic in seq mode).
+    last_persist_decl_id: u32,
+    /// True only immediately after a declaration succeeded without `temp_inds`; guards cross-decl
+    /// persistence so any failed or non-monotonic check forces a full `reset_for_decl`.
+    persist_ready: bool,
+    /// Cached `validate_nat_lit_prereq` proof for the current monotonic prefix (`temp_inds.is_empty()`).
+    pub(crate) nat_lit_ok: bool,
+    /// Cached `validate_str_lit_prereq` proof for the current monotonic prefix (`temp_inds.is_empty()`).
+    pub(crate) str_lit_ok: bool,
+    /// Machine-checked prelude shortcuts & symbolic binary op cache for `scalar_eval`.
+    pub(crate) scalar_prims: scalar_eval::ScalarPrimsCache,
+    /// Reusable heap/stack buffers for `scalar_eval` (zero per-call allocations).
+    pub(crate) scalar_scratch: scalar_eval::ScalarEvalScratch,
 }
 
 impl<'a> TcState<'a> {
+    const PERSIST_SCRATCH_EXPR_LIMIT: usize = 393_216;
+    const PERSIST_LEVEL_LIMIT: usize = 65_536;
+    const PERSIST_INFER_LIMIT: usize = 393_216;
+    const PERSIST_WHNF_LIMIT: usize = 262_144;
+    const PERSIST_DEFEQ_LIMIT: usize = 393_216;
+    const PERSIST_PROP_LIMIT: usize = 131_072;
+
     pub fn new(arena: &'a GlobalArena) -> Self {
         let mut state = Self {
             pool: ExprPool::new(arena),
@@ -1467,6 +1490,13 @@ impl<'a> TcState<'a> {
             decl_cutoff: u32::MAX,
             current_decl_id: DeclId(0),
             reentry_depth: 0,
+            last_persist_cutoff: u32::MAX,
+            last_persist_decl_id: u32::MAX,
+            persist_ready: false,
+            nat_lit_ok: false,
+            str_lit_ok: false,
+            scalar_prims: scalar_eval::ScalarPrimsCache::default(),
+            scalar_scratch: scalar_eval::ScalarEvalScratch::default(),
         };
         state.nbe.init_small_nat_prefix();
         state
@@ -1477,6 +1507,15 @@ impl<'a> TcState<'a> {
     pub fn set_decl_context(&mut self, cutoff: u32, current_decl_id: DeclId) {
         self.decl_cutoff = cutoff;
         self.current_decl_id = current_decl_id;
+    }
+
+    /// Mark the current declaration as successfully verified so the next monotonic declaration
+    /// may retain closed worker-local caches (`pool`, `infer_cache`, `whnf_cache`, `defeq_cache`).
+    #[inline]
+    pub fn mark_decl_succeeded(&mut self) {
+        if self.temp_inds.is_empty() {
+            self.persist_ready = true;
+        }
     }
 
     /// Reset all per-declaration scratch state while preserving `local_ctx` FVar monotonicity,
@@ -1495,6 +1534,254 @@ impl<'a> TcState<'a> {
         self.allowed_level_params
             .extend_from_slice(allowed_level_params);
         self.reentry_depth = 0;
+        self.last_persist_cutoff = self.decl_cutoff;
+        self.last_persist_decl_id = self.current_decl_id.0;
+        self.persist_ready = false;
+        self.nat_lit_ok = false;
+        self.str_lit_ok = false;
+        self.scalar_scratch.shrink_if_bloated();
+        self.scalar_prims.shrink_if_bloated();
+    }
+
+    /// Prepare `TcState` for the next declaration in a strictly monotonic sequence, retaining
+    /// worker-local `pool` and closed `infer_cache`/`whnf_cache`/`defeq_cache`/`prop_cache`
+    /// across consecutive declarations until memory thresholds or non-monotonic jumps trigger
+    /// a full [`Self::reset_for_decl`].
+    ///
+    /// Soundness invariants:
+    /// 1. Only retains when the previous declaration succeeded (`persist_ready`) with empty
+    ///    `temp_inds` and monotonic `decl_cutoff` / `current_decl_id`.
+    /// 2. `infer_poly_cache` (`HAS_LEVEL_PARAM != 0`) is cleared O(1) whenever
+    ///    `allowed_level_params` changes, preventing cross-decl universe-param leaks.
+    /// 3. Per-declaration open-FVar caches (`*_local_cache`) are always cleared O(1) and
+    ///    `LocalCtx::clear_scope()` never reuses `FVarId`s.
+    pub fn prepare_for_monotonic_decl(
+        &mut self,
+        env: &KernelEnv<'a>,
+        allowed_level_params: &[NameId],
+    ) {
+        let monotonic = self.persist_ready
+            && self.temp_inds.is_empty()
+            && self.decl_cutoff >= self.last_persist_cutoff
+            && (self.decl_cutoff != u32::MAX || self.current_decl_id.0 >= self.last_persist_decl_id);
+        let within_budget = self.pool.scratch_len() < Self::PERSIST_SCRATCH_EXPR_LIMIT
+            && self.pool.levels.len() < Self::PERSIST_LEVEL_LIMIT
+            && self.scratch.infer_cache.len() < Self::PERSIST_INFER_LIMIT
+            && self.scratch.infer_only_cache.len() < Self::PERSIST_INFER_LIMIT
+            && self.scratch.checked_binders.len() < Self::PERSIST_INFER_LIMIT
+            && self.scratch.whnf_cache.len() < Self::PERSIST_WHNF_LIMIT
+            && self.scratch.defeq_cache.len() < Self::PERSIST_DEFEQ_LIMIT
+            && self.scratch.prop_cache.len() < Self::PERSIST_PROP_LIMIT;
+
+        if !(monotonic && within_budget) {
+            self.reset_for_decl(env, allowed_level_params);
+            return;
+        }
+
+        let clear_poly = self.allowed_level_params.as_slice() != allowed_level_params;
+        self.local_ctx.clear_scope();
+        self.scratch.reset_for_monotonic_decl(clear_poly);
+        self.nbe.reset_small_nat_arena();
+        if clear_poly {
+            self.allowed_level_params.clear();
+            self.allowed_level_params
+                .extend_from_slice(allowed_level_params);
+        }
+        self.reentry_depth = 0;
+        self.last_persist_cutoff = self.decl_cutoff;
+        self.last_persist_decl_id = self.current_decl_id.0;
+        self.persist_ready = false;
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_infer_cache_with_flags(&self, id: ExprId, flags: u8) -> Option<ExprId> {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.infer_local_cache.get(&id.0).copied().map(ExprId)
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.infer_poly_cache.get(&id.0).copied().map(ExprId)
+        } else {
+            self.scratch.infer_cache.get(&id.0).copied().map(ExprId)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_infer_cache(&self, id: ExprId) -> Option<ExprId> {
+        let hot = self.pool.get_expr(id)?;
+        self.lookup_infer_cache_with_flags(id, hot.flags)
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert_infer_cache_with_flags(&mut self, id: ExprId, flags: u8, ty: ExprId) {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.infer_local_cache.insert(id.0, ty.0);
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.infer_poly_cache.insert(id.0, ty.0);
+        } else {
+            self.scratch.infer_cache.insert(id.0, ty.0);
+        }
+    }
+
+    /// Lookup for `infer_type_only` (`known_type`): consults full verified `infer_cache` first,
+    /// then the strictly isolated `infer_only_*_cache`. Never called by full `infer_type`.
+    #[inline(always)]
+    pub(crate) fn lookup_infer_only_cache_with_flags(
+        &self,
+        id: ExprId,
+        flags: u8,
+    ) -> Option<ExprId> {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch
+                .infer_local_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_local_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch
+                .infer_poly_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_poly_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else {
+            self.scratch
+                .infer_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_infer_only_cache(&self, id: ExprId) -> Option<ExprId> {
+        let hot = self.pool.get_expr(id)?;
+        self.lookup_infer_only_cache_with_flags(id, hot.flags)
+    }
+
+    /// Insert into the strictly isolated `infer_only_*_cache` (NEVER into `infer_cache`).
+    #[inline(always)]
+    pub(crate) fn insert_infer_only_cache_with_flags(
+        &mut self,
+        id: ExprId,
+        flags: u8,
+        ty: ExprId,
+    ) {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.infer_only_local_cache.insert(id.0, ty.0);
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.infer_only_poly_cache.insert(id.0, ty.0);
+        } else {
+            self.scratch.infer_only_cache.insert(id.0, ty.0);
+        }
+    }
+
+    /// Lookup a previously bidirectionally verified `(binder_expr -> expected_ty)` entry.
+    #[inline(always)]
+    pub(crate) fn lookup_checked_binder(&self, id: ExprId, flags: u8) -> Option<ExprId> {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch
+                .checked_binders_local
+                .get(&id.0)
+                .copied()
+                .map(ExprId)
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch
+                .checked_binders_poly
+                .get(&id.0)
+                .or_else(|| self.scratch.checked_binders_local.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else {
+            self.scratch
+                .checked_binders
+                .get(&id.0)
+                .or_else(|| self.scratch.checked_binders_poly.get(&id.0))
+                .or_else(|| self.scratch.checked_binders_local.get(&id.0))
+                .copied()
+                .map(ExprId)
+        }
+    }
+
+    /// Record a bidirectionally verified `(binder_expr -> expected_ty)` entry, routing by the
+    /// union of `expr` and `expected_ty` flags so neither `FVar`s nor level params can ever leak
+    /// across declaration boundaries.
+    #[inline(always)]
+    pub(crate) fn insert_checked_binder(
+        &mut self,
+        id: ExprId,
+        expr_flags: u8,
+        expected_ty: ExprId,
+    ) {
+        let Some(exp_hot) = self.pool.get_expr(expected_ty) else {
+            return;
+        };
+        if exp_hot.loose_bvar_range != 0 {
+            return;
+        }
+        let combined = expr_flags | exp_hot.flags;
+        if (combined & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.checked_binders_local.insert(id.0, expected_ty.0);
+        } else if (combined & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.checked_binders_poly.insert(id.0, expected_ty.0);
+        } else {
+            self.scratch.checked_binders.insert(id.0, expected_ty.0);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_whnf_cache(&self, id: ExprId) -> Option<ExprId> {
+        let has_fvar = self
+            .pool
+            .get_expr(id)
+            .is_some_and(|h| (h.flags & crate::types::expr_flags::HAS_FVAR) != 0);
+        if has_fvar {
+            self.scratch.whnf_local_cache.get(&id.0).copied().map(ExprId)
+        } else {
+            self.scratch.whnf_cache.get(&id.0).copied().map(ExprId)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert_whnf_cache(&mut self, id: ExprId, res: ExprId) {
+        let has_fvar = self
+            .pool
+            .get_expr(id)
+            .is_some_and(|h| (h.flags & crate::types::expr_flags::HAS_FVAR) != 0);
+        if has_fvar {
+            self.scratch.whnf_local_cache.insert(id.0, res.0);
+        } else {
+            self.scratch.whnf_cache.insert(id.0, res.0);
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn pair_has_fvar(&self, a: ExprId, b: ExprId) -> bool {
+        self.pool
+            .get_expr(a)
+            .is_some_and(|h| (h.flags & crate::types::expr_flags::HAS_FVAR) != 0)
+            || self
+                .pool
+                .get_expr(b)
+                .is_some_and(|h| (h.flags & crate::types::expr_flags::HAS_FVAR) != 0)
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_defeq_cache(&self, key: (u32, u32), has_fvar: bool) -> Option<bool> {
+        if has_fvar {
+            self.scratch.defeq_local_cache.get(&key).copied()
+        } else {
+            self.scratch.defeq_cache.get(&key).copied()
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn insert_defeq_cache(&mut self, key: (u32, u32), has_fvar: bool, eq: bool) {
+        if has_fvar {
+            self.scratch.defeq_local_cache.insert(key, eq);
+        } else {
+            self.scratch.defeq_cache.insert(key, eq);
+        }
     }
 }
 

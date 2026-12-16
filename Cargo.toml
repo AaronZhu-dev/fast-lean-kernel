@@ -5,8 +5,9 @@ edition = "2021"
 description = "High-performance parallel Lean 4 independent proof checker in Rust (Lazy NbE + Dual Frontend)"
 
 [features]
-default = ["native-io"]
+default = ["native-io", "mimalloc"]
 native-io = ["dep:crossbeam-deque"]
+mimalloc = ["dep:mimalloc"]
 
 [[bin]]
 name = "fast-lean-kernel"
@@ -19,6 +20,7 @@ rustc-hash = "2.0"
 num-bigint = "0.4"
 num-traits = "0.2"
 crossbeam-deque = { version = "0.8", optional = true }
+mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [profile.release]
 opt-level = 3

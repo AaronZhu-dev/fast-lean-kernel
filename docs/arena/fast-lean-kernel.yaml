@@ -20,14 +20,16 @@ description: |
   - **Structural hash-consing**: cache-aligned 16-byte `ExprHot` terms, universe
     levels, and hierarchical names interned in a shared `GlobalArena`, paired with
     worker-local expression pools, NbE values/environments/spines, and scratch arenas.
-  - **DAG parallel scheduler**: dependency-aware declaration DAG with
-    expression-weighted work-stealing across four worker threads (`-j 4`) and a
-    sharded monotonic cross-thread session cache (`MonotonicSessionCache`),
-    preserving exact declaration-order visibility.
+  - **Chunk-parallel scheduler**: lock-free continuous ascending chunk dispatch
+    (`check_arena_chunk_parallel`) across four worker threads (`-j 4`) with zero
+    upfront DAG construction, paired with a sharded monotonic cross-thread session
+    cache (`MonotonicSessionCache`) and exact declaration-order prefix visibility.
 
   It parses raw `lean4export` v3.1.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,
-  no external preprocessor, and no subprocesses). Under `--strict-arena`, exit
+  no external preprocessor, and no subprocesses), uses `mimalloc` in the CLI binary,
+  and builds with `-C target-cpu=native` + optional standard-library `Init` PGO.
+  Under `--strict-arena`, exit
   codes conform strictly to the Arena contract: `0` accept, `1` reject (including
   `unsafe` and `partial` declarations), and `2` decline (`Lean.trustCompiler`,
   `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release builds compile with
@@ -37,13 +39,11 @@ language: rust
 url: https://github.com/goldbach-proofs-resources/fast-lean-kernel
 ref: main
 # Update `rev` to the target 40-char release commit SHA before submitting the upstream PR.
-rev: 174fbb27bcd5474d2c85ffa77a313b3bb9ea4575
+rev: 8d58c2dc18d2df836c052f33e22ccd45688d2aa2
 # Reserve 4 CPU slots in the Arena parallel runner to match `-j 4` in `run`
 # (mirrors `gruszka`, `nano-lean`, and `con-ron` to avoid oversubscribing CI hosts).
 threads: 4
-# Self-contained Cargo release build pinned to `Cargo.lock` (0 external non-Cargo deps).
-# `Cargo.toml` configures `opt-level = 3`, `lto = "fat"`, `codegen-units = 1`, `panic = "abort"`.
-# Deliberately avoids `scripts/pgo.sh`, `rustup`, or external fixture downloads so
-# Arena builds stay POSIX `/bin/sh`-compatible and reproducible in clean containers.
-build: cargo build --release --locked
+# Native CPU target + standard-library Init PGO (falls back cleanly to native cargo release
+# if `leanexport` or matching `llvm-profdata` is unavailable in the build container).
+build: bash scripts/arena_build.sh --train-init
 run: ./target/release/fast-lean-kernel --strict-arena -j 4 -- "$IN"

@@ -7649,3 +7649,275 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
         "check_delta with OOB inductive_blocks must return Rejected(INVALID_IND_BLOCK_SPAN), got {out3:?}"
     );
 }
+
+#[test]
+fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
+    use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
+
+    // 1. Rich arena parity across 1 / 4 / 8 threads.
+    let arena = build_rich_valid_arena();
+    for threads in [1usize, 4, 8] {
+        let (outcome, stats) = check_arena_chunk_parallel(
+            &arena,
+            CheckConfig {
+                num_threads: threads,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 4096,
+            },
+        );
+        assert!(
+            matches!(outcome, KernelOutcome::Accepted),
+            "chunk_parallel must Accept rich arena on {threads} thread(s), got {outcome:?}"
+        );
+        assert_eq!(stats.total_decls, arena.decls.len());
+        assert_eq!(stats.safe_checked, arena.decls.len());
+        assert_eq!(stats.inductive_blocks, 9);
+        assert_eq!(stats.dag_nodes, 0);
+        assert_eq!(stats.dag_edges, 0);
+    }
+
+    // 2. Duplicate declaration rejected on chunk_parallel.
+    {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        let a = b.name(&["Dup"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: a,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        b.arena.push_decl(Decl::Axiom {
+            name: a,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "DUP_DECL"),
+                "expected DUP_DECL on {threads}T, got {out:?}"
+            );
+        }
+    }
+
+    // 3. Invalid decl BEFORE decline axiom MUST return Rejected (NOT Declined),
+    //    whereas valid decls before decline axiom + later dup MUST return Declined.
+    {
+        let mut b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let prop = b.prop();
+        let bad_n = b.name(&["bad_before_decline"]);
+        let missing_n = b.name(&["NoSuchConst"]);
+        let missing_c = b.cnst(missing_n, &[]);
+        b.arena.push_decl(Decl::Theorem {
+            name: bad_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: missing_c,
+            all: Box::new([bad_n]),
+        });
+        let tc_n = b.name(&["Lean", "trustCompiler"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: tc_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNKNOWN_CONST"),
+                "invalid decl before trustCompiler must be Rejected on {threads}T, got {out:?}"
+            );
+        }
+    }
+
+    {
+        let mut b = Builder::new();
+        let prop = b.prop();
+        let ok_n = b.name(&["valid_before_decline"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: ok_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let tc_n = b.name(&["Lean", "trustCompiler"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: tc_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        // Duplicate AFTER trustCompiler must not shadow earlier Decline.
+        let dup_n = b.name(&["after_dup"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: dup_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        b.arena.push_decl(Decl::Axiom {
+            name: dup_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Declined(_)),
+                "valid prefix + trustCompiler + later dup must be Declined on {threads}T, got {out:?}"
+            );
+        }
+    }
+
+    // 4. Forward reference in Stage 2 MUST be rejected via cutoff despite chunk scheduling.
+    {
+        let mut b = Builder::new();
+        let false_n = b.add_false();
+        let false_c = b.cnst(false_n, &[]);
+        let fut_n = b.name(&["future"]);
+        let fut_c = b.cnst(fut_n, &[]);
+        let use_n = b.name(&["use_future"]);
+        b.arena.push_decl(Decl::Theorem {
+            name: use_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            val: fut_c,
+            all: Box::new([use_n]),
+        });
+        b.arena.push_decl(Decl::Axiom {
+            name: fut_n,
+            level_params: Box::new([]),
+            ty: false_c,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "UNKNOWN_CONST"),
+                "forward ref must be Rejected on {threads}T, got {out:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p2_monotonic_worker_cache_soundness_and_level_param_isolation() {
+    use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+    use fast_lean_kernel::types::{DeclId, LevelNode};
+
+    // 1. Direct `TcState` defense-in-depth test (without `check_common_header`):
+    //    `Sort(u)` cached under `[u]` MUST NOT leak when `allowed_level_params` changes to `[]`,
+    //    while closed `Sort(0)` DOES persist across the `allowed_level_params` change.
+    {
+        let mut b = Builder::new();
+        let u_name = b.name(&["u"]);
+        let l_u = b.arena.intern_level(LevelNode::Param(u_name));
+        let sort_0 = b.prop();
+        let sort_u = b.arena.intern_sort(l_u);
+        let arena = b.finish();
+        let env = KernelEnv::new(&arena);
+        let mut tc = TcState::new(&arena);
+
+        tc.set_decl_context(10, DeclId(10));
+        tc.prepare_for_monotonic_decl(&env, &[u_name]);
+        assert!(infer::infer_type(&env, &mut tc, sort_0).is_ok());
+        assert!(infer::infer_type(&env, &mut tc, sort_u).is_ok());
+        tc.mark_decl_succeeded();
+
+        // Advance monotonically and drop `u` from `allowed_level_params`.
+        tc.set_decl_context(11, DeclId(11));
+        tc.prepare_for_monotonic_decl(&env, &[]);
+        // Closed zero-level-param `sort_0` stays cached in `infer_cache`!
+        assert!(
+            tc.scratch.infer_cache.get(&sort_0.0).is_some(),
+            "closed Sort(0) must persist in infer_cache across monotonic decls"
+        );
+        // Polymorphic `sort_u` MUST be rejected with UNDECLARED_LEVEL_PARAM!
+        let err = infer::infer_type(&env, &mut tc, sort_u)
+            .expect_err("Sort(u) must not leak across allowed_level_params change");
+        assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM", "err={err:?}");
+
+        // After an error (without `mark_decl_succeeded`), next monotonic prepare must full-reset.
+        tc.set_decl_context(12, DeclId(12));
+        tc.prepare_for_monotonic_decl(&env, &[]);
+        assert!(
+            tc.scratch.infer_cache.is_empty(),
+            "unmarked failed decl must force full reset_for_decl"
+        );
+    }
+
+    // 2. End-to-end arena test: Decl 0 valid with `[u]`, Decl 1 uses same `Sort(u)` with `[]`.
+    {
+        let mut b = Builder::new();
+        let u_name = b.name(&["u"]);
+        let l_u = b.arena.intern_level(LevelNode::Param(u_name));
+        let sort_u = b.arena.intern_sort(l_u);
+        let d0 = b.name(&["GoodPoly"]);
+        let d1 = b.name(&["BadMono"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: d0,
+            level_params: Box::new([u_name]),
+            ty: sort_u,
+            is_unsafe: false,
+        });
+        b.arena.push_decl(Decl::Axiom {
+            name: d1,
+            level_params: Box::new([]),
+            ty: sort_u,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    KernelOutcome::Rejected(ref e)
+                        if e.code == "UNDECLARED_LEVEL_PARAM" || e.code == "IND_BAD_LEVEL_PARAM"
+                ),
+                "BadMono must be Rejected on {threads}T, got {out:?}"
+            );
+        }
+    }
+}

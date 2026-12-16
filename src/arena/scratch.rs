@@ -1247,10 +1247,34 @@ pub struct ScratchArena {
     pub defeq_cache: GenMap<(u32, u32), bool>,
     /// O(1)-clearable local WHNF reduction cache.
     pub whnf_cache: GenMap<u32, u32>,
-    /// O(1)-clearable local type-inference cache.
+    /// O(1)-clearable local type-inference cache (closed, zero-level-param expressions;
+    /// persists across consecutive monotonic declarations until memory threshold).
     pub infer_cache: GenMap<u32, u32>,
-    /// O(1)-clearable per-declaration closed `is_prop` cache.
+    /// O(1)-clearable local type-inference cache for closed level-polymorphic expressions
+    /// (`HAS_FVAR == 0 && HAS_LEVEL_PARAM != 0`); cleared O(1) whenever `allowed_level_params` changes.
+    pub(crate) infer_poly_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration type-inference cache for open expressions (`HAS_FVAR != 0`);
+    /// cleared O(1) at every declaration boundary so dead FVars never bloat persistent caches.
+    pub(crate) infer_local_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration WHNF cache for open expressions (`HAS_FVAR != 0`).
+    pub(crate) whnf_local_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration DefEq cache for open expression pairs (`HAS_FVAR != 0`).
+    pub(crate) defeq_local_cache: GenMap<(u32, u32), bool>,
+    /// O(1)-clearable persistent closed zero-level-param `is_prop` cache.
     pub(crate) prop_cache: GenMap<u32, bool>,
+    /// O(1)-clearable persistent closed zero-level-param unchecked (`infer_type_only`) cache.
+    /// Strictly isolated from `infer_cache` so unchecked types NEVER satisfy full `infer_type`.
+    pub(crate) infer_only_cache: GenMap<u32, u32>,
+    /// O(1)-clearable level-polymorphic unchecked (`infer_type_only`) cache; cleared on `clear_poly`.
+    pub(crate) infer_only_poly_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration open-FVar unchecked (`infer_type_only`) cache.
+    pub(crate) infer_only_local_cache: GenMap<u32, u32>,
+    /// O(1)-clearable persistent closed zero-level-param checked-binder memo (`expr -> expected_ty`).
+    pub(crate) checked_binders: GenMap<u32, u32>,
+    /// O(1)-clearable level-polymorphic checked-binder memo; cleared on `clear_poly`.
+    pub(crate) checked_binders_poly: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration open-FVar checked-binder memo.
+    pub(crate) checked_binders_local: GenMap<u32, u32>,
     /// Reusable pair buffer for value-level `defeq` iterative congruence frames.
     pub(crate) defeq_val_pair_buf: Vec<(ValId, ValId)>,
     /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
@@ -1293,7 +1317,17 @@ impl ScratchArena {
             defeq_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
             whnf_cache: GenMap::with_growable_pow2(1 << 13, 1 << 20),
             infer_cache: GenMap::with_growable_pow2(1 << 14, 1 << 21),
+            infer_poly_cache: GenMap::with_growable_pow2(1 << 10, 1 << 18),
+            infer_local_cache: GenMap::with_growable_pow2(1 << 10, 1 << 18),
+            whnf_local_cache: GenMap::with_growable_pow2(1 << 9, 1 << 17),
+            defeq_local_cache: GenMap::with_growable_pow2(1 << 10, 1 << 18),
             prop_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            infer_only_cache: GenMap::with_growable_pow2(1 << 11, 1 << 20),
+            infer_only_poly_cache: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            infer_only_local_cache: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            checked_binders: GenMap::with_growable_pow2(1 << 11, 1 << 20),
+            checked_binders_poly: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            checked_binders_local: GenMap::with_growable_pow2(1 << 9, 1 << 18),
             defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
@@ -1318,7 +1352,17 @@ impl ScratchArena {
             defeq_cache: GenMap::with_capacity_pow2(defeq_cap),
             whnf_cache: GenMap::with_capacity_pow2(whnf_cap),
             infer_cache: GenMap::with_capacity_pow2(infer_cap),
+            infer_poly_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_local_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            whnf_local_cache: GenMap::with_capacity_pow2(whnf_cap.max(16)),
+            defeq_local_cache: GenMap::with_capacity_pow2(defeq_cap.max(16)),
             prop_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_poly_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_local_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders_poly: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders_local: GenMap::with_capacity_pow2(infer_cap.max(16)),
             defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
@@ -1375,7 +1419,45 @@ impl ScratchArena {
         self.defeq_cache.clear_o1();
         self.whnf_cache.clear_o1();
         self.infer_cache.clear_o1();
+        self.infer_poly_cache.clear_o1();
+        self.infer_local_cache.clear_o1();
+        self.whnf_local_cache.clear_o1();
+        self.defeq_local_cache.clear_o1();
         self.prop_cache.clear_o1();
+        self.infer_only_cache.clear_o1();
+        self.infer_only_poly_cache.clear_o1();
+        self.infer_only_local_cache.clear_o1();
+        self.checked_binders.clear_o1();
+        self.checked_binders_poly.clear_o1();
+        self.checked_binders_local.clear_o1();
+    }
+
+    /// Reset transient bump buffers and per-declaration open-FVar caches while retaining
+    /// persistent closed-term `infer_cache`/`whnf_cache`/`defeq_cache`/`prop_cache` across
+    /// consecutive monotonic declarations. Clears `infer_poly_cache` in O(1) iff `clear_poly`.
+    #[inline]
+    pub fn reset_for_monotonic_decl(&mut self, clear_poly: bool) {
+        self.expr_buf.clear();
+        self.level_buf.clear();
+        self.val_buf.clear();
+        self.bytes.clear();
+        self.big_nats.clear();
+        self.big_nat_free.clear();
+        self.defeq_val_pair_buf.clear();
+        self.nbe_levels.clear();
+        self.nbe_intern.clear_o1();
+        self.nbe_intern.enabled = true;
+        self.infer_local_cache.clear_o1();
+        self.infer_only_local_cache.clear_o1();
+        self.checked_binders_local.clear_o1();
+        self.whnf_local_cache.clear_o1();
+        self.defeq_local_cache.clear_o1();
+        if clear_poly {
+            self.infer_poly_cache.clear_o1();
+            self.infer_only_poly_cache.clear_o1();
+            self.checked_binders_poly.clear_o1();
+        }
+        self.reset_count += 1;
     }
 
     /// Reset all scratch buffers (keeping capacity) and clear all `GenMap` caches in O(1).
@@ -1432,7 +1514,17 @@ impl ScratchArena {
         self.defeq_cache.shrink_to_if_gt(1 << 17, 1 << 14);
         self.whnf_cache.shrink_to_if_gt(1 << 17, 1 << 13);
         self.infer_cache.shrink_to_if_gt(1 << 17, 1 << 14);
+        self.infer_poly_cache.shrink_to_if_gt(1 << 16, 1 << 10);
+        self.infer_local_cache.shrink_to_if_gt(1 << 16, 1 << 10);
+        self.whnf_local_cache.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.defeq_local_cache.shrink_to_if_gt(1 << 16, 1 << 10);
         self.prop_cache.shrink_to_if_gt(1 << 16, 1 << 8);
+        self.infer_only_cache.shrink_to_if_gt(1 << 17, 1 << 11);
+        self.infer_only_poly_cache.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.infer_only_local_cache.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.checked_binders.shrink_to_if_gt(1 << 17, 1 << 11);
+        self.checked_binders_poly.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.checked_binders_local.shrink_to_if_gt(1 << 16, 1 << 9);
         if self.whnf_eval_pool.len() > 2 {
             self.whnf_eval_pool.truncate(2);
         }

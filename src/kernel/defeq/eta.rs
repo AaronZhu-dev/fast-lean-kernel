@@ -202,6 +202,350 @@ pub(super) fn check_struct_ctor_val(
 }
 
 #[inline]
+fn same_literal_val(tc: &TcState<'_>, a: ValId, b: ValId) -> bool {
+    if a == b {
+        return true;
+    }
+    match *tc.nbe.get_val(a) {
+        NbeVal::ConstLazy {
+            name: n1,
+            levels: l1,
+            spine: s1,
+        } if s1 == EMPTY_SPINE => matches!(
+            *tc.nbe.get_val(b),
+            NbeVal::ConstLazy {
+                name: n2,
+                levels: l2,
+                spine: s2,
+            } if s2 == EMPTY_SPINE && n1 == n2 && l1 == l2
+        ),
+        NbeVal::NeutralFVar { fvar: f1, spine: s1 } if s1 == EMPTY_SPINE => matches!(
+            *tc.nbe.get_val(b),
+            NbeVal::NeutralFVar { fvar: f2, spine: s2 } if s2 == EMPTY_SPINE && f1 == f2
+        ),
+        NbeVal::Sort(_)
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::ConstLazy { .. }
+        | NbeVal::MemoConst { .. }
+        | NbeVal::NeutralFVar { .. }
+        | NbeVal::NeutralBVar { .. }
+        | NbeVal::NeutralProj { .. }
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_)
+        | NbeVal::Thunk { .. } => false,
+    }
+}
+
+fn thunk_target_matches_val(
+    tc: &TcState<'_>,
+    raw_target: ExprId,
+    thunk_env: EnvId,
+    thunk_lsubst: whnf::LevelSubstId,
+    other_val: ValId,
+) -> bool {
+    let target = tc.pool.strip_mdata(raw_target);
+    let Some(h) = tc.pool.get_expr(target) else {
+        return false;
+    };
+    match h.tag {
+        ExprTag::BVar => {
+            let mut rem = h.a;
+            let mut cur_env = thunk_env;
+            while rem > 0 && cur_env != EMPTY_ENV {
+                cur_env = tc.nbe.get_env(cur_env).prev;
+                rem -= 1;
+            }
+            cur_env != EMPTY_ENV && same_literal_val(tc, tc.nbe.get_env(cur_env).val, other_val)
+        }
+        ExprTag::FVar => matches!(
+            *tc.nbe.get_val(other_val),
+            NbeVal::NeutralFVar { fvar, spine } if spine == EMPTY_SPINE && fvar == FVarId(h.a)
+        ),
+        ExprTag::Const => {
+            let NbeVal::ConstLazy {
+                name,
+                levels,
+                spine,
+            } = *tc.nbe.get_val(other_val)
+            else {
+                return false;
+            };
+            if spine != EMPTY_SPINE || name != NameId(h.a) {
+                return false;
+            }
+            if h.c == 0 {
+                return levels == whnf::EMPTY_LEVEL_SLICE;
+            }
+            thunk_lsubst == whnf::EMPTY_LEVEL_SUBST
+                && tc.pool.get_const_levels(target)
+                    == Some(tc.scratch.nbe_levels.get_levels(levels).as_slice())
+        }
+        ExprTag::Sort
+        | ExprTag::App
+        | ExprTag::Lam
+        | ExprTag::ForallE
+        | ExprTag::LetE
+        | ExprTag::LitNat
+        | ExprTag::LitStr
+        | ExprTag::Proj
+        | ExprTag::MData => false,
+    }
+}
+
+/// Checks whether a `Safe` definition `name` is a 1-step projection wrapper
+/// `fun x_0 ... x_{arity-1} => Proj(ind_name, expected_idx, #bvar_idx)`.
+fn proj_wrapper_target_bvar(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    name: NameId,
+    ind_name: NameId,
+    expected_idx: u32,
+) -> Option<(u32, u32)> {
+    let did = env.get_registered(tc.decl_cutoff, name)?;
+    let Decl::Definition {
+        val: def_val,
+        safety: DefinitionSafety::Safe,
+        ..
+    } = env.arena.get_decl(did)
+    else {
+        return None;
+    };
+    let mut body = tc.pool.strip_mdata(*def_val);
+    let mut arity = 0u32;
+    while arity < 16 {
+        let h = tc.pool.get_expr(body)?;
+        if h.tag == ExprTag::Lam {
+            body = tc.pool.strip_mdata(ExprId(h.b));
+            arity += 1;
+        } else {
+            break;
+        }
+    }
+    let ph = tc.pool.get_expr(body)?;
+    if ph.tag != ExprTag::Proj || NameId(ph.a) != ind_name || ph.b != expected_idx {
+        return None;
+    }
+    let bh = tc.pool.get_expr(tc.pool.strip_mdata(ExprId(ph.c)))?;
+    if bh.tag != ExprTag::BVar || bh.a >= arity {
+        return None;
+    }
+    Some((arity, bh.a))
+}
+
+/// Checks whether a single field value `field_val` is syntactically `ind_name.expected_idx(other_val)`
+/// (either a direct `NeutralProj`, an unforced `Thunk`, or a 1-step projection definition wrapper),
+/// without unfolding `other_val`.
+fn field_is_literal_proj_of(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    field_val: ValId,
+    ind_name: NameId,
+    expected_idx: u32,
+    other_val: ValId,
+) -> bool {
+    match *tc.nbe.get_val(field_val) {
+        NbeVal::NeutralProj {
+            struct_name,
+            field_idx,
+            pair,
+        } => {
+            if struct_name == ind_name && field_idx == expected_idx {
+                let node = *tc.nbe.get_spine(pair);
+                return node.prev == EMPTY_SPINE && same_literal_val(tc, node.arg, other_val);
+            }
+            false
+        }
+        NbeVal::ConstLazy { name, spine, .. } if spine != EMPTY_SPINE => {
+            let Some((arity, bvar_idx)) =
+                proj_wrapper_target_bvar(env, tc, name, ind_name, expected_idx)
+            else {
+                return false;
+            };
+            let target_pos = arity - 1 - bvar_idx;
+            let mut cur_sp = spine;
+            let mut pos = 0u32;
+            let mut found = None;
+            while cur_sp != EMPTY_SPINE {
+                let node = *tc.nbe.get_spine(cur_sp);
+                if pos == target_pos {
+                    found = Some(node.arg);
+                }
+                pos += 1;
+                if pos > arity {
+                    return false;
+                }
+                cur_sp = node.prev;
+            }
+            pos == arity && found.is_some_and(|v| same_literal_val(tc, v, other_val))
+        }
+        NbeVal::Thunk {
+            expr,
+            env: thunk_env,
+            lsubst: thunk_lsubst,
+            ..
+        } => {
+            let clean = tc.pool.strip_mdata(expr);
+            let Some(h) = tc.pool.get_expr(clean) else {
+                return false;
+            };
+            match h.tag {
+                ExprTag::Proj => {
+                    NameId(h.a) == ind_name
+                        && h.b == expected_idx
+                        && thunk_target_matches_val(
+                            tc,
+                            ExprId(h.c),
+                            thunk_env,
+                            thunk_lsubst,
+                            other_val,
+                        )
+                }
+                ExprTag::App => {
+                    let mut args_rev = [ExprId(0); 16];
+                    let mut n = 0usize;
+                    let mut cur = clean;
+                    while let Some(ch) = tc.pool.get_expr(cur) {
+                        if ch.tag == ExprTag::App {
+                            if n >= 16 {
+                                return false;
+                            }
+                            args_rev[n] = ExprId(ch.b);
+                            n += 1;
+                            cur = tc.pool.strip_mdata(ExprId(ch.a));
+                        } else {
+                            break;
+                        }
+                    }
+                    let Some(hh) = tc.pool.get_expr(cur) else {
+                        return false;
+                    };
+                    if hh.tag != ExprTag::Const {
+                        return false;
+                    }
+                    let Some((arity, bvar_idx)) =
+                        proj_wrapper_target_bvar(env, tc, NameId(hh.a), ind_name, expected_idx)
+                    else {
+                        return false;
+                    };
+                    if arity as usize != n {
+                        return false;
+                    }
+                    thunk_target_matches_val(
+                        tc,
+                        args_rev[bvar_idx as usize],
+                        thunk_env,
+                        thunk_lsubst,
+                        other_val,
+                    )
+                }
+                ExprTag::BVar
+                | ExprTag::FVar
+                | ExprTag::Sort
+                | ExprTag::Const
+                | ExprTag::Lam
+                | ExprTag::ForallE
+                | ExprTag::LetE
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::MData => false,
+            }
+        }
+        NbeVal::Sort(_)
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::ConstLazy { .. }
+        | NbeVal::MemoConst { .. }
+        | NbeVal::NeutralFVar { .. }
+        | NbeVal::NeutralBVar { .. }
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_) => false,
+    }
+}
+
+/// Pre-unfold literal Structure-Eta: recognizes `{ x.0, x.1, ... } == x` BEFORE unfolding `x`.
+pub(super) fn try_literal_eta_val<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    cur1: ValId,
+    cur2: ValId,
+) -> Result<bool, KernelError> {
+    let (ctor_val, ind_name, ctor_spine, other_val) =
+        if let Some((i1, sp1)) = check_struct_ctor_val(env, tc, cur1) {
+            if delta_priority_val(env, tc, cur2).is_none() {
+                return Ok(false);
+            }
+            (cur1, i1, sp1, cur2)
+        } else if let Some((i2, sp2)) = check_struct_ctor_val(env, tc, cur2) {
+            if delta_priority_val(env, tc, cur1).is_none() {
+                return Ok(false);
+            }
+            (cur2, i2, sp2, cur1)
+        } else {
+            return Ok(false);
+        };
+
+    let Some(ind_meta) = env.get_ind_meta(tc.decl_cutoff, ind_name) else {
+        return Ok(false);
+    };
+    let np = ind_meta.structure_eta.num_params as usize;
+    let nf = ind_meta.structure_eta.num_fields as usize;
+    if nf == 0 {
+        return Ok(false);
+    }
+
+    let v_mark = tc.scratch.val_buf.len();
+    let len = unwrap_val_spine_into(tc, ctor_spine);
+    if len != np + nf {
+        tc.scratch.val_buf.truncate(v_mark);
+        return Ok(false);
+    }
+    let mut all_match = true;
+    for i in 0..nf {
+        let f_val = tc.scratch.val_buf[v_mark + np + i];
+        if !field_is_literal_proj_of(env, tc, f_val, ind_name, i as u32, other_val) {
+            all_match = false;
+            break;
+        }
+    }
+    tc.scratch.val_buf.truncate(v_mark);
+    if !all_match {
+        return Ok(false);
+    }
+
+    // Verify types agree and `structure_eta` is allowed at this universe instantiation.
+    let (Some(ty_c), Some(ty_o)) = (
+        infer_val_type_fast(env, tc, ctor_val, 0)?,
+        infer_val_type_fast(env, tc, other_val, 0)?,
+    ) else {
+        return Ok(false);
+    };
+    let ty_cw = whnf::eval_val_to_whnf(env, tc, ty_c, DeltaMode::Full, None, None)?;
+    let ty_ow = whnf::eval_val_to_whnf(env, tc, ty_o, DeltaMode::Full, None, None)?;
+    if ty_cw != ty_ow {
+        return Ok(false);
+    }
+    let NbeVal::ConstLazy {
+        name: ty_name,
+        levels: ty_ls,
+        spine: ty_sp,
+    } = *tc.nbe.get_val(ty_cw)
+    else {
+        return Ok(false);
+    };
+    if ty_name != ind_name
+        || whnf::compute_spine_len(tc, ty_sp) != ind_meta.num_params
+        || ty_ls.len(&tc.scratch.nbe_levels) != ind_meta.level_params.len()
+    {
+        return Ok(false);
+    }
+    let inst_is_prop = ind_result_level_is_zero(env, tc, ind_meta, ty_ls);
+    Ok(ind_meta.structure_eta.can_apply_at_runtime(inst_is_prop))
+}
+
+#[inline]
 pub(super) fn ind_result_level_is_zero(
     env: &KernelEnv<'_>,
     tc: &mut TcState<'_>,

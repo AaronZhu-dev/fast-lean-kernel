@@ -892,6 +892,123 @@ pub(crate) fn two_consts_levels_equiv(
     }
 }
 
+/// Static non-Prop structure recursor fast path (mirrors `leck` `reduce.rs:146-160`).
+///
+/// For a non-recursive, unindexed, single-constructor structure whose result universe is
+/// statically strictly nonzero (`Type u` for all universe assignments, never `Prop`),
+/// eta-reduces `S.rec params motive minor major tail...` directly to
+/// `minor (Proj S 0 major) ... (Proj S (k-1) major) tail...` WITHOUT forcing `whnf(major)`
+/// and WITHOUT `readback_val` / `infer_type`.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn try_static_type_structure_rec_step<const INTERN: bool>(
+    env: &KernelEnv<'_>,
+    tc: &mut TcState<'_>,
+    rec: &RecursorInfo,
+    const_ls: LevelSliceId,
+    args: ValSliceRef,
+    major_idx: usize,
+    major_val: ValId,
+    alloc_delta: DeltaMode,
+    val_app_memo: &mut AppMemo,
+) -> Option<RecStep> {
+    if !tc.temp_inds.is_empty() || rec.k || rec.rules.len() != 1 || rec.all.len() != 1 {
+        return None;
+    }
+    let rule = &rec.rules[0];
+    let ctor_info = env.get_ctor(tc.decl_cutoff, rule.ctor)?;
+    let ind_name = ctor_info.indep_ind;
+    if rec.all[0] != ind_name {
+        return None;
+    }
+    let ind_meta = env.get_ind_meta(tc.decl_cutoff, ind_name)?;
+    if !ind_meta.structure_eta.eligible
+        || ind_meta.structure_eta.ctor_name != Some(rule.ctor)
+        || ind_meta.structure_eta.num_fields != rule.nfields
+    {
+        return None;
+    }
+    // Only take the zero-whnf shortcut when the structure's result universe is statically
+    // strictly nonzero (`Sort (Succ ..)` / `Max(Succ .., _)`), leaving universe-polymorphic
+    // families (like `PUnit.{u}` which can instantiate to `Prop`) to the runtime `is_prop` check.
+    let statically_type = if let Some(LevelNode::Succ(_)) =
+        env.arena.levels.get(ind_meta.result_level.0 as usize)
+    {
+        true
+    } else {
+        let rlvl = env.resolve_persisted_level(&mut tc.pool.levels, ind_meta.result_level);
+        tc.pool.levels.is_nonzero(rlvl)
+    };
+    if !statically_type {
+        return None;
+    }
+    // If `major_val` is a thunk manifestly headed by the constructor itself, let ordinary
+    // evaluation unpack its constructor arguments directly rather than wrapping them in `Proj`.
+    if let NbeVal::Thunk { expr, .. } = *tc.nbe.get_val(major_val) {
+        let expected_args = rec.num_params + rule.nfields;
+        let mut cur = tc.pool.strip_mdata(expr);
+        let mut n = 0u32;
+        for _ in 0..=expected_args {
+            let Some(hot) = tc.pool.get_expr(cur) else {
+                break;
+            };
+            match hot.tag {
+                ExprTag::App => {
+                    n += 1;
+                    cur = tc.pool.strip_mdata(ExprId(hot.a));
+                }
+                ExprTag::Const => {
+                    if NameId(hot.a) == rule.ctor && n == expected_args {
+                        return None;
+                    }
+                    break;
+                }
+                ExprTag::BVar
+                | ExprTag::Sort
+                | ExprTag::Lam
+                | ExprTag::ForallE
+                | ExprTag::LetE
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::Proj
+                | ExprTag::MData
+                | ExprTag::FVar => break,
+            }
+        }
+    }
+
+    let nf = rule.nfields;
+    let f_mark = tc.scratch.val_buf.len();
+    for i in 0..nf {
+        let fv = alloc_projection_mode::<INTERN>(tc, ind_name, i, major_val, EMPTY_SPINE);
+        tc.scratch.val_buf.push(fv);
+    }
+    let f_end = tc.scratch.val_buf.len();
+    let fields = if f_mark == f_end {
+        RecFields::None
+    } else if f_end - f_mark == 1 {
+        RecFields::One(tc.scratch.val_buf[f_mark])
+    } else {
+        RecFields::ValBufRange(f_mark, f_end)
+    };
+    let prefix_count = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
+    let step = dispatch_fast_rec_rule::<INTERN>(
+        env,
+        tc,
+        rec,
+        0,
+        const_ls,
+        args,
+        prefix_count,
+        major_idx,
+        fields,
+        alloc_delta,
+        Some(val_app_memo),
+    );
+    tc.scratch.val_buf.truncate(f_mark);
+    Some(step)
+}
+
 /// Structure-Eta reduction for a non-constructor recursor major premise,
 /// matching Lean 4 `type_checker.cpp::reduce_recursor` (`to_ctor_when_structure`).
 ///
@@ -938,7 +1055,7 @@ pub(super) fn try_structure_eta_recursor<'a>(
         return Ok(None);
     }
 
-    let major_ty = infer::infer_type(env, tc, major_expr)?;
+    let major_ty = infer::infer_type_only(env, tc, major_expr)?;
     let major_ty_w = whnf(env, tc, major_ty)?;
     let major_ty_whnf = tc.pool.strip_mdata(major_ty_w);
     let expr_mark = tc.scratch.expr_buf.len();
@@ -971,7 +1088,7 @@ pub(super) fn try_structure_eta_recursor<'a>(
         }
     }
 
-    let inst_is_prop = infer::is_prop(env, tc, major_ty_whnf)?;
+    let inst_is_prop = infer::is_prop_only(env, tc, major_ty_whnf)?;
     if !ind_meta.structure_eta.can_apply_at_runtime(inst_is_prop) {
         return Ok(None);
     }
@@ -1095,7 +1212,7 @@ pub(super) fn try_k_like_reduction<'a>(
     let major_ty = infer::infer_type(env, tc, major_expr)?;
     let major_ty_w = whnf(env, tc, major_ty)?;
     let major_ty_whnf = tc.pool.strip_mdata(major_ty_w);
-    let ctor_ty = infer::infer_type(env, tc, ctor_app)?;
+    let ctor_ty = infer::infer_type_only(env, tc, ctor_app)?;
     let ctor_ty_w = whnf(env, tc, ctor_ty)?;
     let ctor_ty_whnf = tc.pool.strip_mdata(ctor_ty_w);
 
