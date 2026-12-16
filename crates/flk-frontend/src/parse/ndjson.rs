@@ -2852,8 +2852,7 @@ pub fn check_ndjson_bytes_with_config(
     match parse_ndjson(bytes) {
         Ok(mut arena) => {
             arena.finalize_readonly();
-            arena.drop_expr_intern_tables();
-            crate::kernel::check_arena_v2(&arena, config)
+            crate::kernel::check_arena_v2_consuming(&mut arena, config)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             crate::types::KernelOutcome::Declined(e.detail),

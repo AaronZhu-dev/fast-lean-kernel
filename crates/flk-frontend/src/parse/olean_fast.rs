@@ -252,44 +252,83 @@ impl Remap {
             m.levels.push(dst.intern_level(remapped))
         }
         let mut levels = Vec::new();
+        let uninterned = dst.is_uninterned_exprs();
         for (i, &e) in src.expr_hot.iter().enumerate() {
             let expr = |x| m.exprs[x as usize];
             let id = ExprId(i as u32);
-            let out = match e.tag {
-                ExprTag::BVar => dst.intern_bvar(e.a),
-                ExprTag::Sort => dst.intern_sort(m.level(LevelId(e.a))),
-                ExprTag::Const => {
-                    levels.clear();
-                    levels.extend(src.get_const_levels_from_hot(e).iter().map(|u| m.level(*u)));
-                    dst.intern_const(m.name(NameId(e.a)), &levels)
-                }
-                ExprTag::App => dst.intern_app(expr(e.a), expr(e.b)),
-                ExprTag::Lam | ExprTag::ForallE => {
-                    let b = src.get_binder(e.c);
-                    let n = m.name(b.name);
-                    if e.tag == ExprTag::Lam {
-                        dst.intern_lam(n, expr(e.a), expr(e.b), b.info)
-                    } else {
-                        dst.intern_forall(n, expr(e.a), expr(e.b), b.info)
+            let out = if uninterned {
+                match e.tag {
+                    ExprTag::BVar => dst.push_uninterned_bvar(e.a),
+                    ExprTag::Sort => dst.push_uninterned_sort(m.level(LevelId(e.a))),
+                    ExprTag::Const => {
+                        levels.clear();
+                        levels.extend(src.get_const_levels_from_hot(e).iter().map(|u| m.level(*u)));
+                        dst.push_uninterned_const(m.name(NameId(e.a)), &levels)
                     }
-                }
-                ExprTag::LetE => dst.intern_let(
-                    NameId::ANONYMOUS,
-                    expr(e.a),
-                    expr(e.b),
-                    expr(e.c),
-                    e.flags & expr_flags::NON_DEP_LET != 0,
-                ),
-                ExprTag::LitNat => match src.get_lit_nat_u64(id) {
-                    Some(n) => dst.intern_nat_u64(n),
-                    None => {
-                        dst.intern_nat_big(src.get_lit_bignat(id).expect("validated big literal"))
+                    ExprTag::App => dst.push_uninterned_app(expr(e.a), expr(e.b)),
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        let b = src.get_binder(e.c);
+                        let n = m.name(b.name);
+                        if e.tag == ExprTag::Lam {
+                            dst.push_uninterned_lam(n, expr(e.a), expr(e.b), b.info)
+                        } else {
+                            dst.push_uninterned_forall(n, expr(e.a), expr(e.b), b.info)
+                        }
                     }
-                },
-                ExprTag::LitStr => dst.intern_str(src.get_lit_str(id)),
-                ExprTag::MData => dst.intern_mdata(expr(e.a)),
-                ExprTag::Proj => dst.intern_proj(m.name(NameId(e.a)), e.b, expr(e.c)),
-                ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
+                    ExprTag::LetE => dst.push_uninterned_let(
+                        NameId::ANONYMOUS,
+                        expr(e.a),
+                        expr(e.b),
+                        expr(e.c),
+                        e.flags & expr_flags::NON_DEP_LET != 0,
+                    ),
+                    ExprTag::LitNat => match src.get_lit_nat_u64(id) {
+                        Some(n) => dst.push_uninterned_nat_u64(n),
+                        None => dst.push_uninterned_nat_big(
+                            src.get_lit_bignat(id).expect("validated big literal"),
+                        ),
+                    },
+                    ExprTag::LitStr => dst.push_uninterned_str(src.get_lit_str(id)),
+                    ExprTag::MData => dst.push_uninterned_mdata(expr(e.a)),
+                    ExprTag::Proj => dst.push_uninterned_proj(m.name(NameId(e.a)), e.b, expr(e.c)),
+                    ExprTag::FVar => dst.push_uninterned_fvar(FVarId(e.a)),
+                }
+            } else {
+                match e.tag {
+                    ExprTag::BVar => dst.intern_bvar(e.a),
+                    ExprTag::Sort => dst.intern_sort(m.level(LevelId(e.a))),
+                    ExprTag::Const => {
+                        levels.clear();
+                        levels.extend(src.get_const_levels_from_hot(e).iter().map(|u| m.level(*u)));
+                        dst.intern_const(m.name(NameId(e.a)), &levels)
+                    }
+                    ExprTag::App => dst.intern_app(expr(e.a), expr(e.b)),
+                    ExprTag::Lam | ExprTag::ForallE => {
+                        let b = src.get_binder(e.c);
+                        let n = m.name(b.name);
+                        if e.tag == ExprTag::Lam {
+                            dst.intern_lam(n, expr(e.a), expr(e.b), b.info)
+                        } else {
+                            dst.intern_forall(n, expr(e.a), expr(e.b), b.info)
+                        }
+                    }
+                    ExprTag::LetE => dst.intern_let(
+                        NameId::ANONYMOUS,
+                        expr(e.a),
+                        expr(e.b),
+                        expr(e.c),
+                        e.flags & expr_flags::NON_DEP_LET != 0,
+                    ),
+                    ExprTag::LitNat => match src.get_lit_nat_u64(id) {
+                        Some(n) => dst.intern_nat_u64(n),
+                        None => dst
+                            .intern_nat_big(src.get_lit_bignat(id).expect("validated big literal")),
+                    },
+                    ExprTag::LitStr => dst.intern_str(src.get_lit_str(id)),
+                    ExprTag::MData => dst.intern_mdata(expr(e.a)),
+                    ExprTag::Proj => dst.intern_proj(m.name(NameId(e.a)), e.b, expr(e.c)),
+                    ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
+                }
             };
             m.exprs.push(out)
         }
@@ -520,71 +559,146 @@ impl RemapBuf {
 
         self.exprs.clear();
         self.exprs.reserve(src.expr_hot.len());
+        let uninterned = dst.is_uninterned_exprs();
         for &e in &src.expr_hot {
-            let out = match e.tag {
-                ExprTag::BVar => dst.intern_bvar(e.a),
-                ExprTag::Sort => dst.intern_sort(self.level(LevelId(e.a))),
-                ExprTag::Const => {
-                    let name = self.name(NameId(e.a));
-                    match e.c {
-                        0 => dst.intern_const(name, &[]),
-                        1 => {
-                            let u = self.level(src.cold_levels[e.b as usize]);
-                            dst.intern_const(name, &[u])
-                        }
-                        _ => {
-                            let s = e.b as usize;
-                            let len = e.c as usize;
-                            let levels = &self.levels;
-                            self.const_levels.clear();
-                            self.const_levels.extend(
-                                src.cold_levels[s..s + len]
-                                    .iter()
-                                    .map(|&u| levels[u.0 as usize]),
-                            );
-                            dst.intern_const(name, &self.const_levels)
+            let out = if uninterned {
+                match e.tag {
+                    ExprTag::BVar => dst.push_uninterned_bvar(e.a),
+                    ExprTag::Sort => dst.push_uninterned_sort(self.level(LevelId(e.a))),
+                    ExprTag::Const => {
+                        let name = self.name(NameId(e.a));
+                        match e.c {
+                            0 => dst.push_uninterned_const(name, &[]),
+                            1 => {
+                                let u = self.level(src.cold_levels[e.b as usize]);
+                                dst.push_uninterned_const(name, &[u])
+                            }
+                            _ => {
+                                let s = e.b as usize;
+                                let len = e.c as usize;
+                                let levels = &self.levels;
+                                self.const_levels.clear();
+                                self.const_levels.extend(
+                                    src.cold_levels[s..s + len]
+                                        .iter()
+                                        .map(|&u| levels[u.0 as usize]),
+                                );
+                                dst.push_uninterned_const(name, &self.const_levels)
+                            }
                         }
                     }
-                }
-                ExprTag::App => dst.intern_app(self.exprs[e.a as usize], self.exprs[e.b as usize]),
-                ExprTag::Lam => {
-                    let b = src.cold_binders[e.c as usize];
-                    dst.intern_lam(
-                        self.name(b.name),
-                        self.exprs[e.a as usize],
-                        self.exprs[e.b as usize],
-                        b.info,
-                    )
-                }
-                ExprTag::ForallE => {
-                    let b = src.cold_binders[e.c as usize];
-                    dst.intern_forall(
-                        self.name(b.name),
-                        self.exprs[e.a as usize],
-                        self.exprs[e.b as usize],
-                        b.info,
-                    )
-                }
-                ExprTag::LetE => dst.intern_let(
-                    NameId::ANONYMOUS,
-                    self.exprs[e.a as usize],
-                    self.exprs[e.b as usize],
-                    self.exprs[e.c as usize],
-                    e.flags & expr_flags::NON_DEP_LET != 0,
-                ),
-                ExprTag::LitNat => {
-                    if e.c == 0 {
-                        dst.intern_nat_u64(((e.b as u64) << 32) | (e.a as u64))
-                    } else {
-                        dst.intern_nat_big(&src.cold_bignats[(e.c - 1) as usize])
+                    ExprTag::App => {
+                        dst.push_uninterned_app(self.exprs[e.a as usize], self.exprs[e.b as usize])
                     }
+                    ExprTag::Lam => {
+                        let b = src.cold_binders[e.c as usize];
+                        dst.push_uninterned_lam(
+                            self.name(b.name),
+                            self.exprs[e.a as usize],
+                            self.exprs[e.b as usize],
+                            b.info,
+                        )
+                    }
+                    ExprTag::ForallE => {
+                        let b = src.cold_binders[e.c as usize];
+                        dst.push_uninterned_forall(
+                            self.name(b.name),
+                            self.exprs[e.a as usize],
+                            self.exprs[e.b as usize],
+                            b.info,
+                        )
+                    }
+                    ExprTag::LetE => dst.push_uninterned_let(
+                        NameId::ANONYMOUS,
+                        self.exprs[e.a as usize],
+                        self.exprs[e.b as usize],
+                        self.exprs[e.c as usize],
+                        e.flags & expr_flags::NON_DEP_LET != 0,
+                    ),
+                    ExprTag::LitNat => {
+                        if e.c == 0 {
+                            dst.push_uninterned_nat_u64(((e.b as u64) << 32) | (e.a as u64))
+                        } else {
+                            dst.push_uninterned_nat_big(&src.cold_bignats[(e.c - 1) as usize])
+                        }
+                    }
+                    ExprTag::LitStr => dst.push_uninterned_str(&src.cold_strings[e.a as usize]),
+                    ExprTag::MData => dst.push_uninterned_mdata(self.exprs[e.a as usize]),
+                    ExprTag::Proj => dst.push_uninterned_proj(
+                        self.name(NameId(e.a)),
+                        e.b,
+                        self.exprs[e.c as usize],
+                    ),
+                    ExprTag::FVar => dst.push_uninterned_fvar(FVarId(e.a)),
                 }
-                ExprTag::LitStr => dst.intern_str(&src.cold_strings[e.a as usize]),
-                ExprTag::MData => dst.intern_mdata(self.exprs[e.a as usize]),
-                ExprTag::Proj => {
-                    dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
+            } else {
+                match e.tag {
+                    ExprTag::BVar => dst.intern_bvar(e.a),
+                    ExprTag::Sort => dst.intern_sort(self.level(LevelId(e.a))),
+                    ExprTag::Const => {
+                        let name = self.name(NameId(e.a));
+                        match e.c {
+                            0 => dst.intern_const(name, &[]),
+                            1 => {
+                                let u = self.level(src.cold_levels[e.b as usize]);
+                                dst.intern_const(name, &[u])
+                            }
+                            _ => {
+                                let s = e.b as usize;
+                                let len = e.c as usize;
+                                let levels = &self.levels;
+                                self.const_levels.clear();
+                                self.const_levels.extend(
+                                    src.cold_levels[s..s + len]
+                                        .iter()
+                                        .map(|&u| levels[u.0 as usize]),
+                                );
+                                dst.intern_const(name, &self.const_levels)
+                            }
+                        }
+                    }
+                    ExprTag::App => {
+                        dst.intern_app(self.exprs[e.a as usize], self.exprs[e.b as usize])
+                    }
+                    ExprTag::Lam => {
+                        let b = src.cold_binders[e.c as usize];
+                        dst.intern_lam(
+                            self.name(b.name),
+                            self.exprs[e.a as usize],
+                            self.exprs[e.b as usize],
+                            b.info,
+                        )
+                    }
+                    ExprTag::ForallE => {
+                        let b = src.cold_binders[e.c as usize];
+                        dst.intern_forall(
+                            self.name(b.name),
+                            self.exprs[e.a as usize],
+                            self.exprs[e.b as usize],
+                            b.info,
+                        )
+                    }
+                    ExprTag::LetE => dst.intern_let(
+                        NameId::ANONYMOUS,
+                        self.exprs[e.a as usize],
+                        self.exprs[e.b as usize],
+                        self.exprs[e.c as usize],
+                        e.flags & expr_flags::NON_DEP_LET != 0,
+                    ),
+                    ExprTag::LitNat => {
+                        if e.c == 0 {
+                            dst.intern_nat_u64(((e.b as u64) << 32) | (e.a as u64))
+                        } else {
+                            dst.intern_nat_big(&src.cold_bignats[(e.c - 1) as usize])
+                        }
+                    }
+                    ExprTag::LitStr => dst.intern_str(&src.cold_strings[e.a as usize]),
+                    ExprTag::MData => dst.intern_mdata(self.exprs[e.a as usize]),
+                    ExprTag::Proj => {
+                        dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
+                    }
+                    ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
                 }
-                ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
             };
             self.exprs.push(out);
         }
@@ -690,7 +804,7 @@ impl RangeArena {
 
     fn with_capacity(first_module: usize, caps: (usize, usize, usize, usize)) -> Self {
         Self {
-            arena: GlobalArena::with_capacity(caps.0, caps.1, caps.2, caps.3),
+            arena: GlobalArena::with_capacity_uninterned_exprs(caps.0, caps.1, caps.2, caps.3),
             first_module,
             decl_origins: Vec::new(),
             deferred_prop_checks: Vec::new(),
@@ -911,7 +1025,7 @@ pub(super) fn load_and_merge_ranges<J: Send>(
     let n = jobs.len();
     if n == 0 {
         return Ok(MergedClosure {
-            arena: GlobalArena::new(),
+            arena: GlobalArena::new_uninterned(),
             total_bytes: 0,
             constants: 0,
             upgrades: 0,
@@ -1321,7 +1435,7 @@ pub fn load_module_closure_parallel_with_digests(
                     sha256,
                 });
             }
-            let mut local = GlobalArena::new();
+            let mut local = GlobalArena::new_uninterned();
             let stats = load_olean_into_arena(&bytes, &mut local)?;
             Ok(DecodedShard {
                 arena: local,
@@ -1476,7 +1590,7 @@ mod tests {
                             panic!("simulated decode worker panic");
                         }
                         Ok(DecodedShard {
-                            arena: GlobalArena::new(),
+                            arena: GlobalArena::new_uninterned(),
                             bytes: 64,
                             constants: 0,
                             upgrades: 0,

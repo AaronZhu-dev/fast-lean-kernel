@@ -3,7 +3,7 @@
 //! Keeps all filesystem paths and `std::fs` reads strictly outside `src/kernel/`,
 //! while delegating bounded streaming regular-file parsing to `parse::ndjson`.
 
-use crate::kernel::check_arena_v2;
+use crate::kernel::check_arena_v2_consuming;
 use crate::kernel::decl::{CheckConfig, CheckStats};
 use crate::types::{KernelError, KernelOutcome};
 use std::path::Path;
@@ -48,8 +48,7 @@ pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome
         }
         Ok(mut arena) => {
             arena.finalize_readonly();
-            arena.drop_expr_intern_tables();
-            check_arena_v2(&arena, config)
+            check_arena_v2_consuming(&mut arena, config)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())

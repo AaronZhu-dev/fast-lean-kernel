@@ -2418,6 +2418,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 base: LoadOptions::default(),
                 wave_budget_bytes: wave_budget_mib * 1024 * 1024,
                 include_private: true,
+                prefetch_next_wave: eff_threads >= 2,
             };
             let config = CheckConfig {
                 num_threads: eff_threads,

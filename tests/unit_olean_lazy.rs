@@ -292,6 +292,7 @@ fn lazy_plan_preserves_topological_order_and_wave_partition_bounds() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // force 1 module per wave
         include_private: true,
+        prefetch_next_wave: false,
     };
     let plan = plan_lazy_closure(&search, &["C"], &opts, 2).expect("plan succeeds");
     let names: Vec<&str> = plan.load_order.iter().map(|m| m.name.as_str()).collect();
@@ -329,6 +330,7 @@ fn lazy_wave_materializes_full_proofs_for_hook_then_reclaims_all_proof_exclusive
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // 3 distinct waves
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     // Compare eager baseline expression count vs lazy streaming check-and-reclaim.
@@ -485,6 +487,7 @@ fn streaming_session_multi_wave_valid_proofs_and_out_of_order_decls_accepted() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // force 3 separate waves
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     let mut session = StreamingOleanSession::new(CheckConfig {
@@ -552,6 +555,7 @@ fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // 3 distinct waves
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     // Baseline check: explicitly stripping with a no-op hook (unverified!) WOULD accept the
@@ -818,6 +822,7 @@ fn streaming_session_cross_wave_def_unfolding_in_later_wave_theorem() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // force DefMod in Wave 0 and UseMod in Wave 1
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     let mut session = StreamingOleanSession::new(CheckConfig {
@@ -1534,6 +1539,7 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1,
         include_private: true,
+        prefetch_next_wave: false,
     };
     let mut session = StreamingOleanSession::new(CheckConfig {
         num_threads: 2,
@@ -1639,6 +1645,7 @@ fn duplicate_theorem_distinct_proof_body_rejected_order_independently_same_and_c
                 base: LoadOptions::default(),
                 wave_budget_bytes,
                 include_private: true,
+                prefetch_next_wave: false,
             };
 
             // 1. Two-phase streaming API MUST reject.
@@ -1807,6 +1814,7 @@ fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() 
         base: LoadOptions::default(),
         wave_budget_bytes: 1,
         include_private: true,
+        prefetch_next_wave: false,
     };
     let mut saw_cross_wave_extra = false;
     let mut session = StreamingOleanSession::new(CheckConfig {
@@ -1948,6 +1956,7 @@ fn cross_wave_axiom_upgrade_and_extra_theorem_cycles_through_stripped_proofs_rej
             base: LoadOptions::default(),
             wave_budget_bytes: 1, // Force W0 and W1 into distinct waves
             include_private: true,
+            prefetch_next_wave: false,
         };
 
         // 1. Two-phase streaming API MUST reject with CYCLIC_DECL in Wave 1.
@@ -2185,6 +2194,7 @@ fn lazy_decode_rejects_same_size_import_rewrite_after_discovery() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // force A in wave 0, B in wave 1
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     // Cover both inline single-worker (`threads = 1`) and parallel (`threads = 2`) decode paths.
@@ -2253,6 +2263,7 @@ fn lazy_decode_rejects_private_sidecar_drift_and_toolchain_rewrite_after_discove
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // force A in wave 0, B in wave 1
         include_private: true,
+        prefetch_next_wave: false,
     };
 
     // Untampered control: valid `.olean` + `.olean.private` loads cleanly and loads private part.
@@ -2929,6 +2940,7 @@ fn issue267_two_phase_safe_checked_matches_eager_with_extra_theorems() {
             base: LoadOptions::default(),
             wave_budget_bytes,
             include_private: true,
+            prefetch_next_wave: false,
         };
 
         let mut two_phase = StreamingOleanSession::new(CheckConfig {
@@ -3065,6 +3077,7 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
                 base: LoadOptions::default(),
                 wave_budget_bytes: wave_mb * 1024 * 1024,
                 include_private: true,
+                prefetch_next_wave: false,
             };
             let mut session = StreamingOleanSession::new(CheckConfig {
                 num_threads: threads,
@@ -3764,5 +3777,79 @@ fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness(
         );
     }
 }
+
+#[test]
+fn phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity() {
+    let dir = TempDir::new("phase2-prefetch-parity");
+    let lib = dir.path();
+    write_mod(
+        lib,
+        "M0",
+        &OleanBuilder::build_chain_module(&[], Some("BaseP"), "BaseP", "M0", 6, 8),
+    );
+    write_mod(
+        lib,
+        "M1",
+        &OleanBuilder::build_chain_module(&["M0"], None, "BaseP", "M1", 6, 16),
+    );
+    write_mod(
+        lib,
+        "M2",
+        &OleanBuilder::build_chain_module(&["M1"], None, "BaseP", "M2", 6, 24),
+    );
+    write_mod(
+        lib,
+        "M3",
+        &OleanBuilder::build_chain_module(&["M2"], None, "BaseP", "M3", 6, 32),
+    );
+
+    let search = OleanSearchPath::new(vec![lib.to_path_buf()]);
+    let run_with_prefetch = |prefetch: bool| {
+        let opts = LazyLoadOptions {
+            base: LoadOptions::default(),
+            wave_budget_bytes: 1, // 4 distinct waves
+            include_private: true,
+            prefetch_next_wave: prefetch,
+        };
+        let mut sess = StreamingOleanSession::new(CheckConfig {
+            num_threads: 2,
+            policy: CheckPolicy::OleanLibrary,
+            ..CheckConfig::default()
+        });
+        load_closure_lazy_with_two_phase_hooks(&search, &["M3"], &opts, 2, |a, stage| {
+            assert!(
+                a.is_uninterned_exprs(),
+                "lazy streaming arena must run in uninterned O(1)-rollback mode"
+            );
+            let out = match stage {
+                LazyWaveStage::Durable(d) => sess.verify_wave_durable(a, d.wave_decl_start),
+                LazyWaveStage::Theorems(t) => sess.verify_wave_theorems_with_extras(
+                    a,
+                    t.wave_decl_start,
+                    t.materialized_theorem_slots,
+                    t.extra_theorems,
+                ),
+            };
+            match out {
+                KernelOutcome::Accepted => Ok(()),
+                KernelOutcome::Rejected(e) => Err(e),
+                KernelOutcome::Declined(msg) => Err(KernelError::new("DECLINED", msg)),
+            }
+        })
+        .expect("4-wave lazy check must succeed")
+    };
+
+    let (a_no_pf, s_no_pf) = run_with_prefetch(false);
+    let (a_pf, s_pf) = run_with_prefetch(true);
+    assert_eq!(s_no_pf.waves, 4);
+    assert_eq!(s_pf.waves, 4);
+    assert_eq!(s_no_pf.total_decls, s_pf.total_decls);
+    assert_eq!(s_no_pf.theorems_verified_and_stripped, s_pf.theorems_verified_and_stripped);
+    assert_eq!(s_no_pf.retained_expr_nodes, s_pf.retained_expr_nodes);
+    assert_eq!(s_no_pf.total_exprs_reclaimed, s_pf.total_exprs_reclaimed);
+    assert_eq!(a_no_pf.num_decls(), a_pf.num_decls());
+    assert_eq!(a_no_pf.num_exprs(), a_pf.num_exprs());
+}
+
 
 

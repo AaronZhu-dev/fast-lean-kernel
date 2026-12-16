@@ -967,7 +967,17 @@ impl<'a, 'b> Lower<'a, 'b> {
             3 => BinderInfo::InstImplicit,
             _ => return Err(invalid("invalid binder info")),
         };
-        Ok(if tag == 6 {
+        Ok(if self.arena.is_uninterned_exprs() {
+            if tag == 6 {
+                self.arena
+                    .push_uninterned_lam(NameId(n), ExprId(ty), ExprId(body), info)
+                    .0
+            } else {
+                self.arena
+                    .push_uninterned_forall(NameId(n), ExprId(ty), ExprId(body), info)
+                    .0
+            }
+        } else if tag == 6 {
             self.arena
                 .intern_lam(NameId(n), ExprId(ty), ExprId(body), info)
                 .0
@@ -984,8 +994,13 @@ impl<'a, 'b> Lower<'a, 'b> {
             return Err(invalid("invalid literal layout"));
         }
         let val = lf.words::<1>()?[0];
+        let uninterned = self.arena.is_uninterned_exprs();
         match lt {
-            0 if val & 1 != 0 => Ok(self.arena.intern_nat_u64(val >> 1).0),
+            0 if val & 1 != 0 => Ok(if uninterned {
+                self.arena.push_uninterned_nat_u64(val >> 1).0
+            } else {
+                self.arena.intern_nat_u64(val >> 1).0
+            }),
             0 => match self.m.object(val)? {
                 Object::Mpz {
                     negative: false,
@@ -993,9 +1008,18 @@ impl<'a, 'b> Lower<'a, 'b> {
                 } => {
                     self.charge(limbs.len())?;
                     if let Some(v) = limbs_to_u64(limbs) {
-                        Ok(self.arena.intern_nat_u64(v).0)
+                        Ok(if uninterned {
+                            self.arena.push_uninterned_nat_u64(v).0
+                        } else {
+                            self.arena.intern_nat_u64(v).0
+                        })
                     } else {
-                        Ok(self.arena.intern_nat_big(&BigUint::from_bytes_le(limbs)).0)
+                        let big = BigUint::from_bytes_le(limbs);
+                        Ok(if uninterned {
+                            self.arena.push_uninterned_nat_big(&big).0
+                        } else {
+                            self.arena.intern_nat_big(&big).0
+                        })
                     }
                 }
                 Object::Scalar(_) | Object::Ctor { .. } | Object::Array(_) | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("invalid literal")),
@@ -1003,7 +1027,11 @@ impl<'a, 'b> Lower<'a, 'b> {
             1 => {
                 let st = self.m.string(val)?;
                 self.charge(st.len())?;
-                Ok(self.arena.intern_str(st).0)
+                Ok(if uninterned {
+                    self.arena.push_uninterned_str(st).0
+                } else {
+                    self.arena.intern_str(st).0
+                })
             }
             _ => Err(invalid("invalid literal")),
         }
@@ -1081,7 +1109,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let [p0, p1] = f.words::<2>()?;
                         match (self.ids.get(Expr, p0), self.ids.get(Expr, p1)) {
                             (Some(a), Some(b)) => {
-                                let id = self.arena.intern_app(ExprId(a), ExprId(b)).0;
+                                let id = if self.arena.is_uninterned_exprs() {
+                                    self.arena.push_uninterned_app(ExprId(a), ExprId(b)).0
+                                } else {
+                                    self.arena.intern_app(ExprId(a), ExprId(b)).0
+                                };
                                 self.ids.insert_loc(loc, Expr, p, id);
                             }
                             (id0, id1) => {
@@ -1097,7 +1129,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                     }
                     (Expr, 0) => {
                         let [idx_ptr] = f.words::<1>()?;
-                        let id = self.arena.intern_bvar(self.m.small(idx_ptr)?).0;
+                        let idx = self.m.small(idx_ptr)?;
+                        let id = if self.arena.is_uninterned_exprs() {
+                            self.arena.push_uninterned_bvar(idx).0
+                        } else {
+                            self.arena.intern_bvar(idx).0
+                        };
                         self.ids.insert_loc(loc, Expr, p, id);
                     }
                     (Expr, 4) => {
@@ -1105,7 +1142,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let name_id = self.ids.get(Name, name_ptr);
                         if lvls_ptr == 1 {
                             if let Some(n) = name_id {
-                                let id = self.arena.intern_const(NameId(n), &[]).0;
+                                let id = if self.arena.is_uninterned_exprs() {
+                                    self.arena.push_uninterned_const(NameId(n), &[]).0
+                                } else {
+                                    self.arena.intern_const(NameId(n), &[]).0
+                                };
                                 self.ids.insert_loc(loc, Expr, p, id);
                             } else {
                                 self.stack.push(Frame::finish(loc, Expr, p, 4));
@@ -1135,7 +1176,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                             }
                             if all_cached {
                                 let n = NameId(name_id.unwrap());
-                                let id = self.arena.intern_const(n, &self.const_levels).0;
+                                let id = if self.arena.is_uninterned_exprs() {
+                                    self.arena.push_uninterned_const(n, &self.const_levels).0
+                                } else {
+                                    self.arena.intern_const(n, &self.const_levels).0
+                                };
                                 self.ids.insert_loc(loc, Expr, p, id);
                             } else {
                                 self.stack.push(Frame::finish(loc, Expr, p, 4));
@@ -1178,7 +1223,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     (Expr, 3) => {
                         let [p0] = f.words::<1>()?;
                         if let Some(u) = self.ids.get(Level, p0) {
-                            let id = self.arena.intern_sort(LevelId(u)).0;
+                            let id = if self.arena.is_uninterned_exprs() {
+                                self.arena.push_uninterned_sort(LevelId(u)).0
+                            } else {
+                                self.arena.intern_sort(LevelId(u)).0
+                            };
                             self.ids.insert_loc(loc, Expr, p, id);
                         } else {
                             self.stack.push(Frame::finish(loc, Expr, p, 3));
@@ -1194,16 +1243,28 @@ impl<'a, 'b> Lower<'a, 'b> {
                             self.ids.get(Expr, p3),
                         ) {
                             (Some(n), Some(ty), Some(val), Some(body)) => {
-                                let id = self
-                                    .arena
-                                    .intern_let(
-                                        NameId(n),
-                                        ExprId(ty),
-                                        ExprId(val),
-                                        ExprId(body),
-                                        flag(s, 8)?,
-                                    )
-                                    .0;
+                                let nd = flag(s, 8)?;
+                                let id = if self.arena.is_uninterned_exprs() {
+                                    self.arena
+                                        .push_uninterned_let(
+                                            NameId(n),
+                                            ExprId(ty),
+                                            ExprId(val),
+                                            ExprId(body),
+                                            nd,
+                                        )
+                                        .0
+                                } else {
+                                    self.arena
+                                        .intern_let(
+                                            NameId(n),
+                                            ExprId(ty),
+                                            ExprId(val),
+                                            ExprId(body),
+                                            nd,
+                                        )
+                                        .0
+                                };
                                 self.ids.insert_loc(loc, Expr, p, id);
                             }
                             (id0, id1, id2, id3) => {
@@ -1231,7 +1292,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                     (Expr, 10) => {
                         let [_mdata, p1] = f.words::<2>()?;
                         if let Some(inner) = self.ids.get(Expr, p1) {
-                            let id = self.arena.intern_mdata(ExprId(inner)).0;
+                            let id = if self.arena.is_uninterned_exprs() {
+                                self.arena.push_uninterned_mdata(ExprId(inner)).0
+                            } else {
+                                self.arena.intern_mdata(ExprId(inner)).0
+                            };
                             self.ids.insert_loc(loc, Expr, p, id);
                         } else {
                             self.stack.push(Frame::finish(loc, Expr, p, 10));
@@ -1242,10 +1307,12 @@ impl<'a, 'b> Lower<'a, 'b> {
                         let [p0, idx_ptr, p2] = f.words::<3>()?;
                         match (self.ids.get(Name, p0), self.ids.get(Expr, p2)) {
                             (Some(n), Some(e)) => {
-                                let id = self
-                                    .arena
-                                    .intern_proj(NameId(n), self.m.small(idx_ptr)?, ExprId(e))
-                                    .0;
+                                let idx = self.m.small(idx_ptr)?;
+                                let id = if self.arena.is_uninterned_exprs() {
+                                    self.arena.push_uninterned_proj(NameId(n), idx, ExprId(e)).0
+                                } else {
+                                    self.arena.intern_proj(NameId(n), idx, ExprId(e)).0
+                                };
                                 self.ids.insert_loc(loc, Expr, p, id);
                             }
                             (id0, id2) => {
@@ -1352,18 +1419,27 @@ impl<'a, 'b> Lower<'a, 'b> {
             } else {
                 self.m.ctor(p)?
             };
+            let uninterned = self.arena.is_uninterned_exprs();
             let id = match (r, t) {
                 (Expr, 5) => {
                     let [p0, p1] = f.words::<2>()?;
                     let a = ExprId(self.id(Expr, p0)?);
                     let b = ExprId(self.id(Expr, p1)?);
-                    self.arena.intern_app(a, b).0
+                    if uninterned {
+                        self.arena.push_uninterned_app(a, b).0
+                    } else {
+                        self.arena.intern_app(a, b).0
+                    }
                 }
                 (Expr, 4) => {
                     let [name_ptr, lvls_ptr] = f.words::<2>()?;
                     let n = NameId(self.id(Name, name_ptr)?);
                     if lvls_ptr == 1 {
-                        self.arena.intern_const(n, &[]).0
+                        if uninterned {
+                            self.arena.push_uninterned_const(n, &[]).0
+                        } else {
+                            self.arena.intern_const(n, &[]).0
+                        }
                     } else {
                         self.const_levels.clear();
                         let mut q = lvls_ptr;
@@ -1374,7 +1450,11 @@ impl<'a, 'b> Lower<'a, 'b> {
                             self.const_levels.push(LevelId(self.id(Level, head)?));
                             q = tail;
                         }
-                        self.arena.intern_const(n, &self.const_levels).0
+                        if uninterned {
+                            self.arena.push_uninterned_const(n, &self.const_levels).0
+                        } else {
+                            self.arena.intern_const(n, &self.const_levels).0
+                        }
                     }
                 }
                 (Expr, 6 | 7) => {
@@ -1386,33 +1466,45 @@ impl<'a, 'b> Lower<'a, 'b> {
                 }
                 (Expr, 3) => {
                     let [p0] = f.words::<1>()?;
-                    self.arena.intern_sort(LevelId(self.id(Level, p0)?)).0
+                    let lvl = LevelId(self.id(Level, p0)?);
+                    if uninterned {
+                        self.arena.push_uninterned_sort(lvl).0
+                    } else {
+                        self.arena.intern_sort(lvl).0
+                    }
                 }
                 (Expr, 8) => {
                     let [p0, p1, p2, p3] = f.words::<4>()?;
-                    self.arena
-                        .intern_let(
-                            NameId(self.id(Name, p0)?),
-                            ExprId(self.id(Expr, p1)?),
-                            ExprId(self.id(Expr, p2)?),
-                            ExprId(self.id(Expr, p3)?),
-                            flag(s, 8)?,
-                        )
-                        .0
+                    let nm = NameId(self.id(Name, p0)?);
+                    let ty = ExprId(self.id(Expr, p1)?);
+                    let val = ExprId(self.id(Expr, p2)?);
+                    let body = ExprId(self.id(Expr, p3)?);
+                    let nd = flag(s, 8)?;
+                    if uninterned {
+                        self.arena.push_uninterned_let(nm, ty, val, body, nd).0
+                    } else {
+                        self.arena.intern_let(nm, ty, val, body, nd).0
+                    }
                 }
                 (Expr, 10) => {
                     let [_, p1] = f.words::<2>()?;
-                    self.arena.intern_mdata(ExprId(self.id(Expr, p1)?)).0
+                    let inner = ExprId(self.id(Expr, p1)?);
+                    if uninterned {
+                        self.arena.push_uninterned_mdata(inner).0
+                    } else {
+                        self.arena.intern_mdata(inner).0
+                    }
                 }
                 (Expr, 11) => {
                     let [p0, idx_ptr, p2] = f.words::<3>()?;
-                    self.arena
-                        .intern_proj(
-                            NameId(self.id(Name, p0)?),
-                            self.m.small(idx_ptr)?,
-                            ExprId(self.id(Expr, p2)?),
-                        )
-                        .0
+                    let nm = NameId(self.id(Name, p0)?);
+                    let idx = self.m.small(idx_ptr)?;
+                    let inner = ExprId(self.id(Expr, p2)?);
+                    if uninterned {
+                        self.arena.push_uninterned_proj(nm, idx, inner).0
+                    } else {
+                        self.arena.intern_proj(nm, idx, inner).0
+                    }
                 }
                 (Name, 1) => {
                     let [p0, p1] = f.words::<2>()?;
@@ -1668,7 +1760,7 @@ fn arena_for_module(
         .saturating_add(extra_names);
     if decls == 0 {
         let names_cap = names_hint.min(total_ctors).min(4096);
-        return GlobalArena::with_capacity(names_cap, 0, 0, 0);
+        return GlobalArena::with_capacity_uninterned_exprs(names_cap, 0, 0, 0);
     }
     let exprs_from_bytes = if priv_bytes == 0 {
         pub_bytes / 96
@@ -1684,7 +1776,7 @@ fn arena_for_module(
         .min(total_ctors)
         .min(MAX_NAMES_CAP);
     let levels_cap = (decls / 2).clamp(16, MAX_LEVELS_CAP).min(total_ctors);
-    GlobalArena::with_capacity(names_cap, levels_cap, exprs_cap, decls)
+    GlobalArena::with_capacity_uninterned_exprs(names_cap, levels_cap, exprs_cap, decls)
 }
 
 pub fn load_olean_into_arena(bytes: &[u8], arena: &mut GlobalArena) -> Result<OleanSummary> {

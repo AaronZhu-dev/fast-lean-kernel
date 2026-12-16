@@ -358,6 +358,9 @@ pub(crate) struct OwnedProgram {
     pub(crate) synced_exprs: usize,
     pub(crate) synced_decls: usize,
     pub(crate) synced_blocks: usize,
+    pub(crate) cached_well_known: WellKnownNames,
+    pub(crate) cached_type_anns: [Option<Name>; 4],
+    pub(crate) cached_wk_names_len: usize,
 }
 
 pub(crate) struct ProgramView<'a> {
@@ -714,7 +717,42 @@ impl OwnedProgram {
             synced_exprs: 0,
             synced_decls: 0,
             synced_blocks: 0,
+            cached_well_known: WellKnownNames::default(),
+            cached_type_anns: [None; 4],
+            cached_wk_names_len: 0,
         }
+    }
+
+    pub(crate) fn refresh_well_known(&mut self, arena: &GlobalArena) {
+        let n = arena.names.len();
+        if n == self.cached_wk_names_len {
+            return;
+        }
+        if n < self.cached_wk_names_len {
+            self.cached_well_known = WellKnownNames::from_arena(arena);
+            self.cached_type_anns = [
+                arena.lookup_name_path(&["outParam"]).map(|id| id.0),
+                arena.lookup_name_path(&["semiOutParam"]).map(|id| id.0),
+                arena.lookup_name_path(&["optParam"]).map(|id| id.0),
+                arena.lookup_name_path(&["autoParam"]).map(|id| id.0),
+            ];
+            self.cached_wk_names_len = n;
+            return;
+        }
+        self.cached_well_known.refresh_from_arena(arena);
+        if self.cached_type_anns[0].is_none() {
+            self.cached_type_anns[0] = arena.lookup_name_path(&["outParam"]).map(|id| id.0);
+        }
+        if self.cached_type_anns[1].is_none() {
+            self.cached_type_anns[1] = arena.lookup_name_path(&["semiOutParam"]).map(|id| id.0);
+        }
+        if self.cached_type_anns[2].is_none() {
+            self.cached_type_anns[2] = arena.lookup_name_path(&["optParam"]).map(|id| id.0);
+        }
+        if self.cached_type_anns[3].is_none() {
+            self.cached_type_anns[3] = arena.lookup_name_path(&["autoParam"]).map(|id| id.0);
+        }
+        self.cached_wk_names_len = n;
     }
 
     pub(crate) fn from_arena(arena: &GlobalArena, policy: CheckPolicy, workers: usize) -> R<Self> {
@@ -1455,7 +1493,8 @@ impl OwnedProgram {
             self.by_name.resize(target_names, u32::MAX);
         }
 
-        let well_known = WellKnownNames::from_arena(arena);
+        self.refresh_well_known(arena);
+        let well_known = self.cached_well_known;
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
         let groups_start = self.groups.len();
         let partials_start = self.compiler_partials.len();
@@ -2125,13 +2164,35 @@ impl OwnedProgram {
                 &self.lists,
             ))
         };
-        let well_known = WellKnownNames::from_arena(arena);
-        let type_anns = [
-            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
-        ];
+        let (well_known, type_anns) = if arena.names.len() == self.cached_wk_names_len {
+            (self.cached_well_known, self.cached_type_anns)
+        } else {
+            let mut wk = if arena.names.len() > self.cached_wk_names_len {
+                let mut copy = self.cached_well_known;
+                copy.refresh_from_arena(arena);
+                copy
+            } else {
+                WellKnownNames::from_arena(arena)
+            };
+            if self.cached_wk_names_len == 0 {
+                wk = WellKnownNames::from_arena(arena);
+            }
+            let ta = [
+                self.cached_type_anns[0]
+                    .filter(|_| arena.names.len() >= self.cached_wk_names_len)
+                    .or_else(|| arena.lookup_name_path(&["outParam"]).map(|n| n.0)),
+                self.cached_type_anns[1]
+                    .filter(|_| arena.names.len() >= self.cached_wk_names_len)
+                    .or_else(|| arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0)),
+                self.cached_type_anns[2]
+                    .filter(|_| arena.names.len() >= self.cached_wk_names_len)
+                    .or_else(|| arena.lookup_name_path(&["optParam"]).map(|n| n.0)),
+                self.cached_type_anns[3]
+                    .filter(|_| arena.names.len() >= self.cached_wk_names_len)
+                    .or_else(|| arena.lookup_name_path(&["autoParam"]).map(|n| n.0)),
+            ];
+            (wk, ta)
+        };
         ProgramView {
             owned: self,
             arena,

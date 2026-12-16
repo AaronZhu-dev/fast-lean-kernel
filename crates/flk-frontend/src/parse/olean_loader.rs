@@ -1450,7 +1450,7 @@ pub fn load_module_closure(
     let start = Instant::now();
     let order = plan(search, entries, options)?;
     let loading = Instant::now();
-    let mut arena = GlobalArena::new();
+    let mut arena = GlobalArena::new_uninterned();
     let mut total_bytes = 0u64;
     let mut constants = 0;
     let mut load_order = Vec::with_capacity(order.len());
@@ -1563,8 +1563,13 @@ fn origin_of(origins: &[(u32, usize)], idx: usize) -> usize {
     debug_assert!(pos > 0);
     origins[pos - 1].1
 }
-fn same_theorem_signature(first: &Decl, second: &Decl) -> bool {
-    if decl_type(first) != decl_type(second) {
+#[inline]
+fn expr_eq(a: &GlobalArena, x: ExprId, y: ExprId) -> bool {
+    x == y || super::equiv::expr_alpha_equiv(a, x, a, y)
+}
+
+fn same_theorem_signature(a: &GlobalArena, first: &Decl, second: &Decl) -> bool {
+    if !expr_eq(a, decl_type(first), decl_type(second)) {
         return false;
     }
     matches!(
@@ -1583,7 +1588,7 @@ fn same_theorem_signature(first: &Decl, second: &Decl) -> bool {
         ) if p == q && all == others
     )
 }
-fn push_extra_theorem_dedup(extras: &mut Vec<Decl>, decl: &Decl) {
+fn push_extra_theorem_dedup(a: &GlobalArena, extras: &mut Vec<Decl>, decl: &Decl) {
     let Decl::Theorem {
         name,
         level_params,
@@ -1605,8 +1610,8 @@ fn push_extra_theorem_dedup(extras: &mut Vec<Decl>, decl: &Decl) {
                 all: eall,
             } if en == name
                 && elp == level_params
-                && ety == ty
-                && eval == val
+                && expr_eq(a, *ety, *ty)
+                && expr_eq(a, *eval, *val)
                 && eall == all
         )
     });
@@ -1615,7 +1620,7 @@ fn push_extra_theorem_dedup(extras: &mut Vec<Decl>, decl: &Decl) {
     }
 }
 fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool {
-    if decl_type(first) != decl_type(second) {
+    if !expr_eq(a, decl_type(first), decl_type(second)) {
         return false;
     }
     match (first, second) {
@@ -1632,7 +1637,7 @@ fn subsumes(a: &GlobalArena, first: &Decl, second: &Decl, before: usize) -> bool
                 all: others,
                 ..
             },
-        ) => p == q && all == others && v1 == v2,
+        ) => p == q && all == others && expr_eq(a, *v1, *v2),
         (
             Decl::Theorem {
                 level_params: p,
@@ -1776,7 +1781,7 @@ pub(crate) fn merge_reexports_daemon_with_demoted(
                             ty: overlay_ty,
                             ..
                         },
-                    ) if p == q && base_ty == overlay_ty => {
+                    ) if p == q && expr_eq(a, *base_ty, *overlay_ty) => {
                         // Keep demoted base theorem slot intact so lazy stripped-proof deps stay
                         // audited, and verify+audit the overlay proof via `extra_theorems`.
                         steps.push(Step::ExtraThm);
@@ -1794,7 +1799,7 @@ pub(crate) fn merge_reexports_daemon_with_demoted(
                             is_unsafe: false,
                             ..
                         },
-                    ) if p == q && base_ty == overlay_ty => {
+                    ) if p == q && expr_eq(a, *base_ty, *overlay_ty) => {
                         // A verified base theorem subsumes any matching safe Axiom stub
                         // regardless of whether `is_prop_cheap` holds.
                         steps.push(Step::Drop);
@@ -1809,7 +1814,7 @@ pub(crate) fn merge_reexports_daemon_with_demoted(
             } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
                 // Identical base theorem/axiom (or base theorem subsuming overlay axiom): drop without mutating base.
                 steps.push(Step::Drop);
-            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+            } else if same_theorem_signature(a, &a.decls[cur], &a.decls[read]) {
                 // Re-exported overlay theorem matching a base theorem's signature with a distinct proof body:
                 // keep it in `extra_theorems` so the kernel type-checks and axiom-audits it without mutating base.
                 steps.push(Step::ExtraThm);
@@ -1917,7 +1922,7 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
             } else if subsumes(a, &a.decls[cur], &a.decls[read], read) {
                 // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
                 steps.push(Step::Drop);
-            } else if same_theorem_signature(&a.decls[cur], &a.decls[read]) {
+            } else if same_theorem_signature(a, &a.decls[cur], &a.decls[read]) {
                 // Re-exported theorem with distinct proof body: NEVER silently drop either proof!
                 // Keep `cur` in `a.decls` and queue `read` in `a.extra_theorems` so the kernel
                 // type-checks and axiom-audits BOTH proof bodies.
@@ -1955,7 +1960,9 @@ pub(crate) fn merge_reexports(a: &mut GlobalArena, start: usize, first_block: us
             }
             Step::ExtraThm => {
                 let extra = a.decls[read].clone();
-                push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+                let mut extras = std::mem::take(&mut a.extra_theorems);
+                push_extra_theorem_dedup(a, &mut extras, &extra);
+                a.extra_theorems = extras;
             }
             Step::Drop => {}
         }
@@ -2037,12 +2044,14 @@ pub(super) fn merge_reexports_range(
             a.decl_meta.swap(first, read);
         } else if subsumes(a, &a.decls[first], &a.decls[read], read) {
             // Subsumed (identical proof body, theorem subsuming axiom, or matching Prop axiom).
-        } else if same_theorem_signature(&a.decls[first], &a.decls[read]) {
+        } else if same_theorem_signature(a, &a.decls[first], &a.decls[read]) {
             let extra = a.decls[read].clone();
-            push_extra_theorem_dedup(&mut a.extra_theorems, &extra);
+            let mut extras = std::mem::take(&mut a.extra_theorems);
+            push_extra_theorem_dedup(a, &mut extras, &extra);
+            a.extra_theorems = extras;
         } else {
             let defer_axiom = !dst_is_global_prefix
-                && decl_type(&a.decls[first]) == decl_type(&a.decls[read])
+                && expr_eq(a, decl_type(&a.decls[first]), decl_type(&a.decls[read]))
                 && matches!(
                     (&a.decls[first], &a.decls[read]),
                     (

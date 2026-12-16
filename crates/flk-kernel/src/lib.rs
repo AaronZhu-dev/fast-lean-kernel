@@ -1990,6 +1990,88 @@ fn run_theorems(
 }
 
 /// Verify an immutable `GlobalArena` using the unified single-value-domain `kernel_v2`.
+/// One-shot arena verification that immediately releases `GlobalArena::expr_hot` and expression
+/// lookup tables right after lowering into compact 8-byte `SrcExpr` tables, cutting peak
+/// expression residency during checking from ~28 B/expr down to ~10 B/expr (`SrcExpr` + `uses`).
+pub fn check_arena_v2_consuming(
+    arena: &mut GlobalArena,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats) {
+    let mut stats = CheckStats {
+        total_decls: arena.decls.len(),
+        ..CheckStats::default()
+    };
+    let setup_start = Timer::now();
+    let workers = resolve_threads(config.num_threads);
+    let owned = match OwnedProgram::from_arena(arena, config.policy, workers) {
+        Ok(p) => p,
+        Err(err) => {
+            stats.dag_time = setup_start.elapsed();
+            return (err.into_outcome(), stats);
+        }
+    };
+    if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+        if let Err(outcome) =
+            validate_extra_theorems_against_arena(arena, &arena.extra_theorems, arena.decls.len())
+        {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+        if let Err(outcome) =
+            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+        {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+    }
+    // Lowering and pre-validation are complete; drop 16B `expr_hot` + hash tables before checking!
+    arena.release_expr_hot_and_tables();
+
+    let program = owned.view(arena);
+    stats.unsafe_skipped = program.unsafe_skipped;
+    stats.trust_axioms = program.trust_axioms;
+    stats.inductive_blocks = program.inductive_block_count;
+    stats.dag_time = setup_start.elapsed();
+
+    let check_start = Timer::now();
+    let prim = Primitives::new(&program);
+    let naturals = SharedNaturals::default();
+
+    let checked_res: R<usize> = (|| {
+        let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
+        if program.first_decline.is_none() {
+            checked += run_compiler_partials(
+                &program,
+                &program.compiler_partials,
+                &prim,
+                &naturals,
+                workers,
+            )?;
+            checked +=
+                run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
+        }
+        Ok(checked)
+    })();
+
+    stats.check_time = check_start.elapsed();
+    match checked_res {
+        Ok(checked) => {
+            stats.safe_checked = checked;
+            if let Some(decline_name) = program.first_decline {
+                return (
+                    KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(arena, decline_name)
+                    )),
+                    stats,
+                );
+            }
+            (KernelOutcome::Accepted, stats)
+        }
+        Err(e) => (e.into_outcome(), stats),
+    }
+}
+
 pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcome, CheckStats) {
     let mut stats = CheckStats {
         total_decls: arena.decls.len(),

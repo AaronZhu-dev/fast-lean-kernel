@@ -2046,7 +2046,10 @@ pub(crate) fn validate_extra_theorems_against_arena(
                 return Err(KernelOutcome::Rejected(err));
             }
         };
-        if main_name != *name || level_params.as_ref() != main_lps || *ty != main_ty {
+        if main_name != *name
+            || level_params.as_ref() != main_lps
+            || !arena.expr_alpha_equiv_same_arena(*ty, main_ty)
+        {
             let nm = format_name(arena, *name);
             let mut err = KernelError::new(
                 "INVALID_EXTRA_THEOREM",
@@ -2230,4 +2233,509 @@ pub(crate) fn check_header_without_dup(
         }
     }
     Ok(())
+}
+
+// ============================================================================
+// Phase 2B: IncrementalDepDag (Pearce-Kelly Dynamic Topological Ordering)
+// ============================================================================
+
+/// Error returned when inserting a dependency edge would introduce a cycle.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DepCycleError {
+    pub from: u32,
+    pub to: u32,
+}
+
+/// Snapshot of `IncrementalDepDag` enabling O(delta) rollback across daemon/lazy waves.
+#[derive(Clone, Debug)]
+pub struct IncrementalDepDagCheckpoint {
+    num_nodes: usize,
+    edge_log_len: usize,
+    saved_ord: Vec<u32>,
+    saved_node_at: Vec<u32>,
+    saved_in_deg: Vec<u32>,
+    saved_names_len: usize,
+    saved_wk: WellKnownNames,
+}
+
+/// Pearce-Kelly (PK) dynamic topological dependency DAG with hoisted `WellKnownNames`
+/// and single-pass incremental declaration dependency extraction.
+///
+/// Maintains the invariant: for every directed edge `u -> v` (meaning `u` must precede `v`),
+/// `ord[u] < ord[v]` and `node_at[ord[x]] == x`.
+///
+/// - Inserting an edge where `ord[u] < ord[v]` completes in **O(1)** time.
+/// - Inserting an out-of-order edge (`ord[u] > ord[v]`) performs bounded forward/backward
+///   traversals restricted strictly to the rank window `[ord[v], ord[u]]`, detecting cycles
+///   atomically before mutating `ord`/`node_at`.
+#[derive(Clone, Debug, Default)]
+pub struct IncrementalDepDag {
+    out_edges: Vec<Vec<u32>>,
+    in_edges: Vec<Vec<u32>>,
+    ord: Vec<u32>,
+    node_at: Vec<u32>,
+    edge_log: Vec<(u32, u32)>,
+    edge_set: FxHashSet<(u32, u32)>,
+    name_to_node: FxHashMap<NameId, u32>,
+    wk: WellKnownNames,
+    wk_names_len: usize,
+    // Reusable scratch buffers for Pearce-Kelly DFS & single-pass dep extraction.
+    visited_f: Vec<u32>,
+    visited_b: Vec<u32>,
+    mark_epoch: u32,
+    marks: Vec<u32>,
+    dfs_stack: Vec<u32>,
+}
+
+impl IncrementalDepDag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.ord.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.ord.is_empty()
+    }
+
+    #[inline]
+    pub fn edge_count(&self) -> usize {
+        self.edge_log.len()
+    }
+
+    #[inline]
+    pub fn rank(&self, node: u32) -> u32 {
+        self.ord[node as usize]
+    }
+
+    #[inline]
+    pub fn topo_order(&self) -> &[u32] {
+        &self.node_at
+    }
+
+    #[inline]
+    pub fn well_known(&self) -> &WellKnownNames {
+        &self.wk
+    }
+
+    /// Append a new node at the end of the current topological order in O(1).
+    pub fn add_node(&mut self) -> u32 {
+        let id = u32::try_from(self.ord.len()).expect("IncrementalDepDag node overflow");
+        self.out_edges.push(Vec::new());
+        self.in_edges.push(Vec::new());
+        self.ord.push(id);
+        self.node_at.push(id);
+        self.marks.push(0);
+        id
+    }
+
+    /// Refresh hoisted `WellKnownNames` incrementally (O(1) once Prelude names are present).
+    pub fn refresh_well_known(&mut self, arena: &GlobalArena) {
+        let n = arena.names.len();
+        if n == self.wk_names_len {
+            return;
+        }
+        if n < self.wk_names_len {
+            self.wk = WellKnownNames::from_arena(arena);
+        } else {
+            self.wk.refresh_from_arena(arena);
+        }
+        self.wk_names_len = n;
+    }
+
+    fn next_epoch(&mut self) -> u32 {
+        self.mark_epoch = self.mark_epoch.wrapping_add(1);
+        if self.mark_epoch == 0 {
+            self.marks.fill(0);
+            self.mark_epoch = 1;
+        }
+        self.mark_epoch
+    }
+
+    /// Insert directed dependency edge `from -> to` (`from` must precede `to`).
+    ///
+    /// Returns `Ok(true)` if the edge was newly added, `Ok(false)` if already present,
+    /// or `Err(DepCycleError)` without mutating graph state if adding the edge creates a cycle.
+    pub fn add_edge(&mut self, from: u32, to: u32) -> Result<bool, DepCycleError> {
+        if from == to {
+            return Err(DepCycleError { from, to });
+        }
+        if self.edge_set.contains(&(from, to)) {
+            return Ok(false);
+        }
+
+        let ub = self.ord[from as usize];
+        let lb = self.ord[to as usize];
+
+        if ub > lb {
+            // Pearce-Kelly bounded forward DFS from `to` within ranks `[lb, ub]`.
+            let epoch_f = self.next_epoch();
+            self.visited_f.clear();
+            self.dfs_stack.clear();
+            self.marks[to as usize] = epoch_f;
+            self.visited_f.push(to);
+            self.dfs_stack.push(to);
+
+            while let Some(cur) = self.dfs_stack.pop() {
+                for &nxt in &self.out_edges[cur as usize] {
+                    if nxt == from {
+                        return Err(DepCycleError { from, to });
+                    }
+                    let r = self.ord[nxt as usize];
+                    if r < ub && self.marks[nxt as usize] != epoch_f {
+                        self.marks[nxt as usize] = epoch_f;
+                        self.visited_f.push(nxt);
+                        self.dfs_stack.push(nxt);
+                    }
+                }
+            }
+
+            // Pearce-Kelly bounded backward DFS from `from` within ranks `(lb, ub]`.
+            let epoch_b = self.next_epoch();
+            self.visited_b.clear();
+            self.dfs_stack.clear();
+            self.marks[from as usize] = epoch_b;
+            self.visited_b.push(from);
+            self.dfs_stack.push(from);
+
+            while let Some(cur) = self.dfs_stack.pop() {
+                for &prev in &self.in_edges[cur as usize] {
+                    let r = self.ord[prev as usize];
+                    if r > lb && self.marks[prev as usize] != epoch_b {
+                        self.marks[prev as usize] = epoch_b;
+                        self.visited_b.push(prev);
+                        self.dfs_stack.push(prev);
+                    }
+                }
+            }
+
+            // Reorder ONLY the affected ranks: place `visited_b` before `visited_f`,
+            // each preserving its internal relative topological order.
+            let ord = &self.ord;
+            self.visited_b.sort_unstable_by_key(|&x| ord[x as usize]);
+            self.visited_f.sort_unstable_by_key(|&x| ord[x as usize]);
+
+            let mut slots: Vec<u32> =
+                Vec::with_capacity(self.visited_b.len() + self.visited_f.len());
+            slots.extend(self.visited_b.iter().map(|&x| self.ord[x as usize]));
+            slots.extend(self.visited_f.iter().map(|&x| self.ord[x as usize]));
+            slots.sort_unstable();
+
+            for (&node, &slot) in self
+                .visited_b
+                .iter()
+                .chain(self.visited_f.iter())
+                .zip(slots.iter())
+            {
+                self.ord[node as usize] = slot;
+                self.node_at[slot as usize] = node;
+            }
+        }
+
+        self.edge_set.insert((from, to));
+        self.edge_log.push((from, to));
+        self.out_edges[from as usize].push(to);
+        self.in_edges[to as usize].push(from);
+        Ok(true)
+    }
+
+    pub fn checkpoint(&self) -> IncrementalDepDagCheckpoint {
+        IncrementalDepDagCheckpoint {
+            num_nodes: self.ord.len(),
+            edge_log_len: self.edge_log.len(),
+            saved_ord: self.ord.clone(),
+            saved_node_at: self.node_at.clone(),
+            saved_in_deg: self.in_edges.iter().map(|v| v.len() as u32).collect(),
+            saved_names_len: self.wk_names_len,
+            saved_wk: self.wk,
+        }
+    }
+
+    pub fn rollback(&mut self, ckpt: IncrementalDepDagCheckpoint) {
+        for &(from, to) in self.edge_log[ckpt.edge_log_len..].iter().rev() {
+            self.edge_set.remove(&(from, to));
+            if (from as usize) < ckpt.num_nodes {
+                let _ = self.out_edges[from as usize].pop();
+            }
+            if (to as usize) < ckpt.num_nodes {
+                let _ = self.in_edges[to as usize].pop();
+            }
+        }
+        self.edge_log.truncate(ckpt.edge_log_len);
+        self.out_edges.truncate(ckpt.num_nodes);
+        self.in_edges.truncate(ckpt.num_nodes);
+        for (i, &deg) in ckpt.saved_in_deg.iter().enumerate() {
+            self.in_edges[i].truncate(deg as usize);
+        }
+        self.ord = ckpt.saved_ord;
+        self.node_at = ckpt.saved_node_at;
+        self.marks.truncate(ckpt.num_nodes);
+        self.name_to_node.retain(|_, &mut nid| (nid as usize) < ckpt.num_nodes);
+        self.wk_names_len = ckpt.saved_names_len;
+        self.wk = ckpt.saved_wk;
+    }
+
+    /// Single-pass incremental dependency ingestion for declarations in `start_decl..arena.decls.len()`.
+    /// Uses hoisted `WellKnownNames` and maintains live Pearce-Kelly topological ordering.
+    pub fn ingest_arena_range(
+        &mut self,
+        arena: &GlobalArena,
+        start_decl: usize,
+    ) -> Result<usize, KernelError> {
+        self.refresh_well_known(arena);
+        let first_block = arena
+            .inductive_blocks
+            .partition_point(|s| (s.types_start as usize) < start_decl);
+        let mut new_units: Vec<(u32, usize, usize)> = Vec::new();
+
+        let mut block_idx = first_block;
+        let mut decl_idx = start_decl;
+        while decl_idx < arena.decls.len() {
+            if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+                if span.types_start as usize == decl_idx {
+                    let nid = self.add_node();
+                    for d in span.types_start..span.recs_end {
+                        let name = arena.decls[d as usize].name();
+                        self.name_to_node.entry(name).or_insert(nid);
+                    }
+                    new_units.push((nid, span.types_start as usize, span.recs_end as usize));
+                    decl_idx = span.recs_end as usize;
+                    block_idx += 1;
+                    continue;
+                }
+            }
+            let nid = self.add_node();
+            let name = arena.decls[decl_idx].name();
+            self.name_to_node.entry(name).or_insert(nid);
+            new_units.push((nid, decl_idx, decl_idx + 1));
+            decl_idx += 1;
+        }
+
+        let mut stack: Vec<ExprId> = Vec::new();
+        let mut seen: FxHashSet<ExprId> = FxHashSet::default();
+        let mut deps_buf: Vec<u32> = Vec::new();
+        let wk = self.wk;
+
+        for &(nid, d_start, d_end) in &new_units {
+            stack.clear();
+            seen.clear();
+            deps_buf.clear();
+
+            for d_idx in d_start..d_end {
+                match &arena.decls[d_idx] {
+                    Decl::Axiom { ty, is_unsafe: false, .. } => stack.push(*ty),
+                    Decl::Axiom { is_unsafe: true, .. } => {}
+                    decl @ Decl::Definition { ty, val, safety, .. } => match safety {
+                        DefinitionSafety::Safe => stack.extend([*ty, *val]),
+                        DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                            stack.extend([*ty, *val]);
+                        }
+                        DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+                    },
+                    Decl::Opaque { ty, val, is_unsafe: false, .. } => stack.extend([*ty, *val]),
+                    Decl::Opaque { is_unsafe: true, .. } => {}
+                    Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
+                    Decl::Quot { ty, .. } => {
+                        stack.push(*ty);
+                        if let Some(eq_n) = wk.eq {
+                            if let Some(&dep) = self.name_to_node.get(&eq_n) {
+                                if dep != nid {
+                                    deps_buf.push(dep);
+                                }
+                            }
+                        }
+                    }
+                    Decl::Inductive(i) if !i.is_unsafe => stack.push(i.ty),
+                    Decl::Constructor(c) if !c.is_unsafe => stack.push(c.ty),
+                    Decl::Recursor(r) if !r.is_unsafe => {
+                        stack.push(r.ty);
+                        stack.extend(r.rules.iter().map(|rule| rule.rhs));
+                    }
+                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+                }
+            }
+
+            while let Some(eid) = stack.pop() {
+                if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
+                    continue;
+                }
+                let e = arena.get_expr(eid);
+                match e.tag {
+                    ExprTag::Const => {
+                        let cname = NameId(e.a);
+                        if let Some(&dep) = self.name_to_node.get(&cname) {
+                            if dep != nid {
+                                deps_buf.push(dep);
+                            }
+                        }
+                    }
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                    }
+                    ExprTag::LetE => {
+                        stack.push(ExprId(e.a));
+                        stack.push(ExprId(e.b));
+                        stack.push(ExprId(e.c));
+                    }
+                    ExprTag::Proj => {
+                        let sname = NameId(e.a);
+                        if let Some(&dep) = self.name_to_node.get(&sname) {
+                            if dep != nid {
+                                deps_buf.push(dep);
+                            }
+                        }
+                        stack.push(ExprId(e.c));
+                    }
+                    ExprTag::MData => stack.push(ExprId(e.a)),
+                    ExprTag::LitNat => {
+                        if let Some(nat_n) = wk.nat {
+                            if let Some(&dep) = self.name_to_node.get(&nat_n) {
+                                if dep != nid {
+                                    deps_buf.push(dep);
+                                }
+                            }
+                        }
+                    }
+                    ExprTag::LitStr => {
+                        if let Some(str_n) = wk.string {
+                            if let Some(&dep) = self.name_to_node.get(&str_n) {
+                                if dep != nid {
+                                    deps_buf.push(dep);
+                                }
+                            }
+                        }
+                    }
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                }
+            }
+
+            for &dep in &deps_buf {
+                self.add_edge(dep, nid).map_err(|cyc| {
+                    KernelError::new(
+                        "CYCLIC_DECL",
+                        format!("cyclic declaration dependency between unit {} and unit {}", cyc.from, cyc.to),
+                    )
+                })?;
+            }
+        }
+        Ok(new_units.len())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::LevelId;
+
+    fn assert_valid_topo(dag: &IncrementalDepDag) {
+        let n = dag.len();
+        assert_eq!(dag.topo_order().len(), n);
+        let mut seen = vec![false; n];
+        for (slot, &node) in dag.topo_order().iter().enumerate() {
+            assert_eq!(dag.rank(node) as usize, slot);
+            assert!(!seen[node as usize]);
+            seen[node as usize] = true;
+        }
+        for &(u, v) in &dag.edge_log {
+            assert!(
+                dag.rank(u) < dag.rank(v),
+                "edge ({u} -> {v}) violates topological order: ord[{u}]={} >= ord[{v}]={}",
+                dag.rank(u),
+                dag.rank(v)
+            );
+        }
+    }
+
+    #[test]
+    fn pearce_kelly_out_of_order_edges_and_cycle_rejection() {
+        let mut dag = IncrementalDepDag::new();
+        let nodes: Vec<u32> = (0..12).map(|_| dag.add_node()).collect();
+
+        // Insert reverse-order chain edges to force repeated Pearce-Kelly local reorderings.
+        for i in (1..12).rev() {
+            assert_eq!(dag.add_edge(nodes[i], nodes[i - 1]), Ok(true));
+            assert_valid_topo(&dag);
+        }
+        // Duplicate edge is a no-op returning Ok(false).
+        assert_eq!(dag.add_edge(nodes[5], nodes[4]), Ok(false));
+
+        // Closing the chain into a cycle must fail atomically without corrupting order.
+        let before_order = dag.topo_order().to_vec();
+        assert!(dag.add_edge(nodes[0], nodes[11]).is_err());
+        assert_eq!(dag.topo_order(), before_order.as_slice());
+        assert_valid_topo(&dag);
+    }
+
+    #[test]
+    fn pearce_kelly_checkpoint_and_rollback_restores_exact_state() {
+        let mut dag = IncrementalDepDag::new();
+        for _ in 0..6 {
+            dag.add_node();
+        }
+        dag.add_edge(4, 1).unwrap();
+        dag.add_edge(5, 2).unwrap();
+        assert_valid_topo(&dag);
+
+        let ckpt = dag.checkpoint();
+        let base_order = dag.topo_order().to_vec();
+        let base_edges = dag.edge_count();
+
+        let n6 = dag.add_node();
+        let n7 = dag.add_node();
+        dag.add_edge(n7, 0).unwrap();
+        dag.add_edge(n6, n7).unwrap();
+        dag.add_edge(2, 4).unwrap();
+        assert_valid_topo(&dag);
+
+        dag.rollback(ckpt);
+        assert_eq!(dag.len(), 6);
+        assert_eq!(dag.edge_count(), base_edges);
+        assert_eq!(dag.topo_order(), base_order.as_slice());
+        assert_valid_topo(&dag);
+    }
+
+    #[test]
+    fn incremental_dep_dag_ingests_out_of_order_arena_waves_and_hoists_well_known() {
+        let mut arena = GlobalArena::new_uninterned();
+        let prop = arena.push_uninterned_sort(LevelId::ZERO);
+        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let n_b = arena.intern_name_str(NameId::ANONYMOUS, "B");
+        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let e_a = arena.push_uninterned_const(n_a, &[]);
+        let e_lit = arena.push_uninterned_nat_u64(42);
+        let e_app = arena.push_uninterned_app(e_a, e_lit);
+
+        // Wave 0: B references A and Nat literal before A and Nat are pushed.
+        arena.push_decl(Decl::Axiom {
+            name: n_b,
+            level_params: Box::default(),
+            ty: e_app,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_nat,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: n_a,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let mut dag = IncrementalDepDag::new();
+        assert_eq!(dag.ingest_arena_range(&arena, 0).unwrap(), 3);
+        assert_eq!(dag.well_known().nat, Some(n_nat));
+        assert_valid_topo(&dag);
+        // Both Nat (node 1) and A (node 2) must precede B (node 0) in topo order!
+        assert!(dag.rank(1) < dag.rank(0));
+        assert!(dag.rank(2) < dag.rank(0));
+    }
 }

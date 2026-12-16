@@ -419,7 +419,7 @@ fn load_parts(
             bytes: (file.bytes.len() as u64).saturating_add(server.len() as u64),
         })
     } else {
-        let mut arena = GlobalArena::new();
+        let mut arena = GlobalArena::new_uninterned();
         let stats = load_olean_into_arena(&file.bytes, &mut arena)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {

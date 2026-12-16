@@ -910,6 +910,7 @@ fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1,
         include_private: true,
+        prefetch_next_wave: false,
     };
     let mut session = StreamingOleanSession::new(CheckConfig {
         num_threads: 2,
@@ -1047,6 +1048,7 @@ fn issue235_server_sidecar_cannot_silently_hide_constants_or_imports() {
             base: LoadOptions::default(),
             wave_budget_bytes: 1,
             include_private: true,
+            prefetch_next_wave: false,
         };
         let (lazy_arena, lazy_sum) =
             load_closure_lazy_with_two_phase_hooks(&search, &["M"], &opts, 1, |_, _| Ok(()))
@@ -1116,6 +1118,7 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
             base: LoadOptions::default(),
             wave_budget_bytes: 1, // separate waves
             include_private: false,
+            prefetch_next_wave: false,
         };
         let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
             .expect_err("cross-wave theorem with mismatched `all` must be rejected");
@@ -1157,6 +1160,7 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
             base: LoadOptions::default(),
             wave_budget_bytes: 1,
             include_private: false,
+            prefetch_next_wave: false,
         };
         let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
             .expect_err("axiom upgrade with all != [name] must be rejected");
@@ -1198,6 +1202,7 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
             base: LoadOptions::default(),
             wave_budget_bytes: 1,
             include_private: false,
+            prefetch_next_wave: false,
         };
         let err1 = load_closure_lazy_with_hook(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
             .expect_err("axiom matching demoted theorem with all != [name] must be rejected");
@@ -1249,6 +1254,7 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
             base: LoadOptions::default(),
             wave_budget_bytes: 32 * 1024 * 1024,
             include_private: false,
+            prefetch_next_wave: false,
         };
         let (_, sum1) = load_closure_lazy_with_hook(&search, &["ThmMod"], &opts, 1, |_, _| Ok(()))
             .expect("same-wave [Axiom, Axiom, Theorem] must not falsely reject");
@@ -1283,6 +1289,7 @@ fn issue269_lazy_public_path_symlink_escape_after_discovery_rejected() {
         base: LoadOptions::default(),
         wave_budget_bytes: 1, // wave 0 = A, wave 1 = B
         include_private: false,
+        prefetch_next_wave: false,
     };
     let err = load_closure_lazy_with_two_phase_hooks(&search, &["B"], &opts, 1, |_, stage| {
         if let LazyWaveStage::Durable(ctx) = stage {
@@ -1548,6 +1555,7 @@ fn issue301_oversized_sidecars_rejected_with_olean_format() {
             base: LoadOptions::default(),
             wave_budget_bytes: 64 * 1024,
             include_private: true,
+            prefetch_next_wave: false,
         };
         let lazy_err = load_closure_lazy_with_two_phase_hooks(
             &search,
@@ -1636,6 +1644,7 @@ fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
         base: LoadOptions::default(),
         wave_budget_bytes: 64 * 1024,
         include_private: true,
+        prefetch_next_wave: false,
     };
     let plan = plan_lazy_closure(&search, &["DigestMod"], &lazy_opts, wrap_threads)
         .expect("usize::MAX/4 + 1 must not wrap threads * 4 to 0");
