@@ -1119,16 +1119,16 @@ impl<'a> Machine<'a> {
             }
             NatOp::Pow => {
                 let xb = x.bit_len();
-                let NatVal::Small(k) = y else {
-                    return None;
-                };
-                let exp = u32::try_from(k).ok().and_then(|e| power_count(xb, e))?;
                 if xb == 0 {
-                    return self.num(u64::from(exp == 0));
+                    return self.num(u64::from(y.bit_len() == 0));
                 }
                 if xb == 1 {
                     return self.num(1);
                 }
+                let NatVal::Small(k) = y else {
+                    return None;
+                };
+                let exp = u32::try_from(k).ok().and_then(|e| power_count(xb, e))?;
                 let res = x.checked_pow(&NatVal::Small(u64::from(exp)))?;
                 self.nat_val_to_t(res)
             }

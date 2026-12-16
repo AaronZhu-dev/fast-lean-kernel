@@ -522,14 +522,9 @@ impl Check<'_> {
                 self.v(Val::Const(self.prim.nat, 0))
             }
             Val::Str(_) => {
-                if self.prim.string == 0 {
+                if let Err(e) = self.validate_string() {
                     self.depth -= 1;
-                    return Err(V2Error::invalid("MISSING_STRING", "missing String type"));
-                }
-                let d = self.decl(self.prim.string)?;
-                if !matches!(d.kind, DeclKind::Ind(_)) || d.params != 0 {
-                    self.depth -= 1;
-                    return Err(V2Error::invalid("INVALID_STRING", "bad String type"));
+                    return Err(e);
                 }
                 self.v(Val::Const(self.prim.string, 0))
             }
@@ -1042,19 +1037,7 @@ impl Check<'_> {
                                 result = ty;
                             }
                             Val::Str(_) => {
-                                if self.prim.string == 0 {
-                                    return Err(V2Error::invalid(
-                                        "MISSING_STRING",
-                                        "missing String type",
-                                    ));
-                                }
-                                let d = self.decl(self.prim.string)?;
-                                if !matches!(d.kind, DeclKind::Ind(_)) || d.params != 0 {
-                                    return Err(V2Error::invalid(
-                                        "INVALID_STRING",
-                                        "bad String type",
-                                    ));
-                                }
+                                self.validate_string()?;
                                 let ty = self.v(Val::Const(self.prim.string, 0));
                                 self.h.memo[v as usize].ty = ty;
                                 result = ty;

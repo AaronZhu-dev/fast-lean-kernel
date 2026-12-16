@@ -2179,14 +2179,6 @@ impl<'a> ProgramView<'a> {
     }
 
     #[inline]
-    pub(crate) fn atomic_text(&self, n: Name) -> Option<&str> {
-        match self.arena.names.get(n as usize)? {
-            NameNode::Str { parent, s } if *parent == NameId::ANONYMOUS => Some(s.as_ref()),
-            NameNode::Anonymous | NameNode::Str { .. } | NameNode::Num { .. } => None,
-        }
-    }
-
-    #[inline]
     pub(crate) fn lookup_child_str(&self, parent: Name, s: &str) -> Option<Name> {
         self.arena.lookup_name_str(NameId(parent), s).map(|id| id.0)
     }

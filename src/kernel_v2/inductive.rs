@@ -642,20 +642,10 @@ impl Check<'_> {
             ));
         }
         let level = if large {
-            let mut u = String::from("u");
-            for i in 1..=params.len() {
-                if !params
-                    .iter()
-                    .any(|&n| self.p.atomic_text(n) == Some(u.as_str()))
-                {
-                    break;
-                }
-                u = format!("u_{i}");
-            }
-            if self.p.atomic_text(rec_params[0]) != Some(u.as_str()) {
+            if params.contains(&rec_params[0]) {
                 return Err(V2Error::invalid(
                     "REC_UNIVERSE_NAME",
-                    "wrong recursor universe name",
+                    "recursor motive universe parameter collides with inductive level parameters",
                 ));
             }
             self.h.levels.param(rec_params[0])

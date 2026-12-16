@@ -9,7 +9,9 @@ use num_bigint::BigUint;
 use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap as Map;
 
-use super::source::{DeclKind, List, Name, ProgramView, SrcExpr, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI};
+use super::source::{
+    DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
+};
 use super::{Check, V2Error, Val, R, V};
 use crate::kernel::nat_fast::{self, NatVal};
 
@@ -62,9 +64,14 @@ pub(crate) struct Primitives {
     pub(crate) string: Name,
     pub(crate) char_ty: Name,
     pub(crate) char_of_nat: Name,
+    pub(crate) list: Name,
     pub(crate) list_nil: Name,
     pub(crate) list_cons: Name,
+    pub(crate) string_mk: Name,
     pub(crate) string_of_list: Name,
+    pub(crate) string_of_byte_array: Name,
+    pub(crate) byte_array: Name,
+    pub(crate) is_valid_utf8: Name,
     pub(crate) yes: Name,
     pub(crate) no: Name,
     pub(crate) eq_refl: Name,
@@ -137,9 +144,14 @@ impl Primitives {
             string: id(wk.string),
             char_ty: id(wk.char_),
             char_of_nat: id(wk.char_of_nat),
+            list: id(wk.list),
             list_nil: id(wk.list_nil),
             list_cons: id(wk.list_cons),
+            string_mk: id(wk.string_mk),
             string_of_list: id(wk.string_of_list),
+            string_of_byte_array: p.lookup_path(&["String", "ofByteArray"]).unwrap_or(0),
+            byte_array: p.lookup_path(&["ByteArray"]).unwrap_or(0),
+            is_valid_utf8: p.lookup_path(&["ByteArray", "IsValidUTF8"]).unwrap_or(0),
             yes: id(wk.bool_true),
             no: id(wk.bool_false),
             eq_refl,
@@ -149,7 +161,25 @@ impl Primitives {
 }
 
 impl Check<'_> {
-    pub(crate) fn validate_nat(&self) -> R<()> {
+    #[inline]
+    fn src_is_const_no_levels(&self, e: E, target: Name) -> bool {
+        let node = self.p.expr(e);
+        node.tag() == TAG_CONST && node.a() == target && node.b() == 0
+    }
+
+    #[inline]
+    fn src_is_sort_level(&mut self, e: E, expected: u32) -> bool {
+        let node = self.p.expr(e);
+        if node.tag() != TAG_SORT {
+            return false;
+        }
+        let Ok(lv) = self.h.levels.instantiate(self.p, node.b(), 0) else {
+            return false;
+        };
+        self.h.levels.eq(lv, expected).unwrap_or(false)
+    }
+
+    pub(crate) fn validate_nat(&mut self) -> R<()> {
         if self.prim.nat == 0 {
             return Err(V2Error::invalid(
                 "MISSING_NAT",
@@ -166,11 +196,255 @@ impl Check<'_> {
         if info.ctors.as_ref() != [self.prim.zero, self.prim.succ]
             || info.params != 0
             || info.indices != 0
+            || info.nested != 0
+            || info.all.as_ref() != [d.name]
             || d.params != 0
+            || !self.src_is_sort_level(d.ty, 1)
         {
             return Err(V2Error::invalid("INVALID_NAT", "invalid Nat shape"));
         }
+        let d_zero = self.decl(self.prim.zero)?;
+        let Some(c_zero) = self.p.ctor(d_zero.name) else {
+            return Err(V2Error::invalid("INVALID_NAT", "Nat.zero must be a constructor"));
+        };
+        if c_zero.induct != d.name
+            || d_zero.params != 0
+            || c_zero.params != 0
+            || c_zero.fields != 0
+            || c_zero.idx != 0
+            || !self.src_is_const_no_levels(d_zero.ty, d.name)
+        {
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.zero must have signature `Nat.zero : Nat`",
+            ));
+        }
+        let d_succ = self.decl(self.prim.succ)?;
+        let Some(c_succ) = self.p.ctor(d_succ.name) else {
+            return Err(V2Error::invalid("INVALID_NAT", "Nat.succ must be a constructor"));
+        };
+        let succ_ty = self.p.expr(d_succ.ty);
+        if c_succ.induct != d.name
+            || d_succ.params != 0
+            || c_succ.params != 0
+            || c_succ.fields != 1
+            || c_succ.idx != 1
+            || succ_ty.tag() != TAG_PI
+            || !self.src_is_const_no_levels(succ_ty.a(), d.name)
+            || !self.src_is_const_no_levels(succ_ty.b(), d.name)
+        {
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.succ must have signature `Nat.succ : Nat -> Nat`",
+            ));
+        }
         Ok(())
+    }
+
+    pub(crate) fn validate_string(&mut self) -> R<()> {
+        if self.prim.string == 0 {
+            return Err(V2Error::invalid("MISSING_STRING", "missing String type"));
+        }
+        let d = self.decl(self.prim.string)?;
+        let Some(info) = self.p.ind(d.name) else {
+            return Err(V2Error::invalid("INVALID_STRING", "bad String type"));
+        };
+        if info.nested != 0
+            || d.params != 0
+            || info.params != 0
+            || info.indices != 0
+            || info.all.as_ref() != [d.name]
+            || info.ctors.len() != 1
+            || !self.src_is_sort_level(d.ty, 1)
+        {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String literal requires `inductive String : Type 0` with 1 constructor",
+            ));
+        }
+        let ctor_name = info.ctors[0];
+        let d_ctor = self.decl(ctor_name)?;
+        let Some(ctor) = self.p.ctor(ctor_name) else {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String constructor must be registered",
+            ));
+        };
+        if ctor.induct != d.name || d_ctor.params != 0 || ctor.params != 0 || ctor.idx != 0 {
+            return Err(V2Error::invalid(
+                "INVALID_STRING",
+                "String constructor has invalid metadata",
+            ));
+        }
+
+        // Canonical Lean >= 4.28 shape: `String.ofByteArray : (b : ByteArray) -> ByteArray.IsValidUTF8 b -> String`
+        if ctor_name == self.prim.string_of_byte_array && ctor.fields == 2 {
+            let ba_n = self.prim.byte_array;
+            let utf8_n = self.prim.is_valid_utf8;
+            let n1 = self.p.expr(d_ctor.ty);
+            if ba_n != 0 && utf8_n != 0 && n1.tag() == TAG_PI && self.src_is_const_no_levels(n1.a(), ba_n) {
+                let n2 = self.p.expr(n1.b());
+                if n2.tag() == TAG_PI && self.src_is_const_no_levels(n2.b(), d.name) {
+                    let dom1 = self.p.expr(n2.a());
+                    let arg_ok = dom1.tag() == TAG_APP
+                        && self.src_is_const_no_levels(dom1.a(), utf8_n)
+                        && self.p.expr(dom1.b()) == SrcExpr::new(TAG_BVAR, 0, 0);
+                    if arg_ok {
+                        let ba_ok = self.decl(ba_n).ok().is_some_and(|bd| match bd.kind {
+                            DeclKind::Ind(idx) => {
+                                let bi = &self.p.inds[idx as usize];
+                                bd.params == 0
+                                    && bi.params == 0
+                                    && bi.indices == 0
+                                    && bi.nested == 0
+                                    && bi.all.as_ref() == [ba_n]
+                                    && bi.ctors.len() == 1
+                                    && self.src_is_sort_level(bd.ty, 1)
+                            }
+                            DeclKind::Axiom => bd.params == 0 && self.src_is_sort_level(bd.ty, 1),
+                            DeclKind::Def { .. }
+                            | DeclKind::Thm(_)
+                            | DeclKind::Opaque(_)
+                            | DeclKind::Quot(_)
+                            | DeclKind::Ctor(_)
+                            | DeclKind::Rec(_) => false,
+                        });
+                        let utf8_ok = self.decl(utf8_n).ok().is_some_and(|ud| {
+                            let uty = self.p.expr(ud.ty);
+                            let ty_ok = uty.tag() == TAG_PI
+                                && self.src_is_const_no_levels(uty.a(), ba_n)
+                                && self.src_is_sort_level(uty.b(), 0);
+                            match ud.kind {
+                                DeclKind::Ind(idx) => {
+                                    let ui = &self.p.inds[idx as usize];
+                                    ud.params == 0
+                                        && ui.params == 1
+                                        && ui.indices == 0
+                                        && ui.nested == 0
+                                        && ui.all.as_ref() == [utf8_n]
+                                        && ui.ctors.len() == 1
+                                        && ty_ok
+                                }
+                                DeclKind::Axiom => ud.params == 0 && ty_ok,
+                                DeclKind::Def { .. }
+                                | DeclKind::Thm(_)
+                                | DeclKind::Opaque(_)
+                                | DeclKind::Quot(_)
+                                | DeclKind::Ctor(_)
+                                | DeclKind::Rec(_) => false,
+                            }
+                        });
+                        if ba_ok && utf8_ok {
+                            return Ok(());
+                        }
+                    }
+                }
+            }
+        } else if (ctor_name == self.prim.string_mk || ctor_name == self.prim.string_of_list)
+            && ctor.fields == 1
+        {
+            // Canonical pre-4.28 shape: `String.mk : List.{0} Char -> String`
+            let list_n = self.prim.list;
+            let char_n = self.prim.char_ty;
+            let n1 = self.p.expr(d_ctor.ty);
+            if list_n != 0
+                && char_n != 0
+                && n1.tag() == TAG_PI
+                && self.src_is_const_no_levels(n1.b(), d.name)
+            {
+                let dom0 = self.p.expr(n1.a());
+                if dom0.tag() == TAG_APP && self.src_is_const_no_levels(dom0.b(), char_n) {
+                    let lh = self.p.expr(dom0.a());
+                    let list_head_ok = lh.tag() == TAG_CONST
+                        && lh.a() == list_n
+                        && self.p.lists.get(lh.b()).len() == 1
+                        && self
+                            .h
+                            .levels
+                            .instantiate(self.p, self.p.lists.get(lh.b())[0], 0)
+                            .ok()
+                            .is_some_and(|lv| self.h.levels.eq(lv, 0).unwrap_or(false));
+                    let list_decl_ok = self.decl(list_n).ok().is_some_and(|ld| match ld.kind {
+                        DeclKind::Ind(idx) => {
+                            let li = &self.p.inds[idx as usize];
+                            let nil_n = self.prim.list_nil;
+                            let cons_n = self.prim.list_cons;
+                            let nil_ok = nil_n != 0
+                                && self.decl(nil_n).is_ok()
+                                && self.p.ctor(nil_n).is_some_and(|c| {
+                                    c.induct == list_n && c.params == 1 && c.fields == 0
+                                });
+                            let cons_ok = cons_n != 0
+                                && self.decl(cons_n).is_ok()
+                                && self.p.ctor(cons_n).is_some_and(|c| {
+                                    c.induct == list_n && c.params == 1 && c.fields == 2
+                                });
+                            self.p.lists.get(ld.params).len() == 1
+                                && li.params == 1
+                                && li.indices == 0
+                                && li.nested == 0
+                                && li.all.as_ref() == [list_n]
+                                && li.ctors.len() == 2
+                                && li.ctors.contains(&nil_n)
+                                && li.ctors.contains(&cons_n)
+                                && nil_ok
+                                && cons_ok
+                        }
+                        DeclKind::Axiom => self.p.lists.get(ld.params).len() == 1,
+                        DeclKind::Def { .. }
+                        | DeclKind::Thm(_)
+                        | DeclKind::Opaque(_)
+                        | DeclKind::Quot(_)
+                        | DeclKind::Ctor(_)
+                        | DeclKind::Rec(_) => false,
+                    });
+                    let char_decl_ok = self.decl(char_n).ok().is_some_and(|cd| match cd.kind {
+                        DeclKind::Ind(idx) => {
+                            let ci = &self.p.inds[idx as usize];
+                            cd.params == 0
+                                && ci.params == 0
+                                && ci.indices == 0
+                                && ci.nested == 0
+                                && ci.all.as_ref() == [char_n]
+                                && ci.ctors.len() == 1
+                                && self.src_is_sort_level(cd.ty, 1)
+                        }
+                        DeclKind::Axiom => cd.params == 0 && self.src_is_sort_level(cd.ty, 1),
+                        DeclKind::Def { .. }
+                        | DeclKind::Thm(_)
+                        | DeclKind::Opaque(_)
+                        | DeclKind::Quot(_)
+                        | DeclKind::Ctor(_)
+                        | DeclKind::Rec(_) => false,
+                    });
+                    let char_of_nat_ok = if self.prim.char_of_nat != 0 {
+                        match self.decl(self.prim.char_of_nat) {
+                            Ok(con_d) => {
+                                if self.prim.nat == 0 {
+                                    false
+                                } else {
+                                    let ct = self.p.expr(con_d.ty);
+                                    ct.tag() == TAG_PI
+                                        && self.src_is_const_no_levels(ct.a(), self.prim.nat)
+                                        && self.src_is_const_no_levels(ct.b(), char_n)
+                                }
+                            }
+                            Err(_) => true,
+                        }
+                    } else {
+                        true
+                    };
+                    if list_head_ok && list_decl_ok && char_decl_ok && char_of_nat_ok {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        Err(V2Error::invalid(
+            "INVALID_STRING",
+            "String constructor does not match canonical Lean 4 String.ofByteArray or String.mk signature",
+        ))
     }
 
     pub(crate) fn intern_big(&mut self, n: BigUint) -> R<V> {
@@ -304,6 +578,12 @@ impl Check<'_> {
             }
             NatOp::Pow => {
                 let xb = x.bit_len();
+                if xb == 0 {
+                    return Ok(self.v(Val::Small(u64::from(y.bit_len() == 0))));
+                }
+                if xb == 1 {
+                    return Ok(self.v(Val::Small(1)));
+                }
                 let exp = match &y {
                     NatVal::Small(k) => u32::try_from(*k)
                         .ok()
@@ -311,12 +591,6 @@ impl Check<'_> {
                     NatVal::Big(_) => None,
                 }
                 .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
-                if xb == 0 {
-                    return Ok(self.v(Val::Small(u64::from(exp == 0))));
-                }
-                if xb == 1 {
-                    return Ok(self.v(Val::Small(1)));
-                }
                 let res = x
                     .checked_pow(&NatVal::Small(u64::from(exp)))
                     .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
