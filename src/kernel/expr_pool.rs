@@ -91,88 +91,110 @@ impl ExprStore for GlobalArena {
     }
 }
 
-/// O(1)-clearable open-addressing hash-consing table for scratch expressions.
-/// Stores `(generation, scratch_expr_index)`.
+// Only valid until the next table mutation. Constructors may append cold
+// data after probing, but insert the new expression before any other probe.
+struct ScratchVacancy {
+    hash: u32,
+    index: usize,
+}
+
+/// Each slot stores (base + scratch ID, low 32 hash bits). Both fit
+/// in the old generation/ID footprint. The hash filters collisions and
+/// allows growth without touching expression nodes or their cold data.
+/// Full equality still decides every hit.
+///
+/// Advance by the full expression count at reset. Adjacent pairs skip
+/// the index, so the last ID can exceed the number of entries.
 #[derive(Clone, Debug)]
 struct ScratchInternTable {
     slots: Vec<(u32, u32)>,
-    gen: u32,
+    base: u32,
     len: usize,
 }
 
 impl Default for ScratchInternTable {
     fn default() -> Self {
-        Self {
-            slots: Vec::new(),
-            gen: 1,
-            len: 0,
-        }
+        Self { slots: Vec::new(), base: 1, len: 0 }
     }
 }
 
 impl ScratchInternTable {
     #[inline]
-    fn clear_o1(&mut self) {
+    fn clear_o1(&mut self, expr_count: usize) {
+        // Both insertion paths reserve the top bit and exclude INVALID.
+        // Thus base <= 2^31 and expr_count <= 2^31 - 1.
+        debug_assert!((self.len..=MAX_SCRATCH_EXPR_IDX).contains(&expr_count));
+        self.base += expr_count as u32;
         self.len = 0;
-        self.gen = self.gen.wrapping_add(1);
-        if self.gen == 0 {
-            self.gen = 1;
+        if self.base > SCRATCH_EXPR_BIT {
             self.slots.fill((0, 0));
+            self.base = 1;
         }
     }
 
     #[inline]
-    fn find(&self, hash: u64, mut eq: impl FnMut(u32) -> bool) -> Option<u32> {
+    fn find_or_slot(
+        &self,
+        hash: u64,
+        mut eq: impl FnMut(u32) -> bool,
+    ) -> Result<ExprId, ScratchVacancy> {
+        let hash = hash as u32;
         let cap = self.slots.len();
-        if cap == 0 || self.len == 0 {
-            return None;
+        if cap == 0 {
+            return Err(ScratchVacancy { hash, index: 0 });
         }
         let mask = cap - 1;
-        let mut idx = (hash as usize) & mask;
+        let mut index = (hash as usize) & mask;
         loop {
-            let (g, slot_id) = self.slots[idx];
-            if g != self.gen {
-                return None;
+            let (entry, tag) = self.slots[index];
+            let Some(slot_id) = entry.checked_sub(self.base) else {
+                return Err(ScratchVacancy { hash, index });
+            };
+            if tag == hash && eq(slot_id) {
+                return Ok(ExprId(slot_id | SCRATCH_EXPR_BIT));
             }
-            if eq(slot_id) {
-                return Some(slot_id);
-            }
-            idx = (idx + 1) & mask;
+            index = (index + 1) & mask;
         }
     }
 
     #[inline]
-    fn insert_unique(&mut self, hash: u64, id: u32, rehash_fn: impl Fn(u32) -> u64) {
-        if self.slots.is_empty() || (self.len + 1) * 10 >= self.slots.len() * 7 {
+    fn insert_at(&mut self, vacant: ScratchVacancy, id: u32) {
+        let mut index = vacant.index;
+        if (self.len + 1) * 10 >= self.slots.len() * 7 {
+            // Growth (including first allocation) invalidates the old probe.
             let new_cap = (self.slots.len() * 2).max(64);
-            self.grow(new_cap, rehash_fn);
+            self.grow(new_cap);
+            let mask = new_cap - 1;
+            index = vacant.hash as usize & mask;
+            while self.slots[index].0 >= self.base {
+                index = (index + 1) & mask;
+            }
         }
-        let mask = self.slots.len() - 1;
-        let mut idx = (hash as usize) & mask;
-        while self.slots[idx].0 == self.gen {
-            idx = (idx + 1) & mask;
-        }
-        self.slots[idx] = (self.gen, id);
+        debug_assert!(self.slots[index].0 < self.base);
+        self.slots[index] = (self.base + id, vacant.hash);
         self.len += 1;
     }
 
     #[cold]
-    fn grow(&mut self, new_cap: usize, rehash_fn: impl Fn(u32) -> u64) {
+    fn grow(&mut self, new_cap: usize) {
         debug_assert!(new_cap.is_power_of_two());
-        let mut new_slots = vec![(0u32, 0u32); new_cap];
+        // At most 2^31 - 1 expressions and a 70% load bound. Even the
+        // largest mask therefore fits the saved hash on 64-bit hosts.
+        debug_assert!(u32::try_from(new_cap - 1).is_ok());
+        let mut slots = vec![(0, 0); new_cap];
         let mask = new_cap - 1;
-        let cur_gen = self.gen;
-        for &(g, slot_id) in &self.slots {
-            if g == cur_gen {
-                let h = rehash_fn(slot_id);
-                let mut idx = (h as usize) & mask;
-                while new_slots[idx].0 == cur_gen {
-                    idx = (idx + 1) & mask;
+        // Only the explicitly indexed subset moves. Rehashing every
+        // expression would also insert adjacent pairs and break the load bound.
+        for &entry in &self.slots {
+            if entry.0 >= self.base {
+                let mut index = entry.1 as usize & mask;
+                while slots[index].0 != 0 {
+                    index = (index + 1) & mask;
                 }
-                new_slots[idx] = (cur_gen, slot_id);
+                slots[index] = entry;
             }
         }
-        self.slots = new_slots;
+        self.slots = slots;
     }
 }
 
@@ -407,12 +429,12 @@ impl<'a> ExprPool<'a> {
     /// **INVARIANT**: Callers rolling back or clearing scratch expressions MUST also clear
     /// `ScratchArena` caches (`defeq_cache`, `whnf_cache`, `infer_cache`).
     pub fn clear_scratch(&mut self) {
+        self.scratch_table.clear_o1(self.scratch_exprs.len());
         self.scratch_exprs.clear();
         self.scratch_cold_levels.clear();
         self.scratch_cold_bignats.clear();
         self.scratch_cold_strings.clear();
         self.scratch_cold_binders.clear();
-        self.scratch_table.clear_o1();
         self.levels.clear_scratch();
     }
 
@@ -449,7 +471,7 @@ impl<'a> ExprPool<'a> {
         if self.scratch_table.slots.capacity() > 131_072 {
             self.scratch_table.slots.clear();
             self.scratch_table.slots.shrink_to(0);
-            self.scratch_table.gen = 1;
+            self.scratch_table.base = 1;
             self.scratch_table.len = 0;
         }
         self.levels.shrink_if_bloated();
@@ -506,67 +528,14 @@ impl<'a> ExprPool<'a> {
     }
 
     #[inline]
-    fn rehash_scratch_slot(
-        scratch_exprs: &[ExprHot],
-        scratch_cold_levels: &[LevelId],
-        scratch_cold_bignats: &[BigUint],
-        scratch_cold_strings: &[Box<str>],
-        slot: u32,
-    ) -> u64 {
-        let hot = scratch_exprs[slot as usize];
-        match hot.tag {
-            ExprTag::BVar => hash_expr_u32_1(ExprTag::BVar, hot.a),
-            ExprTag::Sort => hash_expr_u32_1(ExprTag::Sort, hot.a),
-            ExprTag::Const => {
-                let start = hot.b as usize;
-                let end = start + (hot.c as usize);
-                hash_expr_const(NameId(hot.a), &scratch_cold_levels[start..end])
-            }
-            ExprTag::App => hash_expr_u32_2(ExprTag::App, hot.a, hot.b),
-            ExprTag::Lam => hash_expr_u32_2(ExprTag::Lam, hot.a, hot.b),
-            ExprTag::ForallE => hash_expr_u32_2(ExprTag::ForallE, hot.a, hot.b),
-            ExprTag::LetE => hash_expr_let(
-                ExprId(hot.a),
-                ExprId(hot.b),
-                ExprId(hot.c),
-                (hot.flags & expr_flags::NON_DEP_LET) != 0,
-            ),
-            ExprTag::LitNat => {
-                if hot.c == 0 {
-                    let v = ((hot.b as u64) << 32) | (hot.a as u64);
-                    hash_expr_nat_u64(v)
-                } else {
-                    hash_expr_nat_big(&scratch_cold_bignats[(hot.c - 1) as usize])
-                }
-            }
-            ExprTag::LitStr => hash_expr_str(&scratch_cold_strings[hot.a as usize]),
-            ExprTag::Proj => hash_expr_u32_3(ExprTag::Proj, hot.a, hot.b, hot.c),
-            ExprTag::MData => hash_expr_u32_1(ExprTag::MData, hot.a),
-            ExprTag::FVar => hash_expr_u32_1(ExprTag::FVar, hot.a),
-        }
-    }
-
-    #[inline]
-    fn push_scratch(&mut self, hash: u64, hot: ExprHot) -> ExprId {
+    fn push_scratch(&mut self, vacancy: ScratchVacancy, hot: ExprHot) -> ExprId {
         assert!(
             self.scratch_exprs.len() < MAX_SCRATCH_EXPR_IDX,
             "ExprPool scratch ExprId space exhausted"
         );
         let slot = self.scratch_exprs.len() as u32;
         self.scratch_exprs.push(hot);
-        let scratch_exprs = &self.scratch_exprs;
-        let scratch_cold_levels = &self.scratch_cold_levels;
-        let scratch_cold_bignats = &self.scratch_cold_bignats;
-        let scratch_cold_strings = &self.scratch_cold_strings;
-        self.scratch_table.insert_unique(hash, slot, |s| {
-            Self::rehash_scratch_slot(
-                scratch_exprs,
-                scratch_cold_levels,
-                scratch_cold_bignats,
-                scratch_cold_strings,
-                s,
-            )
-        });
+        self.scratch_table.insert_at(vacancy, slot);
         ExprId(slot | SCRATCH_EXPR_BIT)
     }
 
@@ -580,15 +549,16 @@ impl<'a> ExprPool<'a> {
         }
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::BVar && e.a == idx
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::BVar,
                 flags: 0,
@@ -608,19 +578,20 @@ impl<'a> ExprPool<'a> {
         }
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::Sort && e.a == level.0
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let flags = if self.level_has_param(level) {
             expr_flags::HAS_LEVEL_PARAM
         } else {
             0
         };
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::Sort,
                 flags,
@@ -643,7 +614,7 @@ impl<'a> ExprPool<'a> {
         let h = hash_expr_const(name, levels);
         let exprs = &self.scratch_exprs;
         let cold_levels = &self.scratch_cold_levels;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             if e.tag != ExprTag::Const || e.a != name.0 || (e.c as usize) != levels.len() {
                 return false;
@@ -651,8 +622,9 @@ impl<'a> ExprPool<'a> {
             let start = e.b as usize;
             &cold_levels[start..start + levels.len()] == levels
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
 
         let mut flags = 0u8;
         for &l in levels {
@@ -665,7 +637,7 @@ impl<'a> ExprPool<'a> {
         let len = u32::try_from(levels.len()).expect("const level list exceeds u32::MAX");
         self.scratch_cold_levels.extend_from_slice(levels);
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::Const,
                 flags,
@@ -683,8 +655,10 @@ impl<'a> ExprPool<'a> {
         let child = left.0.max(right.0);
         let next = (child & !SCRATCH_EXPR_BIT) as usize + 1;
         let adjacent = child & SCRATCH_EXPR_BIT != 0 && next == self.scratch_exprs.len();
-        let h = hash_expr_u32_2(tag, left.0, right.0);
-        if !adjacent {
+        let vacancy = if adjacent {
+            None
+        } else {
+            let h = hash_expr_u32_2(tag, left.0, right.0);
             if child & SCRATCH_EXPR_BIT == 0 {
                 if tag == ExprTag::App {
                     let key = ((left.0 as u64) << 32) | right.0 as u64;
@@ -706,13 +680,14 @@ impl<'a> ExprPool<'a> {
                 }
             }
             let exprs = &self.scratch_exprs;
-            if let Some(slot) = self.scratch_table.find(h, |s| {
+            Some(match self.scratch_table.find_or_slot(h, |s| {
                 let e = exprs[s as usize];
                 e.tag == tag && e.a == left.0 && e.b == right.0
             }) {
-                return ExprId(slot | SCRATCH_EXPR_BIT);
-            }
-        }
+                Ok(id) => return id,
+                Err(vacant) => vacant,
+            })
+        };
 
         let hot = kind.record(
             left,
@@ -723,17 +698,18 @@ impl<'a> ExprPool<'a> {
         );
         // Scratch storage is private and append-only until clear_scratch.
         // Only a pair with a scratch child may use an implicit scratch slot.
-        if adjacent {
-            assert!(next < MAX_SCRATCH_EXPR_IDX, "ExprPool scratch ExprId space exhausted");
-            self.scratch_exprs.push(hot);
-            return ExprId(next as u32 | SCRATCH_EXPR_BIT);
+        if let Some(vacant) = vacancy {
+            return self.push_scratch(vacant, hot);
         }
-        self.push_scratch(h, hot)
+        assert!(next < MAX_SCRATCH_EXPR_IDX, "ExprPool scratch ExprId space exhausted");
+        self.scratch_exprs.push(hot);
+        ExprId(next as u32 | SCRATCH_EXPR_BIT)
     }
 
     /// An application tree needs no depth map if every open leaf is
     /// supplied by the caller. Record it right-first, then replay in the
-    /// usual left-to-right order. No arena writes until the shape is known.
+    /// usual left-to-right order. Resolve leaves while planning, but only
+    /// rebuild applications once the entire shape is known.
     fn instantiate_app(&mut self, root: ExprHot, args: &[ExprId]) -> Option<ExprId> {
         self.map_app_vars(root, |_, id, index| {
             let arg = *args.get(index as usize)?;
@@ -860,7 +836,7 @@ impl<'a> ExprPool<'a> {
         }
         let h = hash_expr_let(ty, value, body, non_dep);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::LetE
                 && e.a == ty.0
@@ -868,8 +844,9 @@ impl<'a> ExprPool<'a> {
                 && e.c == body.0
                 && ((e.flags & expr_flags::NON_DEP_LET) != 0) == non_dep
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let t = self.get_expr_hot(ty);
         let v = self.get_expr_hot(value);
         let b = self.get_expr_hot(body);
@@ -882,7 +859,7 @@ impl<'a> ExprPool<'a> {
             .max(v.loose_bvar_range)
             .max(dec_loose(b.loose_bvar_range));
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::LetE,
                 flags,
@@ -909,14 +886,15 @@ impl<'a> ExprPool<'a> {
         let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::LitNat && e.c == 0 && e.a == lo && e.b == hi
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::LitNat,
                 flags: 0,
@@ -938,16 +916,17 @@ impl<'a> ExprPool<'a> {
         let h = hash_expr_nat_big(v);
         let exprs = &self.scratch_exprs;
         let bignats = &self.scratch_cold_bignats;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::LitNat && e.c != 0 && &bignats[(e.c - 1) as usize] == v
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let idx = self.scratch_cold_bignats.len() as u32;
         self.scratch_cold_bignats.push(v.clone());
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::LitNat,
                 flags: 0,
@@ -966,16 +945,17 @@ impl<'a> ExprPool<'a> {
         let h = hash_expr_str(s);
         let exprs = &self.scratch_exprs;
         let strings = &self.scratch_cold_strings;
-        if let Some(slot) = self.scratch_table.find(h, |slot_idx| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |slot_idx| {
             let e = exprs[slot_idx as usize];
             e.tag == ExprTag::LitStr && strings[e.a as usize].as_ref() == s
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let idx = self.scratch_cold_strings.len() as u32;
         self.scratch_cold_strings.push(s.into());
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::LitStr,
                 flags: 0,
@@ -997,18 +977,19 @@ impl<'a> ExprPool<'a> {
         }
         let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::Proj
                 && e.a == struct_name.0
                 && e.b == field_idx
                 && e.c == struct_expr.0
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let s = self.get_expr_hot(struct_expr);
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::Proj,
                 flags: s.flags & PROP_FLAGS,
@@ -1023,14 +1004,15 @@ impl<'a> ExprPool<'a> {
     pub fn mk_fvar(&mut self, fvar: FVarId) -> ExprId {
         let h = hash_expr_u32_1(ExprTag::FVar, fvar.0);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::FVar && e.a == fvar.0
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::FVar,
                 flags: expr_flags::HAS_FVAR,
@@ -1050,15 +1032,16 @@ impl<'a> ExprPool<'a> {
         }
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
         let exprs = &self.scratch_exprs;
-        if let Some(slot) = self.scratch_table.find(h, |s| {
+        let vacancy = match self.scratch_table.find_or_slot(h, |s| {
             let e = exprs[s as usize];
             e.tag == ExprTag::MData && e.a == inner.0
         }) {
-            return ExprId(slot | SCRATCH_EXPR_BIT);
-        }
+            Ok(id) => return id,
+            Err(vacant) => vacant,
+        };
         let e = self.get_expr_hot(inner);
         self.push_scratch(
-            h,
+            vacancy,
             ExprHot {
                 tag: ExprTag::MData,
                 flags: e.flags & PROP_FLAGS,
@@ -1410,6 +1393,21 @@ impl<'a> ExprPool<'a> {
             };
         }
 
+        // A short application with no intervening binder needs neither a
+        // depth memo nor shifted arguments. The resolver is stable by index
+        // and may cache a closed argument even if a later leaf falls back.
+        if root_hot.tag == ExprTag::App {
+            if let Some(result) = self.map_app_vars(root_hot, |pool, id, index| {
+                if index >= n_args {
+                    return None;
+                }
+                let arg = resolve(pool, index as usize);
+                (arg != id).then_some(arg)
+            }) {
+                return result;
+            }
+        }
+
         let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
         self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
             let Some(rel) = hot.a.checked_sub(depth) else {
@@ -1441,6 +1439,15 @@ impl<'a> ExprPool<'a> {
             return body;
         }
         let n = u32::try_from(locals.len()).expect("too many locals");
+        let root = self.get_expr_hot(body);
+        if root.tag == ExprTag::App && root.loose_bvar_range != 0 {
+            if let Some(result) = self.map_app_vars(root, |_, _, index| {
+                let i = (n - 1).checked_sub(index)?;
+                Some(locals[i as usize])
+            }) {
+                return result;
+            }
+        }
         self.transform::<false, false>(body, 0, |pool, id, hot, depth| {
             let Some(rel) = hot.a.checked_sub(depth) else {
                 return Some(id);
@@ -1901,6 +1908,91 @@ mod tests {
         let higher = pool.mk_app(z, x);
         let lowered = pool.mk_app(x, ty);
         assert_eq!(pool.instantiate_bvars(higher, &[ty, y]), lowered);
+    }
+
+    #[test]
+    fn scratch_hash_collisions_sparse_ids_and_epoch_wrap() {
+        let mut table = ScratchInternTable::default();
+        // Identical low 32 bits, distinct upper halves, wrapped clusters,
+        // and IDs separated by implicit pairs through several resizes.
+        for _ in 0..2 {
+            for i in 0..170 {
+                let id = i * 5;
+                let hash = ((id as u64) << 32) | u32::MAX as u64;
+                let slot = table.find_or_slot(hash, |s| s == id).unwrap_err();
+                table.insert_at(slot, id);
+            }
+            for i in 0..170 {
+                let id = i * 5;
+                assert_eq!(table.find_or_slot(u64::MAX, |s| s == id).ok(),
+                           Some(ExprId(SCRATCH_EXPR_BIT | id)));
+            }
+            table.clear_o1(850);
+            assert!(table.find_or_slot(u64::MAX, |_| panic!("stale ID")).is_err());
+        }
+        table.base = SCRATCH_EXPR_BIT;
+        let last = MAX_SCRATCH_EXPR_IDX as u32 - 1;
+        let vacant = table.find_or_slot(3, |_| true).unwrap_err();
+        table.insert_at(vacant, last);
+        assert_eq!(table.find_or_slot(3, |id| id == last).ok(),
+                   Some(ExprId(last | SCRATCH_EXPR_BIT)));
+        table.clear_o1(MAX_SCRATCH_EXPR_IDX);
+        assert_eq!(table.base, 1);
+        assert!(table.find_or_slot(3, |_| panic!("wrapped ID")).is_err());
+    }
+
+    #[test]
+    fn pending_and_local_applications_preserve_order_and_binder_depth() {
+        let a = GlobalArena::new();
+        let mut pool = ExprPool::new(&a);
+        let x = pool.mk_bvar(0);
+        let y = pool.mk_bvar(1);
+        let z = pool.mk_bvar(2);
+        let u = pool.mk_fvar(FVarId(1));
+        let v = pool.mk_fvar(FVarId(2));
+        let xy = pool.mk_app(x, y);
+        let vu = pool.mk_app(v, u);
+        let both = pool.mk_app(xy, x);
+        let expected = pool.mk_app(vu, v);
+        assert_eq!(pool.instantiate_fvars(both, &[u, v]), expected);
+        assert_eq!(pool.instantiate_bvars_with(both, 2, |_, i| [v, u][i]), expected);
+
+        // Plan the right leaf first, then fall back on the left binder.
+        // An open argument must be shifted under the binder only.
+        let lam = pool.mk_lam(NameId::ANONYMOUS, y, y, BinderInfo::Default);
+        let body = pool.mk_app(lam, x);
+        let shifted = pool.mk_lam(NameId::ANONYMOUS, u, z, BinderInfo::Default);
+        let expected = pool.mk_app(shifted, y);
+        assert_eq!(pool.instantiate_bvars_with(body, 2, |_, i| [y, u][i]), expected);
+        let closed = pool.mk_lam(NameId::ANONYMOUS, u, v, BinderInfo::Default);
+        let expected = pool.mk_app(closed, v);
+        assert_eq!(pool.instantiate_fvars(body, &[u, v]), expected);
+    }
+
+    #[test]
+    fn scratch_growth_preserves_cold_payloads_and_binder_identity() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let name = NameId::ANONYMOUS;
+        let v = pool.mk_bvar(0);
+        let text = pool.mk_str("abc");
+        let big = BigUint::from(1u32) << 160usize;
+        let nat = pool.mk_nat_big(&big);
+        let levels = [LevelId::ZERO; 3];
+        let c = pool.mk_const(name, &levels);
+        let app = pool.mk_app(c, v);
+        let lam = pool.mk_lam(name, c, app, BinderInfo::Default);
+        let term = pool.mk_let(name, c, lam, app, false);
+        for i in 0..1024 {
+            pool.mk_nat_u64(i);
+        }
+        assert_eq!(text, pool.mk_str("abc"));
+        assert_eq!(nat, pool.mk_nat_big(&big));
+        assert_eq!(c, pool.mk_const(name, &levels));
+        assert_eq!(app, pool.mk_app(c, v));
+        assert_eq!(lam, pool.mk_lam(name, c, app, BinderInfo::Implicit));
+        assert_eq!(term, pool.mk_let(name, c, lam, app, false));
+        assert_ne!(term, pool.mk_let(name, c, lam, app, true));
     }
 
     #[test]

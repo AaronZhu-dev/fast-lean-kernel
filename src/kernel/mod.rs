@@ -1472,7 +1472,10 @@ pub struct TcState<'a> {
 }
 
 impl<'a> TcState<'a> {
-    const PERSIST_SCRATCH_EXPR_LIMIT: usize = 393_216;
+    // End a reuse window before a routine declaration grows the pool
+    // past its 64K retained capacity. Leave a quarter for the last
+    // declaration. A larger declaration can still use the full arena.
+    const PERSIST_SCRATCH_EXPR_LIMIT: usize = 3 * (65_536 / 4);
     const PERSIST_LEVEL_LIMIT: usize = 65_536;
     const PERSIST_INFER_LIMIT: usize = 393_216;
     const PERSIST_WHNF_LIMIT: usize = 262_144;
