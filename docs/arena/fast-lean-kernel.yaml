@@ -13,17 +13,19 @@ description: |
 
   Key architectural components:
 
-  - **Value-domain explicit-stack Lazy NbE**: iterative weak-head normalization
-    (`whnf`), bidirectional type inference (`infer_type`), and value-level
-    definitional equality (`is_def_eq_val`) over compact 24-byte `NbeVal` nodes
-    with call-local tracing NbE GC and zero OS stack recursion.
-  - **Structural hash-consing**: cache-aligned 16-byte `ExprHot` terms, universe
-    levels, and hierarchical names interned in a shared `GlobalArena`, paired with
-    worker-local expression pools, NbE values/environments/spines, and scratch arenas.
-  - **Chunk-parallel scheduler**: lock-free continuous ascending chunk dispatch
-    (`check_arena_chunk_parallel`) across four worker threads (`-j 4`) with zero
-    upfront DAG construction, paired with a sharded monotonic cross-thread session
-    cache (`MonotonicSessionCache`) and exact declaration-order prefix visibility.
+  - **Unified single-value-domain `Val` engine**: bidirectional type checking
+    (`check`/`infer`), weak-head reduction (`core`/`whnf`/`iota`/`Quot`),
+    definitional equality (`eq`/`compute`), and inductive/quotient verification
+    all execute directly in one hash-consed `Val` space with flat 20-byte
+    zero-hash `Memo[v]` slots and hybrid inline/heap-backed stack execution.
+  - **Hot/cold structural arena**: cache-aligned 16-byte `ExprHot` terms, universe
+    levels, and hierarchical names interned in a shared `GlobalArena`, projected
+    into a compact 8-byte hot `SrcExpr` view with transparent `MData` stripping
+    and dense `by_name` lookup.
+  - **Lock-free group-parallel scheduler**: parallel verification across worker
+    threads (`-j 4`) over immutable `ProgramView` with exact declaration-order
+    prefix visibility and zero upfront DAG bottleneck, plus transactional
+    `V2Session` rollback for streaming `.olean` and `.kproof` workloads.
 
   It parses raw `lean4export` v3.1.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,

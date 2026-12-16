@@ -537,7 +537,7 @@ fn expr_mentions_const(arena: &GlobalArena, root: ExprId, target: NameId) -> boo
     false
 }
 
-fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
+pub(crate) fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
     matches!(
         decl,
         Decl::Definition {
@@ -1169,7 +1169,18 @@ impl OwnedProgram {
     }
 
     pub(crate) fn sync_exprs(&mut self, arena: &GlobalArena) -> R<()> {
-        let n = arena.expr_hot.len();
+        self.sync_exprs_up_to(arena, arena.expr_hot.len())
+    }
+
+    pub(crate) fn sync_exprs_up_to(&mut self, arena: &GlobalArena, limit: usize) -> R<()> {
+        let total = arena.expr_hot.len();
+        if limit > total {
+            return Err(V2Error::invalid(
+                "INVALID_EXPR_SYNC",
+                format!("sync limit {limit} exceeds arena expr count {total}"),
+            ));
+        }
+        let n = limit;
         if n >= MAX_28BIT {
             return Err(V2Error::declined(format!(
                 "expression count {n} exceeds 28-bit index limit"
@@ -1199,7 +1210,7 @@ impl OwnedProgram {
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
         let mut mdata_indices: Vec<usize> = Vec::new();
 
-        for (offset, hot) in arena.expr_hot[start..].iter().enumerate() {
+        for (offset, hot) in arena.expr_hot[start..n].iter().enumerate() {
             let idx = start + offset;
             let src = match hot.tag {
                 ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
@@ -1352,7 +1363,14 @@ impl OwnedProgram {
         if !mdata_indices.is_empty() || start > 0 {
             let strip_if_mdata = |id: u32| -> R<u32> {
                 if arena.expr_hot[id as usize].tag == ExprTag::MData {
-                    strip_mdata(arena, id)
+                    let inner = strip_mdata(arena, id)?;
+                    if (inner as usize) >= n {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                        ));
+                    }
+                    Ok(inner)
                 } else {
                     Ok(id)
                 }
@@ -1381,6 +1399,12 @@ impl OwnedProgram {
             }
             for idx in mdata_indices {
                 let inner = strip_mdata(arena, idx as u32)?;
+                if (inner as usize) >= n {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("MData target ExprId({inner}) exceeds synced prefix {n}"),
+                    ));
+                }
                 self.exprs[idx] = self.exprs[inner as usize];
             }
         }
@@ -1395,7 +1419,7 @@ impl OwnedProgram {
         decl_start: usize,
         policy: CheckPolicy,
     ) -> R<SyncWaveDelta> {
-        self.sync_decls_tracked(arena, decl_start, policy, None)
+        self.sync_decls_tracked(arena, decl_start, policy, None, None)
     }
 
     pub(crate) fn sync_decls_tracked(
@@ -1404,6 +1428,7 @@ impl OwnedProgram {
         decl_start: usize,
         policy: CheckPolicy,
         mut by_name_undo: Option<&mut Vec<(u32, u32)>>,
+        ephemeral_theorem_slots: Option<&FxHashSet<usize>>,
     ) -> R<SyncWaveDelta> {
         if arena.decls.len() >= PARTIAL_BIT as usize {
             return Err(V2Error::invalid(
@@ -1444,20 +1469,20 @@ impl OwnedProgram {
             if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
                 if (span.types_start as usize) < decl_start {
                     return Err(V2Error::invalid(
-                        "INVALID_IND_BLOCK",
+                        "INVALID_IND_BLOCK_SPAN",
                         "inductive block span starts before current wave",
                     ));
                 }
                 if span.types_start as usize == decl_idx {
                     if span.types_start >= span.types_end
-                        || span.types_end > span.ctors_start
+                        || span.types_end != span.ctors_start
                         || span.ctors_start > span.ctors_end
-                        || span.ctors_end > span.recs_start
+                        || span.ctors_end != span.recs_start
                         || span.recs_start > span.recs_end
                         || (span.recs_end as usize) > arena.decls.len()
                     {
                         return Err(V2Error::invalid(
-                            "INVALID_IND_BLOCK",
+                            "INVALID_IND_BLOCK_SPAN",
                             "malformed inductive block span",
                         ));
                     }
@@ -1619,7 +1644,7 @@ impl OwnedProgram {
                             | Decl::Opaque { .. }
                             | Decl::Quot { .. } => {
                                 return Err(V2Error::invalid(
-                                    "INVALID_IND_BLOCK",
+                                    "INVALID_IND_BLOCK_SPAN",
                                     "non-inductive declaration inside inductive block",
                                 ));
                             }
@@ -1811,14 +1836,21 @@ impl OwnedProgram {
                     register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+                    let kind = if ephemeral_theorem_slots
+                        .is_some_and(|set| set.contains(&decl_idx))
+                    {
+                        DeclKind::Axiom
+                    } else {
+                        let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+                        DeclKind::Thm(val_src)
+                    };
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     let group_id = self.groups.len() as u32;
                     self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
-                        kind: DeclKind::Thm(val_src),
+                        kind,
                         group: group_id,
                     });
                     self.groups.push(Group {
@@ -1911,7 +1943,7 @@ impl OwnedProgram {
 
         if self.first_decline.is_none() && block_idx != arena.inductive_blocks.len() {
             return Err(V2Error::invalid(
-                "UNCONSUMED_IND_BLOCK",
+                "INVALID_IND_BLOCK_SPAN",
                 "inductive block span did not align with declaration stream",
             ));
         }

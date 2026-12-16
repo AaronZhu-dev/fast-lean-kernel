@@ -1,7 +1,6 @@
 //! Issue #12: NDJSON v3.1.0 parser + Arena boundary, public API only, no overlap with in-crate unit
 //! tests. Expected values are derived from source comments and `docs/agents/NDJSON_SPEC_NOTES.md`.
 use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
-use fast_lean_kernel::arena::scratch::{GenMap, ScratchArena, ScratchMark};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::*;
 use num_bigint::BigUint;
@@ -159,43 +158,4 @@ fn inductive_block_spans_tile_decls_in_types_ctors_recs_order() {
     for p in blocks.windows(2) { assert_eq!((p[0].recs_end, p[0].ctors_end, p[0].recs_start), (p[1].types_start, p[0].types_end, p[0].ctors_end)); }
     let kind = |i: u32| match arena.get_decl(DeclId(i)) { Decl::Inductive(_) => 'I', Decl::Constructor(_) => 'C', Decl::Recursor(_) => 'R', _ => '?' };
     assert_eq!((0..arena.num_decls() as u32).map(kind).collect::<String>(), "IICCR");
-}
-
-#[test]
-fn gen_map_single_slot_table_evicts_home_slot_when_full() {
-    // cap == 1 => mask == 0: every key shares home slot 0. A full table evicts the home slot on
-    // `insert` (`len` stays at capacity), refuses in `try_insert`, and a stale-generation slot ends
-    // probe chains, so a cleared key never resurfaces after a new key takes its slot.
-    let mut map: GenMap<u32, u32> = GenMap::with_capacity_pow2(1);
-    assert_eq!((map.capacity(), map.generation(), map.is_empty()), (1, 1, true));
-    assert_eq!((map.insert(1, 10), map.try_insert(2, 20), map.insert(2, 20)), (None, Err((2, 20)), None));
-    assert_eq!((map.len(), map.get(&1), map.get(&2)), (1, None, Some(&20)));
-    map.clear_o1();
-    assert_eq!((map.generation(), map.len(), map.capacity(), map.get(&2), map.contains_key(&2)), (2, 0, 1, None, false));
-    assert_eq!(map.insert(2, 5), None);
-    *map.get_mut(&2).expect("re-inserted into the stale slot") = 6;
-    assert_eq!((map.get(&1), map.get(&2), map.len()), (None, Some(&6), 1));
-    for cap in [0, 3, 6, 12] { assert!(std::panic::catch_unwind(|| GenMap::<u8, u8>::with_capacity_pow2(cap)).is_err()); }
-}
-
-#[test]
-fn scratch_arena_nested_marks_roll_back_independently() {
-    // `mark` snapshots the four bump-buffer lengths and `rollback` truncates to them without touching
-    // caches; `reset_o1` ("keeping capacity") clears buffers + caches and bumps `reset_count`.
-    let mut scratch = ScratchArena::with_cache_capacities(4, 4, 4);
-    scratch.bytes.extend_from_slice(b"keep");
-    let outer = scratch.mark();
-    scratch.bytes.extend_from_slice(b"outer");
-    let inner = scratch.mark();
-    scratch.bytes.extend_from_slice(b"inner");
-    assert_eq!((inner.byte_len, inner.expr_len), (9, 0));
-    assert_eq!(scratch.whnf_cache.insert(1, 1), None);
-    scratch.rollback(inner);
-    assert_eq!((scratch.bytes.as_slice(), scratch.whnf_cache.get(&1)), (b"keepouter".as_slice(), Some(&1)));
-    scratch.rollback(outer);
-    scratch.rollback(outer);
-    scratch.clear_caches_o1();    assert_eq!((scratch.bytes.as_slice(), scratch.whnf_cache.get(&1), scratch.reset_count()), (b"keep".as_slice(), None, 0));
-    scratch.expr_buf = vec![ExprId(7); 1000];
-    scratch.reset_o1();
-    assert_eq!((scratch.mark(), scratch.expr_buf.capacity(), scratch.reset_count()), (ScratchMark { expr_len: 0, level_len: 0, val_len: 0, byte_len: 0 }, 1000, 1));
 }

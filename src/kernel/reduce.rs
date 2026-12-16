@@ -227,7 +227,12 @@ impl Check<'_> {
     #[inline]
     pub(crate) fn structure(&self, n: Name) -> Option<(Name, u32)> {
         let info = self.p.ind(n)?;
-        if info.rec || info.indices != 0 || info.ctors.len() != 1 {
+        if info.all.len() != 1
+            || info.nested != 0
+            || info.rec
+            || info.indices != 0
+            || info.ctors.len() != 1
+        {
             return None;
         }
         let ctor = info.ctors[0];

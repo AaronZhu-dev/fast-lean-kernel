@@ -1213,11 +1213,6 @@ fn valid_rich_arena_equivalent_across_1_4_8_threads() {
         assert_eq!(stats.unsafe_skipped, 0);
         assert_eq!(stats.trust_axioms, 0);
         assert_eq!(stats.inductive_blocks, 9);
-        if threads > 1 {
-            assert!(stats.dag_nodes > 0);
-            assert!(stats.dag_edges > 0);
-            assert!(stats.ideal_weighted_speedup > 1.0);
-        }
     }
 
     // Convenience helper
@@ -1383,10 +1378,11 @@ fn adversarial_unsafe_partial_and_trust_axioms_strict_arena() {
         let mut b = Builder::new();
         let d = b.name(&["badDef"]);
         let prop = b.prop();
+        let type0 = b.type0();
         b.arena.push_decl(Decl::Definition {
             name: d,
             level_params: Box::new([]),
-            ty: prop,
+            ty: type0,
             val: prop,
             hints: ReducibilityHints::Opaque,
             safety,
@@ -1395,8 +1391,11 @@ fn adversarial_unsafe_partial_and_trust_axioms_strict_arena() {
         let arena = b.finish();
         for threads in [1usize, 4, 8] {
             assert!(
-                matches!(check_arena_parallel(&arena, threads), KernelOutcome::Rejected(_)),
-                "{safety:?} def must be Rejected in StrictArena on {threads} threads"
+                matches!(
+                    check_arena_parallel(&arena, threads),
+                    KernelOutcome::Rejected(ref e) if e.code == "UNSAFE_DEF"
+                ),
+                "{safety:?} def must be Rejected(UNSAFE_DEF) in StrictArena on {threads} threads"
             );
         }
     }
@@ -1416,7 +1415,7 @@ fn adversarial_unsafe_partial_and_trust_axioms_strict_arena() {
         for threads in [1usize, 4, 8] {
             assert!(matches!(
                 check_arena_parallel(&arena, threads),
-                KernelOutcome::Rejected(_)
+                KernelOutcome::Rejected(ref e) if e.code == "UNSAFE_AXIOM"
             ));
         }
     }
@@ -1447,7 +1446,7 @@ fn adversarial_unsafe_partial_and_trust_axioms_strict_arena() {
         for threads in [1usize, 4, 8] {
             assert!(matches!(
                 check_arena_parallel(&arena, threads),
-                KernelOutcome::Rejected(_)
+                KernelOutcome::Rejected(ref e) if e.code == "UNSAFE_IND"
             ));
         }
     }
@@ -2386,872 +2385,6 @@ fn strict_arena_vs_olean_library_same_arena_and_mixed_unsafe_block() {
             "safe theorem referencing partially-unsafe inductive block must be Rejected(UNKNOWN_CONST) on {threads} threads, got {out:?}"
         );
     }
-}
-
-#[test]
-fn shrink_if_bloated_across_consecutive_declarations_remains_sound() {
-    use fast_lean_kernel::kernel::inductive::{check_inductive_block, InductiveBlockRef};
-    use fast_lean_kernel::kernel::{defeq, infer, whnf, ExprStore, KernelEnv, TcState};
-
-    let mut b = Builder::new();
-    let false_n = b.add_false();
-    let (_true_n, true_intro) = b.add_true();
-    let (eq_n, eq_refl) = b.add_eq();
-    let (nat_n, nat_zero, nat_succ, _nat_rec) = b.add_nat();
-    let (box_n, box_mk) = b.add_box_inductive();
-
-    let false_c = b.cnst(false_n, &[]);
-    let true_c = b.cnst(_true_n, &[]);
-    let intro_c = b.cnst(true_intro, &[]);
-    let nat_c = b.cnst(nat_n, &[]);
-    let zero_c = b.cnst(nat_zero, &[]);
-    let succ_c = b.cnst(nat_succ, &[]);
-    let l1 = b.l_succ(LevelId::ZERO);
-    let eq1 = b.cnst(eq_n, &[l1]);
-    let refl1 = b.cnst(eq_refl, &[l1]);
-    let box_rec_n = b.name(&["Box", "rec"]);
-    let box_mk_0 = b.cnst(box_mk, &[LevelId::ZERO]);
-    let box_0 = b.cnst(box_n, &[LevelId::ZERO]);
-    let box_rec_10 = b.cnst(box_rec_n, &[l1, LevelId::ZERO]);
-    let prop = b.prop();
-
-    let arena = b.finish();
-    let mut env = KernelEnv::new(&arena);
-    let mut tc = TcState::new(&arena);
-
-    // Check `False`, `True`, `Eq`, `Nat`, `Box` (persisting `Box`'s `result_level` into `env.persistent_levels`).
-    for (idx, span) in arena.inductive_blocks.iter().enumerate() {
-        tc.reset_for_decl(&env, &[]);
-        let types: Vec<_> = (span.types_start..span.types_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Inductive(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let ctors: Vec<_> = (span.ctors_start..span.ctors_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Constructor(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let recs: Vec<_> = (span.recs_start..span.recs_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Recursor(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let block_ref = InductiveBlockRef {
-            types: &types,
-            ctors: &ctors,
-            recs: &recs,
-        };
-        let mut summary = check_inductive_block(&env, &mut tc, &block_ref)
-            .unwrap_or_else(|e| panic!("inductive block {idx} failed: {e:?}"));
-        let persisted = env.persist_level(&tc.pool.levels, summary.raw_result_level);
-        for meta in &mut summary.ind_metas {
-            meta.result_level = persisted;
-        }
-        for (i, ind) in types.iter().enumerate() {
-            env.registered.insert(
-                ind.name,
-                fast_lean_kernel::types::DeclId(span.types_start + i as u32),
-            );
-            env.ind_metas.insert(ind.name, summary.ind_metas[i].clone());
-            env.external_views
-                .insert(ind.name, summary.external_views[i].clone());
-        }
-        for (i, ctor) in ctors.into_iter().enumerate() {
-            env.registered.insert(
-                ctor.name,
-                fast_lean_kernel::types::DeclId(span.ctors_start + i as u32),
-            );
-            env.ctors.insert(ctor.name, ctor);
-        }
-        for (i, rec) in recs.into_iter().enumerate() {
-            env.registered.insert(
-                rec.name,
-                fast_lean_kernel::types::DeclId(span.recs_start + i as u32),
-            );
-            env.recs.insert(rec.name, rec);
-        }
-    }
-
-    // Extreme declaration #1: bloat ALL pools (`ExprPool`, `ScratchInternTable`, `LevelPool`,
-    // `LocalCtx`, `ScratchArena` buffers & `GenMap` caches, and `TypedBumpArena` NbE buffers)
-    // past their `shrink_if_bloated()` thresholds, and seed stale cache entries.
-    tc.reset_for_decl(&env, &[]);
-    for i in 0..70_000u32 {
-        let e = tc.pool.mk_bvar(i + 100);
-        tc.scratch.expr_buf.push(e);
-        tc.scratch.whnf_cache.insert(e.0, true_c.0);
-        tc.scratch.infer_cache.insert(e.0, false_c.0);
-        tc.scratch.defeq_cache.insert((e.0, false_c.0), true);
-        let n_val = tc.nbe.alloc_val(whnf::NbeVal::Sort(LevelId::ZERO));
-        tc.nbe.alloc_env(whnf::NbeEnvFrame {
-            val: n_val,
-            prev: fast_lean_kernel::types::EnvId(u32::MAX),
-            len: i + 1,
-        });
-        tc.nbe.alloc_spine(whnf::NbeSpine {
-            arg: n_val,
-            prev: fast_lean_kernel::types::SpineId(u32::MAX),
-        });
-    }
-    // Also seed a poison key `(true_c.0, false_c.0) -> true` before reset!
-    tc.scratch.defeq_cache.insert((true_c.0, false_c.0), true);
-    tc.scratch.defeq_cache.insert((false_c.0, true_c.0), true);
-    tc.scratch.whnf_cache.insert(false_c.0, true_c.0);
-    tc.scratch.infer_cache.insert(intro_c.0, false_c.0);
-
-    let mut cur_lvl = LevelId::ZERO;
-    for i in 0..17_000u32 {
-        cur_lvl = tc.pool.levels.mk_succ(cur_lvl);
-        tc.scratch.level_buf.push(cur_lvl);
-        tc.scratch.bytes.push((i & 0xff) as u8);
-        let fv = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let fv_e = tc.pool.mk_fvar(fv);
-        let v = tc.nbe.alloc_val(whnf::NbeVal::NeutralFVar {
-            fvar: fv,
-            spine: fast_lean_kernel::types::SpineId(u32::MAX),
-        });
-        tc.scratch.val_buf.push(v);
-        let _ = fv_e;
-    }
-    let fvar_id_before_shrink = tc.local_ctx.next_fvar_id();
-    assert!(fvar_id_before_shrink >= 17_000);
-    assert!(tc.pool.scratch_len() > 65_536);
-    assert!(tc.scratch.defeq_cache.capacity() > (1 << 17));
-    assert!(tc.scratch.whnf_cache.capacity() > (1 << 17));
-    assert!(tc.scratch.infer_cache.capacity() > (1 << 17));
-
-    // Trigger `reset_for_decl` -> `shrink_if_bloated()` across every component!
-    tc.reset_for_decl(&env, &[]);
-
-    assert_eq!(tc.pool.scratch_len(), 0);
-    assert!(tc.local_ctx.is_empty());
-    assert_eq!(
-        tc.local_ctx.next_fvar_id(),
-        fvar_id_before_shrink,
-        "LocalCtx FVarId monotonicity MUST survive shrink_if_bloated"
-    );
-    assert!(tc.scratch.defeq_cache.capacity() <= (1 << 14));
-    assert!(tc.scratch.whnf_cache.capacity() <= (1 << 13));
-    assert!(tc.scratch.infer_cache.capacity() <= (1 << 14));
-    assert_eq!(tc.scratch.defeq_cache.get(&(true_c.0, false_c.0)), None);
-    assert_eq!(tc.scratch.whnf_cache.get(&false_c.0), None);
-    assert_eq!(tc.scratch.infer_cache.get(&intro_c.0), None);
-
-    // Consecutive declaration #2 (post-shrink): polymorphic inductive `Box.rec` reduction + `Eq`
-    // verifies `persistent_levels`, `ExprPool`, `LevelPool`, `GenMap`, and `TypedBumpArena` all re-grow cleanly.
-    {
-        let box_nat = tc.pool.mk_app(box_0, nat_c);
-        let boxed_zero = tc.pool.mk_app(box_mk_0, nat_c);
-        let boxed_zero = tc.pool.mk_app(boxed_zero, zero_c);
-        let mot = tc
-            .pool
-            .mk_lam(NameId::ANONYMOUS, box_nat, nat_c, BinderInfo::Default);
-        let b0 = tc.pool.mk_bvar(0);
-        let minor = tc.pool.mk_lam(NameId::ANONYMOUS, nat_c, b0, BinderInfo::Default);
-        let rec_app = tc.pool.mk_app(box_rec_10, nat_c);
-        let rec_app = tc.pool.mk_app(rec_app, mot);
-        let rec_app = tc.pool.mk_app(rec_app, minor);
-        let rec_app = tc.pool.mk_app(rec_app, boxed_zero);
-        let ty = infer::infer_type(&env, &mut tc, rec_app).expect("infer Box.rec post-shrink");
-        assert!(defeq::is_def_eq(&env, &mut tc, ty, nat_c).unwrap());
-        let w = whnf::whnf(&env, &mut tc, rec_app).expect("whnf Box.rec post-shrink");
-        let w_hot = tc.pool.get_expr(tc.pool.strip_mdata(w)).unwrap();
-        assert_eq!(w_hot.tag, fast_lean_kernel::types::ExprTag::Const);
-        assert_eq!(
-            fast_lean_kernel::types::NameId(w_hot.a),
-            nat_zero,
-            "Box.rec must reduce to Nat.zero post-shrink"
-        );
-        assert!(defeq::is_def_eq(&env, &mut tc, w, zero_c).unwrap());
-        assert!(defeq::is_def_eq(&env, &mut tc, rec_app, zero_c).unwrap());
-    }
-
-    // Consecutive declaration #3 (post-shrink): open term under fresh `LocalCtx` binders
-    // and soundness negative checks (must NOT reuse pre-shrink poisoned cache or confuse FVars).
-    tc.reset_for_decl(&env, &[]);
-    {
-        let fv1 = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let fv2 = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        assert!(fv1.0 >= fvar_id_before_shrink && fv2.0 > fv1.0);
-        let fv1_e = tc.pool.mk_fvar(fv1);
-        let fv2_e = tc.pool.mk_fvar(fv2);
-        let s1 = tc.pool.mk_app(succ_c, fv1_e);
-        let s2 = tc.pool.mk_app(succ_c, fv2_e);
-        assert!(
-            !defeq::is_def_eq(&env, &mut tc, s1, s2).unwrap(),
-            "distinct post-shrink FVars must NOT be defeq"
-        );
-        assert!(
-            !defeq::is_def_eq(&env, &mut tc, true_c, false_c).unwrap(),
-            "True and False must NOT be defeq post-shrink"
-        );
-        let intro_ty = infer::infer_type(&env, &mut tc, intro_c).unwrap();
-        assert!(defeq::is_def_eq(&env, &mut tc, intro_ty, true_c).unwrap());
-        assert!(!defeq::is_def_eq(&env, &mut tc, intro_ty, false_c).unwrap());
-    }
-
-    // Consecutive declaration #4 (post-shrink): valid `Eq.refl` + invalid `Eq.refl` after re-shrink.
-    tc.reset_for_decl(&env, &[]);
-    {
-        let eq_1 = tc.pool.mk_app(eq1, nat_c);
-        let eq_1 = tc.pool.mk_app(eq_1, zero_c);
-        let eq_1 = tc.pool.mk_app(eq_1, zero_c);
-        let refl_zero = tc.pool.mk_app(refl1, nat_c);
-        let refl_zero = tc.pool.mk_app(refl_zero, zero_c);
-        let refl_ty = infer::infer_type(&env, &mut tc, refl_zero).unwrap();
-        assert!(defeq::is_def_eq(&env, &mut tc, refl_ty, eq_1).unwrap());
-
-        let one_c = tc.pool.mk_app(succ_c, zero_c);
-        let bad_eq = tc.pool.mk_app(eq1, nat_c);
-        let bad_eq = tc.pool.mk_app(bad_eq, one_c);
-        let bad_eq = tc.pool.mk_app(bad_eq, zero_c);
-        assert!(!defeq::is_def_eq(&env, &mut tc, refl_ty, bad_eq).unwrap());
-        let _ = prop;
-    }
-}
-
-#[test]
-fn wave1_p3_nat_binop_arg1_first_operand_order_and_stuck_arg1() {
-    use fast_lean_kernel::kernel::{defeq, whnf, KernelEnv, TcState};
-
-    let mut b = Builder::new();
-    let (_true_n, true_intro) = b.add_true();
-    let (eq_n, eq_refl) = b.add_eq();
-    let (nat_n, _nat_zero, _nat_succ, _nat_rec) = b.add_nat();
-
-    let nat_c = b.cnst(nat_n, &[]);
-    let nat_to_nat = b.pi(&[nat_c], nat_c);
-    let nat2_to_nat = b.pi(&[nat_c, nat_c], nat_c);
-    let l1 = b.l_succ(LevelId::ZERO);
-    let eq1 = b.cnst(eq_n, &[l1]);
-    let refl1 = b.cnst(eq_refl, &[l1]);
-
-    // Register Nat.sub and Nat.pow as Safe Regular(0) Definitions (matching Lean 4),
-    // backed by opaque impl axioms, plus an opaque Nat -> Nat axiom.
-    let sub_n = b.name(&["Nat", "sub"]);
-    let pow_n = b.name(&["Nat", "pow"]);
-    let sub_impl_n = b.name(&["subImpl"]);
-    let pow_impl_n = b.name(&["powImpl"]);
-    let fn_ax_n = b.name(&["fn_ax"]);
-    for n in [sub_impl_n, pow_impl_n] {
-        b.arena.push_decl(Decl::Axiom {
-            name: n,
-            level_params: Box::new([]),
-            ty: nat2_to_nat,
-            is_unsafe: false,
-        });
-    }
-    let b0 = b.bvar(0);
-    let b1 = b.bvar(1);
-    for (n, impl_n) in [(sub_n, sub_impl_n), (pow_n, pow_impl_n)] {
-        let impl_c = b.cnst(impl_n, &[]);
-        let body = b.app(impl_c, &[b1, b0]);
-        let val = b.lam(&[nat_c, nat_c], body);
-        b.arena.push_decl(Decl::Definition {
-            name: n,
-            level_params: Box::new([]),
-            ty: nat2_to_nat,
-            val,
-            hints: ReducibilityHints::Regular(0),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n]),
-        });
-    }
-    b.arena.push_decl(Decl::Axiom {
-        name: fn_ax_n,
-        level_params: Box::new([]),
-        ty: nat_to_nat,
-        is_unsafe: false,
-    });
-
-    // Unfoldable `Regular(0)` definitions (NOT `LitNat`, forcing `arg1_first = true`!)
-    let lit0 = b.arena.intern_nat_u64(0);
-    let lit2 = b.arena.intern_nat_u64(2);
-    let lit3 = b.arena.intern_nat_u64(3);
-    let lit7 = b.arena.intern_nat_u64(7);
-    let lit8 = b.arena.intern_nat_u64(8);
-    let lit9 = b.arena.intern_nat_u64(9);
-    let lit10 = b.arena.intern_nat_u64(10);
-
-    let d2_n = b.name(&["d2"]);
-    let d3_n = b.name(&["d3"]);
-    let d10_n = b.name(&["d10"]);
-    for (n, v) in [(d2_n, lit2), (d3_n, lit3), (d10_n, lit10)] {
-        b.arena.push_decl(Decl::Definition {
-            name: n,
-            level_params: Box::new([]),
-            ty: nat_c,
-            val: v,
-            hints: ReducibilityHints::Regular(0),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n]),
-        });
-    }
-
-    let sub_c = b.cnst(sub_n, &[]);
-    let pow_c = b.cnst(pow_n, &[]);
-    let fn_ax_c = b.cnst(fn_ax_n, &[]);
-    let d2_c = b.cnst(d2_n, &[]);
-    let d3_c = b.cnst(d3_n, &[]);
-    let d10_c = b.cnst(d10_n, &[]);
-
-    let sub_d3_10 = b.app(sub_c, &[d3_c, lit10]);
-    let sub_d10_3 = b.app(sub_c, &[d10_c, lit3]);
-    let pow_d2_3 = b.app(pow_c, &[d2_c, lit3]);
-    let pow_d3_2 = b.app(pow_c, &[d3_c, lit2]);
-    let stuck_arg1 = b.app(fn_ax_c, &[lit0]);
-    let sub_d10_stuck = b.app(sub_c, &[d10_c, stuck_arg1]);
-
-    // Positive equality theorems checked across 1, 4, 8 threads
-    for (tname, lhs, rhs) in [
-        ("sub_underflow", sub_d3_10, lit0),
-        ("sub_ok", sub_d10_3, lit7),
-        ("pow_2_3", pow_d2_3, lit8),
-        ("pow_3_2", pow_d3_2, lit9),
-    ] {
-        let thm_n = b.name(&[tname]);
-        let ty = b.app(eq1, &[nat_c, lhs, rhs]);
-        let val = b.app(refl1, &[nat_c, rhs]);
-        b.arena.push_decl(Decl::Theorem {
-            name: thm_n,
-            level_params: Box::new([]),
-            ty,
-            val,
-            all: Box::new([thm_n]),
-        });
-    }
-
-    let arena = b.finish();
-    for threads in [1usize, 4, 8] {
-        let outcome = check_arena_parallel(&arena, threads);
-        assert!(
-            matches!(outcome, KernelOutcome::Accepted),
-            "NatBinOp arg1-first theorems must pass on {threads} threads, got {outcome:?}"
-        );
-    }
-
-    // Direct WHNF / DefEq adversarial checks (operand order, underflow, stuck arg1)
-    let mut env = KernelEnv::new(&arena);
-    // Register everything sequentially by checking via sequential env? Build a quick env via check_arena_with_config?
-    // Register all decls in `env` by running `whnf` after populating `registered` from `arena`:
-    for (i, d) in arena.decls.iter().enumerate() {
-        env.registered
-            .insert(d.name(), fast_lean_kernel::types::DeclId(i as u32));
-    }
-    let mut tc = TcState::new(&arena);
-    assert_eq!(whnf::whnf(&env, &mut tc, sub_d3_10).unwrap(), lit0);
-    assert_eq!(whnf::whnf(&env, &mut tc, sub_d10_3).unwrap(), lit7);
-    assert_eq!(whnf::whnf(&env, &mut tc, pow_d2_3).unwrap(), lit8);
-    assert_eq!(whnf::whnf(&env, &mut tc, pow_d3_2).unwrap(), lit9);
-    assert!(!defeq::is_def_eq(&env, &mut tc, sub_d3_10, lit7).unwrap());
-    assert!(!defeq::is_def_eq(&env, &mut tc, sub_d10_3, lit0).unwrap());
-    assert!(!defeq::is_def_eq(&env, &mut tc, pow_d2_3, lit9).unwrap());
-    assert!(!defeq::is_def_eq(&env, &mut tc, pow_d3_2, lit8).unwrap());
-    // With stuck `arg1` (`fn_ax 0`), `whnf_core` must NOT unfold `d10` and must preserve `(d10, fn_ax 0)`.
-    assert_eq!(whnf::whnf_core(&env, &mut tc, sub_d10_stuck).unwrap(), sub_d10_stuck);
-    let _ = true_intro;
-
-    // Swapped-operand false theorem MUST be Rejected!
-    let mut bad_arena = arena;
-    let bad_thm = bad_arena.intern_name_str(NameId::ANONYMOUS, "bad_sub_swapped");
-    let bad_ty = bad_arena.intern_app(eq1, nat_c);
-    let bad_ty = bad_arena.intern_app(bad_ty, sub_d3_10);
-    let bad_ty = bad_arena.intern_app(bad_ty, lit7);
-    let bad_val = bad_arena.intern_app(refl1, nat_c);
-    let bad_val = bad_arena.intern_app(bad_val, lit7);
-    bad_arena.push_decl(Decl::Theorem {
-        name: bad_thm,
-        level_params: Box::new([]),
-        ty: bad_ty,
-        val: bad_val,
-        all: Box::new([bad_thm]),
-    });
-    for threads in [1usize, 4, 8] {
-        let out = check_arena_parallel(&bad_arena, threads);
-        assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
-            "swapped Nat.sub(3, 10) = 7 must be Rejected on {threads} threads, got {out:?}"
-        );
-    }
-}
-
-#[test]
-fn wave1_p4_proj_shortcut_soundness_and_delta_struct_expr() {
-    use fast_lean_kernel::kernel::inductive::{check_inductive_block, InductiveBlockRef};
-    use fast_lean_kernel::kernel::{defeq, KernelEnv, TcState};
-
-    let mut b = Builder::new();
-    let (nat_n, _nat_zero, _nat_succ, _nat_rec) = b.add_nat();
-    let nat_c = b.cnst(nat_n, &[]);
-    let nat_to_nat = b.pi(&[nat_c], nat_c);
-    let type0 = b.type0();
-    let u = b.name(&["u"]);
-    let lu = b.l_param(u);
-    let sort_u = b.sort(lu);
-    let b0 = b.bvar(0);
-    let b1 = b.bvar(1);
-    let b2 = b.bvar(2);
-
-    // `FnPair : Type 0 | mk : (Nat -> Nat) -> Nat -> FnPair`
-    let fp_n = b.name(&["FnPair"]);
-    let fp_mk = b.name(&["FnPair", "mk"]);
-    let fp_rec = b.name(&["FnPair", "rec"]);
-    let fp_c = b.cnst(fp_n, &[]);
-    let fp_mk_c = b.cnst(fp_mk, &[]);
-    let mk_ty = b.pi(&[nat_to_nat, nat_c], fp_c);
-    let mot = b.pi(&[fp_c], sort_u);
-    let mk_10 = b.app(fp_mk_c, &[b1, b0]);
-    let minor_ret = b.app(b2, &[mk_10]);
-    let minor = b.pi(&[nat_to_nat, nat_c], minor_ret);
-    let rec_ret = b.app(b2, &[b0]);
-    let rec_ty = b.pi(&[mot, minor, fp_c], rec_ret);
-    let rhs_body = b.app(b2, &[b1, b0]);
-    let rhs = b.lam(&[mot, minor, nat_to_nat, nat_c], rhs_body);
-    b.arena.push_inductive_block(
-        vec![InductiveInfo {
-            name: fp_n,
-            level_params: Box::new([]),
-            ty: type0,
-            num_params: 0,
-            num_indices: 0,
-            all: Box::new([fp_n]),
-            ctors: Box::new([fp_mk]),
-            num_nested: 0,
-            is_rec: false,
-            is_unsafe: false,
-            is_reflexive: false,
-        }],
-        vec![ConstructorInfo {
-            name: fp_mk,
-            level_params: Box::new([]),
-            ty: mk_ty,
-            indep_ind: fp_n,
-            cidx: 0,
-            num_params: 0,
-            num_fields: 2,
-            is_unsafe: false,
-        }],
-        vec![RecursorInfo {
-            name: fp_rec,
-            level_params: Box::new([u]),
-            ty: rec_ty,
-            all: Box::new([fp_n]),
-            num_params: 0,
-            num_indices: 0,
-            num_motives: 1,
-            num_minors: 1,
-            rules: Box::new([RecursorRule {
-                ctor: fp_mk,
-                nfields: 2,
-                rhs,
-            }]),
-            k: false,
-            is_unsafe: false,
-        }],
-    );
-
-    let lit1 = b.arena.intern_nat_u64(1);
-    let lit5 = b.arena.intern_nat_u64(5);
-    let lit6 = b.arena.intern_nat_u64(6);
-    let lit7 = b.arena.intern_nat_u64(7);
-
-    let ax_pair_n = b.name(&["ax_pair"]);
-    b.arena.push_decl(Decl::Axiom {
-        name: ax_pair_n,
-        level_params: Box::new([]),
-        ty: fp_c,
-        is_unsafe: false,
-    });
-    let ax_pair_c = b.cnst(ax_pair_n, &[]);
-
-    let y_pair_n = b.name(&["y_pair"]);
-    b.arena.push_decl(Decl::Definition {
-        name: y_pair_n,
-        level_params: Box::new([]),
-        ty: fp_c,
-        val: ax_pair_c,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([y_pair_n]),
-    });
-
-    let const7_fn = b.lam(&[nat_c], lit7);
-    let const7_val = b.app(fp_mk_c, &[const7_fn, lit1]);
-    let const7_n = b.name(&["const7_pair"]);
-    b.arena.push_decl(Decl::Definition {
-        name: const7_n,
-        level_params: Box::new([]),
-        ty: fp_c,
-        val: const7_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([const7_n]),
-    });
-
-    let id_fn = b.lam(&[nat_c], b0);
-    let id_val = b.app(fp_mk_c, &[id_fn, lit1]);
-    let id_n = b.name(&["id_pair"]);
-    b.arena.push_decl(Decl::Definition {
-        name: id_n,
-        level_params: Box::new([]),
-        ty: fp_c,
-        val: id_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([id_n]),
-    });
-
-    let arena = b.finish();
-    assert!(matches!(check_arena(&arena), KernelOutcome::Accepted));
-
-    let mut env = KernelEnv::new(&arena);
-    let mut tc = TcState::new(&arena);
-    for span in &arena.inductive_blocks {
-        tc.reset_for_decl(&env, &[]);
-        let types: Vec<_> = (span.types_start..span.types_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Inductive(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let ctors: Vec<_> = (span.ctors_start..span.ctors_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Constructor(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let recs: Vec<_> = (span.recs_start..span.recs_end)
-            .map(|i| match &arena.decls[i as usize] {
-                Decl::Recursor(info) => info.clone(),
-                _ => unreachable!(),
-            })
-            .collect();
-        let block_ref = InductiveBlockRef {
-            types: &types,
-            ctors: &ctors,
-            recs: &recs,
-        };
-        let summary = check_inductive_block(&env, &mut tc, &block_ref).unwrap();
-        for (i, ind) in types.iter().enumerate() {
-            env.registered.insert(
-                ind.name,
-                fast_lean_kernel::types::DeclId(span.types_start + i as u32),
-            );
-            env.ind_metas.insert(ind.name, summary.ind_metas[i].clone());
-            env.external_views
-                .insert(ind.name, summary.external_views[i].clone());
-        }
-        for (i, c) in ctors.into_iter().enumerate() {
-            env.registered.insert(
-                c.name,
-                fast_lean_kernel::types::DeclId(span.ctors_start + i as u32),
-            );
-            env.ctors.insert(c.name, c);
-        }
-        for (i, r) in recs.into_iter().enumerate() {
-            env.registered.insert(
-                r.name,
-                fast_lean_kernel::types::DeclId(span.recs_start + i as u32),
-            );
-            env.recs.insert(r.name, r);
-        }
-    }
-    for (i, d) in arena.decls.iter().enumerate() {
-        env.registered
-            .entry(d.name())
-            .or_insert(fast_lean_kernel::types::DeclId(i as u32));
-    }
-
-    tc.reset_for_decl(&env, &[]);
-    let y_pair_c = tc.pool.mk_const(y_pair_n, &[]);
-    let const7_c = tc.pool.mk_const(const7_n, &[]);
-    let id_c = tc.pool.mk_const(id_n, &[]);
-
-    let proj_ax = tc.pool.mk_proj(fp_n, 0, ax_pair_c);
-    let proj_y = tc.pool.mk_proj(fp_n, 0, y_pair_c);
-    let app_ax_5 = tc.pool.mk_app(proj_ax, lit5);
-    let app_y_5 = tc.pool.mk_app(proj_y, lit5);
-    let app_y_6 = tc.pool.mk_app(proj_y, lit6);
-
-    // 1. Positive shortcut when `ax_pair` and `y_pair` are delta-equal (and `ax_pair` is an Axiom!):
-    //    succeeds WITHOUT reducing `Proj`.
-    assert!(defeq::is_def_eq(&env, &mut tc, app_ax_5, app_y_5).unwrap());
-    assert!(tc.scratch.whnf_cache.get(&proj_ax.0).is_none());
-    assert!(tc.scratch.whnf_cache.get(&proj_y.0).is_none());
-
-    // 2. Delta-equal `struct_expr`s with differing `args` MUST NOT falsely accept!
-    assert!(!defeq::is_def_eq(&env, &mut tc, app_ax_5, app_y_6).unwrap());
-
-    // 3. Identical `struct_expr` with differing `args` falls back to `Proj` reduction:
-    //    - `const7_pair.0 5 == const7_pair.0 6` -> `7 == 7` -> `true`
-    //    - `id_pair.0 5 == id_pair.0 6` -> `5 == 6` -> `false`
-    let proj_c7 = tc.pool.mk_proj(fp_n, 0, const7_c);
-    let c7_5 = tc.pool.mk_app(proj_c7, lit5);
-    let c7_6 = tc.pool.mk_app(proj_c7, lit6);
-    assert!(defeq::is_def_eq(&env, &mut tc, c7_5, c7_6).unwrap());
-
-    let proj_id = tc.pool.mk_proj(fp_n, 0, id_c);
-    let id_5 = tc.pool.mk_app(proj_id, lit5);
-    let id_6 = tc.pool.mk_app(proj_id, lit6);
-    assert!(!defeq::is_def_eq(&env, &mut tc, id_5, id_6).unwrap());
-
-    // 4. Differing `struct_expr`s (`const7_pair` vs `id_pair`) with same arg `5`: `7 != 5` -> `false`.
-    assert!(!defeq::is_def_eq(&env, &mut tc, c7_5, id_5).unwrap());
-}
-
-#[test]
-fn wave1_p5_elim_wrapper_and_p2_whnf_fast_path_exclusions() {
-    use fast_lean_kernel::kernel::{defeq, whnf, KernelEnv, TcState};
-    use fast_lean_kernel::kernel::SCRATCH_EXPR_BIT;
-
-    let mut b = Builder::new();
-    let (bool_n, bool_false, bool_true) = b.add_bool();
-    let (nat_n, _nat_zero, _nat_succ, nat_rec) = b.add_nat();
-    let (eq_n, eq_refl) = b.add_eq();
-    let bool_rec = b.name(&["Bool", "rec"]);
-    let nat_add = b.name(&["Nat", "add"]);
-    let nat_c = b.cnst(nat_n, &[]);
-    let bool_c = b.cnst(bool_n, &[]);
-    let true_c = b.cnst(bool_true, &[]);
-    let false_c = b.cnst(bool_false, &[]);
-    let l1 = b.l_succ(LevelId::ZERO);
-    let sort1 = b.sort(l1);
-    let eq1 = b.cnst(eq_n, &[l1]);
-    let refl1 = b.cnst(eq_refl, &[l1]);
-
-    let nat_to_nat = b.pi(&[nat_c], nat_c);
-    let nat2_to_nat = b.pi(&[nat_c, nat_c], nat_c);
-    let add_impl = b.name(&["addImpl"]);
-    b.arena.push_decl(Decl::Axiom {
-        name: add_impl,
-        level_params: Box::new([]),
-        ty: nat2_to_nat,
-        is_unsafe: false,
-    });
-    let add_impl_c = b.cnst(add_impl, &[]);
-    let b0_init = b.bvar(0);
-    let b1_init = b.bvar(1);
-    let add_body = b.app(add_impl_c, &[b1_init, b0_init]);
-    let add_val = b.lam(&[nat_c, nat_c], add_body);
-    b.arena.push_decl(Decl::Definition {
-        name: nat_add,
-        level_params: Box::new([]),
-        ty: nat2_to_nat,
-        val: add_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([nat_add]),
-    });
-
-    // `Pair : Type 0 | mk : (Nat -> Nat) -> Nat -> Pair`
-    let pair_n = b.name(&["Pair"]);
-    let pair_mk = b.name(&["Pair", "mk"]);
-    let pair_rec = b.name(&["Pair", "rec"]);
-    let pair_c = b.cnst(pair_n, &[]);
-    let pair_mk_c = b.cnst(pair_mk, &[]);
-    let u = b.name(&["u"]);
-    let lu = b.l_param(u);
-    let sort_u = b.sort(lu);
-    let b0 = b.bvar(0);
-    let b1 = b.bvar(1);
-    let b2 = b.bvar(2);
-    let b3 = b.bvar(3);
-    {
-        let mk_ty = b.pi(&[nat_to_nat, nat_c], pair_c);
-        let mot = b.pi(&[pair_c], sort_u);
-        let mk_10 = b.app(pair_mk_c, &[b1, b0]);
-        let minor_ret = b.app(b2, &[mk_10]);
-        let minor = b.pi(&[nat_to_nat, nat_c], minor_ret);
-        let rec_ret = b.app(b2, &[b0]);
-        let rec_ty = b.pi(&[mot, minor, pair_c], rec_ret);
-        let rhs_body = b.app(b2, &[b1, b0]);
-        let rhs = b.lam(&[mot, minor, nat_to_nat, nat_c], rhs_body);
-        b.arena.push_inductive_block(
-            vec![InductiveInfo {
-                name: pair_n,
-                level_params: Box::new([]),
-                ty: sort1,
-                num_params: 0,
-                num_indices: 0,
-                all: Box::new([pair_n]),
-                ctors: Box::new([pair_mk]),
-                num_nested: 0,
-                is_rec: false,
-                is_unsafe: false,
-                is_reflexive: false,
-            }],
-            vec![ConstructorInfo {
-                name: pair_mk,
-                level_params: Box::new([]),
-                ty: mk_ty,
-                indep_ind: pair_n,
-                cidx: 0,
-                num_params: 0,
-                num_fields: 2,
-                is_unsafe: false,
-            }],
-            vec![RecursorInfo {
-                name: pair_rec,
-                level_params: Box::new([u]),
-                ty: rec_ty,
-                all: Box::new([pair_n]),
-                num_params: 0,
-                num_indices: 0,
-                num_motives: 1,
-                num_minors: 1,
-                rules: Box::new([RecursorRule {
-                    ctor: pair_mk,
-                    nfields: 2,
-                    rhs,
-                }]),
-                k: false,
-                is_unsafe: false,
-            }],
-        );
-    }
-
-    // P5: `safeRegularBoolWrap` (Regular(0) wrapping `Bool.rec`), `opaqueBoolWrap` (Opaque),
-    // and `reg1000` (Regular(1000) == 7).
-    let bool_motive_ty = b.pi(&[bool_c], sort1);
-    let brec1 = b.cnst(bool_rec, &[l1]);
-    let m_false_ty = b.app(b0, &[false_c]);
-    let m_true_ty = b.app(b1, &[true_c]);
-    let wrap_ret = b.app(b3, &[b0]);
-    let wrap_ty = b.pi(&[bool_motive_ty, m_false_ty, m_true_ty, bool_c], wrap_ret);
-    let wrap_body = b.app(brec1, &[b3, b2, b1, b0]);
-    let wrap_val = b.lam(&[bool_motive_ty, m_false_ty, m_true_ty, bool_c], wrap_body);
-
-    let reg_wrap_n = b.name(&["safeRegularBoolWrap"]);
-    let opq_wrap_n = b.name(&["opaqueBoolWrap"]);
-    let reg1000_n = b.name(&["reg1000"]);
-    let lit1 = b.arena.intern_nat_u64(1);
-    let lit2 = b.arena.intern_nat_u64(2);
-    let lit3 = b.arena.intern_nat_u64(3);
-    let lit7 = b.arena.intern_nat_u64(7);
-    let lit9 = b.arena.intern_nat_u64(9);
-    let lit41 = b.arena.intern_nat_u64(41);
-    let lit42 = b.arena.intern_nat_u64(42);
-
-    b.arena.push_decl(Decl::Definition {
-        name: reg_wrap_n,
-        level_params: Box::new([]),
-        ty: wrap_ty,
-        val: wrap_val,
-        hints: ReducibilityHints::Regular(0),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([reg_wrap_n]),
-    });
-    b.arena.push_decl(Decl::Definition {
-        name: opq_wrap_n,
-        level_params: Box::new([]),
-        ty: wrap_ty,
-        val: wrap_val,
-        hints: ReducibilityHints::Opaque,
-        safety: DefinitionSafety::Safe,
-        all: Box::new([opq_wrap_n]),
-    });
-
-    let const_bool_motive = b.lam(&[bool_c], nat_c);
-    let reg_wrap_c = b.cnst(reg_wrap_n, &[]);
-    let opq_wrap_c = b.cnst(opq_wrap_n, &[]);
-    let sat_reg_true = b.app(reg_wrap_c, &[const_bool_motive, lit9, lit7, true_c]);
-    let sat_reg_false = b.app(reg_wrap_c, &[const_bool_motive, lit9, lit7, false_c]);
-    let sat_opq_true = b.app(opq_wrap_c, &[const_bool_motive, lit9, lit7, true_c]);
-
-    b.arena.push_decl(Decl::Definition {
-        name: reg1000_n,
-        level_params: Box::new([]),
-        ty: nat_c,
-        val: lit7,
-        hints: ReducibilityHints::Regular(1000),
-        safety: DefinitionSafety::Safe,
-        all: Box::new([reg1000_n]),
-    });
-    let reg1000_c = b.cnst(reg1000_n, &[]);
-
-    // P2a terms to verify NOT fast-pathed in `whnf` / `whnf_core`
-    let add_c = b.cnst(nat_add, &[]);
-    let add_x_y = b.app(add_c, &[b1, b0]);
-    let add_let_lam = b.lam(&[nat_c], add_x_y);
-    let let_fn = b.arena.intern_let(NameId::ANONYMOUS, nat_c, lit2, add_let_lam, false);
-    let app_let = b.app(let_fn, &[lit3]); // (let x := 2; fun y => x + y) 3 -> 5!
-    let lit5 = b.arena.intern_nat_u64(5);
-
-    let add_1_2 = b.app(add_c, &[lit1, lit2]);
-    let mdata_add = b.arena.intern_mdata(add_1_2); // MData(App(Nat.add, 1, 2)) -> 3!
-
-    // Recursor with extra arg (`spine_len = 5 > major_idx = 3` for `Bool.rec`)
-    let brec1_nat_to_nat = b.cnst(bool_rec, &[l1]);
-    let bool_motive_fn = b.lam(&[bool_c], nat_to_nat);
-    let add_b0_1 = b.app(add_c, &[b0, lit1]);
-    let fn_add_1 = b.lam(&[nat_c], add_b0_1);
-    let fn_id = b.lam(&[nat_c], b0);
-    let rec_extra = b.app(brec1_nat_to_nat, &[bool_motive_fn, fn_id, fn_add_1, true_c, lit41]); // -> 42!
-
-    // `App(Proj(Pair, 0, Pair.mk (fun x => x + 1) 7), 41)` -> 42!
-    let pair_val = b.app(pair_mk_c, &[fn_add_1, lit7]);
-    let proj_pair_0 = b.arena.intern_proj(pair_n, 0, pair_val);
-    let proj_pair_1 = b.arena.intern_proj(pair_n, 1, pair_val);
-    let app_proj = b.app(proj_pair_0, &[lit41]);
-
-    // Check `check_arena_parallel` accepts the full arena with theorems exercising all cases
-    for (tname, lhs, rhs) in [
-        ("thm_p5_reg", sat_reg_true, reg1000_c),
-        ("thm_p5_opq", sat_opq_true, reg1000_c),
-        ("thm_p2_app_let", app_let, lit5),
-        ("thm_p2_mdata_add", mdata_add, lit3),
-        ("thm_p2_rec_extra", rec_extra, lit42),
-        ("thm_p2_app_proj", app_proj, lit42),
-    ] {
-        let tn = b.name(&[tname]);
-        let ty = b.app(eq1, &[nat_c, lhs, rhs]);
-        let val = b.app(refl1, &[nat_c, rhs]);
-        b.arena.push_decl(Decl::Theorem {
-            name: tn,
-            level_params: Box::new([]),
-            ty,
-            val,
-            all: Box::new([tn]),
-        });
-    }
-
-    let arena = b.finish();
-    for threads in [1usize, 4, 8] {
-        assert!(matches!(
-            check_arena_parallel(&arena, threads),
-            KernelOutcome::Accepted
-        ));
-    }
-
-    let mut env = KernelEnv::new(&arena);
-    for (i, d) in arena.decls.iter().enumerate() {
-        env.registered
-            .insert(d.name(), fast_lean_kernel::types::DeclId(i as u32));
-        if let Decl::Recursor(r) = d {
-            env.recs.insert(r.name, r.clone());
-        } else if let Decl::Constructor(c) = d {
-            env.ctors.insert(c.name, c.clone());
-        }
-    }
-    let mut tc = TcState::new(&arena);
-
-    assert_eq!(whnf::whnf_core(&env, &mut tc, app_let).unwrap(), lit5);
-    assert_eq!(whnf::whnf_core(&env, &mut tc, mdata_add).unwrap(), lit3);
-    assert_eq!(whnf::whnf_core(&env, &mut tc, rec_extra).unwrap(), lit42);
-    assert_eq!(whnf::whnf_core(&env, &mut tc, app_proj).unwrap(), lit42);
-
-    // P2b global ID preservation through `whnf_core`: reducing `Proj(Pair, 1, pair_val)` returns `lit7` directly!
-    let proj_res = whnf::whnf_core(&env, &mut tc, proj_pair_1).unwrap();
-    assert_eq!(proj_res, lit7);
-    assert_eq!(proj_res.0 & SCRATCH_EXPR_BIT, 0);
-
-    // P5 negative check
-    assert!(!defeq::is_def_eq(&env, &mut tc, sat_reg_false, reg1000_c).unwrap());
-    let _ = nat_rec;
 }
 
 #[test]
@@ -5549,8 +4682,8 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
     for threads in [1usize, 4, 8] {
         let out = check_arena_parallel(&bad_arena, threads);
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "IND_BAD_NESTED"),
-            "negative lambda wrapper MUST reject with IND_BAD_NESTED on {threads} threads, got {out:?}"
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "NEG_OCCURRENCE"),
+            "negative lambda wrapper MUST reject with NEG_OCCURRENCE on {threads} threads, got {out:?}"
         );
     }
 }
@@ -5785,15 +4918,16 @@ fn issue197_lazy_type_annotations_and_lazy_persistent_levels_parallel_parity() {
     for threads in [1usize, 4, 8] {
         let out = check_arena_parallel(&used_poison_arena, threads);
         assert!(
-            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "IND_BAD_RECURSOR"),
-            "used poisoned outParam MUST reject with IND_BAD_RECURSOR on {threads} threads, got {out:?}"
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "INVALID_REC_TYPE"),
+            "used poisoned outParam MUST reject with INVALID_REC_TYPE on {threads} threads, got {out:?}"
         );
     }
 }
 
 #[test]
 fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
-    use fast_lean_kernel::kernel::decl::{topo_sort_olean_arena, IncrementalCheckSession};
+    use fast_lean_kernel::kernel::decl::topo_sort_olean_arena;
+    use fast_lean_kernel::kernel::V2Session;
 
     let build_base_and_upgrade = || {
         let mut b = Builder::new();
@@ -5851,7 +4985,7 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
     // 2. Incremental check (`IncrementalCheckSession::check_delta`) -> Accepted (parity!).
     let (mut inc_arena, review_idx, upgrade_inc) = build_base_and_upgrade();
     let base_ckpt = inc_arena.checkpoint();
-    let (session_res, _) = IncrementalCheckSession::new(&inc_arena, cfg);
+    let (session_res, _) = V2Session::from_arena(&inc_arena, cfg);
     let mut session = session_res.expect("base arena verifies");
 
     let saved_decl = inc_arena.decls[review_idx].clone();
@@ -5863,7 +4997,7 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
     );
 
     inc_arena.decls[review_idx] = saved_decl;
-    session.rollback_delta(None);
+    session.rollback_delta();
     inc_arena.rollback(base_ckpt);
 
     // 3. Genuine external cycle through an inductive block (`ReviewTruth -> CycleInd.mk -> ReviewTruth`)
@@ -5957,7 +5091,7 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
         }],
     );
 
-    let (cyc_sess_res, _) = IncrementalCheckSession::new(&cyc_builder.arena, cfg);
+    let (cyc_sess_res, _) = V2Session::from_arena(&cyc_builder.arena, cfg);
     let mut cyc_sess = cyc_sess_res.expect("acyclic base with CycInd verifies");
 
     // Upgrade `ReviewTruthMono` to reference `CycInd`, closing `ReviewTruthMono -> CycInd (unit) -> ReviewTruthMono`.
@@ -5980,8 +5114,9 @@ fn incremental_axiom_upgrade_referencing_nat_rec_matches_full_check() {
 #[test]
 fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
     use fast_lean_kernel::kernel::decl::{
-        topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, IncrementalCheckSession,
+        topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
     };
+    use fast_lean_kernel::kernel::V2Session;
 
     let mut b = Builder::new();
     let prop = b.sort(LevelId::ZERO);
@@ -6082,7 +5217,7 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
     };
-    let (sess_res, _) = IncrementalCheckSession::new(&b.arena, cfg);
+    let (sess_res, _) = V2Session::from_arena(&b.arena, cfg);
     let mut session = sess_res.expect("base with Box + h_base + wrap_h verifies");
     let base_ckpt = b.arena.checkpoint();
     let orig_h_base = b.arena.decls[h_base_idx].clone();
@@ -6142,7 +5277,7 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
 
     // Roll back and verify an ill-typed upgraded base theorem is rejected BEFORE any dependent
     // delta declaration executes or unfolds it.
-    session.rollback_delta(None);
+    session.rollback_delta();
     b.arena.decls[h_base_idx] = orig_h_base;
     b.arena.decl_meta[h_base_idx] = orig_h_meta;
     b.arena.rollback(base_ckpt);
@@ -6172,7 +5307,7 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
     );
 
     // Full-arena parity check on the valid upgraded arena (`topo_sort_olean_arena + check_arena_with_config`).
-    session.rollback_delta(None);
+    session.rollback_delta();
     b.arena.decls[h_base_idx] = Decl::Theorem {
         name: h_base_n,
         level_params: Box::new([]),
@@ -7584,7 +6719,7 @@ fn rat_inst_encodable_and_rec_unfolds_theorem_major() {
 #[test]
 fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
     use fast_lean_kernel::arena::intern::InductiveBlockSpan;
-    use fast_lean_kernel::kernel::decl::IncrementalCheckSession;
+    use fast_lean_kernel::kernel::V2Session;
     use fast_lean_kernel::sched::dag::DeclDag;
 
     // 1. Out-of-bounds ExprId in declaration must return Err(INVALID_EXPR) from `from_arena_range`
@@ -7597,7 +6732,7 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 64,
     };
-    let (sess_res, _) = IncrementalCheckSession::new(&b1.arena, cfg);
+    let (sess_res, _) = V2Session::from_arena(&b1.arena, cfg);
     let mut sess1 = sess_res.expect("valid base arena verifies");
 
     let bad_ax = b1.name(&["BadOobExpr"]);
@@ -7630,7 +6765,7 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
     //    both directly and through `IncrementalCheckSession::check_delta`.
     let mut b3 = Builder::new();
     b3.add_false();
-    let (sess3_res, _) = IncrementalCheckSession::new(&b3.arena, cfg);
+    let (sess3_res, _) = V2Session::from_arena(&b3.arena, cfg);
     let mut sess3 = sess3_res.expect("valid base arena verifies");
     b3.arena.inductive_blocks.push(InductiveBlockSpan {
         types_start: 50,
@@ -7837,51 +6972,9 @@ fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
 #[test]
 fn p2_monotonic_worker_cache_soundness_and_level_param_isolation() {
     use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
-    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
-    use fast_lean_kernel::types::{DeclId, LevelNode};
+    use fast_lean_kernel::types::LevelNode;
 
-    // 1. Direct `TcState` defense-in-depth test (without `check_common_header`):
-    //    `Sort(u)` cached under `[u]` MUST NOT leak when `allowed_level_params` changes to `[]`,
-    //    while closed `Sort(0)` DOES persist across the `allowed_level_params` change.
-    {
-        let mut b = Builder::new();
-        let u_name = b.name(&["u"]);
-        let l_u = b.arena.intern_level(LevelNode::Param(u_name));
-        let sort_0 = b.prop();
-        let sort_u = b.arena.intern_sort(l_u);
-        let arena = b.finish();
-        let env = KernelEnv::new(&arena);
-        let mut tc = TcState::new(&arena);
-
-        tc.set_decl_context(10, DeclId(10));
-        tc.prepare_for_monotonic_decl(&env, &[u_name]);
-        assert!(infer::infer_type(&env, &mut tc, sort_0).is_ok());
-        assert!(infer::infer_type(&env, &mut tc, sort_u).is_ok());
-        tc.mark_decl_succeeded();
-
-        // Advance monotonically and drop `u` from `allowed_level_params`.
-        tc.set_decl_context(11, DeclId(11));
-        tc.prepare_for_monotonic_decl(&env, &[]);
-        // Closed zero-level-param `sort_0` stays cached in `infer_cache`!
-        assert!(
-            tc.scratch.infer_cache.get(&sort_0.0).is_some(),
-            "closed Sort(0) must persist in infer_cache across monotonic decls"
-        );
-        // Polymorphic `sort_u` MUST be rejected with UNDECLARED_LEVEL_PARAM!
-        let err = infer::infer_type(&env, &mut tc, sort_u)
-            .expect_err("Sort(u) must not leak across allowed_level_params change");
-        assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM", "err={err:?}");
-
-        // After an error (without `mark_decl_succeeded`), next monotonic prepare must full-reset.
-        tc.set_decl_context(12, DeclId(12));
-        tc.prepare_for_monotonic_decl(&env, &[]);
-        assert!(
-            tc.scratch.infer_cache.is_empty(),
-            "unmarked failed decl must force full reset_for_decl"
-        );
-    }
-
-    // 2. End-to-end arena test: Decl 0 valid with `[u]`, Decl 1 uses same `Sort(u)` with `[]`.
+    // End-to-end arena test: Decl 0 valid with `[u]`, Decl 1 uses same `Sort(u)` with `[]`.
     {
         let mut b = Builder::new();
         let u_name = b.name(&["u"]);

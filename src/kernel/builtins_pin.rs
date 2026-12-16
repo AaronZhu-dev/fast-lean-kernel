@@ -21,23 +21,100 @@
 
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::arena::intern::GlobalArena;
-use crate::kernel::defeq::is_def_eq;
-use crate::kernel::expr_pool::ExprStore;
-use crate::kernel::inductive::{
-    compute_structure_eta_info, level_is_zero_in, ExternalInductiveView, InductiveMetadata,
-};
-use crate::kernel::infer::infer_type;
-use crate::kernel::level::LevelPool;
-use crate::kernel::quot::{
-    name_matches_str_path, name_to_string, validate_eq_prereq, validate_quot_decl, QuotEnvState,
-};
-use crate::kernel::whnf::{unwrap_app_spine_into, whnf};
-use crate::kernel::{CheckPolicy, KernelEnv, ParallelEnv, TcState};
+use std::borrow::Cow;
+
+use crate::arena::intern::{GlobalArena, WellKnownNames};
 use crate::types::{
-    BinderInfo, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId, LevelNode,
-    NameId, QuotKind,
+    Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId, LevelNode, NameId,
+    NameNode, QuotKind, ReducibilityHints,
 };
+
+use super::compute::SharedNaturals;
+use super::level::{Levels, U};
+use super::nat::{NatOp, Primitives};
+use super::source::{
+    CtorEntry, DeclEntry, DeclKind, IndEntry, Lists, OwnedProgram, ProgramView, RecEntry,
+    RecRuleEntry, SrcExpr, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+};
+use super::{Check, Scope, Val, ABS, V};
+
+/// Formats an interned `NameId` as a dotted string (cycle-guarded).
+fn name_to_string(arena: &GlobalArena, name: NameId) -> String {
+    super::readback::format_name(arena, name)
+}
+
+/// Returns `true` iff `name` is an exact `NameNode::Str` chain matching `path` rooted at `Anonymous`.
+fn name_matches_str_path(arena: &GlobalArena, name: NameId, path: &[&str]) -> bool {
+    let mut cur = name;
+    for seg in path.iter().rev() {
+        let Some(node) = arena.names.get(cur.0 as usize) else {
+            return false;
+        };
+        match node {
+            NameNode::Str { parent, s } if s.as_ref() == *seg => {
+                cur = *parent;
+            }
+            NameNode::Anonymous | NameNode::Str { .. } | NameNode::Num { .. } => return false,
+        }
+    }
+    matches!(arena.names.get(cur.0 as usize), Some(NameNode::Anonymous))
+}
+
+/// Lightweight arena level checker backed directly by `kernel_v2::level::Levels`.
+struct LevelPool<'a> {
+    arena: &'a GlobalArena,
+    levels: Levels,
+}
+
+impl<'a> LevelPool<'a> {
+    fn from_arena(arena: &'a GlobalArena) -> Self {
+        Self {
+            arena,
+            levels: Levels::new(),
+        }
+    }
+
+    fn eval_level(&mut self, l: LevelId) -> Option<U> {
+        let mut stack: Vec<(LevelId, bool)> = vec![(l, false)];
+        let mut vals: FxHashMap<LevelId, U> = FxHashMap::default();
+        while let Some((cur, done)) = stack.pop() {
+            if vals.contains_key(&cur) {
+                continue;
+            }
+            let node = *self.arena.levels.get(cur.0 as usize)?;
+            if !done {
+                match node {
+                    LevelNode::Zero => {
+                        vals.insert(cur, 0);
+                    }
+                    LevelNode::Param(n) => {
+                        let u = self.levels.param(n.0);
+                        vals.insert(cur, u);
+                    }
+                    LevelNode::Succ(a) => {
+                        stack.push((cur, true));
+                        stack.push((a, false));
+                    }
+                    LevelNode::Max(a, b) | LevelNode::IMax(a, b) => {
+                        stack.push((cur, true));
+                        stack.push((b, false));
+                        stack.push((a, false));
+                    }
+                }
+            } else {
+                let u = match node {
+                    LevelNode::Succ(a) => self.levels.succ(vals[&a]),
+                    LevelNode::Max(a, b) => self.levels.max(vals[&a], vals[&b]),
+                    LevelNode::IMax(a, b) => self.levels.imax(vals[&a], vals[&b]),
+                    LevelNode::Zero | LevelNode::Param(_) => unreachable!(),
+                };
+                vals.insert(cur, u);
+            }
+        }
+        vals.get(&l).copied()
+    }
+}
 
 /// Canonical list of all Lean 4 built-in primitive names audited under `--verify-builtins`.
 ///
@@ -535,38 +612,35 @@ fn is_const_no_levels(arena: &GlobalArena, e: ExprId, name: NameId) -> bool {
 }
 
 fn level_is_zero(pool: &mut LevelPool<'_>, l: LevelId) -> bool {
-    if (l.0 as usize) >= pool.len() {
+    let Some(u) = pool.eval_level(l) else {
         return false;
-    }
-    let s = pool.simplify(l);
-    pool.is_zero(s)
+    };
+    pool.levels.eq(u, 0).unwrap_or(false)
 }
 
 fn level_is_one(pool: &mut LevelPool<'_>, l: LevelId) -> bool {
-    if (l.0 as usize) >= pool.len() {
+    let Some(u) = pool.eval_level(l) else {
         return false;
-    }
-    let s = pool.simplify(l);
-    let (base, off) = pool.to_offset(s);
-    off == 1 && pool.is_zero(base)
+    };
+    let one = pool.levels.succ(0);
+    pool.levels.eq(u, one).unwrap_or(false)
 }
 
 fn level_is_param(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> bool {
-    if (l.0 as usize) >= pool.len() {
+    let Some(u) = pool.eval_level(l) else {
         return false;
-    }
-    let s = pool.simplify(l);
-    let (base, off) = pool.to_offset(s);
-    off == 0 && matches!(pool.get(base), LevelNode::Param(p) if p == param)
+    };
+    let p = pool.levels.param(param.0);
+    pool.levels.eq(u, p).unwrap_or(false)
 }
 
 fn level_is_param_succ(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> bool {
-    if (l.0 as usize) >= pool.len() {
+    let Some(u) = pool.eval_level(l) else {
         return false;
-    }
-    let s = pool.simplify(l);
-    let (base, off) = pool.to_offset(s);
-    off == 1 && matches!(pool.get(base), LevelNode::Param(p) if p == param)
+    };
+    let p = pool.levels.param(param.0);
+    let p1 = pool.levels.succ(p);
+    pool.levels.eq(u, p1).unwrap_or(false)
 }
 
 fn is_sort_zero(arena: &GlobalArena, pool: &mut LevelPool<'_>, e: ExprId) -> bool {
@@ -735,20 +809,20 @@ impl UInt32Repr {
     }
 
     /// Project a `UInt32` expression down to its underlying `Nat` value (`Fin.val`).
-    fn project_to_nat(self, tc: &mut TcState<'_>, u32_expr: ExprId) -> ExprId {
+    fn project_to_nat(self, tc: &mut PinTc<'_>, u32_expr: V) -> V {
         match self {
             UInt32Repr::BitVec {
                 u32_n,
                 bitvec_n,
                 fin_n,
             } => {
-                let bv = tc.pool.mk_proj(u32_n, 0, u32_expr);
-                let fin = tc.pool.mk_proj(bitvec_n, 0, bv);
-                tc.pool.mk_proj(fin_n, 0, fin)
+                let bv = tc.mk_proj(u32_n, 0, u32_expr);
+                let fin = tc.mk_proj(bitvec_n, 0, bv);
+                tc.mk_proj(fin_n, 0, fin)
             }
             UInt32Repr::Fin { u32_n, fin_n } => {
-                let fin = tc.pool.mk_proj(u32_n, 0, u32_expr);
-                tc.pool.mk_proj(fin_n, 0, fin)
+                let fin = tc.mk_proj(u32_n, 0, u32_expr);
+                tc.mk_proj(fin_n, 0, fin)
             }
         }
     }
@@ -1228,17 +1302,48 @@ fn check_eq_and_quot_family(
     let Decl::Inductive(eq_ind) = eq_d else {
         return Err(pin_err("`Eq` must be an inductive type"));
     };
-    validate_eq_prereq(arena, eq_ind)
-        .map_err(|e| pin_err(format!("`Eq` failed pin check: {e}")))?;
+    if eq_ind.is_unsafe
+        || eq_ind.level_params.len() != 1
+        || eq_ind.num_params != 2
+        || eq_ind.num_indices != 1
+        || eq_ind.all.len() != 1
+        || eq_ind.all[0] != eq_n
+        || eq_ind.ctors.len() != 1
+        || !name_matches_str_path(arena, eq_ind.ctors[0], &["Eq", "refl"])
+    {
+        return Err(pin_err("`Eq` inductive metadata does not match canonical Eq"));
+    }
+    let (_, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
+    let Decl::Constructor(refl_info) = refl_d else {
+        return Err(pin_err("`Eq.refl` must be a constructor"));
+    };
+    if refl_info.is_unsafe
+        || refl_info.indep_ind != eq_n
+        || refl_info.level_params != eq_ind.level_params
+        || refl_info.num_params != 2
+        || refl_info.num_fields != 0
+    {
+        return Err(pin_err(
+            "`Eq.refl` constructor metadata does not match canonical Eq.refl",
+        ));
+    }
+
+    let pin_prog = PinProgram::from_arena(arena);
+    let view = pin_prog.view(arena);
+    let mut prim = Primitives::new(&view);
+    prim.ops.clear();
+    let naturals = SharedNaturals::default();
+    let mut checker = Check::new(&view, prim, &naturals);
+    checker.limit = u32::MAX;
+    checker.allow_partials = false;
+    checker
+        .quotient_eq()
+        .map_err(|e| pin_err(format!("`Eq` failed pin check: {:?}", e.into_outcome())))?;
 
     if !has_any_quot {
         return Ok(Some(eq_n));
     }
 
-    let mut qstate = QuotEnvState {
-        eq_name: Some(eq_n),
-        ..Default::default()
-    };
     for (expected_kind, label, slot) in [
         (QuotKind::Type, "Quot", q_type),
         (QuotKind::Ctor, "Quot.mk", q_ctor),
@@ -1250,7 +1355,6 @@ fn check_eq_and_quot_family(
         };
         let Decl::Quot {
             level_params,
-            ty,
             kind,
             ..
         } = decl
@@ -1265,8 +1369,22 @@ fn check_eq_and_quot_family(
                 kind
             )));
         }
-        validate_quot_decl(arena, name, level_params, *ty, *kind, &mut qstate)
-            .map_err(|e| pin_err(format!("`{label}` failed pin check: {e}")))?;
+        for i in 0..level_params.len() {
+            if level_params[i + 1..].contains(&level_params[i]) {
+                return Err(pin_err(format!("`{label}` has duplicate universe parameters")));
+            }
+        }
+        let d_entry = checker
+            .p
+            .get(name.0)
+            .ok_or_else(|| pin_err(format!("`{label}` missing from scoped program")))?;
+        let (_, env) = checker.fresh(d_entry);
+        let ty_v = checker
+            .eval(d_entry.ty, env)
+            .map_err(|e| pin_err(format!("`{label}` type eval failed: {:?}", e.into_outcome())))?;
+        checker
+            .quotient(d_entry, *kind, ty_v)
+            .map_err(|e| pin_err(format!("`{label}` failed pin check: {:?}", e.into_outcome())))?;
     }
 
     Ok(Some(eq_n))
@@ -1664,8 +1782,7 @@ fn check_acc_canonical<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
 ) -> Result<(NameId, NameId, NameId), KernelError> {
     let (acc_n, _, acc_d) = idx.require_path(arena, &["Acc"], "Acc")?;
     let (intro_n, _, intro_d) = idx.require_path(arena, &["Acc", "intro"], "Acc")?;
@@ -1810,92 +1927,71 @@ fn check_acc_canonical<'a>(
 
     // Symbolically verify `Acc.rec` iota rule at level `(1, 1)` (`Type 0 -> Type 0`):
     // `Acc.rec α r C step x (Acc.intro α r x h) ≡ step x h (fun y hr => Acc.rec α r C step y (h y hr))`
-    let saved = tc.local_ctx.len();
-    let l1 = tc.pool.levels.mk_succ(LevelId::ZERO);
-    let type0 = tc.pool.mk_sort(l1);
-    let prop = tc.pool.mk_sort(LevelId::ZERO);
-    let fv_alpha = tc.local_ctx.push_local(type0, BinderInfo::Default);
-    let va = tc.pool.mk_fvar(fv_alpha);
-    let r_ty_inner = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, va, prop, BinderInfo::Default);
-    let r_ty = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, va, r_ty_inner, BinderInfo::Default);
-    let fv_r = tc.local_ctx.push_local(r_ty, BinderInfo::Default);
-    let vr = tc.pool.mk_fvar(fv_r);
-    let acc_c = tc.pool.mk_const(acc_n, &[l1]);
-    let acc_a = tc.pool.mk_app(acc_c, va);
-    let acc_ar = tc.pool.mk_app(acc_a, vr);
-    let b0 = tc.pool.mk_bvar(0);
-    let acc_ar_b0 = tc.pool.mk_app(acc_ar, b0);
-    let mot_inner = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, acc_ar_b0, type0, BinderInfo::Default);
-    let mot_ty = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, va, mot_inner, BinderInfo::Default);
-    let fv_mot = tc.local_ctx.push_local(mot_ty, BinderInfo::Default);
-    let vmot = tc.pool.mk_fvar(fv_mot);
-    let fv_x = tc.local_ctx.push_local(va, BinderInfo::Default);
-    let vx = tc.pool.mk_fvar(fv_x);
+    let l1 = tc.level_one();
+    let type0 = tc.mk_sort(l1);
+    let prop = tc.mk_sort(0);
+    let va = tc.push_local(type0);
+    let r_ty_inner = tc.mk_arrow(va, prop);
+    let r_ty = tc.mk_arrow(va, r_ty_inner);
+    let vr = tc.push_local(r_ty);
+    let acc_c = tc.mk_const(acc_n, &[l1]);
+    let acc_a = tc.mk_app(acc_c, va);
+    let acc_ar = tc.mk_app(acc_a, vr);
+    let vy_mot = tc.push_local(va);
+    let acc_ar_y = tc.mk_app(acc_ar, vy_mot);
+    let mot_inner = tc.mk_arrow(acc_ar_y, type0);
+    let mot_ty = tc.mk_pi(vy_mot, mot_inner);
+    let vmot = tc.push_local(mot_ty);
+    let vx = tc.push_local(va);
 
     // `h : ∀ (y : α), r y x -> Acc α r y`
-    let ry_b0 = tc.pool.mk_app(vr, b0);
-    let ryx = tc.pool.mk_app(ry_b0, vx);
-    let b1 = tc.pool.mk_bvar(1);
-    let acc_ar_b1 = tc.pool.mk_app(acc_ar, b1);
-    let h_inner = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, ryx, acc_ar_b1, BinderInfo::Default);
-    let h_ty = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, va, h_inner, BinderInfo::Default);
-    let fv_h = tc.local_ctx.push_local(h_ty, BinderInfo::Default);
-    let vh = tc.pool.mk_fvar(fv_h);
+    let vy_h = tc.push_local(va);
+    let ry_y = tc.mk_app(vr, vy_h);
+    let ryx = tc.mk_app(ry_y, vx);
+    let acc_ar_yh = tc.mk_app(acc_ar, vy_h);
+    let h_inner = tc.mk_arrow(ryx, acc_ar_yh);
+    let h_ty = tc.mk_pi(vy_h, h_inner);
+    let vh = tc.push_local(h_ty);
 
     // `step` type instantiated from `Acc.rec.{1, 1} α r mot`
-    let rec_c = tc.pool.mk_const(rec_n, &[l1, l1]);
-    let rec_a = tc.pool.mk_app(rec_c, va);
-    let rec_ar = tc.pool.mk_app(rec_a, vr);
-    let rec_arm = tc.pool.mk_app(rec_ar, vmot);
-    let rec_arm_ty = infer_type(env, tc, rec_arm)
-        .and_then(|t| whnf(env, tc, t))
+    let rec_c = tc.mk_const(rec_n, &[l1, l1]);
+    let rec_a = tc.mk_app(rec_c, va);
+    let rec_ar = tc.mk_app(rec_a, vr);
+    let rec_arm = tc.mk_app(rec_ar, vmot);
+    let rec_arm_ty = tc
+        .infer_whnf(rec_arm)
         .map_err(|e| pin_err(format!("`Acc.rec` type check failed: {e}")))?;
-    let Some((step_ty, _)) = pool_expect_forall(&tc.pool, rec_arm_ty) else {
-        tc.local_ctx.pop_to(saved);
+    let Some((step_ty, _)) = tc.expect_forall(rec_arm_ty) else {
         return Err(pin_err("`Acc.rec` minor premise type is malformed"));
     };
-    let fv_step = tc.local_ctx.push_local(step_ty, BinderInfo::Default);
-    let vstep = tc.pool.mk_fvar(fv_step);
+    let vstep = tc.push_local(step_ty);
 
-    let intro_c = tc.pool.mk_const(intro_n, &[l1]);
-    let intro_a = tc.pool.mk_app(intro_c, va);
-    let intro_ar = tc.pool.mk_app(intro_a, vr);
-    let intro_arx = tc.pool.mk_app(intro_ar, vx);
-    let acc_pf = tc.pool.mk_app(intro_arx, vh);
+    let intro_c = tc.mk_const(intro_n, &[l1]);
+    let intro_a = tc.mk_app(intro_c, va);
+    let intro_ar = tc.mk_app(intro_a, vr);
+    let intro_arx = tc.mk_app(intro_ar, vx);
+    let acc_pf = tc.mk_app(intro_arx, vh);
 
-    let rec_arms = tc.pool.mk_app(rec_arm, vstep);
-    let rec_armsx = tc.pool.mk_app(rec_arms, vx);
-    let lhs = tc.pool.mk_app(rec_armsx, acc_pf);
+    let rec_arms = tc.mk_app(rec_arm, vstep);
+    let rec_armsx = tc.mk_app(rec_arms, vx);
+    let lhs = tc.mk_app(rec_armsx, acc_pf);
 
     // RHS: `step x h (fun (y : α) (hr : r y x) => Acc.rec α r mot step y (h y hr))`
-    let hy = tc.pool.mk_app(vh, b1);
-    let hyhr = tc.pool.mk_app(hy, b0);
-    let rec_y = tc.pool.mk_app(rec_arms, b1);
-    let rec_call = tc.pool.mk_app(rec_y, hyhr);
-    let ih_lam_inner = tc
-        .pool
-        .mk_lam(NameId::ANONYMOUS, ryx, rec_call, BinderInfo::Default);
-    let ih_lam = tc
-        .pool
-        .mk_lam(NameId::ANONYMOUS, va, ih_lam_inner, BinderInfo::Default);
-    let step_x = tc.pool.mk_app(vstep, vx);
-    let step_xh = tc.pool.mk_app(step_x, vh);
-    let rhs = tc.pool.mk_app(step_xh, ih_lam);
+    let vy_lam = tc.push_local(va);
+    let ry_lam = tc.mk_app(vr, vy_lam);
+    let ryx_lam = tc.mk_app(ry_lam, vx);
+    let vhr_lam = tc.push_local(ryx_lam);
+    let hy = tc.mk_app(vh, vy_lam);
+    let hyhr = tc.mk_app(hy, vhr_lam);
+    let rec_y = tc.mk_app(rec_arms, vy_lam);
+    let rec_call = tc.mk_app(rec_y, hyhr);
+    let ih_lam_inner = tc.mk_lam(vhr_lam, rec_call);
+    let ih_lam = tc.mk_lam(vy_lam, ih_lam_inner);
+    let step_x = tc.mk_app(vstep, vx);
+    let step_xh = tc.mk_app(step_x, vh);
+    let rhs = tc.mk_app(step_xh, ih_lam);
 
-    let ok = def_eq_ok(env, tc, lhs, rhs);
-    tc.local_ctx.pop_to(saved);
+    let ok = tc.def_eq_ok(lhs, rhs);
     if !ok {
         return Err(pin_err(
             "`Acc.rec` violates canonical accessibility iota reduction rule",
@@ -1905,55 +2001,693 @@ fn check_acc_canonical<'a>(
 }
 
 // ============================================================================
-// Pure Non-Native Kernel Verification Helpers
+// Pure Non-Native `kernel_v2` Verification Runtime (`PinProgram` + `PinTc`)
 // ============================================================================
 
-fn pool_expect_forall(
-    pool: &crate::kernel::expr_pool::ExprPool<'_>,
-    e: ExprId,
-) -> Option<(ExprId, ExprId)> {
-    let clean = pool.strip_mdata(e);
-    let hot = pool.get_expr(clean)?;
-    if hot.tag == ExprTag::ForallE {
-        Some((ExprId(hot.a), ExprId(hot.b)))
-    } else {
-        None
+struct PinProgram {
+    owned: OwnedProgram,
+    uses: Vec<u16>,
+    expr_map: FxHashMap<u32, E>,
+}
+
+impl PinProgram {
+    fn from_arena(arena: &GlobalArena) -> Self {
+        let mut decl_stack: Vec<DeclId> = Vec::new();
+        for &path in WATCHED_STATIC_PATHS {
+            if let Some(nid) = arena.lookup_name_path(path) {
+                if let Some(did) = arena.get_decl_id(nid) {
+                    decl_stack.push(did);
+                }
+            }
+        }
+        let mut seen_decls: FxHashSet<DeclId> = FxHashSet::default();
+        let mut ordered_decls: Vec<DeclId> = Vec::new();
+        let mut expr_stack: Vec<ExprId> = Vec::new();
+        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+        let mut dummy_names: FxHashSet<NameId> = FxHashSet::default();
+
+        while let Some(did) = decl_stack.pop() {
+            if !seen_decls.insert(did) {
+                continue;
+            }
+            let Some(decl) = arena.decls.get(did.0 as usize) else {
+                continue;
+            };
+            ordered_decls.push(did);
+            if let Decl::Inductive(ind) = decl {
+                for &sib in &ind.all {
+                    if let Some(s_did) = arena.get_decl_id(sib) {
+                        decl_stack.push(s_did);
+                    }
+                    if let Some(rec_n) = arena.lookup_name_str(sib, "rec") {
+                        if let Some(r_did) = arena.get_decl_id(rec_n) {
+                            decl_stack.push(r_did);
+                        }
+                    }
+                }
+                for &ctor in &ind.ctors {
+                    if let Some(c_did) = arena.get_decl_id(ctor) {
+                        decl_stack.push(c_did);
+                    }
+                }
+            }
+            push_decl_exprs_and_names(
+                decl,
+                &mut expr_stack,
+                &mut dummy_names,
+                arena,
+                &mut decl_stack,
+            );
+            while let Some(eid) = expr_stack.pop() {
+                if (eid.0 as usize) >= arena.expr_hot.len() || !seen_exprs.insert(eid) {
+                    continue;
+                }
+                let hot = arena.expr_hot[eid.0 as usize];
+                match hot.tag {
+                    ExprTag::Const => {
+                        if let Some(dep_did) = arena.get_decl_id(NameId(hot.a)) {
+                            decl_stack.push(dep_did);
+                        }
+                    }
+                    ExprTag::Proj => {
+                        if let Some(dep_did) = arena.get_decl_id(NameId(hot.a)) {
+                            decl_stack.push(dep_did);
+                        }
+                        expr_stack.push(ExprId(hot.c));
+                    }
+                    ExprTag::MData => expr_stack.push(ExprId(hot.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        expr_stack.push(ExprId(hot.a));
+                        expr_stack.push(ExprId(hot.b));
+                    }
+                    ExprTag::LetE => {
+                        expr_stack.push(ExprId(hot.a));
+                        expr_stack.push(ExprId(hot.b));
+                        expr_stack.push(ExprId(hot.c));
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::FVar
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr => {}
+                }
+            }
+        }
+        ordered_decls.sort_unstable_by_key(|d| d.0);
+
+        let mut owned = OwnedProgram::new();
+        owned.lists = Lists::with_singletons(arena.levels.len());
+        owned.by_name.resize(arena.names.len().max(1), u32::MAX);
+        let mut uses: Vec<u16> = Vec::new();
+        let mut expr_map: FxHashMap<u32, E> = FxHashMap::default();
+        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+
+        let has_arena_uses = arena.expr_uses.len() == arena.expr_hot.len();
+
+        let translate_expr = |root: ExprId,
+                              owned: &mut OwnedProgram,
+                              uses: &mut Vec<u16>,
+                              expr_map: &mut FxHashMap<u32, E>,
+                              lvl_buf: &mut Vec<u32>|
+         -> E {
+            let root = strip_mdata(arena, root);
+            if let Some(&e) = expr_map.get(&root.0) {
+                return e;
+            }
+            let mut work: Vec<(ExprId, bool)> = vec![(root, false)];
+            while let Some((raw, done)) = work.pop() {
+                let id = strip_mdata(arena, raw);
+                if expr_map.contains_key(&id.0) {
+                    continue;
+                }
+                let Some(&hot) = arena.expr_hot.get(id.0 as usize) else {
+                    let e = owned.exprs.len() as E;
+                    owned.exprs.push(SrcExpr::new(TAG_BVAR, 0, 0));
+                    uses.push(0);
+                    expr_map.insert(id.0, e);
+                    continue;
+                };
+                if !done {
+                    match hot.tag {
+                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.b), false));
+                            work.push((ExprId(hot.a), false));
+                            continue;
+                        }
+                        ExprTag::LetE => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.c), false));
+                            work.push((ExprId(hot.b), false));
+                            work.push((ExprId(hot.a), false));
+                            continue;
+                        }
+                        ExprTag::Proj => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.c), false));
+                            continue;
+                        }
+                        ExprTag::MData => unreachable!("stripped above"),
+                        ExprTag::BVar
+                        | ExprTag::Sort
+                        | ExprTag::Const
+                        | ExprTag::FVar
+                        | ExprTag::LitNat
+                        | ExprTag::LitStr => {}
+                    }
+                }
+                let src = match hot.tag {
+                    ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
+                    ExprTag::Sort => SrcExpr::new(TAG_SORT, 0, hot.a),
+                    ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
+                    ExprTag::Const => {
+                        let lid = if hot.c == 0 {
+                            0
+                        } else {
+                            let ls = hot.b as usize;
+                            let le = ls.saturating_add(hot.c as usize);
+                            if let Some(slice) = arena.cold_levels.get(ls..le) {
+                                lvl_buf.clear();
+                                for &l in slice {
+                                    lvl_buf.push(l.0);
+                                }
+                                owned.lists.intern(lvl_buf)
+                            } else {
+                                0
+                            }
+                        };
+                        SrcExpr::new(TAG_CONST, hot.a, lid)
+                    }
+                    ExprTag::App => {
+                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_APP, a, b)
+                    }
+                    ExprTag::Lam => {
+                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_LAM, a, b)
+                    }
+                    ExprTag::ForallE => {
+                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_PI, a, b)
+                    }
+                    ExprTag::LetE => {
+                        let ty = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
+                        let val = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
+                        let body = expr_map[&strip_mdata(arena, ExprId(hot.c)).0];
+                        let let_idx = owned.lets.len() as u32;
+                        owned.lets.push((ty, val));
+                        SrcExpr::new(TAG_LET, let_idx, body)
+                    }
+                    ExprTag::Proj => {
+                        let obj = expr_map[&strip_mdata(arena, ExprId(hot.c)).0];
+                        let proj_idx = owned.projs.len() as u32;
+                        owned.projs.push((hot.a, hot.b));
+                        SrcExpr::new(TAG_PROJ, proj_idx, obj)
+                    }
+                    ExprTag::LitNat => {
+                        if hot.c == 0 {
+                            if hot.b == 0 {
+                                SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
+                            } else {
+                                let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
+                                let idx = owned.nat64s.len() as u32;
+                                owned.nat64s.push(v);
+                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx)
+                            }
+                        } else {
+                            SrcExpr::new(TAG_NAT, NAT_COLD_BIG, hot.c - 1)
+                        }
+                    }
+                    ExprTag::LitStr => SrcExpr::new(TAG_STR, 0, hot.a),
+                    ExprTag::MData => unreachable!(),
+                };
+                let e = owned.exprs.len() as E;
+                owned.exprs.push(src);
+                let u = if has_arena_uses {
+                    arena.expr_uses[id.0 as usize]
+                } else {
+                    crate::arena::intern::expr_uses::UNKNOWN
+                };
+                uses.push(u);
+                expr_map.insert(id.0, e);
+            }
+            expr_map[&root.0]
+        };
+
+        let intern_params =
+            |lists: &mut Lists, lvl_buf: &mut Vec<u32>, ps: &[NameId]| -> u32 {
+                lvl_buf.clear();
+                for &p in ps {
+                    lvl_buf.push(p.0);
+                }
+                lists.intern(lvl_buf)
+            };
+
+        for did in ordered_decls {
+            let decl = &arena.decls[did.0 as usize];
+            let name = decl.name();
+            let ni = name.0 as usize;
+            if ni >= owned.by_name.len() || owned.by_name[ni] != u32::MAX {
+                continue;
+            }
+            let new_id = owned.decls.len() as u32;
+            let entry = match decl {
+                Decl::Axiom {
+                    level_params,
+                    ty,
+                    is_unsafe,
+                    ..
+                } => {
+                    if *is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Axiom,
+                        group: new_id,
+                    }
+                }
+                Decl::Definition {
+                    level_params,
+                    ty,
+                    val,
+                    hints,
+                    safety,
+                    ..
+                } => {
+                    if *safety == DefinitionSafety::Unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
+                    let kind = if *safety == DefinitionSafety::Partial {
+                        DeclKind::Opaque(val_e)
+                    } else {
+                        let height = match *hints {
+                            ReducibilityHints::Opaque => 0,
+                            ReducibilityHints::Abbrev => u32::MAX,
+                            ReducibilityHints::Regular(h) => h,
+                        };
+                        DeclKind::Def { rhs: val_e, height }
+                    };
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind,
+                        group: new_id,
+                    }
+                }
+                Decl::Theorem {
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Thm(val_e),
+                        group: new_id,
+                    }
+                }
+                Decl::Opaque {
+                    level_params,
+                    ty,
+                    val,
+                    is_unsafe,
+                    ..
+                } => {
+                    if *is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Opaque(val_e),
+                        group: new_id,
+                    }
+                }
+                Decl::Quot {
+                    level_params,
+                    ty,
+                    kind,
+                    ..
+                } => {
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Quot(*kind),
+                        group: new_id,
+                    }
+                }
+                Decl::Inductive(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ind_id = owned.inds.len() as u32;
+                    owned.inds.push(IndEntry {
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        nested: info.num_nested,
+                        rec: info.is_rec,
+                        reflexive: info.is_reflexive,
+                        ctors: info.ctors.iter().map(|c| c.0).collect(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Ind(ind_id),
+                        group: new_id,
+                    }
+                }
+                Decl::Constructor(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ctor_id = owned.ctors.len() as u32;
+                    owned.ctors.push(CtorEntry {
+                        induct: info.indep_ind.0,
+                        idx: info.cidx,
+                        params: info.num_params,
+                        fields: info.num_fields,
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Ctor(ctor_id),
+                        group: new_id,
+                    }
+                }
+                Decl::Recursor(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let mut rules = Vec::with_capacity(info.rules.len());
+                    for r in &info.rules {
+                        let rhs_e = translate_expr(r.rhs, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
+                        rules.push(RecRuleEntry {
+                            ctor: r.ctor.0,
+                            fields: r.nfields,
+                            rhs: rhs_e,
+                        });
+                    }
+                    let rec_id = owned.recs.len() as u32;
+                    owned.recs.push(RecEntry {
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        motives: info.num_motives,
+                        minors: info.num_minors,
+                        k: info.k,
+                        rules: rules.into_boxed_slice(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Rec(rec_id),
+                        group: new_id,
+                    }
+                }
+            };
+            owned.by_name[ni] = new_id;
+            owned.decls.push(entry);
+        }
+
+        Self {
+            owned,
+            uses,
+            expr_map,
+        }
+    }
+
+    fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
+        let well_known = WellKnownNames::from_arena(arena);
+        let type_anns = [
+            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
+        ];
+        ProgramView {
+            owned: &self.owned,
+            arena,
+            exprs: &self.owned.exprs,
+            decls: &self.owned.decls,
+            by_name: &self.owned.by_name,
+            uses: Cow::Borrowed(&self.uses),
+            big: &arena.cold_bignats,
+            strings: &arena.cold_strings,
+            levels: &arena.levels,
+            well_known,
+            type_anns,
+        }
     }
 }
 
-fn is_prop_type<'a>(env: &KernelEnv<'a>, tc: &mut TcState<'a>, ty: ExprId) -> bool {
-    let Ok(sort_ty) = infer_type(env, tc, ty).and_then(|s| whnf(env, tc, s)) else {
-        return false;
-    };
-    let clean = tc.pool.strip_mdata(sort_ty);
-    let Some(hot) = tc.pool.get_expr(clean) else {
-        return false;
-    };
-    if hot.tag != ExprTag::Sort {
-        return false;
+/// Pure non-native `kernel_v2` symbolic evaluation harness for `--verify-builtins`.
+struct PinTc<'a> {
+    c: Check<'a>,
+    expr_map: &'a FxHashMap<u32, E>,
+    next_token: u32,
+}
+
+impl<'a> PinTc<'a> {
+    fn new(
+        program: &'a ProgramView<'a>,
+        naturals: &'a SharedNaturals,
+        expr_map: &'a FxHashMap<u32, E>,
+    ) -> Self {
+        let mut prim = Primitives::new(program);
+        prim.ops.clear();
+        let mut c = Check::new(program, prim, naturals);
+        c.limit = u32::MAX;
+        c.allow_partials = false;
+        Self {
+            c,
+            expr_map,
+            next_token: 1,
+        }
     }
-    let lvl = tc.pool.levels.simplify(LevelId(hot.a));
-    tc.pool.levels.is_zero(lvl)
+
+    fn enable_verified_nat_ops(&mut self, verified: &VerifiedNatOps) {
+        let mut insert = |opt: Option<NameId>, op: NatOp| {
+            if let Some(n) = opt {
+                self.c.prim.ops.insert(n.0, op);
+            }
+        };
+        insert(verified.add, NatOp::Add);
+        insert(verified.sub, NatOp::Sub);
+        insert(verified.mul, NatOp::Mul);
+        insert(verified.pow, NatOp::Pow);
+        insert(verified.div, NatOp::Div);
+        insert(verified.mod_n, NatOp::Mod);
+        insert(verified.beq, NatOp::Beq);
+        insert(verified.ble, NatOp::Ble);
+        self.c.h.clear();
+    }
+
+    #[inline]
+    fn level_one(&mut self) -> U {
+        self.c.h.levels.succ(0)
+    }
+
+    #[inline]
+    fn mk_sort(&mut self, u: U) -> V {
+        self.c.v(Val::Sort(u))
+    }
+
+    #[inline]
+    fn mk_const(&mut self, name: NameId, levels: &[U]) -> V {
+        let us = if levels.is_empty() {
+            0
+        } else {
+            self.c.h.levels.lists.intern(levels)
+        };
+        self.c.v(Val::Const(name.0, us))
+    }
+
+    #[inline]
+    fn mk_app(&mut self, f: V, a: V) -> V {
+        self.c.app(f, a)
+    }
+
+    #[inline]
+    fn mk_proj(&mut self, struct_n: NameId, idx: u32, obj: V) -> V {
+        self.c.v(Val::Proj(struct_n.0, idx, obj))
+    }
+
+    #[inline]
+    fn mk_nat_u64(&mut self, k: u64) -> V {
+        self.c.v(Val::Small(k))
+    }
+
+    #[inline]
+    fn push_local(&mut self, ty: V) -> V {
+        let tok = self.next_token;
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        self.c.v(Val::Local(ABS | tok, ty))
+    }
+
+    #[inline]
+    fn mk_pi(&mut self, local_v: V, body: V) -> V {
+        self.c.abstract_pi(local_v, body)
+    }
+
+    #[inline]
+    fn mk_lam(&mut self, local_v: V, body: V) -> V {
+        self.c.abstract_lam(local_v, body)
+    }
+
+    #[inline]
+    fn mk_arrow(&mut self, dom: V, body: V) -> V {
+        let x = self.push_local(dom);
+        self.c.abstract_pi(x, body)
+    }
+
+    #[inline]
+    fn mk_const_lam(&mut self, dom: V, body: V) -> V {
+        let x = self.push_local(dom);
+        self.c.abstract_lam(x, body)
+    }
+
+    #[inline]
+    fn expect_forall(&self, ty: V) -> Option<(V, Scope)> {
+        if let Val::Pi(d, s) = self.c.node(ty) {
+            Some((d, s))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn inst(&mut self, scope: Scope, arg: V) -> Result<V, KernelError> {
+        self.c
+            .inst(scope, arg)
+            .map_err(|e| pin_err(format!("instantiation failed: {:?}", e.into_outcome())))
+    }
+
+    #[inline]
+    fn eval_arena_expr(&mut self, arena: &GlobalArena, e: ExprId) -> Result<V, KernelError> {
+        let clean = strip_mdata(arena, e);
+        let &src_e = self
+            .expr_map
+            .get(&clean.0)
+            .ok_or_else(|| pin_err("built-in expression missing from scoped program"))?;
+        self.c
+            .eval(src_e, 0)
+            .map_err(|err| pin_err(format!("expr eval failed: {:?}", err.into_outcome())))
+    }
+
+    #[inline]
+    fn whnf(&mut self, v: V) -> Result<V, KernelError> {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        self.c
+            .whnf(v)
+            .map_err(|e| pin_err(format!("whnf failed: {:?}", e.into_outcome())))
+    }
+
+    #[inline]
+    fn infer_type(&mut self, v: V) -> Result<V, KernelError> {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        self.c
+            .known_type(v)
+            .map_err(|e| pin_err(format!("infer_type failed: {:?}", e.into_outcome())))
+    }
+
+    #[inline]
+    fn infer_whnf(&mut self, v: V) -> Result<V, KernelError> {
+        let ty = self.infer_type(v)?;
+        self.whnf(ty)
+    }
+
+    #[inline]
+    fn is_prop_type(&mut self, ty: V) -> bool {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        self.c.prop(ty).unwrap_or(false)
+    }
+
+    #[inline]
+    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        self.c.eq(lhs, rhs).unwrap_or(false)
+    }
+
+    #[inline]
+    fn unwrap_spine(&self, v: V, out: &mut Vec<V>) -> V {
+        out.clear();
+        if let Val::App(f, ..) = self.c.node(v) {
+            out.extend_from_slice(self.c.slice(v));
+            f
+        } else {
+            v
+        }
+    }
+
+    #[inline]
+    fn head_const_name(&self, v: V) -> Option<NameId> {
+        if let Val::Const(n, _) = self.c.node(v) {
+            Some(NameId(n))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn head_const_no_levels(&self, v: V) -> Option<NameId> {
+        if let Val::Const(n, 0) = self.c.node(v) {
+            Some(NameId(n))
+        } else {
+            None
+        }
+    }
 }
 
-fn def_eq_ok<'a>(env: &KernelEnv<'a>, tc: &mut TcState<'a>, lhs: ExprId, rhs: ExprId) -> bool {
-    is_def_eq(env, tc, lhs, rhs).unwrap_or(false)
-}
-
-fn eval_whnf_to_bool<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    expr: ExprId,
+fn eval_whnf_to_bool(
+    tc: &mut PinTc<'_>,
+    expr: V,
     false_n: NameId,
     true_n: NameId,
 ) -> Result<Option<bool>, KernelError> {
-    let reduced = whnf(env, tc, expr)?;
-    let clean = tc.pool.strip_mdata(reduced);
-    let Some(hot) = tc.pool.get_expr(clean) else {
-        return Ok(None);
-    };
-    if hot.tag == ExprTag::Const && hot.c == 0 {
-        let cname = NameId(hot.a);
+    let reduced = tc.whnf(expr)?;
+    if let Some(cname) = tc.head_const_no_levels(reduced) {
         if cname == false_n {
             return Ok(Some(false));
         }
@@ -1964,23 +2698,22 @@ fn eval_whnf_to_bool<'a>(
     Ok(None)
 }
 
-fn check_bool_bin_truth_table<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    op_expr: ExprId,
+fn check_bool_bin_truth_table(
+    tc: &mut PinTc<'_>,
+    op_expr: V,
     false_n: NameId,
     true_n: NameId,
     expected: [(bool, bool, bool); 4],
     label: &str,
 ) -> Result<(), KernelError> {
-    let f_c = tc.pool.mk_const(false_n, &[]);
-    let t_c = tc.pool.mk_const(true_n, &[]);
+    let f_c = tc.mk_const(false_n, &[]);
+    let t_c = tc.mk_const(true_n, &[]);
     for (a, b, exp) in expected {
         let ea = if a { t_c } else { f_c };
         let eb = if b { t_c } else { f_c };
-        let op_ea = tc.pool.mk_app(op_expr, ea);
-        let call = tc.pool.mk_app(op_ea, eb);
-        let got = eval_whnf_to_bool(env, tc, call, false_n, true_n)
+        let op_ea = tc.mk_app(op_expr, ea);
+        let call = tc.mk_app(op_ea, eb);
+        let got = eval_whnf_to_bool(tc, call, false_n, true_n)
             .map_err(|e| pin_err(format!("`{label}` evaluation error: {e}")))?;
         if got != Some(exp) {
             return Err(pin_err(format!(
@@ -1991,31 +2724,21 @@ fn check_bool_bin_truth_table<'a>(
     Ok(())
 }
 
-/// Extracted `Bool.rec` conditional branch from WHNF (`dite`, `ite`, `Bool.casesOn`, `Bool.rec`).
 struct BoolBranch {
-    major: ExprId,
-    false_branch: ExprId,
-    true_branch: ExprId,
+    major: V,
+    false_branch: V,
+    true_branch: V,
 }
 
-/// Reduce `expr` to WHNF and extract a canonical `Bool.rec` branch split.
-/// If `Bool.rec` has trailing arguments (e.g. `dite`'s `h.reflects_decide : b.Reflects P`),
-/// verifies every trailing binder of both `minor_false` and `minor_true` lives strictly in `Prop`
-/// (`Sort 0`) and instantiates them with fresh local `FVar`s (so proof irrelevance applies).
-fn extract_bool_branch<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    expr: ExprId,
+fn extract_bool_branch(
+    tc: &mut PinTc<'_>,
+    expr: V,
     bool_rec_n: NameId,
 ) -> Result<Option<BoolBranch>, KernelError> {
-    let reduced = whnf(env, tc, expr)?;
-    let clean = tc.pool.strip_mdata(reduced);
+    let reduced = tc.whnf(expr)?;
     let mut spine = Vec::new();
-    let head = unwrap_app_spine_into(&tc.pool, clean, &mut spine)?;
-    let Some(hot) = tc.pool.get_expr(head) else {
-        return Ok(None);
-    };
-    if hot.tag != ExprTag::Const || NameId(hot.a) != bool_rec_n || spine.len() < 4 {
+    let head = tc.unwrap_spine(reduced, &mut spine);
+    if tc.head_const_name(head) != Some(bool_rec_n) || spine.len() < 4 {
         return Ok(None);
     }
     let mut false_branch = spine[1];
@@ -2024,27 +2747,25 @@ fn extract_bool_branch<'a>(
     let extra_count = spine.len() - 4;
     if extra_count > 0 {
         for _ in 0..extra_count {
-            let f_ty = infer_type(env, tc, false_branch).and_then(|t| whnf(env, tc, t))?;
-            let Some((f_dom, _)) = pool_expect_forall(&tc.pool, f_ty) else {
+            let f_ty = tc.infer_whnf(false_branch)?;
+            let Some((f_dom, _)) = tc.expect_forall(f_ty) else {
                 return Ok(None);
             };
-            if !is_prop_type(env, tc, f_dom) {
+            if !tc.is_prop_type(f_dom) {
                 return Ok(None);
             }
-            let fv_f = tc.local_ctx.push_local(f_dom, BinderInfo::Default);
-            let ef = tc.pool.mk_fvar(fv_f);
-            false_branch = tc.pool.mk_app(false_branch, ef);
+            let ef = tc.push_local(f_dom);
+            false_branch = tc.mk_app(false_branch, ef);
 
-            let t_ty = infer_type(env, tc, true_branch).and_then(|t| whnf(env, tc, t))?;
-            let Some((t_dom, _)) = pool_expect_forall(&tc.pool, t_ty) else {
+            let t_ty = tc.infer_whnf(true_branch)?;
+            let Some((t_dom, _)) = tc.expect_forall(t_ty) else {
                 return Ok(None);
             };
-            if !is_prop_type(env, tc, t_dom) {
+            if !tc.is_prop_type(t_dom) {
                 return Ok(None);
             }
-            let fv_t = tc.local_ctx.push_local(t_dom, BinderInfo::Default);
-            let et = tc.pool.mk_fvar(fv_t);
-            true_branch = tc.pool.mk_app(true_branch, et);
+            let et = tc.push_local(t_dom);
+            true_branch = tc.mk_app(true_branch, et);
         }
     }
     Ok(Some(BoolBranch {
@@ -2054,203 +2775,40 @@ fn extract_bool_branch<'a>(
     }))
 }
 
-/// Check whether `expr` equals `expected` either directly (`is_def_eq`) or across both branches of
-/// a canonical `Bool.rec` wrapper (such as Lean 4.36.0's `Nat.eager n := if n == n then n else n`).
-fn expr_always_eq<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    expr: ExprId,
-    expected: ExprId,
-    bool_rec_n: Option<NameId>,
-) -> bool {
-    if def_eq_ok(env, tc, expr, expected) {
+fn expr_always_eq(tc: &mut PinTc<'_>, expr: V, expected: V, bool_rec_n: Option<NameId>) -> bool {
+    if tc.def_eq_ok(expr, expected) {
         return true;
     }
     let Some(brec) = bool_rec_n else {
         return false;
     };
-    let saved = tc.local_ctx.len();
-    let ok = match extract_bool_branch(env, tc, expr, brec) {
+    match extract_bool_branch(tc, expr, brec) {
         Ok(Some(br)) => {
-            def_eq_ok(env, tc, br.false_branch, expected)
-                && def_eq_ok(env, tc, br.true_branch, expected)
+            tc.def_eq_ok(br.false_branch, expected) && tc.def_eq_ok(br.true_branch, expected)
         }
         _ => false,
-    };
-    tc.local_ctx.pop_to(saved);
-    ok
-}
-
-fn call1(tc: &mut TcState<'_>, f_n: NameId, a: ExprId) -> ExprId {
-    let f = tc.pool.mk_const(f_n, &[]);
-    tc.pool.mk_app(f, a)
-}
-
-fn call2(tc: &mut TcState<'_>, f_n: NameId, a: ExprId, b: ExprId) -> ExprId {
-    let f = tc.pool.mk_const(f_n, &[]);
-    let fa = tc.pool.mk_app(f, a);
-    tc.pool.mk_app(fa, b)
-}
-
-fn app2(tc: &mut TcState<'_>, f: ExprId, a: ExprId, b: ExprId) -> ExprId {
-    let fa = tc.pool.mk_app(f, a);
-    tc.pool.mk_app(fa, b)
-}
-
-fn const_l0_app(tc: &mut TcState<'_>, f_n: NameId, a: ExprId) -> ExprId {
-    let f = tc.pool.mk_const(f_n, &[LevelId::ZERO]);
-    tc.pool.mk_app(f, a)
-}
-
-/// Populate `ParallelEnv` metadata ONLY for inductives (and `Eq`/`Quot`) in the transitive
-/// dependency closure of present watched built-ins, avoiding an O(all_inductives) scan on `Lean`.
-fn populate_scoped_parallel_env_metadata(arena: &GlobalArena, penv: &ParallelEnv) {
-    let mut decl_stack: Vec<DeclId> = Vec::new();
-    for &path in WATCHED_STATIC_PATHS {
-        if let Some(nid) = arena.lookup_name_path(path) {
-            if let Some(did) = arena.get_decl_id(nid) {
-                decl_stack.push(did);
-            }
-        }
-    }
-    let mut seen_decls: FxHashSet<DeclId> = FxHashSet::default();
-    let mut expr_stack: Vec<ExprId> = Vec::new();
-    let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
-    let mut dummy_names: FxHashSet<NameId> = FxHashSet::default();
-
-    while let Some(did) = decl_stack.pop() {
-        if !seen_decls.insert(did) {
-            continue;
-        }
-        let Some(decl) = arena.decls.get(did.0 as usize) else {
-            continue;
-        };
-        match decl {
-            Decl::Inductive(ind) => {
-                if !ind.is_unsafe {
-                    publish_inductive_meta(arena, penv, did, ind);
-                }
-            }
-            Decl::Quot { name, kind, .. } => {
-                let _ = penv.publish_quot(*kind, *name, did);
-            }
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Constructor(_) | Decl::Recursor(_) => {}
-        }
-        push_decl_exprs_and_names(
-            decl,
-            &mut expr_stack,
-            &mut dummy_names,
-            arena,
-            &mut decl_stack,
-        );
-        while let Some(eid) = expr_stack.pop() {
-            if !seen_exprs.insert(eid) {
-                continue;
-            }
-            let Some(hot) = arena.expr_hot.get(eid.0 as usize) else {
-                continue;
-            };
-            match hot.tag {
-                ExprTag::Const => {
-                    if let Some(cdid) = arena.get_decl_id(NameId(hot.a)) {
-                        if !seen_decls.contains(&cdid) {
-                            decl_stack.push(cdid);
-                        }
-                    }
-                }
-                ExprTag::Proj => {
-                    if let Some(sdid) = arena.get_decl_id(NameId(hot.a)) {
-                        if !seen_decls.contains(&sdid) {
-                            decl_stack.push(sdid);
-                        }
-                    }
-                    expr_stack.push(ExprId(hot.c));
-                }
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    expr_stack.push(ExprId(hot.a));
-                    expr_stack.push(ExprId(hot.b));
-                }
-                ExprTag::LetE => {
-                    expr_stack.push(ExprId(hot.a));
-                    expr_stack.push(ExprId(hot.b));
-                    expr_stack.push(ExprId(hot.c));
-                }
-                ExprTag::MData => expr_stack.push(ExprId(hot.a)),
-                ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
-            }
-        }
     }
 }
 
-fn publish_inductive_meta(
-    arena: &GlobalArena,
-    penv: &ParallelEnv,
-    did: DeclId,
-    ind: &crate::types::InductiveInfo,
-) {
-    let mut ty_cur = strip_mdata(arena, ind.ty);
-    let binders = ind.num_params.saturating_add(ind.num_indices);
-    for _ in 0..binders {
-        if let Some((_, body)) = expect_forall(arena, ty_cur) {
-            ty_cur = strip_mdata(arena, body);
-        } else {
-            break;
-        }
-    }
-    let result_level = match arena.expr_hot.get(ty_cur.0 as usize) {
-        Some(hot) if hot.tag == ExprTag::Sort => LevelId(hot.a),
-        _ => LevelId::ZERO,
-    };
-    let is_prop = level_is_zero_in(arena, result_level);
-    let ctor_num_fields = if ind.ctors.len() == 1 {
-        arena
-            .get_decl_id(ind.ctors[0])
-            .and_then(|cid| match arena.decls.get(cid.0 as usize) {
-                Some(Decl::Constructor(c)) => Some(c.num_fields),
-                _ => None,
-            })
-    } else {
-        None
-    };
-    let structure_eta = compute_structure_eta_info(
-        arena,
-        ind,
-        ctor_num_fields,
-        result_level,
-        ind.is_rec,
-        ind.num_nested,
-    );
-    let is_k = ind.ctors.len() == 1 && is_prop && ctor_num_fields == Some(0);
-    let can_elim_to_type = !is_prop || ind.ctors.is_empty() || is_k;
-    let meta = InductiveMetadata {
-        name: ind.name,
-        level_params: ind.level_params.clone(),
-        all: ind.all.clone(),
-        ctors: ind.ctors.clone(),
-        num_params: ind.num_params,
-        num_indices: ind.num_indices,
-        num_nested: ind.num_nested,
-        result_level,
-        is_rec: ind.is_rec,
-        is_reflexive: ind.is_reflexive,
-        is_prop,
-        can_elim_to_type,
-        is_k,
-        is_unsafe: ind.is_unsafe,
-        structure_eta,
-    };
-    let ext_view = ExternalInductiveView {
-        name: ind.name,
-        level_params: ind.level_params.clone(),
-        num_params: ind.num_params,
-        num_indices: ind.num_indices,
-        is_unsafe: ind.is_unsafe,
-        positive_params: None,
-    };
-    penv.publish_inductive(did, meta, ext_view);
-    if name_matches_str_path(arena, ind.name, &["Eq"]) {
-        let _ = penv.publish_eq(ind.name, did);
-    }
+fn call1(tc: &mut PinTc<'_>, f_n: NameId, a: V) -> V {
+    let f = tc.mk_const(f_n, &[]);
+    tc.mk_app(f, a)
+}
+
+fn call2(tc: &mut PinTc<'_>, f_n: NameId, a: V, b: V) -> V {
+    let f = tc.mk_const(f_n, &[]);
+    let fa = tc.mk_app(f, a);
+    tc.mk_app(fa, b)
+}
+
+fn app2(tc: &mut PinTc<'_>, f: V, a: V, b: V) -> V {
+    let fa = tc.mk_app(f, a);
+    tc.mk_app(fa, b)
+}
+
+fn const_l0_app(tc: &mut PinTc<'_>, f_n: NameId, a: V) -> V {
+    let f = tc.mk_const(f_n, &[0]);
+    tc.mk_app(f, a)
 }
 
 // ============================================================================
@@ -2279,8 +2837,7 @@ fn verify_div_or_mod_core<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: NameId,
     add_n: Option<NameId>,
@@ -2290,18 +2847,15 @@ fn verify_div_or_mod_core<'a>(
     kind: DivModKind,
     label: &str,
 ) -> Result<(), KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
-    let one_c = tc.pool.mk_app(succ_c, zero_c);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let one_c = tc.mk_app(succ_c, zero_c);
 
-    let fv_a = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let fv_b = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let var_a = tc.pool.mk_fvar(fv_a);
-    let var_b = tc.pool.mk_fvar(fv_b);
-    let succ_a = tc.pool.mk_app(succ_c, var_a);
-    let succ_b = tc.pool.mk_app(succ_c, var_b);
+    let var_a = tc.push_local(nat_c);
+    let var_b = tc.push_local(nat_c);
+    let succ_a = tc.mk_app(succ_c, var_a);
+    let succ_b = tc.mk_app(succ_c, var_b);
 
     // 1. Symbolic zero-divisor base case: `div a 0 ≡ 0`, `modCore a 0 ≡ a`.
     let expected_zero = match kind {
@@ -2309,8 +2863,7 @@ fn verify_div_or_mod_core<'a>(
         DivModKind::Mod => var_a,
     };
     let lhs_zero = call2(tc, op_n, var_a, zero_c);
-    if !def_eq_ok(env, tc, lhs_zero, expected_zero) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(lhs_zero, expected_zero) {
         return Err(pin_err(format!(
             "`{label}` violates symbolic zero-divisor equation"
         )));
@@ -2334,68 +2887,55 @@ fn verify_div_or_mod_core<'a>(
         },
     )) = idx.get_path(arena, go_path)
     {
-        if level_params.is_empty()
-            && verify_div_mod_fuel_go(
-                env, tc, nat, bool_rec_n, add_n, sub_n, ble_n, go_n, *go_ty, one_c, kind,
-            )?
-            && verify_div_mod_calls_fuel_go(env, tc, op_n, go_n, *go_ty, var_a, succ_a, succ_b)?
-        {
-            tc.local_ctx.pop_to(saved);
-            return Ok(());
+        if level_params.is_empty() {
+            let go_ty_v = tc.eval_arena_expr(arena, *go_ty)?;
+            if verify_div_mod_fuel_go(
+                tc, nat, bool_rec_n, add_n, sub_n, ble_n, go_n, go_ty_v, one_c, kind,
+            )? && verify_div_mod_calls_fuel_go(tc, op_n, go_n, go_ty_v, var_a, succ_a, succ_b)?
+            {
+                return Ok(());
+            }
         }
     }
 
     // 3. Inspect WHNF of `op_n a (succ b)` for direct `Nat.rec` or canonical `Acc.rec`.
     let call_pos = call2(tc, op_n, var_a, succ_b);
-    let w_pos = whnf(env, tc, call_pos)?;
-    let clean_pos = tc.pool.strip_mdata(w_pos);
+    let w_pos = tc.whnf(call_pos)?;
     let mut spine = Vec::new();
-    let head = unwrap_app_spine_into(&tc.pool, clean_pos, &mut spine)?;
-    let Some(hot) = tc.pool.get_expr(head) else {
-        tc.local_ctx.pop_to(saved);
-        return Err(pin_err(format!(
-            "`{label}` positive-divisor body is not a recognized canonical recursion"
-        )));
-    };
-    if hot.tag != ExprTag::Const {
-        tc.local_ctx.pop_to(saved);
+    let head = tc.unwrap_spine(w_pos, &mut spine);
+    let Some(head_n) = tc.head_const_name(head) else {
         return Err(pin_err(format!(
             "`{label}` positive-divisor body does not reduce to a canonical recursive call"
         )));
-    }
-    let head_n = NameId(hot.a);
+    };
 
     // Path B: direct canonical `Nat.rec` fuel recurrence on `fuel ≡ succ a`.
     if nat.rec == Some(head_n) && spine.len() >= 5 {
         let minor_succ = spine[2];
         let fuel_arg = spine[3];
         let x_arg = spine[4];
-        if expr_always_eq(env, tc, fuel_arg, succ_a, Some(bool_rec_n))
-            && def_eq_ok(env, tc, x_arg, var_a)
+        if expr_always_eq(tc, fuel_arg, succ_a, Some(bool_rec_n))
+            && tc.def_eq_ok(x_arg, var_a)
             && verify_div_mod_nat_rec_step(
-                env, tc, nat, bool_rec_n, add_n, sub_n, ble_n, minor_succ, succ_b, one_c, kind,
+                tc, nat, bool_rec_n, add_n, sub_n, ble_n, minor_succ, succ_b, one_c, kind,
             )?
         {
-            tc.local_ctx.pop_to(saved);
             return Ok(());
         }
     }
 
     // Path C: canonical `Acc.rec` (strictly pinning `Acc`/`Acc.intro`/`Acc.rec` first!).
     if name_matches_str_path(arena, head_n, &["Acc", "rec"]) && spine.len() == 6 {
-        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, env, tc)?;
+        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, tc)?;
         if head_n == acc_rec_n
-            && def_eq_ok(env, tc, spine[4], var_a)
+            && tc.def_eq_ok(spine[4], var_a)
             && verify_div_mod_acc_step(
-                env, tc, nat, bool_rec_n, add_n, sub_n, ble_n, spine[3], succ_b, one_c, kind,
+                tc, nat, bool_rec_n, add_n, sub_n, ble_n, spine[3], succ_b, one_c, kind,
             )?
         {
-            tc.local_ctx.pop_to(saved);
             return Ok(());
         }
     }
-
-    tc.local_ctx.pop_to(saved);
     Err(pin_err(format!(
         "`{label}` does not satisfy a symbolically verifiable fuel-recursive or canonical well-founded equation"
     )))
@@ -2403,195 +2943,161 @@ fn verify_div_or_mod_core<'a>(
 
 #[allow(clippy::too_many_arguments)]
 fn verify_div_mod_calls_fuel_go<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     op_n: NameId,
     go_n: NameId,
-    go_ty: ExprId,
-    var_a: ExprId,
-    succ_a: ExprId,
-    succ_b: ExprId,
+    go_ty: V,
+    var_a: V,
+    succ_a: V,
+    succ_b: V,
 ) -> Result<bool, KernelError> {
-    let saved = tc.local_ctx.len();
-    let ty0 = whnf(env, tc, go_ty)?;
-    let Some((_, r1)) = pool_expect_forall(&tc.pool, ty0) else {
-        tc.local_ctx.pop_to(saved);
+    let ty0 = tc.whnf(go_ty)?;
+    let Some((_, r1)) = tc.expect_forall(ty0) else {
         return Ok(false);
     };
-    let r1_i = tc.pool.instantiate_bvar0(r1, succ_b);
-    let ty1 = whnf(env, tc, r1_i)?;
-    let Some((d_hy, r2)) = pool_expect_forall(&tc.pool, ty1) else {
-        tc.local_ctx.pop_to(saved);
+    let r1_i = tc.inst(r1, succ_b)?;
+    let ty1 = tc.whnf(r1_i)?;
+    let Some((d_hy, r2)) = tc.expect_forall(ty1) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hy) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hy) {
         return Ok(false);
     }
-    let fv_hy = tc.local_ctx.push_local(d_hy, BinderInfo::Default);
-    let vhy = tc.pool.mk_fvar(fv_hy);
+    let vhy = tc.push_local(d_hy);
 
-    let r2_i = tc.pool.instantiate_bvar0(r2, vhy);
-    let ty2 = whnf(env, tc, r2_i)?;
-    let Some((_, r3)) = pool_expect_forall(&tc.pool, ty2) else {
-        tc.local_ctx.pop_to(saved);
+    let r2_i = tc.inst(r2, vhy)?;
+    let ty2 = tc.whnf(r2_i)?;
+    let Some((_, r3)) = tc.expect_forall(ty2) else {
         return Ok(false);
     };
-    let r3_i = tc.pool.instantiate_bvar0(r3, succ_a);
-    let ty3 = whnf(env, tc, r3_i)?;
-    let Some((_, r4)) = pool_expect_forall(&tc.pool, ty3) else {
-        tc.local_ctx.pop_to(saved);
+    let r3_i = tc.inst(r3, succ_a)?;
+    let ty3 = tc.whnf(r3_i)?;
+    let Some((_, r4)) = tc.expect_forall(ty3) else {
         return Ok(false);
     };
-    let r4_i = tc.pool.instantiate_bvar0(r4, var_a);
-    let ty4 = whnf(env, tc, r4_i)?;
-    let Some((d_hfuel, _)) = pool_expect_forall(&tc.pool, ty4) else {
-        tc.local_ctx.pop_to(saved);
+    let r4_i = tc.inst(r4, var_a)?;
+    let ty4 = tc.whnf(r4_i)?;
+    let Some((d_hfuel, _)) = tc.expect_forall(ty4) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hfuel) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hfuel) {
         return Ok(false);
     }
-    let fv_hfuel = tc.local_ctx.push_local(d_hfuel, BinderInfo::Default);
-    let vhfuel = tc.pool.mk_fvar(fv_hfuel);
+    let vhfuel = tc.push_local(d_hfuel);
 
     let lhs = call2(tc, op_n, var_a, succ_b);
-    let e0 = tc.pool.mk_const(go_n, &[]);
-    let e1 = tc.pool.mk_app(e0, succ_b);
-    let e2 = tc.pool.mk_app(e1, vhy);
-    let e3 = tc.pool.mk_app(e2, succ_a);
-    let e4 = tc.pool.mk_app(e3, var_a);
-    let rhs = tc.pool.mk_app(e4, vhfuel);
-    let ok = def_eq_ok(env, tc, lhs, rhs);
-    tc.local_ctx.pop_to(saved);
+    let e0 = tc.mk_const(go_n, &[]);
+    let e1 = tc.mk_app(e0, succ_b);
+    let e2 = tc.mk_app(e1, vhy);
+    let e3 = tc.mk_app(e2, succ_a);
+    let e4 = tc.mk_app(e3, var_a);
+    let rhs = tc.mk_app(e4, vhfuel);
+    let ok = tc.def_eq_ok(lhs, rhs);
     Ok(ok)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn verify_div_mod_fuel_go<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: NameId,
     add_n: Option<NameId>,
     sub_n: NameId,
     ble_n: NameId,
     go_n: NameId,
-    go_ty: ExprId,
-    one_c: ExprId,
+    go_ty: V,
+    one_c: V,
     kind: DivModKind,
 ) -> Result<bool, KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
 
     // Telescope: `∀ (y : Nat) (hy : Hy y) (fuel : Nat) (x : Nat) (hfuel : Hfuel y hy fuel x), Nat`
-    let ty0 = whnf(env, tc, go_ty)?;
-    let Some((d_y, r1)) = pool_expect_forall(&tc.pool, ty0) else {
-        tc.local_ctx.pop_to(saved);
+    let ty0 = tc.whnf(go_ty)?;
+    let Some((d_y, r1)) = tc.expect_forall(ty0) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_y, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_y, nat_c) {
         return Ok(false);
     }
-    let fv_y = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vy = tc.pool.mk_fvar(fv_y);
+    let vy = tc.push_local(nat_c);
 
-    let r1_i = tc.pool.instantiate_bvar0(r1, vy);
-    let ty1 = whnf(env, tc, r1_i)?;
-    let Some((d_hy, r2)) = pool_expect_forall(&tc.pool, ty1) else {
-        tc.local_ctx.pop_to(saved);
+    let r1_i = tc.inst(r1, vy)?;
+    let ty1 = tc.whnf(r1_i)?;
+    let Some((d_hy, r2)) = tc.expect_forall(ty1) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hy) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hy) {
         return Ok(false);
     }
-    let fv_hy = tc.local_ctx.push_local(d_hy, BinderInfo::Default);
-    let vhy = tc.pool.mk_fvar(fv_hy);
+    let vhy = tc.push_local(d_hy);
 
-    let r2_i = tc.pool.instantiate_bvar0(r2, vhy);
-    let ty2 = whnf(env, tc, r2_i)?;
-    let Some((d_fuel, r3)) = pool_expect_forall(&tc.pool, ty2) else {
-        tc.local_ctx.pop_to(saved);
+    let r2_i = tc.inst(r2, vhy)?;
+    let ty2 = tc.whnf(r2_i)?;
+    let Some((d_fuel, r3)) = tc.expect_forall(ty2) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_fuel, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_fuel, nat_c) {
         return Ok(false);
     }
-    let fv_f = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vf = tc.pool.mk_fvar(fv_f);
-    let succ_vf = tc.pool.mk_app(succ_c, vf);
+    let vf = tc.push_local(nat_c);
+    let succ_vf = tc.mk_app(succ_c, vf);
 
     // Inspect `r3` at `fuel = succ vf` (for LHS) and `fuel = vf` (for recursive call RHS).
-    let r3_succ = tc.pool.instantiate_bvar0(r3, succ_vf);
-    let ty3_s = whnf(env, tc, r3_succ)?;
-    let Some((d_x, r4_s)) = pool_expect_forall(&tc.pool, ty3_s) else {
-        tc.local_ctx.pop_to(saved);
+    let r3_succ = tc.inst(r3, succ_vf)?;
+    let ty3_s = tc.whnf(r3_succ)?;
+    let Some((d_x, r4_s)) = tc.expect_forall(ty3_s) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_x, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_x, nat_c) {
         return Ok(false);
     }
-    let fv_x = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vx = tc.pool.mk_fvar(fv_x);
+    let vx = tc.push_local(nat_c);
 
-    let r4_si = tc.pool.instantiate_bvar0(r4_s, vx);
-    let ty4_s = whnf(env, tc, r4_si)?;
-    let Some((d_hfuel, ret_ty)) = pool_expect_forall(&tc.pool, ty4_s) else {
-        tc.local_ctx.pop_to(saved);
+    let r4_si = tc.inst(r4_s, vx)?;
+    let ty4_s = tc.whnf(r4_si)?;
+    let Some((d_hfuel, ret_scope)) = tc.expect_forall(ty4_s) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hfuel) || !def_eq_ok(env, tc, ret_ty, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    let vhfuel = tc.push_local(d_hfuel);
+    let ret_ty = tc.inst(ret_scope, vhfuel)?;
+    if !tc.is_prop_type(d_hfuel) || !tc.def_eq_ok(ret_ty, nat_c) {
         return Ok(false);
     }
-    let fv_hfuel = tc.local_ctx.push_local(d_hfuel, BinderInfo::Default);
-    let vhfuel = tc.pool.mk_fvar(fv_hfuel);
 
     // Proof term type for recursive call `go vy vhy vf (Nat.sub vx vy) h_next`.
     let x_sub_y = call2(tc, sub_n, vx, vy);
-    let r3_prev = tc.pool.instantiate_bvar0(r3, vf);
-    let ty3_p = whnf(env, tc, r3_prev)?;
-    let Some((_, r4_p)) = pool_expect_forall(&tc.pool, ty3_p) else {
-        tc.local_ctx.pop_to(saved);
+    let r3_prev = tc.inst(r3, vf)?;
+    let ty3_p = tc.whnf(r3_prev)?;
+    let Some((_, r4_p)) = tc.expect_forall(ty3_p) else {
         return Ok(false);
     };
-    let r4_pi = tc.pool.instantiate_bvar0(r4_p, x_sub_y);
-    let ty4_p = whnf(env, tc, r4_pi)?;
-    let Some((d_hnext, _)) = pool_expect_forall(&tc.pool, ty4_p) else {
-        tc.local_ctx.pop_to(saved);
+    let r4_pi = tc.inst(r4_p, x_sub_y)?;
+    let ty4_p = tc.whnf(r4_pi)?;
+    let Some((d_hnext, _)) = tc.expect_forall(ty4_p) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hnext) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hnext) {
         return Ok(false);
     }
-    let fv_hnext = tc.local_ctx.push_local(d_hnext, BinderInfo::Default);
-    let vhnext = tc.pool.mk_fvar(fv_hnext);
+    let vhnext = tc.push_local(d_hnext);
 
-    let mk_go = |tc: &mut TcState<'_>, fuel: ExprId, x: ExprId, hf: ExprId| -> ExprId {
-        let e0 = tc.pool.mk_const(go_n, &[]);
-        let e1 = tc.pool.mk_app(e0, vy);
-        let e2 = tc.pool.mk_app(e1, vhy);
-        let e3 = tc.pool.mk_app(e2, fuel);
-        let e4 = tc.pool.mk_app(e3, x);
-        tc.pool.mk_app(e4, hf)
+    let mk_go = |tc: &mut PinTc<'_>, fuel: V, x: V, hf: V| -> V {
+        let e0 = tc.mk_const(go_n, &[]);
+        let e1 = tc.mk_app(e0, vy);
+        let e2 = tc.mk_app(e1, vhy);
+        let e3 = tc.mk_app(e2, fuel);
+        let e4 = tc.mk_app(e3, x);
+        tc.mk_app(e4, hf)
     };
 
     let lhs = mk_go(tc, succ_vf, vx, vhfuel);
-    let Some(br) = extract_bool_branch(env, tc, lhs, bool_rec_n)? else {
-        tc.local_ctx.pop_to(saved);
+    let Some(br) = extract_bool_branch(tc, lhs, bool_rec_n)? else {
         return Ok(false);
     };
     let expected_cond = call2(tc, ble_n, vy, vx);
-    if !def_eq_ok(env, tc, br.major, expected_cond) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.major, expected_cond) {
         return Ok(false);
     }
 
@@ -2599,265 +3105,224 @@ fn verify_div_mod_fuel_go<'a>(
         DivModKind::Div => zero_c,
         DivModKind::Mod => vx,
     };
-    if !def_eq_ok(env, tc, br.false_branch, expected_false) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.false_branch, expected_false) {
         return Ok(false);
     }
 
     let rec_call = mk_go(tc, vf, x_sub_y, vhnext);
     let true_ok = match kind {
-        DivModKind::Mod => def_eq_ok(env, tc, br.true_branch, rec_call),
+        DivModKind::Mod => tc.def_eq_ok(br.true_branch, rec_call),
         DivModKind::Div => {
-            let rhs_succ = tc.pool.mk_app(succ_c, rec_call);
+            let rhs_succ = tc.mk_app(succ_c, rec_call);
             let rhs_add1 = add_n.map(|an| call2(tc, an, rec_call, one_c));
             let rhs_1add = add_n.map(|an| call2(tc, an, one_c, rec_call));
-            def_eq_ok(env, tc, br.true_branch, rhs_succ)
-                || rhs_add1.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
-                || rhs_1add.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
+            tc.def_eq_ok(br.true_branch, rhs_succ)
+                || rhs_add1.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
+                || rhs_1add.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
         }
     };
-    tc.local_ctx.pop_to(saved);
     Ok(true_ok)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn verify_div_mod_nat_rec_step<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: NameId,
     add_n: Option<NameId>,
     sub_n: NameId,
     ble_n: NameId,
-    minor_succ: ExprId,
-    vy: ExprId,
-    one_c: ExprId,
+    minor_succ: V,
+    vy: V,
+    one_c: V,
     kind: DivModKind,
 ) -> Result<bool, KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
 
-    let mty0 = infer_type(env, tc, minor_succ).and_then(|t| whnf(env, tc, t))?;
-    let Some((d_f, r1)) = pool_expect_forall(&tc.pool, mty0) else {
-        tc.local_ctx.pop_to(saved);
+    let mty0 = tc.infer_type(minor_succ).and_then(|t| tc.whnf(t))?;
+    let Some((d_f, r1)) = tc.expect_forall(mty0) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_f, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_f, nat_c) {
         return Ok(false);
     }
-    let fv_f = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vf = tc.pool.mk_fvar(fv_f);
+    let vf = tc.push_local(nat_c);
 
-    let r1_i = tc.pool.instantiate_bvar0(r1, vf);
-    let mty1 = whnf(env, tc, r1_i)?;
-    let Some((d_ih, r2)) = pool_expect_forall(&tc.pool, mty1) else {
-        tc.local_ctx.pop_to(saved);
+    let r1_i = tc.inst(r1, vf)?;
+    let mty1 = tc.whnf(r1_i)?;
+    let Some((d_ih, r2)) = tc.expect_forall(mty1) else {
         return Ok(false);
     };
-    let fv_ih = tc.local_ctx.push_local(d_ih, BinderInfo::Default);
-    let vih = tc.pool.mk_fvar(fv_ih);
+    let vih = tc.push_local(d_ih);
 
-    let r2_i = tc.pool.instantiate_bvar0(r2, vih);
-    let mty2 = whnf(env, tc, r2_i)?;
-    let Some((d_x, r3)) = pool_expect_forall(&tc.pool, mty2) else {
-        tc.local_ctx.pop_to(saved);
+    let r2_i = tc.inst(r2, vih)?;
+    let mty2 = tc.whnf(r2_i)?;
+    let Some((d_x, r3)) = tc.expect_forall(mty2) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_x, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_x, nat_c) {
         return Ok(false);
     }
-    let fv_x = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vx = tc.pool.mk_fvar(fv_x);
+    let vx = tc.push_local(nat_c);
 
-    let step_f = tc.pool.mk_app(minor_succ, vf);
-    let step_fih = tc.pool.mk_app(step_f, vih);
-    let mut lhs = tc.pool.mk_app(step_fih, vx);
+    let step_f = tc.mk_app(minor_succ, vf);
+    let step_fih = tc.mk_app(step_f, vih);
+    let mut lhs = tc.mk_app(step_fih, vx);
 
     // Optional `Prop` proof argument `hfuel`.
-    let r3_i = tc.pool.instantiate_bvar0(r3, vx);
-    let mty3 = whnf(env, tc, r3_i)?;
-    if let Some((d_hq, _)) = pool_expect_forall(&tc.pool, mty3) {
-        if !is_prop_type(env, tc, d_hq) {
-            tc.local_ctx.pop_to(saved);
+    let r3_i = tc.inst(r3, vx)?;
+    let mty3 = tc.whnf(r3_i)?;
+    if let Some((d_hq, _)) = tc.expect_forall(mty3) {
+        if !tc.is_prop_type(d_hq) {
             return Ok(false);
         }
-        let fv_hq = tc.local_ctx.push_local(d_hq, BinderInfo::Default);
-        let vhq = tc.pool.mk_fvar(fv_hq);
-        lhs = tc.pool.mk_app(lhs, vhq);
+        let vhq = tc.push_local(d_hq);
+        lhs = tc.mk_app(lhs, vhq);
     }
 
     // Build `ih (Nat.sub vx vy) [hp : Prop]`.
     let x_sub_y = call2(tc, sub_n, vx, vy);
-    let ih_ty = whnf(env, tc, d_ih)?;
-    let Some((ih_dx, ih_r1)) = pool_expect_forall(&tc.pool, ih_ty) else {
-        tc.local_ctx.pop_to(saved);
+    let ih_ty = tc.whnf(d_ih)?;
+    let Some((ih_dx, ih_r1)) = tc.expect_forall(ih_ty) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, ih_dx, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(ih_dx, nat_c) {
         return Ok(false);
     }
-    let mut rec_call = tc.pool.mk_app(vih, x_sub_y);
-    let ih_r1_i = tc.pool.instantiate_bvar0(ih_r1, x_sub_y);
-    let ih_ty1 = whnf(env, tc, ih_r1_i)?;
-    if let Some((d_hp, _)) = pool_expect_forall(&tc.pool, ih_ty1) {
-        if !is_prop_type(env, tc, d_hp) {
-            tc.local_ctx.pop_to(saved);
+    let mut rec_call = tc.mk_app(vih, x_sub_y);
+    let ih_r1_i = tc.inst(ih_r1, x_sub_y)?;
+    let ih_ty1 = tc.whnf(ih_r1_i)?;
+    if let Some((d_hp, _)) = tc.expect_forall(ih_ty1) {
+        if !tc.is_prop_type(d_hp) {
             return Ok(false);
         }
-        let fv_hp = tc.local_ctx.push_local(d_hp, BinderInfo::Default);
-        let vhp = tc.pool.mk_fvar(fv_hp);
-        rec_call = tc.pool.mk_app(rec_call, vhp);
+        let vhp = tc.push_local(d_hp);
+        rec_call = tc.mk_app(rec_call, vhp);
     }
 
-    let Some(br) = extract_bool_branch(env, tc, lhs, bool_rec_n)? else {
-        tc.local_ctx.pop_to(saved);
+    let Some(br) = extract_bool_branch(tc, lhs, bool_rec_n)? else {
         return Ok(false);
     };
     let expected_cond = call2(tc, ble_n, vy, vx);
-    if !def_eq_ok(env, tc, br.major, expected_cond) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.major, expected_cond) {
         return Ok(false);
     }
     let expected_false = match kind {
         DivModKind::Div => zero_c,
         DivModKind::Mod => vx,
     };
-    if !def_eq_ok(env, tc, br.false_branch, expected_false) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.false_branch, expected_false) {
         return Ok(false);
     }
     let true_ok = match kind {
-        DivModKind::Mod => def_eq_ok(env, tc, br.true_branch, rec_call),
+        DivModKind::Mod => tc.def_eq_ok(br.true_branch, rec_call),
         DivModKind::Div => {
-            let rhs_succ = tc.pool.mk_app(succ_c, rec_call);
+            let rhs_succ = tc.mk_app(succ_c, rec_call);
             let rhs_add1 = add_n.map(|an| call2(tc, an, rec_call, one_c));
             let rhs_1add = add_n.map(|an| call2(tc, an, one_c, rec_call));
-            def_eq_ok(env, tc, br.true_branch, rhs_succ)
-                || rhs_add1.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
-                || rhs_1add.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
+            tc.def_eq_ok(br.true_branch, rhs_succ)
+                || rhs_add1.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
+                || rhs_1add.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
         }
     };
-    tc.local_ctx.pop_to(saved);
     Ok(true_ok)
 }
 
 #[allow(clippy::too_many_arguments)]
 fn verify_div_mod_acc_step<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: NameId,
     add_n: Option<NameId>,
     sub_n: NameId,
     ble_n: NameId,
-    minor: ExprId,
-    vy: ExprId,
-    one_c: ExprId,
+    minor: V,
+    vy: V,
+    one_c: V,
     kind: DivModKind,
 ) -> Result<bool, KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
 
     // `minor : ∀ (x : Nat) (h_acc : ∀ y, r y x -> Acc r y) (ih : ∀ y, r y x -> Nat), Nat`
-    let ty0 = infer_type(env, tc, minor).and_then(|t| whnf(env, tc, t))?;
-    let Some((d_x, r1)) = pool_expect_forall(&tc.pool, ty0) else {
-        tc.local_ctx.pop_to(saved);
+    let ty0 = tc.infer_type(minor).and_then(|t| tc.whnf(t))?;
+    let Some((d_x, r1)) = tc.expect_forall(ty0) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, d_x, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(d_x, nat_c) {
         return Ok(false);
     }
-    let fv_x = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let vx = tc.pool.mk_fvar(fv_x);
+    let vx = tc.push_local(nat_c);
 
-    let r1_i = tc.pool.instantiate_bvar0(r1, vx);
-    let ty1 = whnf(env, tc, r1_i)?;
-    let Some((d_hacc, r2)) = pool_expect_forall(&tc.pool, ty1) else {
-        tc.local_ctx.pop_to(saved);
+    let r1_i = tc.inst(r1, vx)?;
+    let ty1 = tc.whnf(r1_i)?;
+    let Some((d_hacc, r2)) = tc.expect_forall(ty1) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hacc) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hacc) {
         return Ok(false);
     }
-    let fv_hacc = tc.local_ctx.push_local(d_hacc, BinderInfo::Default);
-    let vhacc = tc.pool.mk_fvar(fv_hacc);
+    let vhacc = tc.push_local(d_hacc);
 
-    let r2_i = tc.pool.instantiate_bvar0(r2, vhacc);
-    let ty2 = whnf(env, tc, r2_i)?;
-    let Some((d_ih, _)) = pool_expect_forall(&tc.pool, ty2) else {
-        tc.local_ctx.pop_to(saved);
+    let r2_i = tc.inst(r2, vhacc)?;
+    let ty2 = tc.whnf(r2_i)?;
+    let Some((d_ih, _)) = tc.expect_forall(ty2) else {
         return Ok(false);
     };
-    let fv_ih = tc.local_ctx.push_local(d_ih, BinderInfo::Default);
-    let vih = tc.pool.mk_fvar(fv_ih);
+    let vih = tc.push_local(d_ih);
 
-    let m_x = tc.pool.mk_app(minor, vx);
-    let m_xh = tc.pool.mk_app(m_x, vhacc);
-    let lhs = tc.pool.mk_app(m_xh, vih);
+    let m_x = tc.mk_app(minor, vx);
+    let m_xh = tc.mk_app(m_x, vhacc);
+    let lhs = tc.mk_app(m_xh, vih);
 
     let x_sub_y = call2(tc, sub_n, vx, vy);
-    let ih_ty = whnf(env, tc, d_ih)?;
-    let Some((ih_dx, ih_r1)) = pool_expect_forall(&tc.pool, ih_ty) else {
-        tc.local_ctx.pop_to(saved);
+    let ih_ty = tc.whnf(d_ih)?;
+    let Some((ih_dx, ih_r1)) = tc.expect_forall(ih_ty) else {
         return Ok(false);
     };
-    if !def_eq_ok(env, tc, ih_dx, nat_c) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(ih_dx, nat_c) {
         return Ok(false);
     }
-    let ih_r1_i = tc.pool.instantiate_bvar0(ih_r1, x_sub_y);
-    let ih_ty1 = whnf(env, tc, ih_r1_i)?;
-    let Some((d_hr, _)) = pool_expect_forall(&tc.pool, ih_ty1) else {
-        tc.local_ctx.pop_to(saved);
+    let ih_r1_i = tc.inst(ih_r1, x_sub_y)?;
+    let ih_ty1 = tc.whnf(ih_r1_i)?;
+    let Some((d_hr, _)) = tc.expect_forall(ih_ty1) else {
         return Ok(false);
     };
-    if !is_prop_type(env, tc, d_hr) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.is_prop_type(d_hr) {
         return Ok(false);
     }
-    let fv_hr = tc.local_ctx.push_local(d_hr, BinderInfo::Default);
-    let vhr = tc.pool.mk_fvar(fv_hr);
-    let ih_sub = tc.pool.mk_app(vih, x_sub_y);
-    let rec_call = tc.pool.mk_app(ih_sub, vhr);
+    let vhr = tc.push_local(d_hr);
+    let ih_sub = tc.mk_app(vih, x_sub_y);
+    let rec_call = tc.mk_app(ih_sub, vhr);
 
-    let Some(br) = extract_bool_branch(env, tc, lhs, bool_rec_n)? else {
-        tc.local_ctx.pop_to(saved);
+    let Some(br) = extract_bool_branch(tc, lhs, bool_rec_n)? else {
         return Ok(false);
     };
     let expected_cond = call2(tc, ble_n, vy, vx);
-    if !def_eq_ok(env, tc, br.major, expected_cond) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.major, expected_cond) {
         return Ok(false);
     }
     let expected_false = match kind {
         DivModKind::Div => zero_c,
         DivModKind::Mod => vx,
     };
-    if !def_eq_ok(env, tc, br.false_branch, expected_false) {
-        tc.local_ctx.pop_to(saved);
+    if !tc.def_eq_ok(br.false_branch, expected_false) {
         return Ok(false);
     }
     let true_ok = match kind {
-        DivModKind::Mod => def_eq_ok(env, tc, br.true_branch, rec_call),
+        DivModKind::Mod => tc.def_eq_ok(br.true_branch, rec_call),
         DivModKind::Div => {
-            let rhs_succ = tc.pool.mk_app(succ_c, rec_call);
+            let rhs_succ = tc.mk_app(succ_c, rec_call);
             let rhs_add1 = add_n.map(|an| call2(tc, an, rec_call, one_c));
             let rhs_1add = add_n.map(|an| call2(tc, an, one_c, rec_call));
-            def_eq_ok(env, tc, br.true_branch, rhs_succ)
-                || rhs_add1.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
-                || rhs_1add.is_some_and(|r| def_eq_ok(env, tc, br.true_branch, r))
+            tc.def_eq_ok(br.true_branch, rhs_succ)
+                || rhs_add1.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
+                || rhs_1add.is_some_and(|r| tc.def_eq_ok(br.true_branch, r))
         }
     };
-    tc.local_ctx.pop_to(saved);
     Ok(true_ok)
 }
 
@@ -2866,18 +3331,18 @@ fn verify_div_mod_acc_step<'a>(
 enum PairRecHarness {
     /// `PSigma.mk Nat (fun _ => Nat) a b` packed argument.
     PSigma {
-        step_prefix: ExprId, // already applied to `(fuel, ih)` or `(h_acc, ih)`? No: `fun q hq => ...`
-        ih_fvar: ExprId,
-        ih_ty: ExprId,
-        psigma_mk: ExprId, // `PSigma.mk.{1, 1} Nat (fun _ => Nat)`
+        step_prefix: V, // already applied to `(fuel, ih)` or `(h_acc, ih)`? No: `fun q hq => ...`
+        ih_fvar: V,
+        ih_ty: V,
+        psigma_mk: V, // `PSigma.mk.{1, 1} Nat (fun _ => Nat)`
         needs_hq_prop: bool,
         is_acc: bool,
     },
     /// Curried `(a, b)` argument (`index = a`, extra arg `b`).
     Curried {
-        step_prefix: ExprId, // applied to `(fuel, ih)` -> `fun m [hm] n => ...` or `(minor)` -> `fun m h_acc ih n => ...`
-        ih_fvar: ExprId,
-        ih_ty: ExprId,
+        step_prefix: V, // applied to `(fuel, ih)` -> `fun m [hm] n => ...` or `(minor)` -> `fun m h_acc ih n => ...`
+        ih_fvar: V,
+        ih_ty: V,
         needs_hq_prop: bool,
         is_acc: bool,
     },
@@ -2887,11 +3352,10 @@ impl PairRecHarness {
     /// Evaluate the step body at symbolic pair `(m, n)`.
     fn eval_step<'a>(
         &self,
-        env: &KernelEnv<'a>,
-        tc: &mut TcState<'a>,
-        m: ExprId,
-        n: ExprId,
-    ) -> Result<Option<ExprId>, KernelError> {
+        tc: &mut PinTc<'a>,
+        m: V,
+        n: V,
+    ) -> Result<Option<V>, KernelError> {
         match *self {
             PairRecHarness::PSigma {
                 step_prefix,
@@ -2901,35 +3365,33 @@ impl PairRecHarness {
                 ih_fvar,
                 ..
             } => {
-                let pm = tc.pool.mk_app(psigma_mk, m);
-                let pair = tc.pool.mk_app(pm, n);
+                let pm = tc.mk_app(psigma_mk, m);
+                let pair = tc.mk_app(pm, n);
                 if is_acc {
                     // `step_prefix` is `minor : ∀ q (h_acc : Prop) (ih : ...), Nat`
-                    let s1 = tc.pool.mk_app(step_prefix, pair);
-                    let ty1 = infer_type(env, tc, s1).and_then(|t| whnf(env, tc, t))?;
-                    let Some((d_hacc, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                    let s1 = tc.mk_app(step_prefix, pair);
+                    let ty1 = tc.infer_type(s1).and_then(|t| tc.whnf(t))?;
+                    let Some((d_hacc, _)) = tc.expect_forall(ty1) else {
                         return Ok(None);
                     };
-                    if !is_prop_type(env, tc, d_hacc) {
+                    if !tc.is_prop_type(d_hacc) {
                         return Ok(None);
                     }
-                    let fv_hacc = tc.local_ctx.push_local(d_hacc, BinderInfo::Default);
-                    let vhacc = tc.pool.mk_fvar(fv_hacc);
-                    let s2 = tc.pool.mk_app(s1, vhacc);
-                    Ok(Some(tc.pool.mk_app(s2, ih_fvar)))
+                    let vhacc = tc.push_local(d_hacc);
+                    let s2 = tc.mk_app(s1, vhacc);
+                    Ok(Some(tc.mk_app(s2, ih_fvar)))
                 } else {
-                    let s1 = tc.pool.mk_app(step_prefix, pair);
+                    let s1 = tc.mk_app(step_prefix, pair);
                     if needs_hq_prop {
-                        let ty1 = infer_type(env, tc, s1).and_then(|t| whnf(env, tc, t))?;
-                        let Some((d_hq, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                        let ty1 = tc.infer_type(s1).and_then(|t| tc.whnf(t))?;
+                        let Some((d_hq, _)) = tc.expect_forall(ty1) else {
                             return Ok(None);
                         };
-                        if !is_prop_type(env, tc, d_hq) {
+                        if !tc.is_prop_type(d_hq) {
                             return Ok(None);
                         }
-                        let fv_hq = tc.local_ctx.push_local(d_hq, BinderInfo::Default);
-                        let vhq = tc.pool.mk_fvar(fv_hq);
-                        Ok(Some(tc.pool.mk_app(s1, vhq)))
+                        let vhq = tc.push_local(d_hq);
+                        Ok(Some(tc.mk_app(s1, vhq)))
                     } else {
                         Ok(Some(s1))
                     }
@@ -2943,34 +3405,32 @@ impl PairRecHarness {
                 ..
             } => {
                 if is_acc {
-                    let s1 = tc.pool.mk_app(step_prefix, m);
-                    let ty1 = infer_type(env, tc, s1).and_then(|t| whnf(env, tc, t))?;
-                    let Some((d_hacc, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                    let s1 = tc.mk_app(step_prefix, m);
+                    let ty1 = tc.infer_type(s1).and_then(|t| tc.whnf(t))?;
+                    let Some((d_hacc, _)) = tc.expect_forall(ty1) else {
                         return Ok(None);
                     };
-                    if !is_prop_type(env, tc, d_hacc) {
+                    if !tc.is_prop_type(d_hacc) {
                         return Ok(None);
                     }
-                    let fv_hacc = tc.local_ctx.push_local(d_hacc, BinderInfo::Default);
-                    let vhacc = tc.pool.mk_fvar(fv_hacc);
-                    let s2 = tc.pool.mk_app(s1, vhacc);
-                    let s3 = tc.pool.mk_app(s2, ih_fvar);
-                    Ok(Some(tc.pool.mk_app(s3, n)))
+                    let vhacc = tc.push_local(d_hacc);
+                    let s2 = tc.mk_app(s1, vhacc);
+                    let s3 = tc.mk_app(s2, ih_fvar);
+                    Ok(Some(tc.mk_app(s3, n)))
                 } else {
-                    let mut cur = tc.pool.mk_app(step_prefix, m);
+                    let mut cur = tc.mk_app(step_prefix, m);
                     if needs_hq_prop {
-                        let ty1 = infer_type(env, tc, cur).and_then(|t| whnf(env, tc, t))?;
-                        let Some((d_hq, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                        let ty1 = tc.infer_type(cur).and_then(|t| tc.whnf(t))?;
+                        let Some((d_hq, _)) = tc.expect_forall(ty1) else {
                             return Ok(None);
                         };
-                        if !is_prop_type(env, tc, d_hq) {
+                        if !tc.is_prop_type(d_hq) {
                             return Ok(None);
                         }
-                        let fv_hq = tc.local_ctx.push_local(d_hq, BinderInfo::Default);
-                        let vhq = tc.pool.mk_fvar(fv_hq);
-                        cur = tc.pool.mk_app(cur, vhq);
+                        let vhq = tc.push_local(d_hq);
+                        cur = tc.mk_app(cur, vhq);
                     }
-                    Ok(Some(tc.pool.mk_app(cur, n)))
+                    Ok(Some(tc.mk_app(cur, n)))
                 }
             }
         }
@@ -2979,11 +3439,10 @@ impl PairRecHarness {
     /// Construct the symbolic recursive call `ih (m', n')` (with fresh `Prop` proof arg).
     fn call_ih<'a>(
         &self,
-        env: &KernelEnv<'a>,
-        tc: &mut TcState<'a>,
-        m_next: ExprId,
-        n_next: ExprId,
-    ) -> Result<Option<ExprId>, KernelError> {
+        tc: &mut PinTc<'a>,
+        m_next: V,
+        n_next: V,
+    ) -> Result<Option<V>, KernelError> {
         match *self {
             PairRecHarness::PSigma {
                 ih_fvar,
@@ -2991,43 +3450,41 @@ impl PairRecHarness {
                 psigma_mk,
                 ..
             } => {
-                let pm = tc.pool.mk_app(psigma_mk, m_next);
-                let pair = tc.pool.mk_app(pm, n_next);
-                let ty0 = whnf(env, tc, ih_ty)?;
-                let Some((_, r1)) = pool_expect_forall(&tc.pool, ty0) else {
+                let pm = tc.mk_app(psigma_mk, m_next);
+                let pair = tc.mk_app(pm, n_next);
+                let ty0 = tc.whnf(ih_ty)?;
+                let Some((_, r1)) = tc.expect_forall(ty0) else {
                     return Ok(None);
                 };
-                let r1_i = tc.pool.instantiate_bvar0(r1, pair);
-                let ty1 = whnf(env, tc, r1_i)?;
-                let Some((d_hp, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                let r1_i = tc.inst(r1, pair)?;
+                let ty1 = tc.whnf(r1_i)?;
+                let Some((d_hp, _)) = tc.expect_forall(ty1) else {
                     return Ok(None);
                 };
-                if !is_prop_type(env, tc, d_hp) {
+                if !tc.is_prop_type(d_hp) {
                     return Ok(None);
                 }
-                let fv_hp = tc.local_ctx.push_local(d_hp, BinderInfo::Default);
-                let vhp = tc.pool.mk_fvar(fv_hp);
-                let c1 = tc.pool.mk_app(ih_fvar, pair);
-                Ok(Some(tc.pool.mk_app(c1, vhp)))
+                let vhp = tc.push_local(d_hp);
+                let c1 = tc.mk_app(ih_fvar, pair);
+                Ok(Some(tc.mk_app(c1, vhp)))
             }
             PairRecHarness::Curried { ih_fvar, ih_ty, .. } => {
-                let ty0 = whnf(env, tc, ih_ty)?;
-                let Some((_, r1)) = pool_expect_forall(&tc.pool, ty0) else {
+                let ty0 = tc.whnf(ih_ty)?;
+                let Some((_, r1)) = tc.expect_forall(ty0) else {
                     return Ok(None);
                 };
-                let r1_i = tc.pool.instantiate_bvar0(r1, m_next);
-                let ty1 = whnf(env, tc, r1_i)?;
-                let Some((d_hp, _)) = pool_expect_forall(&tc.pool, ty1) else {
+                let r1_i = tc.inst(r1, m_next)?;
+                let ty1 = tc.whnf(r1_i)?;
+                let Some((d_hp, _)) = tc.expect_forall(ty1) else {
                     return Ok(None);
                 };
-                if !is_prop_type(env, tc, d_hp) {
+                if !tc.is_prop_type(d_hp) {
                     return Ok(None);
                 }
-                let fv_hp = tc.local_ctx.push_local(d_hp, BinderInfo::Default);
-                let vhp = tc.pool.mk_fvar(fv_hp);
-                let c1 = tc.pool.mk_app(ih_fvar, m_next);
-                let c2 = tc.pool.mk_app(c1, vhp);
-                Ok(Some(tc.pool.mk_app(c2, n_next)))
+                let vhp = tc.push_local(d_hp);
+                let c1 = tc.mk_app(ih_fvar, m_next);
+                let c2 = tc.mk_app(c1, vhp);
+                Ok(Some(tc.mk_app(c2, n_next)))
             }
         }
     }
@@ -3042,48 +3499,40 @@ fn extract_pair_rec_harness<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: Option<NameId>,
-    expr: ExprId,
-    var_a: ExprId,
-    var_b: ExprId,
+    expr: V,
+    var_a: V,
+    var_b: V,
 ) -> Result<Option<PairRecHarness>, KernelError> {
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
-    let succ_a = tc.pool.mk_app(succ_c, var_a);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let succ_a = tc.mk_app(succ_c, var_a);
 
-    let reduced = whnf(env, tc, expr)?;
-    let clean = tc.pool.strip_mdata(reduced);
+    let reduced = tc.whnf(expr)?;
     let mut spine = Vec::new();
-    let head = unwrap_app_spine_into(&tc.pool, clean, &mut spine)?;
-    let Some(hot) = tc.pool.get_expr(head) else {
+    let head = tc.unwrap_spine(reduced, &mut spine);
+    let Some(head_n) = tc.head_const_name(head) else {
         return Ok(None);
     };
-    if hot.tag != ExprTag::Const {
-        return Ok(None);
-    }
-    let head_n = NameId(hot.a);
 
     // Helper: check if `arg` equals `PSigma.mk.{1,1} Nat (fun _ => Nat) var_a var_b` (after pinning `PSigma`).
     let check_psigma_pair = |pool: &mut LevelPool<'_>,
-                             tc: &mut TcState<'a>,
-                             arg: ExprId|
-     -> Result<Option<ExprId>, KernelError> {
+                             tc: &mut PinTc<'a>,
+                             arg: V|
+     -> Result<Option<V>, KernelError> {
         let Ok((_, ps_mk_n)) = check_psigma_canonical(arena, idx, pool) else {
             return Ok(None);
         };
-        let l1 = tc.pool.levels.mk_succ(LevelId::ZERO);
-        let mk_c = tc.pool.mk_const(ps_mk_n, &[l1, l1]);
-        let const_nat = tc
-            .pool
-            .mk_lam(NameId::ANONYMOUS, nat_c, nat_c, BinderInfo::Default);
-        let mk_nat = tc.pool.mk_app(mk_c, nat_c);
-        let psigma_mk = tc.pool.mk_app(mk_nat, const_nat);
-        let p_a = tc.pool.mk_app(psigma_mk, var_a);
-        let expected_pair = tc.pool.mk_app(p_a, var_b);
-        if def_eq_ok(env, tc, arg, expected_pair) {
+        let l1 = tc.level_one();
+        let mk_c = tc.mk_const(ps_mk_n, &[l1, l1]);
+        let const_nat = tc.mk_const_lam(nat_c, nat_c);
+        let mk_nat = tc.mk_app(mk_c, nat_c);
+        let psigma_mk = tc.mk_app(mk_nat, const_nat);
+        let p_a = tc.mk_app(psigma_mk, var_a);
+        let expected_pair = tc.mk_app(p_a, var_b);
+        if tc.def_eq_ok(arg, expected_pair) {
             Ok(Some(psigma_mk))
         } else {
             Ok(None)
@@ -3094,34 +3543,32 @@ fn extract_pair_rec_harness<'a>(
     if nat.rec == Some(head_n) && spine.len() >= 5 {
         let minor_succ = spine[2];
         let fuel_arg = spine[3];
-        if !expr_always_eq(env, tc, fuel_arg, succ_a, bool_rec_n) {
+        if !expr_always_eq(tc, fuel_arg, succ_a, bool_rec_n) {
             return Ok(None);
         }
         // Check `minor_succ : ∀ (fuel : Nat) (ih : ih_ty) ...`
-        let mty0 = infer_type(env, tc, minor_succ).and_then(|t| whnf(env, tc, t))?;
-        let Some((d_f, r1)) = pool_expect_forall(&tc.pool, mty0) else {
+        let mty0 = tc.infer_type(minor_succ).and_then(|t| tc.whnf(t))?;
+        let Some((d_f, r1)) = tc.expect_forall(mty0) else {
             return Ok(None);
         };
-        if !def_eq_ok(env, tc, d_f, nat_c) {
+        if !tc.def_eq_ok(d_f, nat_c) {
             return Ok(None);
         }
-        let fv_f = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vf = tc.pool.mk_fvar(fv_f);
-        let r1_i = tc.pool.instantiate_bvar0(r1, vf);
-        let mty1 = whnf(env, tc, r1_i)?;
-        let Some((d_ih, _)) = pool_expect_forall(&tc.pool, mty1) else {
+        let vf = tc.push_local(nat_c);
+        let r1_i = tc.inst(r1, vf)?;
+        let mty1 = tc.whnf(r1_i)?;
+        let Some((d_ih, _)) = tc.expect_forall(mty1) else {
             return Ok(None);
         };
-        let fv_ih = tc.local_ctx.push_local(d_ih, BinderInfo::Default);
-        let vih = tc.pool.mk_fvar(fv_ih);
-        let s1 = tc.pool.mk_app(minor_succ, vf);
-        let step_prefix = tc.pool.mk_app(s1, vih);
+        let vih = tc.push_local(d_ih);
+        let s1 = tc.mk_app(minor_succ, vf);
+        let step_prefix = tc.mk_app(s1, vih);
 
         // Subcase 1a: `PSigma` pair in `spine[4]` (with optional `Prop` proof in `spine[5]`).
         if let Some(psigma_mk) = check_psigma_pair(pool, tc, spine[4])? {
             let needs_hq_prop = if spine.len() == 6 {
-                let h_ty = infer_type(env, tc, spine[5])?;
-                if !is_prop_type(env, tc, h_ty) {
+                let h_ty = tc.infer_type(spine[5])?;
+                if !tc.is_prop_type(h_ty) {
                     return Ok(None);
                 }
                 true
@@ -3141,10 +3588,10 @@ fn extract_pair_rec_harness<'a>(
         }
 
         // Subcase 1b: curried `spine[4] ≡ var_a`, optional `Prop` proof, last arg `var_b`.
-        if def_eq_ok(env, tc, spine[4], var_a) {
-            if spine.len() == 7 && def_eq_ok(env, tc, spine[6], var_b) {
-                let h_ty = infer_type(env, tc, spine[5])?;
-                if !is_prop_type(env, tc, h_ty) {
+        if tc.def_eq_ok(spine[4], var_a) {
+            if spine.len() == 7 && tc.def_eq_ok(spine[6], var_b) {
+                let h_ty = tc.infer_type(spine[5])?;
+                if !tc.is_prop_type(h_ty) {
                     return Ok(None);
                 }
                 return Ok(Some(PairRecHarness::Curried {
@@ -3154,7 +3601,7 @@ fn extract_pair_rec_harness<'a>(
                     needs_hq_prop: true,
                     is_acc: false,
                 }));
-            } else if spine.len() == 6 && def_eq_ok(env, tc, spine[5], var_b) {
+            } else if spine.len() == 6 && tc.def_eq_ok(spine[5], var_b) {
                 return Ok(Some(PairRecHarness::Curried {
                     step_prefix,
                     ih_fvar: vih,
@@ -3168,32 +3615,30 @@ fn extract_pair_rec_harness<'a>(
 
     // Case 2: Canonical `Acc.rec` (pre-4.20 Lean 4 `WellFounded.fix`).
     if name_matches_str_path(arena, head_n, &["Acc", "rec"]) && spine.len() >= 6 {
-        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, env, tc)?;
+        let (_, _, acc_rec_n) = check_acc_canonical(arena, idx, pool, tc)?;
         if head_n != acc_rec_n {
             return Ok(None);
         }
         let minor = spine[3];
         let index = spine[4];
         // Inspect `minor : ∀ q (h_acc : Prop) (ih : ih_ty), ...`
-        let mty0 = infer_type(env, tc, minor).and_then(|t| whnf(env, tc, t))?;
-        let Some((d_q, r1)) = pool_expect_forall(&tc.pool, mty0) else {
+        let mty0 = tc.infer_type(minor).and_then(|t| tc.whnf(t))?;
+        let Some((d_q, r1)) = tc.expect_forall(mty0) else {
             return Ok(None);
         };
-        let fv_q = tc.local_ctx.push_local(d_q, BinderInfo::Default);
-        let vq = tc.pool.mk_fvar(fv_q);
-        let r1_i = tc.pool.instantiate_bvar0(r1, vq);
-        let mty1 = whnf(env, tc, r1_i)?;
-        let Some((d_hacc, r2)) = pool_expect_forall(&tc.pool, mty1) else {
+        let vq = tc.push_local(d_q);
+        let r1_i = tc.inst(r1, vq)?;
+        let mty1 = tc.whnf(r1_i)?;
+        let Some((d_hacc, r2)) = tc.expect_forall(mty1) else {
             return Ok(None);
         };
-        if !is_prop_type(env, tc, d_hacc) {
+        if !tc.is_prop_type(d_hacc) {
             return Ok(None);
         }
-        let fv_hacc = tc.local_ctx.push_local(d_hacc, BinderInfo::Default);
-        let vhacc = tc.pool.mk_fvar(fv_hacc);
-        let r2_i = tc.pool.instantiate_bvar0(r2, vhacc);
-        let mty2 = whnf(env, tc, r2_i)?;
-        let Some((d_ih, _)) = pool_expect_forall(&tc.pool, mty2) else {
+        let vhacc = tc.push_local(d_hacc);
+        let r2_i = tc.inst(r2, vhacc)?;
+        let mty2 = tc.whnf(r2_i)?;
+        let Some((d_ih, _)) = tc.expect_forall(mty2) else {
             return Ok(None);
         };
         // Note: `d_ih` may mention `vq` in `r y vq`! We need an `ih` whose relation proof arg
@@ -3206,7 +3651,7 @@ fn extract_pair_rec_harness<'a>(
         let _ = d_ih;
         if spine.len() == 6 {
             if let Some(psigma_mk) = check_psigma_pair(pool, tc, index)? {
-                let fv_ih_placeholder = tc.pool.mk_fvar(fv_q);
+                let fv_ih_placeholder = vq;
                 return Ok(Some(PairRecHarness::PSigma {
                     step_prefix: minor,
                     ih_fvar: fv_ih_placeholder,
@@ -3217,10 +3662,10 @@ fn extract_pair_rec_harness<'a>(
                 }));
             }
         } else if spine.len() == 7
-            && def_eq_ok(env, tc, index, var_a)
-            && def_eq_ok(env, tc, spine[6], var_b)
+            && tc.def_eq_ok(index, var_a)
+            && tc.def_eq_ok(spine[6], var_b)
         {
-            let fv_ih_placeholder = tc.pool.mk_fvar(fv_q);
+            let fv_ih_placeholder = vq;
             return Ok(Some(PairRecHarness::Curried {
                 step_prefix: minor,
                 ih_fvar: fv_ih_placeholder,
@@ -3237,33 +3682,30 @@ fn extract_pair_rec_harness<'a>(
 /// Evaluate `Acc.rec`'s `minor` at concrete symbolic `q_val` (creating the properly typed `ih` for
 /// that exact `q_val`) and return `(step_result, ih_fvar, ih_ty)`.
 fn eval_acc_minor_at<'a>(
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
-    minor: ExprId,
-    q_val: ExprId,
-    extra_b: Option<ExprId>,
-) -> Result<Option<(ExprId, ExprId, ExprId)>, KernelError> {
-    let s1 = tc.pool.mk_app(minor, q_val);
-    let ty1 = infer_type(env, tc, s1).and_then(|t| whnf(env, tc, t))?;
-    let Some((d_hacc, r2)) = pool_expect_forall(&tc.pool, ty1) else {
+    tc: &mut PinTc<'a>,
+    minor: V,
+    q_val: V,
+    extra_b: Option<V>,
+) -> Result<Option<(V, V, V)>, KernelError> {
+    let s1 = tc.mk_app(minor, q_val);
+    let ty1 = tc.infer_type(s1).and_then(|t| tc.whnf(t))?;
+    let Some((d_hacc, r2)) = tc.expect_forall(ty1) else {
         return Ok(None);
     };
-    if !is_prop_type(env, tc, d_hacc) {
+    if !tc.is_prop_type(d_hacc) {
         return Ok(None);
     }
-    let fv_hacc = tc.local_ctx.push_local(d_hacc, BinderInfo::Default);
-    let vhacc = tc.pool.mk_fvar(fv_hacc);
-    let r2_i = tc.pool.instantiate_bvar0(r2, vhacc);
-    let ty2 = whnf(env, tc, r2_i)?;
-    let Some((d_ih, _)) = pool_expect_forall(&tc.pool, ty2) else {
+    let vhacc = tc.push_local(d_hacc);
+    let r2_i = tc.inst(r2, vhacc)?;
+    let ty2 = tc.whnf(r2_i)?;
+    let Some((d_ih, _)) = tc.expect_forall(ty2) else {
         return Ok(None);
     };
-    let fv_ih = tc.local_ctx.push_local(d_ih, BinderInfo::Default);
-    let vih = tc.pool.mk_fvar(fv_ih);
-    let s2 = tc.pool.mk_app(s1, vhacc);
-    let mut res = tc.pool.mk_app(s2, vih);
+    let vih = tc.push_local(d_ih);
+    let s2 = tc.mk_app(s1, vhacc);
+    let mut res = tc.mk_app(s2, vih);
     if let Some(b) = extra_b {
-        res = tc.pool.mk_app(res, b);
+        res = tc.mk_app(res, b);
     }
     Ok(Some((res, vih, d_ih)))
 }
@@ -3273,30 +3715,25 @@ fn verify_gcd_symbolic<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bool_rec_n: Option<NameId>,
     mod_n: NameId,
     gcd_n: NameId,
 ) -> Result<(), KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
 
-    let fv_a = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let fv_b = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let var_a = tc.pool.mk_fvar(fv_a);
-    let var_b = tc.pool.mk_fvar(fv_b);
-    let succ_a = tc.pool.mk_app(succ_c, var_a);
+    let var_a = tc.push_local(nat_c);
+    let var_b = tc.push_local(nat_c);
+    let succ_a = tc.mk_app(succ_c, var_a);
 
     let call = call2(tc, gcd_n, var_a, var_b);
     let Some(harness) = extract_pair_rec_harness(
-        arena, idx, pool, env, tc, nat, bool_rec_n, call, var_a, var_b,
+        arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b,
     )?
     else {
-        tc.local_ctx.pop_to(saved);
         return Err(pin_err(
             "`Nat.gcd` does not match a symbolically verifiable fuel-recursive or canonical `Acc.rec` Euclidean recursion",
         ));
@@ -3311,12 +3748,12 @@ fn verify_gcd_symbolic<'a>(
             ..
         } => {
             let p0 = app2(tc, psigma_mk, zero_c, var_b);
-            let base_ok = match eval_acc_minor_at(env, tc, step_prefix, p0, None)? {
-                Some((res, _, _)) => def_eq_ok(env, tc, res, var_b),
+            let base_ok = match eval_acc_minor_at(tc, step_prefix, p0, None)? {
+                Some((res, _, _)) => tc.def_eq_ok(res, var_b),
                 None => false,
             };
             let ps = app2(tc, psigma_mk, succ_a, var_b);
-            let step_ok = match eval_acc_minor_at(env, tc, step_prefix, ps, None)? {
+            let step_ok = match eval_acc_minor_at(tc, step_prefix, ps, None)? {
                 Some((res, vih, ih_ty)) => {
                     let h = PairRecHarness::PSigma {
                         step_prefix,
@@ -3326,8 +3763,8 @@ fn verify_gcd_symbolic<'a>(
                         needs_hq_prop: false,
                         is_acc: true,
                     };
-                    match h.call_ih(env, tc, b_mod_sa, succ_a)? {
-                        Some(expected) => def_eq_ok(env, tc, res, expected),
+                    match h.call_ih(tc, b_mod_sa, succ_a)? {
+                        Some(expected) => tc.def_eq_ok(res, expected),
                         None => false,
                     }
                 }
@@ -3340,11 +3777,11 @@ fn verify_gcd_symbolic<'a>(
             is_acc: true,
             ..
         } => {
-            let base_ok = match eval_acc_minor_at(env, tc, step_prefix, zero_c, Some(var_b))? {
-                Some((res, _, _)) => def_eq_ok(env, tc, res, var_b),
+            let base_ok = match eval_acc_minor_at(tc, step_prefix, zero_c, Some(var_b))? {
+                Some((res, _, _)) => tc.def_eq_ok(res, var_b),
                 None => false,
             };
-            let step_ok = match eval_acc_minor_at(env, tc, step_prefix, succ_a, Some(var_b))? {
+            let step_ok = match eval_acc_minor_at(tc, step_prefix, succ_a, Some(var_b))? {
                 Some((res, vih, ih_ty)) => {
                     let h = PairRecHarness::Curried {
                         step_prefix,
@@ -3353,8 +3790,8 @@ fn verify_gcd_symbolic<'a>(
                         needs_hq_prop: false,
                         is_acc: true,
                     };
-                    match h.call_ih(env, tc, b_mod_sa, succ_a)? {
-                        Some(expected) => def_eq_ok(env, tc, res, expected),
+                    match h.call_ih(tc, b_mod_sa, succ_a)? {
+                        Some(expected) => tc.def_eq_ok(res, expected),
                         None => false,
                     }
                 }
@@ -3363,22 +3800,20 @@ fn verify_gcd_symbolic<'a>(
             base_ok && step_ok
         }
         h @ PairRecHarness::PSigma { .. } | h @ PairRecHarness::Curried { .. } => {
-            let base_ok = match h.eval_step(env, tc, zero_c, var_b)? {
-                Some(res) => def_eq_ok(env, tc, res, var_b),
+            let base_ok = match h.eval_step(tc, zero_c, var_b)? {
+                Some(res) => tc.def_eq_ok(res, var_b),
                 None => false,
             };
             let step_ok = match (
-                h.eval_step(env, tc, succ_a, var_b)?,
-                h.call_ih(env, tc, b_mod_sa, succ_a)?,
+                h.eval_step(tc, succ_a, var_b)?,
+                h.call_ih(tc, b_mod_sa, succ_a)?,
             ) {
-                (Some(res), Some(expected)) => def_eq_ok(env, tc, res, expected),
+                (Some(res), Some(expected)) => tc.def_eq_ok(res, expected),
                 _ => false,
             };
             base_ok && step_ok
         }
     };
-
-    tc.local_ctx.pop_to(saved);
     if !ok {
         return Err(pin_err(
             "`Nat.gcd` step functional violates canonical Euclidean equations (`gcd 0 b = b`, `gcd (succ a) b = gcd (b % succ a) (succ a)`)",
@@ -3392,8 +3827,7 @@ fn verify_bitwise_symbolic<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bf: BoolFamily,
     bool_rec_n: NameId,
@@ -3403,41 +3837,32 @@ fn verify_bitwise_symbolic<'a>(
     beq_n: NameId,
     bw_n: NameId,
 ) -> Result<(), KernelError> {
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
-    let one_c = tc.pool.mk_app(succ_c, zero_c);
-    let two_c = tc.pool.mk_app(succ_c, one_c);
-    let bool_c = tc.pool.mk_const(bf.bool_n, &[]);
-    let false_c = tc.pool.mk_const(bf.false_n, &[]);
-    let true_c = tc.pool.mk_const(bf.true_n, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let one_c = tc.mk_app(succ_c, zero_c);
+    let two_c = tc.mk_app(succ_c, one_c);
+    let bool_c = tc.mk_const(bf.bool_n, &[]);
+    let false_c = tc.mk_const(bf.false_n, &[]);
+    let true_c = tc.mk_const(bf.true_n, &[]);
 
-    let b2b = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, bool_c, bool_c, BinderInfo::Default);
-    let b2b2b = tc
-        .pool
-        .mk_forall(NameId::ANONYMOUS, bool_c, b2b, BinderInfo::Default);
-    let fv_f = tc.local_ctx.push_local(b2b2b, BinderInfo::Default);
-    let vf = tc.pool.mk_fvar(fv_f);
-    let fv_a = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let fv_b = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let var_a = tc.pool.mk_fvar(fv_a);
-    let var_b = tc.pool.mk_fvar(fv_b);
-    let succ_a = tc.pool.mk_app(succ_c, var_a);
-    let succ_b = tc.pool.mk_app(succ_c, var_b);
+    let b2b = tc.mk_arrow(bool_c, bool_c);
+    let b2b2b = tc.mk_arrow(bool_c, b2b);
+    let vf = tc.push_local(b2b2b);
+    let var_a = tc.push_local(nat_c);
+    let var_b = tc.push_local(nat_c);
+    let succ_a = tc.mk_app(succ_c, var_a);
+    let succ_b = tc.mk_app(succ_c, var_b);
 
-    let bw_c = tc.pool.mk_const(bw_n, &[]);
-    let bw_f = tc.pool.mk_app(bw_c, vf);
-    let bw_fa = tc.pool.mk_app(bw_f, var_a);
-    let call = tc.pool.mk_app(bw_fa, var_b);
+    let bw_c = tc.mk_const(bw_n, &[]);
+    let bw_f = tc.mk_app(bw_c, vf);
+    let bw_fa = tc.mk_app(bw_f, var_a);
+    let call = tc.mk_app(bw_fa, var_b);
 
     let Some(harness) = extract_pair_rec_harness(
         arena,
         idx,
         pool,
-        env,
         tc,
         nat,
         Some(bool_rec_n),
@@ -3446,19 +3871,18 @@ fn verify_bitwise_symbolic<'a>(
         var_b,
     )?
     else {
-        tc.local_ctx.pop_to(saved);
         return Err(pin_err(
             "`Nat.bitwise` does not match a symbolically verifiable fuel-recursive or canonical `Acc.rec` binary recursion",
         ));
     };
 
     let f_ft = {
-        let f_f = tc.pool.mk_app(vf, false_c);
-        tc.pool.mk_app(f_f, true_c)
+        let f_f = tc.mk_app(vf, false_c);
+        tc.mk_app(f_f, true_c)
     };
     let f_tf = {
-        let f_t = tc.pool.mk_app(vf, true_c);
-        tc.pool.mk_app(f_t, false_c)
+        let f_t = tc.mk_app(vf, true_c);
+        tc.mk_app(f_t, false_c)
     };
     let sa_div_2 = call2(tc, div_n, succ_a, two_c);
     let sb_div_2 = call2(tc, div_n, succ_b, two_c);
@@ -3469,43 +3893,43 @@ fn verify_bitwise_symbolic<'a>(
     let bit2_a = call2(tc, beq_n, sb_mod_2, one_c);
     let bit2_b = call2(tc, beq_n, one_c, sb_mod_2);
     let cond_aa = {
-        let t = tc.pool.mk_app(vf, bit1_a);
-        tc.pool.mk_app(t, bit2_a)
+        let t = tc.mk_app(vf, bit1_a);
+        tc.mk_app(t, bit2_a)
     };
     let cond_bb = {
-        let t = tc.pool.mk_app(vf, bit1_b);
-        tc.pool.mk_app(t, bit2_b)
+        let t = tc.mk_app(vf, bit1_b);
+        tc.mk_app(t, bit2_b)
     };
 
-    let check_eq1 = |tc: &mut TcState<'a>, res: ExprId| -> Result<bool, KernelError> {
-        let Some(br) = extract_bool_branch(env, tc, res, bool_rec_n)? else {
+    let check_eq1 = |tc: &mut PinTc<'a>, res: V| -> Result<bool, KernelError> {
+        let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
             return Ok(false);
         };
-        Ok(def_eq_ok(env, tc, br.major, f_ft)
-            && def_eq_ok(env, tc, br.false_branch, zero_c)
-            && def_eq_ok(env, tc, br.true_branch, var_b))
+        Ok(tc.def_eq_ok(br.major, f_ft)
+            && tc.def_eq_ok(br.false_branch, zero_c)
+            && tc.def_eq_ok(br.true_branch, var_b))
     };
-    let check_eq2 = |tc: &mut TcState<'a>, res: ExprId| -> Result<bool, KernelError> {
-        let Some(br) = extract_bool_branch(env, tc, res, bool_rec_n)? else {
+    let check_eq2 = |tc: &mut PinTc<'a>, res: V| -> Result<bool, KernelError> {
+        let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
             return Ok(false);
         };
-        Ok(def_eq_ok(env, tc, br.major, f_tf)
-            && def_eq_ok(env, tc, br.false_branch, zero_c)
-            && def_eq_ok(env, tc, br.true_branch, succ_a))
+        Ok(tc.def_eq_ok(br.major, f_tf)
+            && tc.def_eq_ok(br.false_branch, zero_c)
+            && tc.def_eq_ok(br.true_branch, succ_a))
     };
     let check_eq3 =
-        |tc: &mut TcState<'a>, res: ExprId, r_rec: ExprId| -> Result<bool, KernelError> {
-            let Some(br) = extract_bool_branch(env, tc, res, bool_rec_n)? else {
+        |tc: &mut PinTc<'a>, res: V, r_rec: V| -> Result<bool, KernelError> {
+            let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
                 return Ok(false);
             };
             let cond_ok =
-                def_eq_ok(env, tc, br.major, cond_aa) || def_eq_ok(env, tc, br.major, cond_bb);
+                tc.def_eq_ok(br.major, cond_aa) || tc.def_eq_ok(br.major, cond_bb);
             let r_plus_r = call2(tc, add_n, r_rec, r_rec);
             let r_plus_r_plus_1 = call2(tc, add_n, r_plus_r, one_c);
-            let succ_2r = tc.pool.mk_app(succ_c, r_plus_r);
-            let false_ok = def_eq_ok(env, tc, br.false_branch, r_plus_r);
-            let true_ok = def_eq_ok(env, tc, br.true_branch, r_plus_r_plus_1)
-                || def_eq_ok(env, tc, br.true_branch, succ_2r);
+            let succ_2r = tc.mk_app(succ_c, r_plus_r);
+            let false_ok = tc.def_eq_ok(br.false_branch, r_plus_r);
+            let true_ok = tc.def_eq_ok(br.true_branch, r_plus_r_plus_1)
+                || tc.def_eq_ok(br.true_branch, succ_2r);
             Ok(cond_ok && false_ok && true_ok)
         };
 
@@ -3517,17 +3941,17 @@ fn verify_bitwise_symbolic<'a>(
             ..
         } => {
             let p1 = app2(tc, psigma_mk, zero_c, var_b);
-            let ok1 = match eval_acc_minor_at(env, tc, step_prefix, p1, None)? {
+            let ok1 = match eval_acc_minor_at(tc, step_prefix, p1, None)? {
                 Some((res, _, _)) => check_eq1(tc, res)?,
                 None => false,
             };
             let p2 = app2(tc, psigma_mk, succ_a, zero_c);
-            let ok2 = match eval_acc_minor_at(env, tc, step_prefix, p2, None)? {
+            let ok2 = match eval_acc_minor_at(tc, step_prefix, p2, None)? {
                 Some((res, _, _)) => check_eq2(tc, res)?,
                 None => false,
             };
             let p3 = app2(tc, psigma_mk, succ_a, succ_b);
-            let ok3 = match eval_acc_minor_at(env, tc, step_prefix, p3, None)? {
+            let ok3 = match eval_acc_minor_at(tc, step_prefix, p3, None)? {
                 Some((res, vih, ih_ty)) => {
                     let h = PairRecHarness::PSigma {
                         step_prefix,
@@ -3537,7 +3961,7 @@ fn verify_bitwise_symbolic<'a>(
                         needs_hq_prop: false,
                         is_acc: true,
                     };
-                    match h.call_ih(env, tc, sa_div_2, sb_div_2)? {
+                    match h.call_ih(tc, sa_div_2, sb_div_2)? {
                         Some(r_rec) => check_eq3(tc, res, r_rec)?,
                         None => false,
                     }
@@ -3551,15 +3975,15 @@ fn verify_bitwise_symbolic<'a>(
             is_acc: true,
             ..
         } => {
-            let ok1 = match eval_acc_minor_at(env, tc, step_prefix, zero_c, Some(var_b))? {
+            let ok1 = match eval_acc_minor_at(tc, step_prefix, zero_c, Some(var_b))? {
                 Some((res, _, _)) => check_eq1(tc, res)?,
                 None => false,
             };
-            let ok2 = match eval_acc_minor_at(env, tc, step_prefix, succ_a, Some(zero_c))? {
+            let ok2 = match eval_acc_minor_at(tc, step_prefix, succ_a, Some(zero_c))? {
                 Some((res, _, _)) => check_eq2(tc, res)?,
                 None => false,
             };
-            let ok3 = match eval_acc_minor_at(env, tc, step_prefix, succ_a, Some(succ_b))? {
+            let ok3 = match eval_acc_minor_at(tc, step_prefix, succ_a, Some(succ_b))? {
                 Some((res, vih, ih_ty)) => {
                     let h = PairRecHarness::Curried {
                         step_prefix,
@@ -3568,7 +3992,7 @@ fn verify_bitwise_symbolic<'a>(
                         needs_hq_prop: false,
                         is_acc: true,
                     };
-                    match h.call_ih(env, tc, sa_div_2, sb_div_2)? {
+                    match h.call_ih(tc, sa_div_2, sb_div_2)? {
                         Some(r_rec) => check_eq3(tc, res, r_rec)?,
                         None => false,
                     }
@@ -3578,17 +4002,17 @@ fn verify_bitwise_symbolic<'a>(
             ok1 && ok2 && ok3
         }
         h @ PairRecHarness::PSigma { .. } | h @ PairRecHarness::Curried { .. } => {
-            let ok1 = match h.eval_step(env, tc, zero_c, var_b)? {
+            let ok1 = match h.eval_step(tc, zero_c, var_b)? {
                 Some(res) => check_eq1(tc, res)?,
                 None => false,
             };
-            let ok2 = match h.eval_step(env, tc, succ_a, zero_c)? {
+            let ok2 = match h.eval_step(tc, succ_a, zero_c)? {
                 Some(res) => check_eq2(tc, res)?,
                 None => false,
             };
             let ok3 = match (
-                h.eval_step(env, tc, succ_a, succ_b)?,
-                h.call_ih(env, tc, sa_div_2, sb_div_2)?,
+                h.eval_step(tc, succ_a, succ_b)?,
+                h.call_ih(tc, sa_div_2, sb_div_2)?,
             ) {
                 (Some(res), Some(r_rec)) => check_eq3(tc, res, r_rec)?,
                 _ => false,
@@ -3596,8 +4020,6 @@ fn verify_bitwise_symbolic<'a>(
             ok1 && ok2 && ok3
         }
     };
-
-    tc.local_ctx.pop_to(saved);
     if !ok {
         return Err(pin_err(
             "`Nat.bitwise` step functional violates canonical binary bitwise recurrence equations",
@@ -3624,8 +4046,7 @@ fn check_nat_ops<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat_family: Option<NatFamily>,
     bool_family: Option<BoolFamily>,
 ) -> Result<VerifiedNatOps, KernelError> {
@@ -3710,18 +4131,15 @@ fn check_nat_ops<'a>(
     }
 
     let nat = nat_family.expect("checked above");
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let zero_c = tc.pool.mk_const(nat.zero, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
-    let one_c = tc.pool.mk_app(succ_c, zero_c);
-    let two_c = tc.pool.mk_app(succ_c, one_c);
-    let fv_a = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let fv_b = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-    let var_a = tc.pool.mk_fvar(fv_a);
-    let var_b = tc.pool.mk_fvar(fv_b);
-    let succ_a = tc.pool.mk_app(succ_c, var_a);
-    let succ_b = tc.pool.mk_app(succ_c, var_b);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let zero_c = tc.mk_const(nat.zero, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let one_c = tc.mk_app(succ_c, zero_c);
+    let two_c = tc.mk_app(succ_c, one_c);
+    let var_a = tc.push_local(nat_c);
+    let var_b = tc.push_local(nat_c);
+    let succ_a = tc.mk_app(succ_c, var_a);
+    let succ_b = tc.mk_app(succ_c, var_b);
     let mut bitwise_verified = false;
 
     for (seg, op_n) in present {
@@ -3729,24 +4147,23 @@ fn check_nat_ops<'a>(
             "add" => {
                 let r_ok = {
                     let b_lhs = call2(tc, op_n, var_a, zero_c);
-                    let b = def_eq_ok(env, tc, b_lhs, var_a);
+                    let b = tc.def_eq_ok(b_lhs, var_a);
                     let lhs = call2(tc, op_n, var_a, succ_b);
                     let inner = call2(tc, op_n, var_a, var_b);
-                    let rhs = tc.pool.mk_app(succ_c, inner);
-                    b && def_eq_ok(env, tc, lhs, rhs)
+                    let rhs = tc.mk_app(succ_c, inner);
+                    b && tc.def_eq_ok(lhs, rhs)
                 };
                 let l_ok = if r_ok {
                     false
                 } else {
                     let b_lhs = call2(tc, op_n, zero_c, var_b);
-                    let b = def_eq_ok(env, tc, b_lhs, var_b);
+                    let b = tc.def_eq_ok(b_lhs, var_b);
                     let lhs = call2(tc, op_n, succ_a, var_b);
                     let inner = call2(tc, op_n, var_a, var_b);
-                    let rhs = tc.pool.mk_app(succ_c, inner);
-                    b && def_eq_ok(env, tc, lhs, rhs)
+                    let rhs = tc.mk_app(succ_c, inner);
+                    b && tc.def_eq_ok(lhs, rhs)
                 };
                 if !(r_ok || l_ok) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.add` body violates canonical Peano addition equations",
                     ));
@@ -3755,30 +4172,29 @@ fn check_nat_ops<'a>(
             }
             "sub" => {
                 let br_lhs = call2(tc, op_n, var_a, zero_c);
-                let base_r = def_eq_ok(env, tc, br_lhs, var_a);
+                let base_r = tc.def_eq_ok(br_lhs, var_a);
                 let direct = {
                     let b0_lhs = call2(tc, op_n, zero_c, succ_b);
-                    let b0 = def_eq_ok(env, tc, b0_lhs, zero_c);
+                    let b0 = tc.def_eq_ok(b0_lhs, zero_c);
                     let lhs = call2(tc, op_n, succ_a, succ_b);
                     let rhs = call2(tc, op_n, var_a, var_b);
-                    b0 && def_eq_ok(env, tc, lhs, rhs)
+                    b0 && tc.def_eq_ok(lhs, rhs)
                 };
                 let via_pred = if direct {
                     false
                 } else if let Some((pred_n, _, _)) = idx.get_path(arena, &["Nat", "pred"]) {
                     let p0_lhs = call1(tc, pred_n, zero_c);
-                    let p0 = def_eq_ok(env, tc, p0_lhs, zero_c);
+                    let p0 = tc.def_eq_ok(p0_lhs, zero_c);
                     let ps_lhs = call1(tc, pred_n, succ_a);
-                    let ps = def_eq_ok(env, tc, ps_lhs, var_a);
+                    let ps = tc.def_eq_ok(ps_lhs, var_a);
                     let lhs = call2(tc, op_n, var_a, succ_b);
                     let inner = call2(tc, op_n, var_a, var_b);
                     let rhs = call1(tc, pred_n, inner);
-                    p0 && ps && def_eq_ok(env, tc, lhs, rhs)
+                    p0 && ps && tc.def_eq_ok(lhs, rhs)
                 } else {
                     false
                 };
                 if !(base_r && (direct || via_pred)) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.sub` body violates canonical Peano truncated-subtraction equations",
                     ));
@@ -3787,33 +4203,31 @@ fn check_nat_ops<'a>(
             }
             "mul" => {
                 let Some(add_n) = verified.add else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.mul` verification requires verified `Nat.add`",
                     ));
                 };
                 let r_ok = {
                     let b_lhs = call2(tc, op_n, var_a, zero_c);
-                    let b = def_eq_ok(env, tc, b_lhs, zero_c);
+                    let b = tc.def_eq_ok(b_lhs, zero_c);
                     let lhs = call2(tc, op_n, var_a, succ_b);
                     let inner = call2(tc, op_n, var_a, var_b);
                     let rhs1 = call2(tc, add_n, inner, var_a);
                     let rhs2 = call2(tc, add_n, var_a, inner);
-                    b && (def_eq_ok(env, tc, lhs, rhs1) || def_eq_ok(env, tc, lhs, rhs2))
+                    b && (tc.def_eq_ok(lhs, rhs1) || tc.def_eq_ok(lhs, rhs2))
                 };
                 let l_ok = if r_ok {
                     false
                 } else {
                     let b_lhs = call2(tc, op_n, zero_c, var_b);
-                    let b = def_eq_ok(env, tc, b_lhs, zero_c);
+                    let b = tc.def_eq_ok(b_lhs, zero_c);
                     let lhs = call2(tc, op_n, succ_a, var_b);
                     let inner = call2(tc, op_n, var_a, var_b);
                     let rhs1 = call2(tc, add_n, inner, var_b);
                     let rhs2 = call2(tc, add_n, var_b, inner);
-                    b && (def_eq_ok(env, tc, lhs, rhs1) || def_eq_ok(env, tc, lhs, rhs2))
+                    b && (tc.def_eq_ok(lhs, rhs1) || tc.def_eq_ok(lhs, rhs2))
                 };
                 if !(r_ok || l_ok) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.mul` body violates canonical Peano multiplication equations",
                     ));
@@ -3822,22 +4236,20 @@ fn check_nat_ops<'a>(
             }
             "pow" => {
                 let Some(mul_n) = verified.mul else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.pow` verification requires verified `Nat.mul`",
                     ));
                 };
                 let base_lhs = call2(tc, op_n, var_a, zero_c);
-                let base = def_eq_ok(env, tc, base_lhs, one_c);
+                let base = tc.def_eq_ok(base_lhs, one_c);
                 let step = {
                     let lhs = call2(tc, op_n, var_a, succ_b);
                     let inner = call2(tc, op_n, var_a, var_b);
                     let rhs1 = call2(tc, mul_n, inner, var_a);
                     let rhs2 = call2(tc, mul_n, var_a, inner);
-                    def_eq_ok(env, tc, lhs, rhs1) || def_eq_ok(env, tc, lhs, rhs2)
+                    tc.def_eq_ok(lhs, rhs1) || tc.def_eq_ok(lhs, rhs2)
                 };
                 if !(base && step) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.pow` body violates canonical Peano exponentiation equations",
                     ));
@@ -3846,19 +4258,18 @@ fn check_nat_ops<'a>(
             }
             "beq" => {
                 let bf = bool_family.expect("checked above");
-                let false_c = tc.pool.mk_const(bf.false_n, &[]);
-                let true_c = tc.pool.mk_const(bf.true_n, &[]);
+                let false_c = tc.mk_const(bf.false_n, &[]);
+                let true_c = tc.mk_const(bf.true_n, &[]);
                 let l00 = call2(tc, op_n, zero_c, zero_c);
-                let ok00 = def_eq_ok(env, tc, l00, true_c);
+                let ok00 = tc.def_eq_ok(l00, true_c);
                 let l0s = call2(tc, op_n, zero_c, succ_b);
-                let ok0s = def_eq_ok(env, tc, l0s, false_c);
+                let ok0s = tc.def_eq_ok(l0s, false_c);
                 let ls0 = call2(tc, op_n, succ_a, zero_c);
-                let oks0 = def_eq_ok(env, tc, ls0, false_c);
+                let oks0 = tc.def_eq_ok(ls0, false_c);
                 let lss = call2(tc, op_n, succ_a, succ_b);
                 let rss = call2(tc, op_n, var_a, var_b);
-                let okss = def_eq_ok(env, tc, lss, rss);
+                let okss = tc.def_eq_ok(lss, rss);
                 if !(ok00 && ok0s && oks0 && okss) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.beq` body violates canonical Peano equality equations",
                     ));
@@ -3867,17 +4278,16 @@ fn check_nat_ops<'a>(
             }
             "ble" => {
                 let bf = bool_family.expect("checked above");
-                let false_c = tc.pool.mk_const(bf.false_n, &[]);
-                let true_c = tc.pool.mk_const(bf.true_n, &[]);
+                let false_c = tc.mk_const(bf.false_n, &[]);
+                let true_c = tc.mk_const(bf.true_n, &[]);
                 let l0b = call2(tc, op_n, zero_c, var_b);
-                let ok0b = def_eq_ok(env, tc, l0b, true_c);
+                let ok0b = tc.def_eq_ok(l0b, true_c);
                 let ls0 = call2(tc, op_n, succ_a, zero_c);
-                let oks0 = def_eq_ok(env, tc, ls0, false_c);
+                let oks0 = tc.def_eq_ok(ls0, false_c);
                 let lss = call2(tc, op_n, succ_a, succ_b);
                 let rss = call2(tc, op_n, var_a, var_b);
-                let okss = def_eq_ok(env, tc, lss, rss);
+                let okss = tc.def_eq_ok(lss, rss);
                 if !(ok0b && oks0 && okss) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.ble` body violates canonical Peano `<=` equations",
                     ));
@@ -3886,7 +4296,7 @@ fn check_nat_ops<'a>(
             }
             "shiftLeft" => {
                 let base_lhs = call2(tc, op_n, var_a, zero_c);
-                let base = def_eq_ok(env, tc, base_lhs, var_a);
+                let base = tc.def_eq_ok(base_lhs, var_a);
                 let lhs = call2(tc, op_n, var_a, succ_b);
                 let mut step = false;
                 if let Some(mul_n) = verified.mul {
@@ -3897,10 +4307,10 @@ fn check_nat_ops<'a>(
                     let inner_two = call2(tc, mul_n, inner, two_c);
                     let r1 = call2(tc, op_n, two_a, var_b);
                     let r2 = call2(tc, op_n, a_two, var_b);
-                    step = def_eq_ok(env, tc, lhs, r1)
-                        || def_eq_ok(env, tc, lhs, r2)
-                        || def_eq_ok(env, tc, lhs, two_inner)
-                        || def_eq_ok(env, tc, lhs, inner_two);
+                    step = tc.def_eq_ok(lhs, r1)
+                        || tc.def_eq_ok(lhs, r2)
+                        || tc.def_eq_ok(lhs, two_inner)
+                        || tc.def_eq_ok(lhs, inner_two);
                 }
                 if !step {
                     if let Some(add_n) = verified.add {
@@ -3908,11 +4318,10 @@ fn check_nat_ops<'a>(
                         let inner = call2(tc, op_n, var_a, var_b);
                         let inner_twice = call2(tc, add_n, inner, inner);
                         let r1 = call2(tc, op_n, a_plus_a, var_b);
-                        step = def_eq_ok(env, tc, lhs, r1) || def_eq_ok(env, tc, lhs, inner_twice);
+                        step = tc.def_eq_ok(lhs, r1) || tc.def_eq_ok(lhs, inner_twice);
                     }
                 }
                 if !(base && step) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.shiftLeft` body violates canonical shift-left equations",
                     ));
@@ -3920,19 +4329,16 @@ fn check_nat_ops<'a>(
             }
             "div" => {
                 let Some(sub_n) = verified.sub else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.div` verification requires verified `Nat.sub`",
                     ));
                 };
                 let Some(ble_n) = verified.ble else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.div` verification requires verified `Nat.ble`",
                     ));
                 };
                 let Some(bool_rec_n) = bool_family.and_then(|bf| bf.rec) else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.div` verification requires canonical `Bool.rec`",
                     ));
@@ -3941,7 +4347,6 @@ fn check_nat_ops<'a>(
                     arena,
                     idx,
                     pool,
-                    env,
                     tc,
                     nat,
                     bool_rec_n,
@@ -3956,19 +4361,16 @@ fn check_nat_ops<'a>(
             }
             "mod" => {
                 let Some(sub_n) = verified.sub else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.mod` verification requires verified `Nat.sub`",
                     ));
                 };
                 let Some(ble_n) = verified.ble else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.mod` verification requires verified `Nat.ble`",
                     ));
                 };
                 let Some(bool_rec_n) = bool_family.and_then(|bf| bf.rec) else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.mod` verification requires canonical `Bool.rec`",
                     ));
@@ -3979,13 +4381,12 @@ fn check_nat_ops<'a>(
                 // where `Nat.modCore` itself passes full symbolic verification!
                 let mut mod_ok = false;
                 let mod_0_b = call2(tc, op_n, zero_c, var_b);
-                if def_eq_ok(env, tc, mod_0_b, zero_c) {
+                if tc.def_eq_ok(mod_0_b, zero_c) {
                     let mod_sa_b = call2(tc, op_n, succ_a, var_b);
-                    let br_saved = tc.local_ctx.len();
-                    if let Some(br) = extract_bool_branch(env, tc, mod_sa_b, bool_rec_n)? {
+                    if let Some(br) = extract_bool_branch(tc, mod_sa_b, bool_rec_n)? {
                         let expected_cond = call2(tc, ble_n, var_b, succ_a);
-                        if def_eq_ok(env, tc, br.major, expected_cond)
-                            && def_eq_ok(env, tc, br.false_branch, succ_a)
+                        if tc.def_eq_ok(br.major, expected_cond)
+                            && tc.def_eq_ok(br.false_branch, succ_a)
                         {
                             if let Some((
                                 mod_core_n,
@@ -4001,14 +4402,12 @@ fn check_nat_ops<'a>(
                                 let expected_core = call2(tc, mod_core_n, succ_a, var_b);
                                 if level_params.is_empty()
                                     && is_arrow2_const(arena, *ty, nat.nat, nat.nat, nat.nat)
-                                    && def_eq_ok(env, tc, br.true_branch, expected_core)
+                                    && tc.def_eq_ok(br.true_branch, expected_core)
                                 {
-                                    tc.local_ctx.pop_to(br_saved);
                                     verify_div_or_mod_core(
                                         arena,
                                         idx,
                                         pool,
-                                        env,
                                         tc,
                                         nat,
                                         bool_rec_n,
@@ -4024,7 +4423,6 @@ fn check_nat_ops<'a>(
                             }
                         }
                     }
-                    tc.local_ctx.pop_to(br_saved);
                 }
 
                 // Case 2: direct `Nat.mod` without `Nat.modCore` wrapper.
@@ -4033,7 +4431,6 @@ fn check_nat_ops<'a>(
                         arena,
                         idx,
                         pool,
-                        env,
                         tc,
                         nat,
                         bool_rec_n,
@@ -4049,23 +4446,21 @@ fn check_nat_ops<'a>(
             }
             "shiftRight" => {
                 let Some(div_n) = verified.div else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.shiftRight` verification requires verified `Nat.div`",
                     ));
                 };
                 let base_lhs = call2(tc, op_n, var_a, zero_c);
-                let base = def_eq_ok(env, tc, base_lhs, var_a);
+                let base = tc.def_eq_ok(base_lhs, var_a);
                 let step = {
                     let lhs = call2(tc, op_n, var_a, succ_b);
                     let inner = call2(tc, op_n, var_a, var_b);
                     let rhs1 = call2(tc, div_n, inner, two_c);
                     let a_div_2 = call2(tc, div_n, var_a, two_c);
                     let rhs2 = call2(tc, op_n, a_div_2, var_b);
-                    def_eq_ok(env, tc, lhs, rhs1) || def_eq_ok(env, tc, lhs, rhs2)
+                    tc.def_eq_ok(lhs, rhs1) || tc.def_eq_ok(lhs, rhs2)
                 };
                 if !(base && step) {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.shiftRight` body violates canonical shift-right equations",
                     ));
@@ -4073,7 +4468,6 @@ fn check_nat_ops<'a>(
             }
             "gcd" => {
                 let Some(mod_n) = verified.mod_n else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(
                         "`Nat.gcd` verification requires verified `Nat.mod`",
                     ));
@@ -4082,7 +4476,6 @@ fn check_nat_ops<'a>(
                     arena,
                     idx,
                     pool,
-                    env,
                     tc,
                     nat,
                     bool_family.and_then(|bf| bf.rec),
@@ -4092,11 +4485,9 @@ fn check_nat_ops<'a>(
             }
             "land" | "lor" | "xor" => {
                 let Some(bf) = bool_family else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(format!("`Nat.{seg}` requires canonical `Bool`")));
                 };
                 let Some(bool_rec_n) = bf.rec else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(format!(
                         "`Nat.{seg}` requires canonical `Bool.rec`"
                     )));
@@ -4104,7 +4495,6 @@ fn check_nat_ops<'a>(
                 let (Some(add_n), Some(div_n), Some(mod_n), Some(beq_n)) =
                     (verified.add, verified.div, verified.mod_n, verified.beq)
                 else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(format!(
                         "`Nat.{seg}` verification requires verified `Nat.add`, `Nat.div`, `Nat.mod`, and `Nat.beq`"
                     )));
@@ -4139,16 +4529,14 @@ fn check_nat_ops<'a>(
                     ..
                 } = bw_d
                 else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err("`Nat.bitwise` must be a safe definition"));
                 };
                 if !bw_lp.is_empty() {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err("`Nat.bitwise` must have 0 universe parameters"));
                 }
                 if !bitwise_verified {
                     verify_bitwise_symbolic(
-                        arena, idx, pool, env, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n,
+                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n,
                         bw_n,
                     )?;
                     bitwise_verified = true;
@@ -4159,7 +4547,6 @@ fn check_nat_ops<'a>(
                 let Some((_, _, Decl::Definition { val: op_val, .. })) =
                     idx.get_path(arena, &["Nat", seg])
                 else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(format!("`Nat.{seg}` declaration missing")));
                 };
                 let mut body = *op_val;
@@ -4169,28 +4556,28 @@ fn check_nat_ops<'a>(
                     }
                 }
                 let mut sp = Vec::new();
-                let body_head =
-                    unwrap_app_spine_into(&tc.pool, tc.pool.strip_mdata(body), &mut sp)?;
-                let f_expr = if tc
-                    .pool
-                    .get_expr(body_head)
-                    .is_some_and(|hh| hh.tag == ExprTag::Const && NameId(hh.a) == bw_n && hh.c == 0)
+                let mut cur = strip_mdata(arena, body);
+                while let Some((f, a)) = expect_app(arena, cur) {
+                    sp.push(a);
+                    cur = strip_mdata(arena, f);
+                }
+                sp.reverse();
+                let f_arena = if is_const_no_levels(arena, cur, bw_n)
                     && !sp.is_empty()
-                    && tc
-                        .pool
-                        .get_expr(sp[0])
+                    && arena
+                        .expr_hot
+                        .get(strip_mdata(arena, sp[0]).0 as usize)
                         .is_some_and(|fh| fh.loose_bvar_range == 0)
                 {
                     sp[0]
                 } else {
-                    tc.local_ctx.pop_to(saved);
                     return Err(pin_err(format!(
                         "`Nat.{seg}` body does not apply `Nat.bitwise` to a closed `Bool -> Bool -> Bool` function"
                     )));
                 };
+                let f_expr = tc.eval_arena_expr(arena, f_arena)?;
 
                 check_bool_bin_truth_table(
-                    env,
                     tc,
                     f_expr,
                     bf.false_n,
@@ -4198,13 +4585,12 @@ fn check_nat_ops<'a>(
                     truth_table,
                     &format!("Nat.{seg} bool op"),
                 )?;
-                let bw_c = tc.pool.mk_const(bw_n, &[]);
-                let bw_bop = tc.pool.mk_app(bw_c, f_expr);
-                let bw_bop_a = tc.pool.mk_app(bw_bop, var_a);
-                let expected_app = tc.pool.mk_app(bw_bop_a, var_b);
+                let bw_c = tc.mk_const(bw_n, &[]);
+                let bw_bop = tc.mk_app(bw_c, f_expr);
+                let bw_bop_a = tc.mk_app(bw_bop, var_a);
+                let expected_app = tc.mk_app(bw_bop_a, var_b);
                 let actual_app = call2(tc, op_n, var_a, var_b);
-                if !def_eq_ok(env, tc, actual_app, expected_app) {
-                    tc.local_ctx.pop_to(saved);
+                if !tc.def_eq_ok(actual_app, expected_app) {
                     return Err(pin_err(format!(
                         "`Nat.{seg}` body does not match `Nat.bitwise <op>`"
                     )));
@@ -4213,8 +4599,6 @@ fn check_nat_ops<'a>(
             _ => {}
         }
     }
-
-    tc.local_ctx.pop_to(saved);
     Ok(verified)
 }
 
@@ -4226,8 +4610,7 @@ fn check_fin_canonical<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     nat_le_n: NameId,
 ) -> Result<NameId, KernelError> {
@@ -4268,31 +4651,31 @@ fn check_fin_canonical<'a>(
         ));
     }
     // Verify `Fin.mk : ∀ (n val : Nat), Nat.le (Nat.succ val) n -> Fin n` (up to `is_def_eq`).
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let c_mk_ty_v = tc.eval_arena_expr(arena, c_mk.ty)?;
     let ok = (|| -> Option<()> {
-        let (dn, r1) = pool_expect_forall(&tc.pool, c_mk.ty)?;
-        if !def_eq_ok(env, tc, dn, nat_c) {
+        let (dn, r1) = tc.expect_forall(c_mk_ty_v)?;
+        if !tc.def_eq_ok(dn, nat_c) {
             return None;
         }
-        let fv_n = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vn = tc.pool.mk_fvar(fv_n);
-        let r1_i = tc.pool.instantiate_bvar0(r1, vn);
-        let (dv, r2) = pool_expect_forall(&tc.pool, r1_i)?;
-        if !def_eq_ok(env, tc, dv, nat_c) {
+        let vn = tc.push_local(nat_c);
+        let r1_i = tc.inst(r1, vn).ok()?;
+        let (dv, r2) = tc.expect_forall(r1_i)?;
+        if !tc.def_eq_ok(dv, nat_c) {
             return None;
         }
-        let fv_v = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vv = tc.pool.mk_fvar(fv_v);
-        let r2_i = tc.pool.instantiate_bvar0(r2, vv);
-        let (d_lt, ret) = pool_expect_forall(&tc.pool, r2_i)?;
-        let succ_v = tc.pool.mk_app(succ_c, vv);
+        let vv = tc.push_local(nat_c);
+        let r2_i = tc.inst(r2, vv).ok()?;
+        let (d_lt, ret) = tc.expect_forall(r2_i)?;
+        let vlt = tc.push_local(d_lt);
+        let ret_v = tc.inst(ret, vlt).ok()?;
+        let succ_v = tc.mk_app(succ_c, vv);
         let expected_lt = call2(tc, nat_le_n, succ_v, vn);
         let expected_ret = call1(tc, fin_n, vn);
-        if is_prop_type(env, tc, d_lt)
-            && def_eq_ok(env, tc, d_lt, expected_lt)
-            && def_eq_ok(env, tc, ret, expected_ret)
+        if tc.is_prop_type(d_lt)
+            && tc.def_eq_ok(d_lt, expected_lt)
+            && tc.def_eq_ok(ret_v, expected_ret)
         {
             Some(())
         } else {
@@ -4300,7 +4683,6 @@ fn check_fin_canonical<'a>(
         }
     })()
     .is_some();
-    tc.local_ctx.pop_to(saved);
     if !ok {
         return Err(pin_err(
             "`Fin.mk` fields do not match `(val : Nat) -> (isLt : val < n) -> Fin n`",
@@ -4314,8 +4696,7 @@ fn check_bitvec_canonical<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     pow_n: NameId,
     fin_n: NameId,
@@ -4354,29 +4735,29 @@ fn check_bitvec_canonical<'a>(
     {
         return Err(pin_err("`BitVec.ofFin` metadata is invalid"));
     }
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let two_c = tc.pool.mk_nat_u64(2);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let two_c = tc.mk_nat_u64(2);
+    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
     let ok = (|| -> Option<()> {
-        let (dw, r1) = pool_expect_forall(&tc.pool, c.ty)?;
-        if !def_eq_ok(env, tc, dw, nat_c) {
+        let (dw, r1) = tc.expect_forall(c_ty_v)?;
+        if !tc.def_eq_ok(dw, nat_c) {
             return None;
         }
-        let fv_w = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vw = tc.pool.mk_fvar(fv_w);
-        let r1_i = tc.pool.instantiate_bvar0(r1, vw);
-        let (d_fin, ret) = pool_expect_forall(&tc.pool, r1_i)?;
+        let vw = tc.push_local(nat_c);
+        let r1_i = tc.inst(r1, vw).ok()?;
+        let (d_fin, ret) = tc.expect_forall(r1_i)?;
+        let vfin = tc.push_local(d_fin);
+        let ret_v = tc.inst(ret, vfin).ok()?;
         let two_pow_w = call2(tc, pow_n, two_c, vw);
         let expected_fin = call1(tc, fin_n, two_pow_w);
         let expected_ret = call1(tc, bv_n, vw);
-        if def_eq_ok(env, tc, d_fin, expected_fin) && def_eq_ok(env, tc, ret, expected_ret) {
+        if tc.def_eq_ok(d_fin, expected_fin) && tc.def_eq_ok(ret_v, expected_ret) {
             Some(())
         } else {
             None
         }
     })()
     .is_some();
-    tc.local_ctx.pop_to(saved);
     if !ok {
         return Err(pin_err(
             "`BitVec.ofFin` must have canonical signature `(w : Nat) -> Fin (2 ^ w) -> BitVec w`",
@@ -4390,8 +4771,7 @@ fn check_uint32_strict<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat_family: Option<NatFamily>,
     verified_nat: &VerifiedNatOps,
 ) -> Result<Option<UInt32Repr>, KernelError> {
@@ -4446,26 +4826,29 @@ fn check_uint32_strict<'a>(
             "`UInt32` constructor metadata does not match canonical structure",
         ));
     }
-    let Some((d_field, ret)) = pool_expect_forall(&tc.pool, c.ty) else {
+    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
+    let Some((d_field, ret)) = tc.expect_forall(c_ty_v) else {
         return Err(pin_err("`UInt32` constructor type must be a function"));
     };
-    let u32_c = tc.pool.mk_const(u32_n, &[]);
-    if !def_eq_ok(env, tc, ret, u32_c) {
+    let u32_c = tc.mk_const(u32_n, &[]);
+    let vfield = tc.push_local(d_field);
+    let ret_v = tc.inst(ret, vfield)?;
+    if !tc.def_eq_ok(ret_v, u32_c) {
         return Err(pin_err("`UInt32` constructor must return `UInt32`"));
     }
 
     let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
-    let fin_n = check_fin_canonical(arena, idx, pool, env, tc, nat, nat_le_n)?;
+    let fin_n = check_fin_canonical(arena, idx, pool, tc, nat, nat_le_n)?;
     if is_of_bitvec {
         let Some(pow_n) = verified_nat.pow else {
             return Err(pin_err(
                 "`UInt32.ofBitVec` requires verified `Nat.pow` for `BitVec 32`",
             ));
         };
-        let bitvec_n = check_bitvec_canonical(arena, idx, pool, env, tc, nat, pow_n, fin_n)?;
-        let n32 = tc.pool.mk_nat_u64(32);
+        let bitvec_n = check_bitvec_canonical(arena, idx, pool, tc, nat, pow_n, fin_n)?;
+        let n32 = tc.mk_nat_u64(32);
         let expected_field = call1(tc, bitvec_n, n32);
-        if !def_eq_ok(env, tc, d_field, expected_field) {
+        if !tc.def_eq_ok(d_field, expected_field) {
             return Err(pin_err("`UInt32.ofBitVec` field type must be `BitVec 32`"));
         }
         Ok(Some(UInt32Repr::BitVec {
@@ -4475,9 +4858,9 @@ fn check_uint32_strict<'a>(
         }))
     } else {
         // Pre-4.10 layout: `UInt32.mk : Fin 4294967296 -> UInt32`.
-        let n_2p32 = tc.pool.mk_nat_u64(1u64 << 32);
+        let n_2p32 = tc.mk_nat_u64(1u64 << 32);
         let expected_field = call1(tc, fin_n, n_2p32);
-        if !def_eq_ok(env, tc, d_field, expected_field) {
+        if !tc.def_eq_ok(d_field, expected_field) {
             return Err(pin_err(
                 "`UInt32.mk` field type must be `Fin 4294967296` (unbounded `Nat` rejected)",
             ));
@@ -4491,8 +4874,7 @@ fn check_char_family_strict<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat_family: Option<NatFamily>,
     bool_family: Option<BoolFamily>,
     verified_nat: &VerifiedNatOps,
@@ -4561,42 +4943,42 @@ fn check_char_family_strict<'a>(
     //   field 1: `valid : Or (val.toNat < 0xd800) (And (0xdfff < val.toNat) (val.toNat < 0x110000))`
     let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
     let (or_n, and_n) = check_or_and_canonical(arena, idx, pool)?;
-    let saved = tc.local_ctx.len();
-    let u32_c = tc.pool.mk_const(u32_r.u32_name(), &[]);
-    let char_c = tc.pool.mk_const(char_n, &[]);
-    let succ_c = tc.pool.mk_const(nat.succ, &[]);
-    let c_d800 = tc.pool.mk_nat_u64(0xd800);
-    let c_dfff = tc.pool.mk_nat_u64(0xdfff);
-    let c_e000 = tc.pool.mk_app(succ_c, c_dfff);
-    let c_110000 = tc.pool.mk_nat_u64(0x110000);
+    let u32_c = tc.mk_const(u32_r.u32_name(), &[]);
+    let char_c = tc.mk_const(char_n, &[]);
+    let succ_c = tc.mk_const(nat.succ, &[]);
+    let c_d800 = tc.mk_nat_u64(0xd800);
+    let c_dfff = tc.mk_nat_u64(0xdfff);
+    let c_e000 = tc.mk_app(succ_c, c_dfff);
+    let c_110000 = tc.mk_nat_u64(0x110000);
 
+    let c_ty_v = tc.eval_arena_expr(arena, c.ty)?;
     let ctor_ok = (|| -> Option<()> {
-        let (d0, r1) = pool_expect_forall(&tc.pool, c.ty)?;
-        if !def_eq_ok(env, tc, d0, u32_c) {
+        let (d0, r1) = tc.expect_forall(c_ty_v)?;
+        if !tc.def_eq_ok(d0, u32_c) {
             return None;
         }
-        let fv_v = tc.local_ctx.push_local(u32_c, BinderInfo::Default);
-        let vv = tc.pool.mk_fvar(fv_v);
-        let r1_i = tc.pool.instantiate_bvar0(r1, vv);
-        let (d1, ret) = pool_expect_forall(&tc.pool, r1_i)?;
-        if !def_eq_ok(env, tc, ret, char_c) || !is_prop_type(env, tc, d1) {
+        let vv = tc.push_local(u32_c);
+        let r1_i = tc.inst(r1, vv).ok()?;
+        let (d1, ret) = tc.expect_forall(r1_i)?;
+        let vd1 = tc.push_local(d1);
+        let ret_v = tc.inst(ret, vd1).ok()?;
+        if !tc.def_eq_ok(ret_v, char_c) || !tc.is_prop_type(d1) {
             return None;
         }
         let vn = u32_r.project_to_nat(tc, vv);
-        let succ_vn = tc.pool.mk_app(succ_c, vn);
+        let succ_vn = tc.mk_app(succ_c, vn);
         let lt_d800 = call2(tc, nat_le_n, succ_vn, c_d800);
         let gt_dfff = call2(tc, nat_le_n, c_e000, vn);
         let lt_110000 = call2(tc, nat_le_n, succ_vn, c_110000);
         let hi_range = call2(tc, and_n, gt_dfff, lt_110000);
         let expected_valid = call2(tc, or_n, lt_d800, hi_range);
-        if def_eq_ok(env, tc, d1, expected_valid) {
+        if tc.def_eq_ok(d1, expected_valid) {
             Some(())
         } else {
             None
         }
     })()
     .is_some();
-    tc.local_ctx.pop_to(saved);
     if !ctor_ok {
         return Err(pin_err(
             "`Char.mk` must have canonical signature `(val : UInt32) -> (valid : val.isValidChar) -> Char`",
@@ -4642,10 +5024,9 @@ fn check_char_family_strict<'a>(
         };
         let (or_b_n, _, _) = idx.require_path(arena, &["Bool", "or"], "Char.ofNat")?;
         let (and_b_n, _, _) = idx.require_path(arena, &["Bool", "and"], "Char.ofNat")?;
-        let or_b_c = tc.pool.mk_const(or_b_n, &[]);
-        let and_b_c = tc.pool.mk_const(and_b_n, &[]);
+        let or_b_c = tc.mk_const(or_b_n, &[]);
+        let and_b_c = tc.mk_const(and_b_n, &[]);
         check_bool_bin_truth_table(
-            env,
             tc,
             or_b_c,
             bf.false_n,
@@ -4659,7 +5040,6 @@ fn check_char_family_strict<'a>(
             "Bool.or",
         )?;
         check_bool_bin_truth_table(
-            env,
             tc,
             and_b_c,
             bf.false_n,
@@ -4672,17 +5052,13 @@ fn check_char_family_strict<'a>(
             ],
             "Bool.and",
         )?;
-
-        let saved2 = tc.local_ctx.len();
-        let nat_c = tc.pool.mk_const(nat.nat, &[]);
-        let zero_c = tc.pool.mk_const(nat.zero, &[]);
-        let fv_n = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vn = tc.pool.mk_fvar(fv_n);
-        let succ_n_expr = tc.pool.mk_app(succ_c, vn);
+        let nat_c = tc.mk_const(nat.nat, &[]);
+        let zero_c = tc.mk_const(nat.zero, &[]);
+        let vn = tc.push_local(nat_c);
+        let succ_n_expr = tc.mk_app(succ_c, vn);
 
         let call = call1(tc, of_nat_n, vn);
-        let Some(br) = extract_bool_branch(env, tc, call, bool_rec_n)? else {
-            tc.local_ctx.pop_to(saved2);
+        let Some(br) = extract_bool_branch(tc, call, bool_rec_n)? else {
             return Err(pin_err(
                 "`Char.ofNat` body does not branch on canonical `Nat.isValidChar` predicate",
             ));
@@ -4693,29 +5069,24 @@ fn check_char_family_strict<'a>(
         let cond_hi2 = call2(tc, ble_n, succ_n_expr, c_110000);
         let cond_hi = call2(tc, and_b_n, cond_hi1, cond_hi2);
         let expected_cond = call2(tc, or_b_n, cond_lo, cond_hi);
-        let cond_ok = def_eq_ok(env, tc, br.major, expected_cond);
+        let cond_ok = tc.def_eq_ok(br.major, expected_cond);
 
-        let check_char_codepoint = |tc: &mut TcState<'a>,
-                                    char_expr: ExprId,
-                                    expected_cp: ExprId|
+        let check_char_codepoint = |tc: &mut PinTc<'a>,
+                                    char_expr: V,
+                                    expected_cp: V|
          -> Result<bool, KernelError> {
-            let w = whnf(env, tc, char_expr)?;
-            let clean = tc.pool.strip_mdata(w);
+            let w = tc.whnf(char_expr)?;
             let mut sp = Vec::new();
-            let h = unwrap_app_spine_into(&tc.pool, clean, &mut sp)?;
-            let Some(hh) = tc.pool.get_expr(h) else {
-                return Ok(false);
-            };
-            if hh.tag != ExprTag::Const || NameId(hh.a) != ctor_n || sp.len() != 2 {
+            let h = tc.unwrap_spine(w, &mut sp);
+            if tc.head_const_name(h) != Some(ctor_n) || sp.len() != 2 {
                 return Ok(false);
             }
             let cp_nat = u32_r.project_to_nat(tc, sp[0]);
-            Ok(def_eq_ok(env, tc, cp_nat, expected_cp))
+            Ok(tc.def_eq_ok(cp_nat, expected_cp))
         };
 
         let true_ok = check_char_codepoint(tc, br.true_branch, vn)?;
         let false_ok = check_char_codepoint(tc, br.false_branch, zero_c)?;
-        tc.local_ctx.pop_to(saved2);
         if !(cond_ok && true_ok && false_ok) {
             return Err(pin_err(
                 "`Char.ofNat` body violates canonical Unicode scalar value conversion",
@@ -4731,8 +5102,7 @@ fn check_uint8_array_bytearray_strict<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     list: ListFamily,
     verified_nat: &VerifiedNatOps,
@@ -4773,8 +5143,8 @@ fn check_uint8_array_bytearray_strict<'a>(
         return Err(pin_err("`ByteArray` pinning requires verified `Nat.pow`"));
     };
     let nat_le_n = check_nat_le_canonical(arena, idx, pool, nat.nat, nat.succ)?;
-    let fin_n = check_fin_canonical(arena, idx, pool, env, tc, nat, nat_le_n)?;
-    let bitvec_n = check_bitvec_canonical(arena, idx, pool, env, tc, nat, pow_n, fin_n)?;
+    let fin_n = check_fin_canonical(arena, idx, pool, tc, nat, nat_le_n)?;
+    let bitvec_n = check_bitvec_canonical(arena, idx, pool, tc, nat, pow_n, fin_n)?;
 
     let (u8_n, _, u8_d) = idx.require_path(arena, &["UInt8"], "ByteArray")?;
     let (u8_ctor_n, _, u8_ctor_d) = idx.require_path(arena, &["UInt8", "ofBitVec"], "UInt8")?;
@@ -4797,11 +5167,16 @@ fn check_uint8_array_bytearray_strict<'a>(
     let Decl::Constructor(u8_c) = u8_ctor_d else {
         return Err(pin_err("`UInt8.ofBitVec` must be a constructor of `UInt8`"));
     };
-    let u8_ctor_ok = pool_expect_forall(&tc.pool, u8_c.ty).is_some_and(|(d, r)| {
-        let n8 = tc.pool.mk_nat_u64(8);
+    let u8_ty_v = tc.eval_arena_expr(arena, u8_c.ty)?;
+    let u8_ctor_ok = tc.expect_forall(u8_ty_v).is_some_and(|(d, r)| {
+        let n8 = tc.mk_nat_u64(8);
         let bv8 = call1(tc, bitvec_n, n8);
-        let u8_ty = tc.pool.mk_const(u8_n, &[]);
-        def_eq_ok(env, tc, d, bv8) && def_eq_ok(env, tc, r, u8_ty)
+        let u8_ty = tc.mk_const(u8_n, &[]);
+        let vd = tc.push_local(d);
+        let Ok(r_v) = tc.inst(r, vd) else {
+            return false;
+        };
+        tc.def_eq_ok(d, bv8) && tc.def_eq_ok(r_v, u8_ty)
     });
     if u8_c.is_unsafe || u8_c.indep_ind != u8_n || u8_c.num_fields != 1 || !u8_ctor_ok {
         return Err(pin_err(
@@ -4934,44 +5309,43 @@ fn check_uint8_array_bytearray_strict<'a>(
             &["List", "utf8Encode"],
             "ByteArray.IsValidUTF8.intro",
         )?;
-        let saved = tc.local_ctx.len();
-        let l1 = tc.pool.levels.mk_succ(LevelId::ZERO);
-        let ba_c_e = tc.pool.mk_const(ba_n, &[]);
+        let l1 = tc.level_one();
+        let ba_c_e = tc.mk_const(ba_n, &[]);
         let list_char_e = {
-            let l0_c = tc.pool.mk_const(list.list, &[LevelId::ZERO]);
-            let ch_c = tc.pool.mk_const(char_id, &[]);
-            tc.pool.mk_app(l0_c, ch_c)
+            let l0_c = tc.mk_const(list.list, &[0]);
+            let ch_c = tc.mk_const(char_id, &[]);
+            tc.mk_app(l0_c, ch_c)
         };
+        let ic_ty_v = tc.eval_arena_expr(arena, ic.ty)?;
         let intro_ok = (|| -> Option<()> {
-            let (db, r1) = pool_expect_forall(&tc.pool, ic.ty)?;
-            if !def_eq_ok(env, tc, db, ba_c_e) {
+            let (db, r1) = tc.expect_forall(ic_ty_v)?;
+            if !tc.def_eq_ok(db, ba_c_e) {
                 return None;
             }
-            let fv_b = tc.local_ctx.push_local(ba_c_e, BinderInfo::Default);
-            let vb = tc.pool.mk_fvar(fv_b);
-            let r1_i = tc.pool.instantiate_bvar0(r1, vb);
-            let (dm, r2) = pool_expect_forall(&tc.pool, r1_i)?;
-            if !def_eq_ok(env, tc, dm, list_char_e) {
+            let vb = tc.push_local(ba_c_e);
+            let r1_i = tc.inst(r1, vb).ok()?;
+            let (dm, r2) = tc.expect_forall(r1_i)?;
+            if !tc.def_eq_ok(dm, list_char_e) {
                 return None;
             }
-            let fv_m = tc.local_ctx.push_local(list_char_e, BinderInfo::Default);
-            let vm = tc.pool.mk_fvar(fv_m);
-            let r2_i = tc.pool.instantiate_bvar0(r2, vm);
-            let (dhm, ret) = pool_expect_forall(&tc.pool, r2_i)?;
-            let eq_c = tc.pool.mk_const(eq_id, &[l1]);
-            let eq_ba = tc.pool.mk_app(eq_c, ba_c_e);
-            let eq_ba_b = tc.pool.mk_app(eq_ba, vb);
+            let vm = tc.push_local(list_char_e);
+            let r2_i = tc.inst(r2, vm).ok()?;
+            let (dhm, ret) = tc.expect_forall(r2_i)?;
+            let vdhm = tc.push_local(dhm);
+            let ret_v = tc.inst(ret, vdhm).ok()?;
+            let eq_c = tc.mk_const(eq_id, &[l1]);
+            let eq_ba = tc.mk_app(eq_c, ba_c_e);
+            let eq_ba_b = tc.mk_app(eq_ba, vb);
             let enc_m = call1(tc, utf8_enc_n, vm);
-            let expected_hm = tc.pool.mk_app(eq_ba_b, enc_m);
+            let expected_hm = tc.mk_app(eq_ba_b, enc_m);
             let expected_ret = call1(tc, un, vb);
-            if def_eq_ok(env, tc, dhm, expected_hm) && def_eq_ok(env, tc, ret, expected_ret) {
+            if tc.def_eq_ok(dhm, expected_hm) && tc.def_eq_ok(ret_v, expected_ret) {
                 Some(())
             } else {
                 None
             }
         })()
         .is_some();
-        tc.local_ctx.pop_to(saved);
         if ic.is_unsafe
             || ic.indep_ind != un
             || !ic.level_params.is_empty()
@@ -5005,8 +5379,7 @@ fn check_uint8_array_bytearray_strict<'a>(
 fn verify_utf8_encode_chain<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat: NatFamily,
     bf: BoolFamily,
     list: ListFamily,
@@ -5048,83 +5421,77 @@ fn verify_utf8_encode_chain<'a>(
     let (utf8_enc_n, _, _) = idx.require_path(arena, &["List", "utf8Encode"], "String.ofList")?;
     let (arr_mk_n, _, _) = idx.require_path(arena, &["Array", "mk"], "List.utf8Encode")?;
     let (ba_mk_n, _, _) = idx.require_path(arena, &["ByteArray", "mk"], "List.utf8Encode")?;
-
-    let saved = tc.local_ctx.len();
-    let nat_c = tc.pool.mk_const(nat.nat, &[]);
-    let u8_c = tc.pool.mk_const(u8_n, &[]);
-    let char_c = tc.pool.mk_const(char_n, &[]);
-    let ba_c = tc.pool.mk_const(ba_n, &[]);
-    let l1 = tc.pool.levels.mk_succ(LevelId::ZERO);
-    let type0 = tc.pool.mk_sort(l1);
+    let nat_c = tc.mk_const(nat.nat, &[]);
+    let u8_c = tc.mk_const(u8_n, &[]);
+    let char_c = tc.mk_const(char_n, &[]);
+    let ba_c = tc.mk_const(ba_n, &[]);
+    let l1 = tc.level_one();
+    let type0 = tc.mk_sort(l1);
 
     // 1. `UInt8.ofNat n` projects to `Nat.mod n (Nat.pow 2 8)`.
     {
-        let fv_n = tc.local_ctx.push_local(nat_c, BinderInfo::Default);
-        let vn = tc.pool.mk_fvar(fv_n);
+        let vn = tc.push_local(nat_c);
         let u8_v = call1(tc, u8_of_nat_n, vn);
-        let bv = tc.pool.mk_proj(u8_n, 0, u8_v);
-        let fin = tc.pool.mk_proj(bitvec_n, 0, bv);
-        let proj_nat = tc.pool.mk_proj(fin_n, 0, fin);
-        let two = tc.pool.mk_nat_u64(2);
-        let eight = tc.pool.mk_nat_u64(8);
+        let bv = tc.mk_proj(u8_n, 0, u8_v);
+        let fin = tc.mk_proj(bitvec_n, 0, bv);
+        let proj_nat = tc.mk_proj(fin_n, 0, fin);
+        let two = tc.mk_nat_u64(2);
+        let eight = tc.mk_nat_u64(8);
         let pow2_8 = call2(tc, pow_n, two, eight);
         let expected_mod_pow = call2(tc, mod_n, vn, pow2_8);
-        let c256 = tc.pool.mk_nat_u64(256);
+        let c256 = tc.mk_nat_u64(256);
         let expected_mod_256 = call2(tc, mod_n, vn, c256);
-        if !(def_eq_ok(env, tc, proj_nat, expected_mod_pow)
-            || def_eq_ok(env, tc, proj_nat, expected_mod_256))
+        if !(tc.def_eq_ok(proj_nat, expected_mod_pow)
+            || tc.def_eq_ok(proj_nat, expected_mod_256))
         {
-            tc.local_ctx.pop_to(saved);
             return Err(pin_err("`UInt8.ofNat` body violates `n % 256` semantics"));
         }
     }
 
     // 2. `String.utf8EncodeChar c`: 3 nested `Bool.rec` checks for all 4 RFC 3629 UTF-8 ranges.
     {
-        let fv_c = tc.local_ctx.push_local(char_c, BinderInfo::Default);
-        let vc = tc.pool.mk_fvar(fv_c);
-        let c_val = tc.pool.mk_proj(char_n, 0, vc);
+        let vc = tc.push_local(char_c);
+        let c_val = tc.mk_proj(char_n, 0, vc);
         let v = u32_r.project_to_nat(tc, c_val);
 
         let nil_u8 = const_l0_app(tc, list.nil, u8_c);
         let cons_u8 = const_l0_app(tc, list.cons, u8_c);
-        let mk_u8_list = |tc: &mut TcState<'_>, elems: &[ExprId]| -> ExprId {
+        let mk_u8_list = |tc: &mut PinTc<'_>, elems: &[V]| -> V {
             let mut cur = nil_u8;
             for &el in elems.iter().rev() {
-                let h = tc.pool.mk_app(cons_u8, el);
-                cur = tc.pool.mk_app(h, cur);
+                let h = tc.mk_app(cons_u8, el);
+                cur = tc.mk_app(h, cur);
             }
             cur
         };
 
         let enc_c = call1(tc, enc_char_n, vc);
-        let Some(br1) = extract_bool_branch(env, tc, enc_c, bool_rec_n)? else {
-            tc.local_ctx.pop_to(saved);
+        let Some(br1) = extract_bool_branch(tc, enc_c, bool_rec_n)? else {
             return Err(pin_err(
                 "`String.utf8EncodeChar` missing 1-byte range branch",
             ));
         };
-        let c_7f = tc.pool.mk_nat_u64(0x7f);
-        let c_7ff = tc.pool.mk_nat_u64(0x7ff);
-        let c_ffff = tc.pool.mk_nat_u64(0xffff);
-        let c_64 = tc.pool.mk_nat_u64(64);
-        let c_4096 = tc.pool.mk_nat_u64(4096);
-        let c_262144 = tc.pool.mk_nat_u64(262144);
-        let c_08 = tc.pool.mk_nat_u64(0x08);
-        let c_10 = tc.pool.mk_nat_u64(0x10);
-        let c_20 = tc.pool.mk_nat_u64(0x20);
-        let c_40 = tc.pool.mk_nat_u64(0x40);
-        let c_80 = tc.pool.mk_nat_u64(0x80);
-        let c_c0 = tc.pool.mk_nat_u64(0xc0);
-        let c_e0 = tc.pool.mk_nat_u64(0xe0);
-        let c_f0 = tc.pool.mk_nat_u64(0xf0);
+        let c_7f = tc.mk_nat_u64(0x7f);
+        let c_7ff = tc.mk_nat_u64(0x7ff);
+        let c_ffff = tc.mk_nat_u64(0xffff);
+        let c_64 = tc.mk_nat_u64(64);
+        let c_4096 = tc.mk_nat_u64(4096);
+        let c_262144 = tc.mk_nat_u64(262144);
+        let c_08 = tc.mk_nat_u64(0x08);
+        let c_10 = tc.mk_nat_u64(0x10);
+        let c_20 = tc.mk_nat_u64(0x20);
+        let c_40 = tc.mk_nat_u64(0x40);
+        let c_80 = tc.mk_nat_u64(0x80);
+        let c_c0 = tc.mk_nat_u64(0xc0);
+        let c_e0 = tc.mk_nat_u64(0xe0);
+        let c_f0 = tc.mk_nat_u64(0xf0);
 
         // Byte helper: `UInt8.ofNat (Nat.add (Nat.mod (Nat.div v shift_div) mask) tag)`
-        let byte_div = |tc: &mut TcState<'_>,
-                        div_c: Option<ExprId>,
-                        mask_c: ExprId,
-                        tag_c: ExprId|
-         -> ExprId {
+        let byte_div = |tc: &mut PinTc<'_>,
+                        div_c: Option<V>,
+                        mask_c: V,
+                        tag_c: V|
+         -> V {
             let shifted = match div_c {
                 Some(dc) => call2(tc, div_n, v, dc),
                 None => v,
@@ -5138,18 +5505,16 @@ fn verify_utf8_encode_chain<'a>(
         let r1_cond = call2(tc, ble_n, v, c_7f);
         let b1_0 = call1(tc, u8_of_nat_n, v);
         let r1_expected = mk_u8_list(tc, &[b1_0]);
-        if !def_eq_ok(env, tc, br1.major, r1_cond)
-            || !def_eq_ok(env, tc, br1.true_branch, r1_expected)
+        if !tc.def_eq_ok(br1.major, r1_cond)
+            || !tc.def_eq_ok(br1.true_branch, r1_expected)
         {
-            tc.local_ctx.pop_to(saved);
             return Err(pin_err(
                 "`String.utf8EncodeChar` 1-byte UTF-8 branch mismatch",
             ));
         }
 
         // Range 2: `v <= 0x7ff` => `[((v / 64) % 0x20) + 0xc0, (v % 0x40) + 0x80]`
-        let Some(br2) = extract_bool_branch(env, tc, br1.false_branch, bool_rec_n)? else {
-            tc.local_ctx.pop_to(saved);
+        let Some(br2) = extract_bool_branch(tc, br1.false_branch, bool_rec_n)? else {
             return Err(pin_err(
                 "`String.utf8EncodeChar` missing 2-byte range branch",
             ));
@@ -5158,18 +5523,16 @@ fn verify_utf8_encode_chain<'a>(
         let b2_0 = byte_div(tc, Some(c_64), c_20, c_c0);
         let b2_1 = byte_div(tc, None, c_40, c_80);
         let r2_expected = mk_u8_list(tc, &[b2_0, b2_1]);
-        if !def_eq_ok(env, tc, br2.major, r2_cond)
-            || !def_eq_ok(env, tc, br2.true_branch, r2_expected)
+        if !tc.def_eq_ok(br2.major, r2_cond)
+            || !tc.def_eq_ok(br2.true_branch, r2_expected)
         {
-            tc.local_ctx.pop_to(saved);
             return Err(pin_err(
                 "`String.utf8EncodeChar` 2-byte UTF-8 branch mismatch",
             ));
         }
 
         // Range 3 & 4: `v <= 0xffff`
-        let Some(br3) = extract_bool_branch(env, tc, br2.false_branch, bool_rec_n)? else {
-            tc.local_ctx.pop_to(saved);
+        let Some(br3) = extract_bool_branch(tc, br2.false_branch, bool_rec_n)? else {
             return Err(pin_err(
                 "`String.utf8EncodeChar` missing 3/4-byte range branch",
             ));
@@ -5186,11 +5549,10 @@ fn verify_utf8_encode_chain<'a>(
         let b4_3 = byte_div(tc, None, c_40, c_80);
         let r4_expected = mk_u8_list(tc, &[b4_0, b4_1, b4_2, b4_3]);
 
-        if !def_eq_ok(env, tc, br3.major, r3_cond)
-            || !def_eq_ok(env, tc, br3.true_branch, r3_expected)
-            || !def_eq_ok(env, tc, br3.false_branch, r4_expected)
+        if !tc.def_eq_ok(br3.major, r3_cond)
+            || !tc.def_eq_ok(br3.true_branch, r3_expected)
+            || !tc.def_eq_ok(br3.false_branch, r4_expected)
         {
-            tc.local_ctx.pop_to(saved);
             return Err(pin_err(
                 "`String.utf8EncodeChar` 3/4-byte UTF-8 branch mismatch",
             ));
@@ -5199,17 +5561,13 @@ fn verify_utf8_encode_chain<'a>(
 
     // 3. `List.append` & `List.concat` at `Type 0` (abstract `α : Type 0`).
     {
-        let fv_alpha = tc.local_ctx.push_local(type0, BinderInfo::Default);
-        let va = tc.pool.mk_fvar(fv_alpha);
+        let va = tc.push_local(type0);
         let list_a = const_l0_app(tc, list.list, va);
         let nil_a = const_l0_app(tc, list.nil, va);
         let cons_a = const_l0_app(tc, list.cons, va);
-        let fv_x = tc.local_ctx.push_local(va, BinderInfo::Default);
-        let fv_xs = tc.local_ctx.push_local(list_a, BinderInfo::Default);
-        let fv_ys = tc.local_ctx.push_local(list_a, BinderInfo::Default);
-        let vx = tc.pool.mk_fvar(fv_x);
-        let vxs = tc.pool.mk_fvar(fv_xs);
-        let vys = tc.pool.mk_fvar(fv_ys);
+        let vx = tc.push_local(va);
+        let vxs = tc.push_local(list_a);
+        let vys = tc.push_local(list_a);
         let cons_x_xs = app2(tc, cons_a, vx, vxs);
 
         let app_c = const_l0_app(tc, append_n, va);
@@ -5217,8 +5575,7 @@ fn verify_utf8_encode_chain<'a>(
         let app_cons = app2(tc, app_c, cons_x_xs, vys);
         let app_xs_ys = app2(tc, app_c, vxs, vys);
         let cons_x_app = app2(tc, cons_a, vx, app_xs_ys);
-        if !def_eq_ok(env, tc, app_nil, vys) || !def_eq_ok(env, tc, app_cons, cons_x_app) {
-            tc.local_ctx.pop_to(saved);
+        if !tc.def_eq_ok(app_nil, vys) || !tc.def_eq_ok(app_cons, cons_x_app) {
             return Err(pin_err(
                 "`List.append` violates canonical list concatenation equations",
             ));
@@ -5227,13 +5584,11 @@ fn verify_utf8_encode_chain<'a>(
         let cat_c = const_l0_app(tc, concat_n, va);
         let cat_nil = app2(tc, cat_c, nil_a, vx);
         let singleton_x = app2(tc, cons_a, vx, nil_a);
-        let fv_y = tc.local_ctx.push_local(va, BinderInfo::Default);
-        let vy = tc.pool.mk_fvar(fv_y);
+        let vy = tc.push_local(va);
         let cat_cons = app2(tc, cat_c, cons_x_xs, vy);
         let cat_xs_y = app2(tc, cat_c, vxs, vy);
         let cons_x_cat = app2(tc, cons_a, vx, cat_xs_y);
-        if !def_eq_ok(env, tc, cat_nil, singleton_x) || !def_eq_ok(env, tc, cat_cons, cons_x_cat) {
-            tc.local_ctx.pop_to(saved);
+        if !tc.def_eq_ok(cat_nil, singleton_x) || !tc.def_eq_ok(cat_cons, cons_x_cat) {
             return Err(pin_err("`List.concat` violates canonical snoc equations"));
         }
     }
@@ -5245,31 +5600,23 @@ fn verify_utf8_encode_chain<'a>(
         let nil_char = const_l0_app(tc, list.nil, char_c);
         let cons_char = const_l0_app(tc, list.cons, char_c);
         let nil_u8 = const_l0_app(tc, list.nil, u8_c);
-        let f_ty = tc
-            .pool
-            .mk_forall(NameId::ANONYMOUS, char_c, list_u8, BinderInfo::Default);
-        let fv_f = tc.local_ctx.push_local(f_ty, BinderInfo::Default);
-        let fv_c = tc.local_ctx.push_local(char_c, BinderInfo::Default);
-        let fv_cs = tc.local_ctx.push_local(list_char, BinderInfo::Default);
-        let vf = tc.pool.mk_fvar(fv_f);
-        let vc = tc.pool.mk_fvar(fv_c);
-        let vcs = tc.pool.mk_fvar(fv_cs);
+        let f_ty = tc.mk_arrow(char_c, list_u8);
+        let vf = tc.push_local(f_ty);
+        let vc = tc.push_local(char_c);
+        let vcs = tc.push_local(list_char);
         let cons_c_cs = app2(tc, cons_char, vc, vcs);
 
-        let fm_c = tc
-            .pool
-            .mk_const(flat_map_n, &[LevelId::ZERO, LevelId::ZERO]);
-        let fm_ch = tc.pool.mk_app(fm_c, char_c);
-        let fm_chu8 = tc.pool.mk_app(fm_ch, u8_c);
-        let fm_f = tc.pool.mk_app(fm_chu8, vf);
-        let fm_nil = tc.pool.mk_app(fm_f, nil_char);
-        let fm_cons = tc.pool.mk_app(fm_f, cons_c_cs);
-        let fc = tc.pool.mk_app(vf, vc);
-        let fm_cs = tc.pool.mk_app(fm_f, vcs);
+        let fm_c = tc.mk_const(flat_map_n, &[0, 0]);
+        let fm_ch = tc.mk_app(fm_c, char_c);
+        let fm_chu8 = tc.mk_app(fm_ch, u8_c);
+        let fm_f = tc.mk_app(fm_chu8, vf);
+        let fm_nil = tc.mk_app(fm_f, nil_char);
+        let fm_cons = tc.mk_app(fm_f, cons_c_cs);
+        let fc = tc.mk_app(vf, vc);
+        let fm_cs = tc.mk_app(fm_f, vcs);
         let app_u8 = const_l0_app(tc, append_n, u8_c);
         let expected_cons = app2(tc, app_u8, fc, fm_cs);
-        if !def_eq_ok(env, tc, fm_nil, nil_u8) || !def_eq_ok(env, tc, fm_cons, expected_cons) {
-            tc.local_ctx.pop_to(saved);
+        if !tc.def_eq_ok(fm_nil, nil_u8) || !tc.def_eq_ok(fm_cons, expected_cons) {
             return Err(pin_err(
                 "`List.flatMap` violates canonical flatMap equations",
             ));
@@ -5285,25 +5632,21 @@ fn verify_utf8_encode_chain<'a>(
         let nil_u8 = const_l0_app(tc, list.nil, u8_c);
         let cons_u8 = const_l0_app(tc, list.cons, u8_c);
         let arr_mk_u8 = const_l0_app(tc, arr_mk_n, u8_c);
-        let ba_mk_c = tc.pool.mk_const(ba_mk_n, &[]);
+        let ba_mk_c = tc.mk_const(ba_mk_n, &[]);
         let cat_u8 = const_l0_app(tc, concat_n, u8_c);
 
-        let fv_b = tc.local_ctx.push_local(u8_c, BinderInfo::Default);
-        let fv_bs = tc.local_ctx.push_local(list_u8, BinderInfo::Default);
-        let fv_xs = tc.local_ctx.push_local(list_u8, BinderInfo::Default);
-        let fv_r = tc.local_ctx.push_local(ba_c, BinderInfo::Default);
-        let vb = tc.pool.mk_fvar(fv_b);
-        let vbs = tc.pool.mk_fvar(fv_bs);
-        let vxs = tc.pool.mk_fvar(fv_xs);
-        let vr = tc.pool.mk_fvar(fv_r);
+        let vb = tc.push_local(u8_c);
+        let vbs = tc.push_local(list_u8);
+        let vxs = tc.push_local(list_u8);
+        let vr = tc.push_local(ba_c);
 
-        let arr_empty = tc.pool.mk_app(arr_mk_u8, nil_u8);
-        let ba_empty = tc.pool.mk_app(ba_mk_c, arr_empty);
-        let arr_xs = tc.pool.mk_app(arr_mk_u8, vxs);
-        let ba_xs = tc.pool.mk_app(ba_mk_c, arr_xs);
+        let arr_empty = tc.mk_app(arr_mk_u8, nil_u8);
+        let ba_empty = tc.mk_app(ba_mk_c, arr_empty);
+        let arr_xs = tc.mk_app(arr_mk_u8, vxs);
+        let ba_xs = tc.mk_app(ba_mk_c, arr_xs);
         let xs_cat_b = app2(tc, cat_u8, vxs, vb);
-        let arr_xs_b = tc.pool.mk_app(arr_mk_u8, xs_cat_b);
-        let ba_xs_b = tc.pool.mk_app(ba_mk_c, arr_xs_b);
+        let arr_xs_b = tc.mk_app(arr_mk_u8, xs_cat_b);
+        let ba_xs_b = tc.mk_app(ba_mk_c, arr_xs_b);
         let cons_b_bs = app2(tc, cons_u8, vb, vbs);
 
         let loop_nil = call2(tc, to_ba_loop_n, nil_u8, vr);
@@ -5311,11 +5654,10 @@ fn verify_utf8_encode_chain<'a>(
         let loop_step = call2(tc, to_ba_loop_n, vbs, ba_xs_b);
         let to_ba_bs = call1(tc, to_ba_n, vbs);
         let loop_init = call2(tc, to_ba_loop_n, vbs, ba_empty);
-        if !def_eq_ok(env, tc, loop_nil, vr)
-            || !def_eq_ok(env, tc, loop_cons, loop_step)
-            || !def_eq_ok(env, tc, to_ba_bs, loop_init)
+        if !tc.def_eq_ok(loop_nil, vr)
+            || !tc.def_eq_ok(loop_cons, loop_step)
+            || !tc.def_eq_ok(to_ba_bs, loop_init)
         {
-            tc.local_ctx.pop_to(saved);
             return Err(pin_err(
                 "`List.toByteArray` violates canonical ByteArray accumulation equations",
             ));
@@ -5325,20 +5667,16 @@ fn verify_utf8_encode_chain<'a>(
     // 6. `List.utf8Encode l ≡ List.toByteArray (List.flatMap String.utf8EncodeChar l)`.
     {
         let list_char = const_l0_app(tc, list.list, char_c);
-        let fv_l = tc.local_ctx.push_local(list_char, BinderInfo::Default);
-        let vl = tc.pool.mk_fvar(fv_l);
+        let vl = tc.push_local(list_char);
         let lhs = call1(tc, utf8_enc_n, vl);
-        let fm_c = tc
-            .pool
-            .mk_const(flat_map_n, &[LevelId::ZERO, LevelId::ZERO]);
-        let fm1 = tc.pool.mk_app(fm_c, char_c);
-        let fm2 = tc.pool.mk_app(fm1, u8_c);
-        let enc_fn = tc.pool.mk_const(enc_char_n, &[]);
-        let fm3 = tc.pool.mk_app(fm2, enc_fn);
-        let bytes = tc.pool.mk_app(fm3, vl);
+        let fm_c = tc.mk_const(flat_map_n, &[0, 0]);
+        let fm1 = tc.mk_app(fm_c, char_c);
+        let fm2 = tc.mk_app(fm1, u8_c);
+        let enc_fn = tc.mk_const(enc_char_n, &[]);
+        let fm3 = tc.mk_app(fm2, enc_fn);
+        let bytes = tc.mk_app(fm3, vl);
         let rhs = call1(tc, to_ba_n, bytes);
-        if !def_eq_ok(env, tc, lhs, rhs) {
-            tc.local_ctx.pop_to(saved);
+        if !tc.def_eq_ok(lhs, rhs) {
             return Err(pin_err(
                 "`List.utf8Encode` body does not match `List.toByteArray (List.flatMap String.utf8EncodeChar l)`",
             ));
@@ -5346,7 +5684,6 @@ fn verify_utf8_encode_chain<'a>(
     }
 
     let _ = arr_n;
-    tc.local_ctx.pop_to(saved);
     Ok(utf8_enc_n)
 }
 
@@ -5355,8 +5692,7 @@ fn check_string_family_strict<'a>(
     arena: &GlobalArena,
     idx: &DeclIndex,
     pool: &mut LevelPool<'_>,
-    env: &KernelEnv<'a>,
-    tc: &mut TcState<'a>,
+    tc: &mut PinTc<'a>,
     nat_family: Option<NatFamily>,
     bool_family: Option<BoolFamily>,
     list_family: Option<ListFamily>,
@@ -5512,7 +5848,6 @@ fn check_string_family_strict<'a>(
         let enc_n = verify_utf8_encode_chain(
             arena,
             idx,
-            env,
             tc,
             nat,
             bf,
@@ -5564,32 +5899,26 @@ fn check_string_family_strict<'a>(
         }
 
         // Body check on abstract `l : List Char`!
-        let saved = tc.local_ctx.len();
-        let char_c = tc.pool.mk_const(char_n, &[]);
+        let char_c = tc.mk_const(char_n, &[]);
         let list_char = const_l0_app(tc, lf.list, char_c);
-        let fv_l = tc.local_ctx.push_local(list_char, BinderInfo::Default);
-        let vl = tc.pool.mk_fvar(fv_l);
+        let vl = tc.push_local(list_char);
         let call = call1(tc, dn, vl);
 
         let body_ok = match ctor_kind {
             StringCtorKind::OfListCtor { ctor_n: c_n } => {
                 let expected = call1(tc, c_n, vl);
-                def_eq_ok(env, tc, call, expected)
+                tc.def_eq_ok(call, expected)
             }
             StringCtorKind::OfByteArray { ctor_n: oba_n, .. } => {
                 let utf8_enc_n = verified_utf8_enc_n.expect("verified above");
-                let w = whnf(env, tc, call)?;
-                let clean = tc.pool.strip_mdata(w);
+                let w = tc.whnf(call)?;
                 let mut sp = Vec::new();
-                let h = unwrap_app_spine_into(&tc.pool, clean, &mut sp)?;
-                let is_oba = tc.pool.get_expr(h).is_some_and(|hh| {
-                    hh.tag == ExprTag::Const && NameId(hh.a) == oba_n && sp.len() == 2
-                });
+                let h = tc.unwrap_spine(w, &mut sp);
+                let is_oba = tc.head_const_name(h) == Some(oba_n) && sp.len() == 2;
                 let expected_ba = call1(tc, utf8_enc_n, vl);
-                is_oba && def_eq_ok(env, tc, sp[0], expected_ba)
+                is_oba && tc.def_eq_ok(sp[0], expected_ba)
             }
         };
-        tc.local_ctx.pop_to(saved);
         if !body_ok {
             return Err(pin_err(format!(
                 "`{label}` body violates canonical string construction on abstract `List Char`"
@@ -5652,60 +5981,26 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
         .any(|seg| idx.get_path(arena, &["Nat", seg]).is_some());
 
     if need_symbolic_env {
-        let penv = ParallelEnv::new(arena);
-        populate_scoped_parallel_env_metadata(arena, &penv);
-        let mut env = KernelEnv::new_parallel(arena, &penv, None, CheckPolicy::OleanLibrary);
-        // CRITICAL: disable all 14 native binary Nat shortcuts so every symbolic equation evaluates
-        // the genuine Lean definition body via pure delta/beta/iota/proj reduction!
-        env.well_known.nat_add = None;
-        env.well_known.nat_sub = None;
-        env.well_known.nat_mul = None;
-        env.well_known.nat_pow = None;
-        env.well_known.nat_gcd = None;
-        env.well_known.nat_mod = None;
-        env.well_known.nat_div = None;
-        env.well_known.nat_beq = None;
-        env.well_known.nat_ble = None;
-        env.well_known.nat_land = None;
-        env.well_known.nat_lor = None;
-        env.well_known.nat_xor = None;
-        env.well_known.nat_shift_left = None;
-        env.well_known.nat_shift_right = None;
+        let pin_prog = PinProgram::from_arena(arena);
+        let view = pin_prog.view(arena);
+        let naturals = SharedNaturals::default();
+        let mut tc = PinTc::new(&view, &naturals, &pin_prog.expr_map);
 
-        let mut tc = TcState::new(arena);
-        tc.set_decl_context(u32::MAX, DeclId(u32::MAX));
-
-        // Phase 1: Verify all 14 `Nat.*` operators in dependency order BEFORE `UInt32`/`Char`/`String`!
         let verified_nat = check_nat_ops(
             arena,
             &idx,
             &mut pool,
-            &env,
             &mut tc,
             nat_family,
             bool_family,
         )?;
 
-        // SOUNDNESS: Every `Nat.*` operator stored in `verified_nat` has just been symbolically
-        // proved equivalent to its native arithmetic semantics for ALL `ℕ × ℕ` with native
-        // shortcuts disabled. Re-enabling ONLY those already-verified shortcuts for Phase 2
-        // prevents Peano blowup on large constant literals like `2^32` or `0x110000`.
-        env.well_known.nat_add = verified_nat.add;
-        env.well_known.nat_sub = verified_nat.sub;
-        env.well_known.nat_mul = verified_nat.mul;
-        env.well_known.nat_pow = verified_nat.pow;
-        env.well_known.nat_div = verified_nat.div;
-        env.well_known.nat_mod = verified_nat.mod_n;
-        env.well_known.nat_beq = verified_nat.beq;
-        env.well_known.nat_ble = verified_nat.ble;
+        tc.enable_verified_nat_ops(&verified_nat);
 
-        // Phase 2: Strictly pin `UInt32`, `Char`/`Char.mk`/`Char.ofNat`, `ByteArray`/`IsValidUTF8`,
-        // and `String`/`String.ofList`/`String.mk`!
         let u32_repr = check_uint32_strict(
             arena,
             &idx,
             &mut pool,
-            &env,
             &mut tc,
             nat_family,
             &verified_nat,
@@ -5714,7 +6009,6 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
             arena,
             &idx,
             &mut pool,
-            &env,
             &mut tc,
             nat_family,
             bool_family,
@@ -5726,7 +6020,6 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
                 arena,
                 &idx,
                 &mut pool,
-                &env,
                 &mut tc,
                 nat,
                 lf,
@@ -5747,7 +6040,6 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
             arena,
             &idx,
             &mut pool,
-            &env,
             &mut tc,
             nat_family,
             bool_family,
@@ -5776,6 +6068,7 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::BinderInfo;
 
     #[test]
     fn empty_arena_passes_verify_builtins_with_zero_verified() {

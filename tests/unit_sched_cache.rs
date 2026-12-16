@@ -243,8 +243,8 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
     use fast_lean_kernel::{
         arena::intern::ExprInput,
         kernel::{
-            decl::{CheckConfig, IncrementalCheckSession},
-            CheckPolicy,
+            decl::CheckConfig,
+            CheckPolicy, V2Session,
         },
         types::{BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints},
     };
@@ -317,13 +317,10 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 64,
     };
-    let (session_res, base_stats) = IncrementalCheckSession::new(&arena, cfg);
+    let (session_res, base_stats) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base arena must verify");
     assert_eq!(base_stats.total_decls, 3);
-    assert_eq!(session.base_decl_len(), 3);
-
-    let inserts_after_base = session.cache_stats().inserts;
-    assert!(inserts_after_base > 0, "base check should warm session cache");
+    assert_eq!(session.verified_decl_len(), 3);
 
     for round in 0..5u64 {
         let thm_name = arena.intern_name_str(NameId::ANONYMOUS, &format!("delta_thm_{round}"));
@@ -357,16 +354,10 @@ fn incremental_session_retains_base_cache_across_delta_rollbacks() {
             );
         }
 
-        session.rollback_delta(None);
+        session.rollback_delta();
         arena.rollback(base_ckpt);
         assert_eq!(arena.checkpoint(), base_ckpt);
     }
-
-    let final_stats = session.cache_stats();
-    assert!(
-        final_stats.hits > 0,
-        "persistent session cache must serve base hits across delta checks, got {final_stats:?}"
-    );
 }
 
 #[test]
@@ -374,8 +365,8 @@ fn incremental_session_rejects_different_arena_with_same_length() {
     use fast_lean_kernel::{
         arena::intern::ExprInput,
         kernel::{
-            decl::{CheckConfig, IncrementalCheckSession},
-            CheckPolicy,
+            decl::CheckConfig,
+            CheckPolicy, V2Session,
         },
         types::{Decl, KernelOutcome, LevelId, NameId},
     };
@@ -403,9 +394,9 @@ fn incremental_session_rejects_different_arena_with_same_length() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 16,
     };
-    let (session_res, _) = IncrementalCheckSession::new(&arena_a, cfg);
+    let (session_res, _) = V2Session::from_arena(&arena_a, cfg);
     let mut session = session_res.expect("base arena_a verifies");
-    assert_eq!(session.arena_id(), arena_a.arena_id());
+    assert_eq!(session.arena_id(), Some(arena_a.arena_id()));
 
     let (outcome, _) = session.check_delta(&arena_b, 1, &[], &[]);
     match outcome {
@@ -419,8 +410,8 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
     use fast_lean_kernel::{
         arena::intern::ExprInput,
         kernel::{
-            decl::{CheckConfig, IncrementalCheckSession},
-            CheckPolicy,
+            decl::CheckConfig,
+            CheckPolicy, V2Session,
         },
         types::{
             BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints,
@@ -482,7 +473,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
     };
-    let (session_res, _) = IncrementalCheckSession::new(&arena, cfg);
+    let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base with compiler partial verifies");
 
     // 1. Phase 2 (body): delta compiler partial body referencing base compiler partial MUST pass.
@@ -502,7 +493,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         matches!(ok_delta, KernelOutcome::Accepted),
         "delta compiler partial calling base compiler partial should be accepted, got {ok_delta:?}"
     );
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
 
     // 2. Logical decl referencing base compiler partial MUST still be rejected.
@@ -519,7 +510,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         matches!(rej_logical, KernelOutcome::Rejected(_)),
         "logical decl must not see base compiler partial, got {rej_logical:?}"
     );
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
 
     // 3. A compiler-only signature can reference another compiler implementation,
@@ -566,7 +557,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         matches!(ok_sig, KernelOutcome::Accepted),
         "compiler-only signature referencing base implementation should verify, got {ok_sig:?}"
     );
-    session.rollback_delta(None);
+    session.rollback_delta();
 
     // Re-export checks execute AFTER compiler checking. Neither the temporary
     // signatures nor their inferred results may escape through environment/cache
@@ -603,7 +594,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
     let (rej_extra, _) = session.check_delta(&arena, 2, &[extra], &[]);
     assert!(matches!(rej_extra, KernelOutcome::Rejected(ref err) if err.code == "UNKNOWN_CONST"),
         "post-compiler logical checking must not see compiler signatures, got {rej_extra:?}");
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(signatures_ckpt);
 
     for safety in [DefinitionSafety::Safe, DefinitionSafety::Partial] {
@@ -620,7 +611,7 @@ fn incremental_compiler_partials_keep_signature_and_body_visibility_isolated() {
         let (rej_header, _) = session.check_delta(&arena, 2, &[], &[]);
         assert!(matches!(rej_header, KernelOutcome::Rejected(ref err) if err.code == "UNKNOWN_CONST"),
             "{safety:?} logical signature must not see compiler partials, got {rej_header:?}");
-        session.rollback_delta(None);
+        session.rollback_delta();
         arena.rollback(signatures_ckpt);
     }
     arena.rollback(base_ckpt);
@@ -750,8 +741,8 @@ fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
     use fast_lean_kernel::{
         arena::intern::ExprInput,
         kernel::{
-            decl::{topo_sort_arena_range, CheckConfig, IncrementalCheckSession},
-            CheckPolicy,
+            decl::{topo_sort_arena_range, CheckConfig},
+            CheckPolicy, V2Session,
         },
         types::{
             BinderInfo, Decl, DefinitionSafety, KernelOutcome, LevelId, NameId, ReducibilityHints,
@@ -786,7 +777,7 @@ fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
         policy: CheckPolicy::OleanLibrary,
         cache_shard_limit: 32,
     };
-    let (session_res, _) = IncrementalCheckSession::new(&arena, cfg);
+    let (session_res, _) = V2Session::from_arena(&arena, cfg);
     let mut session = session_res.expect("base verifies");
 
     // Append out-of-order delta: `delta_thm` appears BEFORE `delta_helper` that it calls.
@@ -842,7 +833,7 @@ fn topo_sort_arena_range_reorders_out_of_order_delta_without_touching_base() {
         matches!(outcome, KernelOutcome::Accepted),
         "reordered delta should be accepted, got {outcome:?}"
     );
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
     assert_eq!(arena.checkpoint(), base_ckpt);
 }

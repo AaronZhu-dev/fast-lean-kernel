@@ -1,11 +1,10 @@
-//! Unit and differential tests for `kernel_v2` against `kernel` (v1).
+//! Unit and regression tests for the unified single-value-domain `kernel` engine.
 
 use fast_lean_kernel::arena::intern::{ExprInput, GlobalArena};
 use fast_lean_kernel::kernel::decl::{
     check_arena_chunk_parallel, topo_sort_olean_arena, CheckConfig,
 };
-use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel_v2::{check_arena_v2, StreamingV2Session};
+use fast_lean_kernel::kernel::{check_arena_v2, CheckPolicy, StreamingV2Session};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
     BinderInfo, Decl, DefinitionSafety, ExprId, KernelOutcome, LevelId, LevelNode, NameId,
@@ -739,4 +738,229 @@ fn mdata_canonical_stripping_matches_v1_in_v2() {
     let (v2_out, _) = check_arena_v2(&arena, cfg);
     assert!(matches!(v1_out, KernelOutcome::Accepted));
     assert!(matches!(v2_out, KernelOutcome::Accepted));
+}
+
+#[test]
+fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
+    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule};
+
+    // 1. Lambda domain mismatch: `theorem bad : P -> P := fun (x : Q) => x` -> LAM_DOM_MISMATCH
+    {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let b0 = a.intern_bvar(0);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let nq = a.intern_name_str(NameId::ANONYMOUS, "Q");
+        let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_lam");
+        let ep = a.intern_const(np, &[]);
+        let eq = a.intern_const(nq, &[]);
+        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        let ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
+        let val = a.intern_lam(nx, eq, b0, BinderInfo::Default);
+        a.push_decl(Decl::Theorem {
+            name: nbad,
+            level_params: Box::new([]),
+            ty,
+            val,
+            all: Box::new([nbad]),
+        });
+        a.finalize_readonly();
+        let (out, _) = check_arena_v2(&a, CheckConfig::default());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "LAM_DOM_MISMATCH"),
+            "expected LAM_DOM_MISMATCH, got {out:?}"
+        );
+    }
+
+    // 2. Non-function application: `theorem bad_app : P := p p` -> FUNCTION_EXPECTED
+    {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let nh = a.intern_name_str(NameId::ANONYMOUS, "hp");
+        let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_app");
+        let ep = a.intern_const(np, &[]);
+        let eh = a.intern_const(nh, &[]);
+        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nh, level_params: Box::new([]), ty: ep, is_unsafe: false });
+        let app = a.intern_app(eh, eh);
+        a.push_decl(Decl::Theorem {
+            name: nbad,
+            level_params: Box::new([]),
+            ty: ep,
+            val: app,
+            all: Box::new([nbad]),
+        });
+        a.finalize_readonly();
+        let (out, _) = check_arena_v2(&a, CheckConfig::default());
+        assert!(
+            matches!(out, KernelOutcome::Rejected(ref e) if e.code == "FUNCTION_EXPECTED"),
+            "expected FUNCTION_EXPECTED, got {out:?}"
+        );
+    }
+
+    // 3. `Quot.lift` computation on `Quot.mk` in `Type 0`:
+    //    `Eq.{1} A (Quot.lift.{1,1} A r A (fun x => x) resp (Quot.mk.{1} A r a)) a := Eq.refl.{1} A a`
+    {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let nu1 = a.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lv = a.intern_level(LevelNode::Param(nv));
+        let lu1 = a.intern_level(LevelNode::Param(nu1));
+        let su = a.intern_sort(lu);
+        let sv = a.intern_sort(lv);
+        let su1 = a.intern_sort(lu1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+        let b5 = a.intern_bvar(5);
+        let mk_pi = |a: &mut GlobalArena, doms: &[ExprId], mut ret: ExprId| {
+            for &d in doms.iter().rev() {
+                ret = a.intern_forall(nx, d, ret, BinderInfo::Default);
+            }
+            ret
+        };
+        let mk_lam = |a: &mut GlobalArena, doms: &[ExprId], mut body: ExprId| {
+            for &d in doms.iter().rev() {
+                body = a.intern_lam(nx, d, body, BinderInfo::Default);
+            }
+            body
+        };
+        let mk_app = |a: &mut GlobalArena, mut f: ExprId, args: &[ExprId]| {
+            for &x in args {
+                f = a.intern_app(f, x);
+            }
+            f
+        };
+
+        // Eq inductive
+        let neq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let nrefl = a.intern_name_str(neq, "refl");
+        let neqrec = a.intern_name_str(neq, "rec");
+        let equ = a.intern_const(neq, &[lu]);
+        let reflu = a.intern_const(nrefl, &[lu]);
+        let eq_ty = mk_pi(&mut a, &[su, b0, b1], prop);
+        let refl_ret = mk_app(&mut a, equ, &[b1, b0, b0]);
+        let refl_ty = mk_pi(&mut a, &[su, b0], refl_ret);
+        let eq_mot_eq = mk_app(&mut a, equ, &[b2, b1, b0]);
+        let eq_mot = mk_pi(&mut a, &[b1, eq_mot_eq], su1);
+        let eq_min_refl = mk_app(&mut a, reflu, &[b2, b1]);
+        let eq_min = mk_app(&mut a, b0, &[b1, eq_min_refl]);
+        let eq_maj = mk_app(&mut a, equ, &[b4, b3, b0]);
+        let eq_ret = mk_app(&mut a, b3, &[b1, b0]);
+        let eq_rec_ty = mk_pi(&mut a, &[su, b0, eq_mot, eq_min, b3, eq_maj], eq_ret);
+        let eq_rhs = mk_lam(&mut a, &[su, b0, eq_mot, eq_min], b0);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: neq,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([neq]),
+                ctors: Box::new([nrefl]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: nrefl,
+                level_params: Box::new([nu]),
+                ty: refl_ty,
+                indep_ind: neq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: neqrec,
+                level_params: Box::new([nu1, nu]),
+                ty: eq_rec_ty,
+                all: Box::new([neq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs: eq_rhs }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // Quot, Quot.mk, Quot.lift
+        let nq = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+        let nqmk = a.intern_name_str(nq, "mk");
+        let nqlift = a.intern_name_str(nq, "lift");
+        let qu = a.intern_const(nq, &[lu]);
+        let eqv = a.intern_const(neq, &[lv]);
+        let rel = mk_pi(&mut a, &[b0, b1], prop);
+        let q_ty = mk_pi(&mut a, &[su, rel], su);
+        let qmk_ret = mk_app(&mut a, qu, &[b2, b1]);
+        let qmk_ty = mk_pi(&mut a, &[su, rel, b1], qmk_ret);
+        let f_ty = mk_pi(&mut a, &[b2], b1);
+        let r_xy = mk_app(&mut a, b4, &[b1, b0]);
+        let fx = mk_app(&mut a, b3, &[b2]);
+        let fy = mk_app(&mut a, b3, &[b1]);
+        let eq_fx_fy = mk_app(&mut a, eqv, &[b4, fx, fy]);
+        let resp_ty = mk_pi(&mut a, &[b3, b4, r_xy], eq_fx_fy);
+        let q_ar = mk_app(&mut a, qu, &[b4, b3]);
+        let qlift_ty = mk_pi(&mut a, &[su, rel, sv, f_ty, resp_ty, q_ar], b3);
+        a.push_decl(Decl::Quot { name: nq, level_params: Box::new([nu]), ty: q_ty, kind: QuotKind::Type });
+        a.push_decl(Decl::Quot { name: nqmk, level_params: Box::new([nu]), ty: qmk_ty, kind: QuotKind::Ctor });
+        a.push_decl(Decl::Quot { name: nqlift, level_params: Box::new([nu, nv]), ty: qlift_ty, kind: QuotKind::Lift });
+
+        // Axioms A : Type 0, a0 : A, R : A -> A -> Prop, resp : (x y : A) -> R x y -> Eq A x y
+        let na = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let na0 = a.intern_name_str(NameId::ANONYMOUS, "a0");
+        let nr = a.intern_name_str(NameId::ANONYMOUS, "R");
+        let nresp = a.intern_name_str(NameId::ANONYMOUS, "resp");
+        let nth = a.intern_name_str(NameId::ANONYMOUS, "q_beta");
+        let ea = a.intern_const(na, &[]);
+        let ea0 = a.intern_const(na0, &[]);
+        let er = a.intern_const(nr, &[]);
+        let eresp = a.intern_const(nresp, &[]);
+        let eq1 = a.intern_const(neq, &[l1]);
+        let refl1 = a.intern_const(nrefl, &[l1]);
+        let qmk1 = a.intern_const(nqmk, &[l1]);
+        let qlift11 = a.intern_const(nqlift, &[l1, l1]);
+        let r_ty = mk_pi(&mut a, &[ea, ea], prop);
+        let r_b1_b0 = mk_app(&mut a, er, &[b1, b0]);
+        let eq_b2_b1 = mk_app(&mut a, eq1, &[ea, b2, b1]);
+        let resp_ax_ty = mk_pi(&mut a, &[ea, ea, r_b1_b0], eq_b2_b1);
+        a.push_decl(Decl::Axiom { name: na, level_params: Box::new([]), ty: type0, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: na0, level_params: Box::new([]), ty: ea, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nr, level_params: Box::new([]), ty: r_ty, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nresp, level_params: Box::new([]), ty: resp_ax_ty, is_unsafe: false });
+        let id_a = mk_lam(&mut a, &[ea], b0);
+        let mk_a0 = mk_app(&mut a, qmk1, &[ea, er, ea0]);
+        let lift_a0 = mk_app(&mut a, qlift11, &[ea, er, ea, id_a, eresp, mk_a0]);
+        let th_ty = mk_app(&mut a, eq1, &[ea, lift_a0, ea0]);
+        let th_val = mk_app(&mut a, refl1, &[ea, ea0]);
+        a.push_decl(Decl::Theorem {
+            name: nth,
+            level_params: Box::new([]),
+            ty: th_ty,
+            val: th_val,
+            all: Box::new([nth]),
+        });
+        a.finalize_readonly();
+        let _ = b5;
+        let (out, _) = check_arena_v2(&a, CheckConfig::default());
+        assert!(
+            matches!(out, KernelOutcome::Accepted),
+            "Quot.lift reduction on Quot.mk must succeed, got {out:?}"
+        );
+    }
 }

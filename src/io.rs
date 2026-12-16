@@ -3,8 +3,8 @@
 //! Keeps all filesystem paths and `std::fs` reads strictly outside `src/kernel/`,
 //! while delegating bounded streaming regular-file parsing to `parse::ndjson`.
 
+use crate::kernel::check_arena_v2;
 use crate::kernel::decl::{CheckConfig, CheckStats};
-use crate::kernel_v2::check_arena_v2;
 use crate::types::{KernelError, KernelOutcome};
 use std::path::Path;
 

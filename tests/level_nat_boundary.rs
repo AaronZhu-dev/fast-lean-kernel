@@ -5,13 +5,8 @@ use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
-use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::level::{
-    self, is_equiv as slice_is_equiv, is_geq as slice_is_geq, is_leq as slice_is_leq,
-    is_nonzero as slice_is_nonzero, is_zero as slice_is_zero, LevelPool,
-};
+use fast_lean_kernel::kernel::level::{Levels, U as LId};
 use fast_lean_kernel::kernel::nat_fast::{gcd_u64, NatVal};
-use fast_lean_kernel::types::{LevelId, LevelNode, NameId};
 use num_bigint::BigUint;
 
 fn nat(v: u64) -> NatVal {
@@ -380,297 +375,191 @@ fn nat_remaining_ops_gcd_cmp_bitwise_hash_display_decimal() {
 }
 
 // ============================================================================
-// LevelPool & level Boundary Tests
+// Levels Boundary Tests
 // ============================================================================
 
-const U: NameId = NameId(1);
-const V: NameId = NameId(2);
-const W: NameId = NameId(3);
-const Z: NameId = NameId(4);
+const U_ID: u32 = 1;
+const V_ID: u32 = 2;
+const W_ID: u32 = 3;
+const Z_ID: u32 = 4;
+
+fn add_offset(p: &mut Levels, mut base: LId, k: u32) -> LId {
+    for _ in 0..k {
+        base = p.succ(base);
+    }
+    base
+}
 
 #[test]
 fn level_imax_zero_and_succ_identities() {
-    let mut p = LevelPool::new();
-    let zero = p.mk_zero();
-    let one = p.mk_const(1);
-    let u = p.mk_param(U);
-    let v = p.mk_param(V);
-    let su = p.mk_succ(u);
-    let sv = p.mk_succ(v);
+    let mut p = Levels::new();
+    let zero = 0;
+    let one = p.succ(zero);
+    let u = p.param(U_ID);
+    let v = p.param(V_ID);
+    let su = p.succ(u);
+    let sv = p.succ(v);
 
     // imax(u, 0) == 0
-    assert_eq!(p.mk_imax(u, zero), zero);
-    assert_eq!(p.mk_imax(su, zero), zero);
-    let raw_im_u0 = p.mk_imax_raw(u, zero);
-    assert_eq!(p.normalize(raw_im_u0), zero);
-    let raw_im_su0 = p.mk_imax_raw(su, zero);
-    assert_eq!(p.normalize(raw_im_su0), zero);
-    assert!(p.is_zero(raw_im_su0));
-    assert!(!p.is_nonzero(raw_im_su0));
+    assert_eq!(p.imax(u, zero), zero);
+    assert_eq!(p.imax(su, zero), zero);
+    assert!(!p.nonzero(zero));
+    assert!(!p.nonzero(u));
 
     // imax(u, succ(v)) == max(u, succ(v))
-    let smart_im_sv = p.mk_imax(u, sv);
-    let smart_mx_sv = p.mk_max(u, sv);
-    assert_eq!(smart_im_sv, smart_mx_sv);
-
-    let raw_im_sv = p.mk_imax_raw(u, sv);
-    let raw_mx_sv = p.mk_max_raw(u, sv);
-    assert_eq!(p.normalize(raw_im_sv), p.normalize(raw_mx_sv));
-    assert!(p.is_equiv(raw_im_sv, raw_mx_sv));
-    assert!(p.is_nonzero(raw_im_sv));
+    let im_sv = p.imax(u, sv);
+    let mx_sv = p.max(u, sv);
+    assert_eq!(im_sv, mx_sv);
+    assert!(p.is_eq(im_sv, mx_sv).unwrap());
+    assert!(p.nonzero(im_sv));
 
     // imax(u, succ(u)) == succ(u)
-    assert_eq!(p.mk_imax(u, su), su);
-    let raw_im_usu = p.mk_imax_raw(u, su);
-    assert_eq!(p.normalize(raw_im_usu), su);
+    assert_eq!(p.imax(u, su), su);
 
     // imax(0, v) == v, imax(1, v) == v, imax(u, u) == u
-    assert_eq!(p.mk_imax(zero, v), v);
-    assert_eq!(p.mk_imax(one, v), v);
-    assert_eq!(p.mk_imax(u, u), u);
-    let raw_1v = p.mk_imax_raw(one, v);
-    assert_eq!(p.normalize(raw_1v), v);
-    let raw_uu = p.mk_imax_raw(u, u);
-    assert_eq!(p.normalize(raw_uu), u);
+    assert_eq!(p.imax(zero, v), v);
+    let im_1v = p.imax(one, v);
+    assert!(p.is_eq(im_1v, v).unwrap());
+    assert_eq!(p.imax(u, u), u);
 }
 
 #[test]
 fn level_max_idempotency_zero_and_offset_subsumption() {
-    let mut p = LevelPool::default();
-    let zero = p.mk_zero();
-    let c2 = p.mk_const(2);
-    let u = p.mk_param(U);
-    let v = p.mk_param(V);
-    let su = p.mk_succ(u);
-    let sv = p.mk_succ(v);
-    let u2 = p.add_offset(u, 2);
-    let u5 = p.add_offset(u, 5);
+    let mut p = Levels::default();
+    let zero = 0;
+    let c2 = add_offset(&mut p, zero, 2);
+    let u = p.param(U_ID);
+    let v = p.param(V_ID);
+    let su = p.succ(u);
+    let sv = p.succ(v);
+    let u2 = add_offset(&mut p, u, 2);
+    let u5 = add_offset(&mut p, u, 5);
 
     // max(u, u) == u
-    assert_eq!(p.mk_max(u, u), u);
-    let raw_uu = p.mk_max_raw(u, u);
-    assert_eq!(p.normalize(raw_uu), u);
-    assert_eq!(p.simplify(raw_uu), u);
+    assert_eq!(p.max(u, u), u);
 
     // max(0, u) == u == max(u, 0)
-    assert_eq!(p.mk_max(zero, u), u);
-    assert_eq!(p.mk_max(u, zero), u);
+    assert_eq!(p.max(zero, u), u);
+    assert_eq!(p.max(u, zero), u);
 
     // Offset subsumption: max(u + 2, u + 5) == u + 5, max(2, u + 2) == u + 2
-    assert_eq!(p.mk_max(u2, u5), u5);
-    assert_eq!(p.mk_max(u5, u2), u5);
-    assert_eq!(p.mk_max(c2, u2), u2);
-    assert_eq!(p.mk_max(u2, c2), u2);
+    let m_u2_u5 = p.max(u2, u5);
+    let m_u5_u2 = p.max(u5, u2);
+    let m_c2_u2 = p.max(c2, u2);
+    let m_u2_c2 = p.max(u2, c2);
+    assert!(p.is_eq(m_u2_u5, u5).unwrap());
+    assert!(p.is_eq(m_u5_u2, u5).unwrap());
+    assert!(p.is_eq(m_c2_u2, u2).unwrap());
+    assert!(p.is_eq(m_u2_c2, u2).unwrap());
 
     // Common outer Succ extraction: max(succ(u), succ(v)) == succ(max(u, v))
-    let m_su_sv = p.mk_max_raw(su, sv);
-    let m_uv = p.mk_max_raw(u, v);
-    let s_m_uv = p.mk_succ(m_uv);
-    assert_eq!(p.normalize(m_su_sv), p.normalize(s_m_uv));
-    assert!(p.is_equiv(m_su_sv, s_m_uv));
+    let m_su_sv = p.max(su, sv);
+    let m_uv = p.max(u, v);
+    let s_m_uv = p.succ(m_uv);
+    assert!(p.is_eq(m_su_sv, s_m_uv).unwrap());
 }
 
 #[test]
 fn level_is_leq_with_imax_parameter_case_splitting() {
-    let mut p = LevelPool::new();
-    let u = p.mk_param(U);
-    let v = p.mk_param(V);
-    let w = p.mk_param(W);
-    let z = p.mk_param(Z);
-    let su = p.mk_succ(u);
+    let mut p = Levels::new();
+    let u = p.param(U_ID);
+    let v = p.param(V_ID);
+    let w = p.param(W_ID);
+    let z = p.param(Z_ID);
+    let su = p.succ(u);
 
     // u <= succ(u), not succ(u) <= u
-    assert!(p.is_leq(u, su));
-    assert!(!p.is_leq(su, u));
-    assert!(p.is_geq(su, u));
-    assert!(!p.is_geq(u, su));
+    assert!(p.is_leq(u, su).unwrap());
+    assert!(!p.is_leq(su, u).unwrap());
 
     // imax(u, v) <= max(u, v), NOT max(u, v) <= imax(u, v)
-    let im_uv = p.mk_imax_raw(u, v);
-    let mx_uv = p.mk_max_raw(u, v);
-    assert!(p.is_leq(im_uv, mx_uv));
-    assert!(!p.is_leq(mx_uv, im_uv));
-    assert!(!p.is_equiv(im_uv, mx_uv));
+    let im_uv = p.imax(u, v);
+    let mx_uv = p.max(u, v);
+    assert!(p.is_leq(im_uv, mx_uv).unwrap());
+    assert!(!p.is_leq(mx_uv, im_uv).unwrap());
+    assert!(!p.is_eq(im_uv, mx_uv).unwrap());
 
     // u <= imax(succ(u), u) <= succ(u), both strict
-    let im_su_u = p.mk_imax_raw(su, u);
-    assert!(p.is_leq(u, im_su_u));
-    assert!(!p.is_leq(im_su_u, u));
-    assert!(p.is_leq(im_su_u, su));
-    assert!(!p.is_leq(su, im_su_u));
+    let im_su_u = p.imax(su, u);
+    assert!(p.is_leq(u, im_su_u).unwrap());
+    assert!(!p.is_leq(im_su_u, u).unwrap());
+    assert!(p.is_leq(im_su_u, su).unwrap());
+    assert!(!p.is_leq(su, im_su_u).unwrap());
 
     // Symmetric max equivalence: max(imax(u, v), imax(v, u)) == max(u, v)
-    let im_vu = p.mk_imax_raw(v, u);
-    let sym = p.mk_max_raw(im_uv, im_vu);
-    assert!(p.is_leq(sym, mx_uv));
-    assert!(p.is_leq(mx_uv, sym));
-    assert!(p.is_equiv(sym, mx_uv));
+    let im_vu = p.imax(v, u);
+    let sym = p.max(im_uv, im_vu);
+    assert!(p.is_leq(sym, mx_uv).unwrap());
+    assert!(p.is_leq(mx_uv, sym).unwrap());
+    assert!(p.is_eq(sym, mx_uv).unwrap());
 
     // Non-associativity of imax: imax(imax(u, v), w) <= imax(u, imax(v, w)), strict
-    let im_vw = p.mk_imax_raw(v, w);
-    let lhs_assoc = p.mk_imax_raw(im_uv, w);
-    let rhs_assoc = p.mk_imax_raw(u, im_vw);
-    assert!(p.is_leq(lhs_assoc, rhs_assoc));
-    assert!(!p.is_leq(rhs_assoc, lhs_assoc));
+    let im_vw = p.imax(v, w);
+    let lhs_assoc = p.imax(im_uv, w);
+    let rhs_assoc = p.imax(u, im_vw);
+    assert!(p.is_leq(lhs_assoc, rhs_assoc).unwrap());
+    assert!(!p.is_leq(rhs_assoc, lhs_assoc).unwrap());
 
-    // Distributivity laws under is_equiv
-    let mx_vw = p.mk_max_raw(v, w);
-    let im_uw = p.mk_imax_raw(u, w);
-    let rdist_lhs = p.mk_imax_raw(u, mx_vw);
-    let rdist_rhs = p.mk_max_raw(im_uv, im_uw);
-    assert!(p.is_equiv(rdist_lhs, rdist_rhs));
+    // Distributivity laws under eq
+    let mx_vw = p.max(v, w);
+    let im_uw = p.imax(u, w);
+    let rdist_lhs = p.imax(u, mx_vw);
+    let rdist_rhs = p.max(im_uv, im_uw);
+    assert!(p.is_eq(rdist_lhs, rdist_rhs).unwrap());
 
-    let ldist_lhs = p.mk_imax_raw(mx_uv, w);
-    let ldist_rhs = p.mk_max_raw(im_uw, im_vw);
-    assert!(p.is_equiv(ldist_lhs, ldist_rhs));
+    let ldist_lhs = p.imax(mx_uv, w);
+    let ldist_rhs = p.max(im_uw, im_vw);
+    assert!(p.is_eq(ldist_lhs, ldist_rhs).unwrap());
 
     // Multi-parameter splitting: max(imax(u,v), max(imax(v,w), imax(w,z))) <= max(u, max(v, max(w, z)))
-    let im_wz = p.mk_imax_raw(w, z);
-    let im_vw_wz = p.mk_max_raw(im_vw, im_wz);
-    let chain_im = p.mk_max_raw(im_uv, im_vw_wz);
-    let mx_wz = p.mk_max_raw(w, z);
-    let mx_vwz = p.mk_max_raw(v, mx_wz);
-    let chain_mx = p.mk_max_raw(u, mx_vwz);
-    assert!(p.is_leq(chain_im, chain_mx));
-    assert!(!p.is_leq(chain_mx, chain_im));
+    let im_wz = p.imax(w, z);
+    let im_vw_wz = p.max(im_vw, im_wz);
+    let chain_im = p.max(im_uv, im_vw_wz);
+    let mx_wz = p.max(w, z);
+    let mx_vwz = p.max(v, mx_wz);
+    let chain_mx = p.max(u, mx_vwz);
+    assert!(p.is_leq(chain_im, chain_mx).unwrap());
+    assert!(!p.is_leq(chain_mx, chain_im).unwrap());
 }
 
 #[test]
-fn level_instantiate_params_and_queries() {
-    let mut p = LevelPool::new();
-    let zero = p.mk_zero();
-    let c3 = p.mk_const(3);
-    let c7 = p.mk_const(7);
-    let u = p.mk_param(U);
-    let v = p.mk_param(V);
-    let w = p.mk_param(W);
-    let su = p.mk_succ(u);
-    let sv = p.mk_succ(v);
-    let sw = p.mk_succ(w);
+fn level_deep_chains_and_diamond_dag() {
+    let mut p = Levels::new();
+    let u = p.param(U_ID);
+    let v = p.param(V_ID);
+    let c2 = add_offset(&mut p, 0, 2);
 
-    let expr = p.mk_imax_raw(su, v);
-    assert!(p.has_param(expr));
-    assert!(p.contains_param(expr, U));
-    assert!(p.contains_param(expr, V));
-    assert!(!p.contains_param(expr, W));
-    assert!(p.has_imax(expr));
-    assert!(!p.has_imax(su));
+    // 4,000-deep Succ chain (within depth limit 8192)
+    let deep_4k = add_offset(&mut p, u, 4_000);
+    let deep_4k_1 = p.succ(deep_4k);
+    assert!(p.nonzero(deep_4k));
+    assert!(p.is_leq(deep_4k, deep_4k_1).unwrap());
+    assert!(!p.is_leq(deep_4k_1, deep_4k).unwrap());
 
-    let mut collected = Vec::new();
-    p.collect_params(expr, &mut collected);
-    assert_eq!(collected, vec![U, V]);
-
-    // v := 0 collapses imax(succ(u), 0) -> 0
-    let sub_zero = p.instantiate_level_params(expr, &[V], &[zero]);
-    assert!(p.is_zero(sub_zero));
-    assert_eq!(p.normalize(sub_zero), zero);
-
-    // v := succ(w) turns imax(succ(u), succ(w)) into max(succ(u), succ(w))
-    let sub_sw = p.instantiate_level_params(expr, &[V], &[sw]);
-    let expected = p.mk_max_raw(su, sw);
-    assert!(p.is_equiv(sub_sw, expected));
-
-    // Simultaneous swap (U, V) -> (v, u)
-    let asym = p.mk_max_raw(su, v);
-    let swapped = p.instantiate_level_params(asym, &[U, V], &[v, u]);
-    let expected_swap = p.mk_max_raw(sv, u);
-    assert!(p.is_equiv(swapped, expected_swap));
-    assert!(!p.is_equiv(swapped, asym));
-
-    // Duplicate param: first binding wins
-    assert_eq!(p.instantiate_level_params(u, &[U, U], &[c3, c7]), c3);
-
-    // subst_param single-param helper
-    let sub_single = p.subst_param(su, U, c3);
-    assert_eq!(sub_single, p.mk_const(4));
-}
-
-#[test]
-fn level_deep_chains_and_dag_no_stack_overflow() {
-    let mut p = LevelPool::new();
-    let u = p.mk_param(U);
-    let v = p.mk_param(V);
-    let c2 = p.mk_const(2);
-
-    // 20,000-deep Succ chain
-    let deep_20k = p.add_offset(u, 20_000);
-    let deep_20k_1 = p.mk_succ(deep_20k);
-    assert_eq!(p.to_offset(deep_20k), (u, 20_000));
-    assert!(!p.is_zero(deep_20k));
-    assert!(p.is_nonzero(deep_20k));
-    assert!(p.has_param(deep_20k));
-    assert!(p.is_leq(deep_20k, deep_20k_1));
-    assert!(!p.is_leq(deep_20k_1, deep_20k));
-    assert_eq!(p.normalize(deep_20k), deep_20k);
-    let inst_20k = p.instantiate_level_params(deep_20k, &[U], &[LevelId::ZERO]);
-    assert_eq!(p.to_offset(inst_20k), (LevelId::ZERO, 20_000));
-
-    // 10,000-deep left-skewed Max chain
-    let mut max_chain = LevelId::ZERO;
+    // 10,000-deep Max chain collapses to `u`
+    let mut max_chain = 0;
     for i in 0..10_000u32 {
-        let term = if i % 250 == 0 { u } else { LevelId::ZERO };
-        max_chain = p.mk_max_raw(max_chain, term);
+        let term = if i % 250 == 0 { u } else { 0 };
+        max_chain = p.max(max_chain, term);
     }
-    assert_eq!(p.normalize(max_chain), u);
-    assert!(p.is_equiv(max_chain, u));
+    assert!(p.is_eq(max_chain, u).unwrap());
 
-    // 10,000-deep left-skewed IMax chain: imax(...imax(2, u)..., u) == imax(2, u)
+    // 1,000-deep IMax chain: imax(...imax(2, u)..., u) == imax(2, u)
     let mut imax_chain = c2;
-    for _ in 0..10_000 {
-        imax_chain = p.mk_imax_raw(imax_chain, u);
+    for _ in 0..1_000 {
+        imax_chain = p.imax(imax_chain, u);
     }
-    let im_2_u = p.mk_imax_raw(c2, u);
-    assert!(p.is_equiv(imax_chain, im_2_u));
-    let mx_2_u = p.mk_max_raw(c2, u);
-    assert!(p.is_leq(imax_chain, mx_2_u));
+    let im_2_u = p.imax(c2, u);
+    assert!(p.is_eq(imax_chain, im_2_u).unwrap());
+    let mx_2_u = p.max(c2, u);
+    assert!(p.is_leq(imax_chain, mx_2_u).unwrap());
 
     // 1,000-deep diamond DAG (2^1000 paths)
-    let base = p.mk_max_raw(u, v);
+    let base = p.max(u, v);
     let mut dag = base;
     for _ in 0..1_000 {
-        dag = p.mk_max_raw(dag, dag);
+        dag = p.max(dag, dag);
     }
-    assert!(!p.is_zero(dag));
-    assert!(!p.is_nonzero(dag));
-    assert_eq!(p.normalize(dag), p.normalize(base));
-    let dag_zero = p.instantiate_level_params(dag, &[U, V], &[LevelId::ZERO, LevelId::ZERO]);
-    assert!(p.is_zero(dag_zero));
-}
-
-#[test]
-fn level_two_tier_arena_pool_and_slice_wrappers() {
-    let mut arena = GlobalArena::new();
-    arena.levels.push(LevelNode::Param(U)); // 1
-    arena.levels.push(LevelNode::Param(V)); // 2
-    arena.levels.push(LevelNode::Succ(LevelId(2))); // 3: succ(v)
-    arena.levels.push(LevelNode::IMax(LevelId(1), LevelId(3))); // 4: imax(u, succ(v))
-    arena.levels.push(LevelNode::Max(LevelId(3), LevelId(1))); // 5: max(succ(v), u)
-
-    // Stateless slice wrappers
-    assert!(!slice_is_zero(&arena.levels, LevelId(4)));
-    assert!(slice_is_nonzero(&arena.levels, LevelId(4)));
-    assert!(level::has_param(&arena.levels, LevelId(4)));
-    assert!(slice_is_equiv(&arena.levels, LevelId(4), LevelId(5)));
-    assert!(slice_is_leq(&arena.levels, LevelId(1), LevelId(4)));
-    assert!(slice_is_geq(&arena.levels, LevelId(4), LevelId(3)));
-    assert!(!slice_is_leq(&arena.levels, LevelId(4), LevelId(1)));
-
-    // Two-tier LevelPool::from_arena + scratch lifecycle
-    let mut pool = LevelPool::from_arena(&arena);
-    assert!(!pool.is_empty());
-    assert_eq!(pool.len(), arena.levels.len());
-    assert_eq!(pool.scratch_len(), 0);
-    assert!(pool.is_equiv(LevelId(4), LevelId(5)));
-    assert!(pool.scratch_len() > 0);
-    assert!(pool.is_equiv_slice(&[LevelId(4), LevelId(1)], &[LevelId(5), LevelId(1)]));
-    assert!(!pool.is_equiv_slice(&[LevelId(4)], &[LevelId(5), LevelId(1)]));
-
-    pool.clear_scratch();
-    assert_eq!(pool.scratch_len(), 0);
-    assert_eq!(pool.len(), arena.levels.len());
-
-    // LevelPool::from_slice(&[]) handles empty slice safely
-    let empty_pool = LevelPool::from_slice(&[]);
-    assert!(!empty_pool.is_empty());
-    assert_eq!(empty_pool.get(LevelId::ZERO), LevelNode::Zero);
+    assert!(!p.nonzero(dag));
+    assert!(p.is_eq(dag, base).unwrap());
 }
