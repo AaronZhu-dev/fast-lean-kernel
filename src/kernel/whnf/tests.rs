@@ -1180,6 +1180,45 @@ fn bound_variable_closure_projects_without_extending_the_environment() {
 }
 
 #[test]
+fn compact_additions_match_individual_steps_for_literals_overflow_and_neutrals() {
+    let mut arena = GlobalArena::new();
+    let nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let name = arena.intern_name_str(nat, "add");
+    let (env, mut tc) = setup_env(&arena);
+    let zero = tc.nbe.alloc_small_nat(0);
+    let ten = tc.nbe.alloc_small_nat(10);
+    let max = tc.nbe.alloc_small_nat(u64::MAX);
+    let free = tc.nbe.alloc_val(NbeVal::NeutralFVar { fvar: FVarId(8), spine: EMPTY_SPINE });
+    let big = alloc_big_nat_val(&mut tc, BigUint::from(1u64) << 90usize);
+    for (lhs, rhs) in [(zero, ten), (ten, zero), (max, ten), (ten, max), (big, ten), (free, ten)] {
+        let prev_delta = if lhs == free { DeltaMode::AbbrevNat } else { DeltaMode::Full };
+        let mut run = |compact: bool| {
+            let mut ws = WhnfEvalScratch::new();
+            if compact {
+                ws.stack.push(WhnfFrame::AddRun { name, first_val: rhs, prev_delta, count: 5 });
+            } else {
+                for i in 0..5 {
+                    if i != 0 {
+                        ws.stack.push(WhnfFrame::RestoreDelta(prev_delta));
+                    }
+                    ws.stack.push(WhnfFrame::NatBinOp2 {
+                        op: NativeNatBinOp::Add, name, first_val: rhs, arg1_first: true,
+                        const_ls: EMPTY_LEVEL_SLICE, trailing: FrameArgs(0), prev_delta,
+                    });
+                }
+            }
+            let result = eval_state_to_val::<true>(
+                &env, &mut tc, DeltaMode::Off, EvalState::ReturnVal(lhs), false, None, &mut ws, None,
+            ).unwrap();
+            assert!(ws.stack.is_empty());
+            assert!(!tc.scratch.nbe_intern.enabled);
+            readback_val(&env, &mut tc, result).unwrap()
+        };
+        assert_eq!(run(true), run(false));
+    }
+}
+
+#[test]
 fn application_argument_walk_handles_restarts_gaps_and_collection() {
     // In traversal order. Cross the distant block boundary, then return
     // to the short path and revisit earlier indices.

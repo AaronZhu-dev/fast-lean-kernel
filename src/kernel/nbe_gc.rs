@@ -183,6 +183,56 @@ pub(crate) struct Collector {
     pending: Vec<Root>,
 }
 
+// Pack only Add, RestoreDelta, Add triples with identical operands,
+// direction and mode. Any observable update or pending argument splits
+// the run. The compact frame remains a root for the shared operand.
+fn pack_additions(frames: &mut [WhnfFrame]) -> usize {
+    fn extend(outer: WhnfFrame, restore: WhnfFrame, inner: WhnfFrame) -> Option<WhnfFrame> {
+        let WhnfFrame::NatBinOp2 {
+            op: NativeNatBinOp::Add, name, first_val, arg1_first: true,
+            const_ls: EMPTY_LEVEL_SLICE, trailing: FrameArgs(0), prev_delta,
+        } = inner else { return None };
+        if prev_delta == DeltaMode::Off
+            || !matches!(restore, WhnfFrame::RestoreDelta(m) if m == prev_delta)
+        {
+            return None;
+        }
+        let count = if let WhnfFrame::AddRun {
+            name: n, first_val: v, prev_delta: m, count,
+        } = outer {
+            if (n, v, m) != (name, first_val, prev_delta) {
+                return None;
+            }
+            count.checked_add(1)?
+        } else if matches!(outer, WhnfFrame::NatBinOp2 {
+            op: NativeNatBinOp::Add, name: n, first_val: v, arg1_first: true,
+            const_ls: EMPTY_LEVEL_SLICE, trailing: FrameArgs(0), prev_delta: m,
+        } if (n, v, m) == (name, first_val, prev_delta)) {
+            2
+        } else {
+            return None;
+        };
+        Some(WhnfFrame::AddRun { name, first_val, prev_delta, count })
+    }
+
+    let mut written = 0;
+    for i in 0..frames.len() {
+        let frame = frames[i];
+        if let [.., outer, restore] = frames[..written] {
+            if let Some(run) = extend(outer, restore, frame) {
+                written -= 1;
+                frames[written - 1] = run;
+                continue;
+            }
+        }
+        if written != i {
+            frames[written] = frame;
+        }
+        written += 1;
+    }
+    written
+}
+
 impl Collector {
     pub(crate) fn new(tc: &TcState<'_>) -> Self {
         Self {
@@ -245,12 +295,14 @@ impl Collector {
         fvars: &GenMap<DeltaKey, ValId>,
         closed: &GenMap<DeltaKey, ValId>,
     ) {
-        self.collect_with_roots(tc, state, frames, fvars, closed, None, None, &[], None, None);
+        let kept = self.collect_with_roots(tc, state, frames, fvars, closed, None, None, &[], None, None);
+        assert_eq!(kept, frames.len());
     }
 
     #[cold]
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
+    #[must_use = "truncate the evaluation stack to the returned number of live frames"]
     pub(super) fn collect_with_roots(
         &mut self,
         tc: &mut TcState<'_>,
@@ -263,7 +315,7 @@ impl Collector {
         memo_app_keys: &[Prehashed<ValAppMemoKey>],
         lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
         defeq_gc: Option<&mut DefEqGcRoots<'_>>,
-    ) {
+    ) -> usize {
         if matches!(self.reuse, NestedReuse::Borrowed) {
             // A borrowed handle may point anywhere in the current pool. Set
             // the floor *after* those writes, then suspend the unused holes
@@ -271,7 +323,7 @@ impl Collector {
             let previous = tc.nbe.begin_reuse_scope();
             *self = Self::new(tc);
             self.reuse = NestedReuse::Suspended(previous);
-            return;
+            return frames.len();
         }
         let n_vals = tc.nbe.vals.len() - self.floor.vals;
         let n_envs = tc.nbe.envs.len() - self.floor.envs;
@@ -341,7 +393,7 @@ impl Collector {
                 WhnfFrame::NatBinOp1 { other_arg, .. } => {
                     pending.push(Root::Val(*other_arg));
                 }
-                WhnfFrame::NatBinOp2 { first_val, .. } => {
+                WhnfFrame::NatBinOp2 { first_val, .. } | WhnfFrame::AddRun { first_val, .. } => {
                     // The same root keeps both the value and its big limbs live.
                     // Repeated arithmetic often shares one literal across
                     // an entire run of continuations. Trace that edge once.
@@ -528,8 +580,10 @@ impl Collector {
         // outnumber the whole surviving graph. Limit backoff in that case
         // but allow at least one allocation per frame to amortize scanning.
         // Keep the usual policy for other reductions.
+        let kept = if retired >= 64 { pack_additions(frames) } else { frames.len() };
         let min_budget = if retired > live {
-            min_budget.min(524_288.max(frames.len() as u64))
+            let allowance = if kept < frames.len() / 2 { 65_536 } else { 524_288 };
+            min_budget.min(allowance.max(kept as u64))
         } else {
             min_budget
         };
@@ -547,6 +601,7 @@ impl Collector {
         self.big_budget = MIN_BIG_BUDGET.max(live_big_bytes.saturating_mul(2));
         self.last_big_bytes = tc.scratch.big_nat_allocated_bytes;
         self.last = tc.nbe.allocations();
+        kept
     }
 }
 
@@ -579,6 +634,75 @@ mod tests {
     use crate::arena::intern::GlobalArena;
 
     #[test]
+    fn addition_runs_stop_at_observable_boundaries() {
+        let mode = DeltaMode::Full;
+        let restore = WhnfFrame::RestoreDelta(mode);
+        let add = |v, direction, args, prev_delta| WhnfFrame::NatBinOp2 {
+            op: NativeNatBinOp::Add, name: NameId(1), first_val: ValId(v),
+            arg1_first: direction, const_ls: EMPTY_LEVEL_SLICE,
+            trailing: FrameArgs(args), prev_delta,
+        };
+        let step = add(7, true, 0, mode);
+        let mut chain = [step, restore, step, restore, step];
+        assert_eq!(pack_additions(&mut chain), 1);
+        assert!(matches!(chain[0], WhnfFrame::AddRun { count: 3, .. }));
+        for other in [
+            add(8, true, 0, mode), add(7, false, 0, mode), add(7, true, 1, mode),
+            add(7, true, 0, DeltaMode::Off),
+        ] {
+            assert_eq!(pack_additions(&mut [step, restore, other]), 3);
+        }
+        for barrier in [
+            WhnfFrame::RestoreDelta(DeltaMode::AbbrevNat),
+            WhnfFrame::MemoThunk {
+                thunk_val: ValId(7), spine: EMPTY_SPINE, spine_len: 0, prev_delta: mode,
+            },
+        ] {
+            assert_eq!(pack_additions(&mut [step, barrier, step]), 3);
+        }
+        let full = WhnfFrame::AddRun {
+            first_val: ValId(7), name: NameId(1), prev_delta: mode, count: u32::MAX,
+        };
+        assert_eq!(pack_additions(&mut [full, restore, step]), 3);
+    }
+
+    #[test]
+    fn collected_addition_run_roots_its_operand_across_the_next_collection() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        let first_val = tc.nbe.alloc_val(NbeVal::LitNatSmall(81));
+        let mut frames = Vec::new();
+        for _ in 0..128 {
+            let thunk_val = tc.nbe.alloc_val(NbeVal::Thunk {
+                expr: ExprId(0), env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST,
+                alloc_delta: DeltaMode::Full,
+            });
+            frames.push(WhnfFrame::NatBinOp2 {
+                op: NativeNatBinOp::Add, name: NameId(1), first_val, arg1_first: true,
+                const_ls: EMPTY_LEVEL_SLICE, trailing: FrameArgs(0), prev_delta: DeltaMode::Full,
+            });
+            frames.push(WhnfFrame::MemoThunk {
+                thunk_val, spine: EMPTY_SPINE, spine_len: 0, prev_delta: DeltaMode::Full,
+            });
+        }
+        let empty = GenMap::with_capacity_pow2(16);
+        for _ in 0..2 {
+            let kept = gc.collect_with_roots(
+                &mut tc, &EvalState::ReturnVal(ValId(0)), &mut frames, &empty, &empty,
+                None, None, &[], None, None,
+            );
+            frames.truncate(kept);
+            assert!(matches!(frames.as_slice(), [
+                WhnfFrame::AddRun { count: 128, .. }, WhnfFrame::RestoreDelta(DeltaMode::Full),
+            ]));
+            assert!(!tc.nbe.reuse_slots().vals.contains(&first_val.0));
+        }
+        tc.nbe.end_reuse_scope(scope);
+    }
+
+    #[test]
     fn keep_prefix_applied_and_transitively_reachable_updates() {
         let arena = GlobalArena::new();
         let mut tc = TcState::new(&arena);
@@ -608,10 +732,11 @@ mod tests {
         memo.insert((live, 1u64), bridge);
         memo.insert((bridge, 2), target);
         for _ in 0..2 {
-            gc.collect_with_roots(
+            let kept = gc.collect_with_roots(
                 &mut tc, &EvalState::ReturnVal(live), &mut frames, &empty, &empty,
                 None, None, &[], Some(&mut memo), None,
             );
+            assert_eq!(kept, frames.len());
             assert!(matches!(frames[2], WhnfFrame::RestoreDelta(DeltaMode::Off)));
             for i in [0, 1, 3] {
                 assert!(matches!(frames[i], WhnfFrame::MemoThunk { .. }));
@@ -710,7 +835,7 @@ mod tests {
             cur_v1: live,
             cur_v2: live,
         };
-        gc.collect_with_roots(
+        let kept = gc.collect_with_roots(
             &mut tc,
             &EvalState::ReturnVal(live),
             &mut [],
@@ -722,6 +847,7 @@ mod tests {
             None,
             Some(&mut roots),
         );
+        assert_eq!(kept, 0);
         let reused = tc.nbe.alloc_val(NbeVal::LitNatSmall(6));
         assert_eq!(reused, dead, "the readback memo must remain weak");
         let fresh = ds.canonical_pair(&mut tc, reused, reused).unwrap().0;
@@ -1264,7 +1390,7 @@ mod tests {
             prev_expr: ExprId(u32::MAX),
         }];
         let empty = GenMap::with_capacity_pow2(16);
-        gc.collect_with_roots(
+        let kept = gc.collect_with_roots(
             &mut tc,
             &state,
             &mut frames,
@@ -1277,6 +1403,7 @@ mod tests {
             None,
         );
 
+        assert_eq!(kept, frames.len());
         assert_eq!(val_app_memo.get_prehashed(&Prehashed::new(live_app_key)), Some(&live_app_res));
         assert_eq!(val_app_memo.get_prehashed(&Prehashed::new(dead_app_key)), None);
         assert_eq!(lam_nat_memo.get(&(live_lam_val, 7)), Some(&live_lam_res));

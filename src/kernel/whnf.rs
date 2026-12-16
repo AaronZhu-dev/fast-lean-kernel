@@ -2766,6 +2766,14 @@ const _: () = assert!(std::mem::size_of::<WhnfFrame>() <= 20);
 enum WhnfFrame {
     // A collected, unobserved thunk still delimits a change of mode.
     RestoreDelta(DeltaMode),
+    // Consecutive applications of the same registered (+ rhs), with
+    // a detached mode restoration between each pair of additions.
+    AddRun {
+        name: NameId,
+        first_val: ValId,
+        prev_delta: DeltaMode,
+        count: u32,
+    },
     MemoThunk {
         thunk_val: ValId,
         spine: SpineId,
@@ -3191,7 +3199,7 @@ fn pending_spine_args(stack: &[WhnfFrame]) -> u32 {
                 }
             }
             WhnfFrame::MemoLamNat { .. } | WhnfFrame::RestoreDelta(_) => {}
-            WhnfFrame::ReduceProj { .. } | WhnfFrame::NatSucc { .. } | WhnfFrame::NatBinOp1 { .. } | WhnfFrame::NatBinOp2 { .. } | WhnfFrame::QuotReduce { .. } | WhnfFrame::RecursorMajor { .. } | WhnfFrame::StringExpandRec { .. } | WhnfFrame::StringExpandProj { .. } => break,
+            WhnfFrame::ReduceProj { .. } | WhnfFrame::NatSucc { .. } | WhnfFrame::NatBinOp1 { .. } | WhnfFrame::NatBinOp2 { .. } | WhnfFrame::AddRun { .. } | WhnfFrame::QuotReduce { .. } | WhnfFrame::RecursorMajor { .. } | WhnfFrame::StringExpandRec { .. } | WhnfFrame::StringExpandProj { .. } => break,
         }
     }
     total

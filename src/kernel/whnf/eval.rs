@@ -747,7 +747,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 factors.invalidate();
                 args.blocks.clear();
                 rec_ih_memo.clear_o1();
-                col.collect_with_roots(
+                let kept = col.collect_with_roots(
                     tc,
                     &state,
                     stack,
@@ -759,6 +759,7 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                     Some(lam_nat_memo),
                     defeq_gc.as_deref_mut(),
                 );
+                stack.truncate(kept);
             }
         }
 
@@ -2420,6 +2421,33 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 };
 
                 match frame {
+                    WhnfFrame::AddRun { name, first_val, prev_delta, count } => {
+                        // Only collapse an exact small-natural sum. If the
+                        // input is symbolic or would widen, replay one frame
+                        // with its original continuation and delta boundary.
+                        if let (NbeVal::LitNatSmall(lhs), NbeVal::LitNatSmall(rhs)) =
+                            (*tc.nbe.get_val(ret_val), *tc.nbe.get_val(first_val))
+                        {
+                            if let Some(sum) = rhs.checked_mul(u64::from(count))
+                                .and_then(|total| lhs.checked_add(total))
+                            {
+                                delta = prev_delta;
+                                state = EvalState::ReturnVal(tc.nbe.alloc_small_nat(sum));
+                                continue;
+                            }
+                        }
+                        if count > 1 {
+                            stack.push(WhnfFrame::AddRun {
+                                name, first_val, prev_delta, count: count - 1,
+                            });
+                            stack.push(WhnfFrame::RestoreDelta(prev_delta));
+                        }
+                        stack.push(WhnfFrame::NatBinOp2 {
+                            op: NativeNatBinOp::Add, name, first_val, arg1_first: true,
+                            const_ls: EMPTY_LEVEL_SLICE, trailing: FrameArgs(0), prev_delta,
+                        });
+                        state = EvalState::ReturnVal(ret_val);
+                    }
                     WhnfFrame::RestoreDelta(previous) => {
                         delta = previous;
                         state = EvalState::ReturnVal(ret_val);
