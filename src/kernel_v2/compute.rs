@@ -73,6 +73,47 @@ impl SharedNaturals {
         guard.1.insert(name, Arc::new(n.clone()));
         self.active.store(true, Ordering::Relaxed);
     }
+
+    /// Evict cached entries for ephemeral `NameId`s `>= cutoff` on transactional rollback
+    /// so a subsequent request reusing those `NameId`s cannot observe stale `BigUint`s.
+    pub(crate) fn retain_names_below(&self, cutoff: u32) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut guard) = self.store.lock() else {
+            return;
+        };
+        let mut removed_bytes = 0usize;
+        guard.1.retain(|&name, val| {
+            if name < cutoff {
+                true
+            } else {
+                removed_bytes += (val.bits() as usize).div_ceil(8);
+                false
+            }
+        });
+        guard.0 = guard.0.saturating_sub(removed_bytes);
+        if guard.1.is_empty() {
+            self.active.store(false, Ordering::Relaxed);
+        }
+    }
+
+    /// Evict a single constant name (e.g., if a base axiom was upgraded and then rolled back).
+    pub(crate) fn remove_name(&self, name: Name) {
+        if !self.active.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(mut guard) = self.store.lock() else {
+            return;
+        };
+        if let Some(val) = guard.1.remove(&name) {
+            let bytes = (val.bits() as usize).div_ceil(8);
+            guard.0 = guard.0.saturating_sub(bytes);
+            if guard.1.is_empty() {
+                self.active.store(false, Ordering::Relaxed);
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]

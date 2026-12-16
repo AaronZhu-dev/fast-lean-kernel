@@ -23,7 +23,7 @@ impl Check<'_> {
         Ok(n)
     }
 
-    fn quotient_eq(&mut self) -> R<Name> {
+    pub(crate) fn quotient_eq(&mut self) -> R<Name> {
         let Some(eq) = self.p.lookup_path(&["Eq"]) else {
             return Err(V2Error::invalid("MISSING_EQ", "quotients require Eq"));
         };

@@ -2944,9 +2944,17 @@ impl IncrementalCheckSession {
 ///    `GlobalArena::rollback(proof_ckpt)` so zero rolled-back `ExprId`s can ever leak across waves.
 #[derive(Clone, Copy, Debug)]
 struct ElidedDepChunk {
+    slot: u32,
     start: u32,
     len: u32,
     next: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ElidedDepsCheckpoint {
+    heads_len: usize,
+    chunks_len: usize,
+    pool_len: usize,
 }
 
 /// Compact flat-pool dependency graph retaining direct unit dependencies of verified theorem
@@ -3067,6 +3075,7 @@ impl ElidedProofDepGraph {
             let chunk_idx = self.chunks.len() as u32;
             let prev = self.heads[slot];
             self.chunks.push(ElidedDepChunk {
+                slot: slot as u32,
                 start,
                 len,
                 next: prev,
@@ -3086,6 +3095,29 @@ impl ElidedProofDepGraph {
                 }
             }
         }
+    }
+
+    pub(crate) fn checkpoint(&self) -> ElidedDepsCheckpoint {
+        ElidedDepsCheckpoint {
+            heads_len: self.heads.len(),
+            chunks_len: self.chunks.len(),
+            pool_len: self.pool.len(),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, ckpt: ElidedDepsCheckpoint) {
+        if self.chunks.len() > ckpt.chunks_len {
+            for idx in (ckpt.chunks_len..self.chunks.len()).rev() {
+                let chunk = self.chunks[idx];
+                let slot = chunk.slot as usize;
+                if slot < self.heads.len() {
+                    self.heads[slot] = chunk.next;
+                }
+            }
+            self.chunks.truncate(ckpt.chunks_len);
+        }
+        self.heads.truncate(ckpt.heads_len);
+        self.pool.truncate(ckpt.pool_len);
     }
 
     fn extend_deps_for_decl(

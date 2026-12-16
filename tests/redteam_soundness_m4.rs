@@ -7338,7 +7338,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     );
 
     // Direct `verify_builtins` MUST reject this poisoned `Nat.add` environment!
-    let pin_err = fast_lean_kernel::kernel::builtins_pin::verify_builtins(&arena)
+    let pin_err = fast_lean_kernel::kernel_v2::builtins_pin::verify_builtins(&arena)
         .expect_err("forged def Nat.add _ _ := 0 must fail verify_builtins");
     assert_eq!(pin_err.code, "BUILTIN_PIN_VIOLATION", "err={pin_err:?}");
 
@@ -7587,7 +7587,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
 
 #[test]
 fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonical() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::kernel_v2::builtins_pin::verify_builtins;
 
     let assert_pin_err = |arena: &GlobalArena, label: &str| {
         let err = verify_builtins(arena)
@@ -7869,7 +7869,7 @@ fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonic
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::kernel_v2::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8128,7 +8128,7 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::kernel_v2::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8417,7 +8417,7 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
 /// proves `Eq String "hello" ""` with zero axioms. `--verify-builtins` MUST reject it!
 #[test]
 fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::kernel_v2::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let (true_n, true_intro_n) = b.add_true();

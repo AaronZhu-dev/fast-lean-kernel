@@ -89,6 +89,12 @@ impl SrcExpr {
     }
 }
 
+/// Bit 31 of `List` marks an inline 1-element slice `&[id & !SINGLETON_BIT]` stored in
+/// `Lists::singletons`, bypassing `Lists::index` hashing and rollback entirely.
+const SINGLETON_BIT: u32 = 1 << 31;
+/// Upper bound for direct singleton list encoding (`1M` covers all `LevelId`s and most `NameId`s).
+const SINGLETON_CAP: usize = 1 << 20;
+
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ListsCheckpoint {
     items_len: usize,
@@ -96,14 +102,15 @@ pub(crate) struct ListsCheckpoint {
 }
 
 /// Deduplicated flat pool of `u32` slices (used for universe parameter/argument lists).
-/// List ID `0` is always the empty slice `&[]`. When `reserved_singletons > 0`, IDs
-/// `1..=reserved_singletons` directly encode `&[x]` as `x + 1` with zero hashing.
+/// - List ID `0` is always `&[]`.
+/// - List ID `SINGLETON_BIT | x` (for `x < SINGLETON_CAP`) encodes `&[x]` with zero hashing.
+/// - List IDs `1..SINGLETON_BIT` index into `(spans, items)` deduplicated by `index`.
 #[derive(Default)]
 pub(crate) struct Lists {
     items: Vec<u32>,
     spans: Vec<(u32, u32)>,
+    singletons: Vec<u32>,
     index: Index,
-    reserved_singletons: usize,
 }
 
 impl Lists {
@@ -114,26 +121,40 @@ impl Lists {
     }
 
     pub(crate) fn with_singletons(count: usize) -> Self {
-        let count = count.min((1 << 24) - 1);
-        let mut items = Vec::with_capacity(count);
-        let mut spans = Vec::with_capacity(count + 1);
-        spans.push((0, 0));
-        for i in 0..count as u32 {
-            items.push(i);
-            spans.push((i, 1));
-        }
-        Self {
-            items,
-            spans,
-            index: Index::default(),
-            reserved_singletons: count,
+        let mut s = Self::new();
+        s.ensure_singletons(count);
+        s
+    }
+
+    #[inline]
+    pub(crate) fn ensure_singletons(&mut self, count: usize) {
+        let target = count.min(SINGLETON_CAP);
+        if self.singletons.len() < target {
+            let old = self.singletons.len() as u32;
+            self.singletons.reserve(target - self.singletons.len());
+            for i in old..target as u32 {
+                self.singletons.push(i);
+            }
         }
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, id: List) -> &[u32] {
+        if (id & SINGLETON_BIT) != 0 {
+            let x = (id & !SINGLETON_BIT) as usize;
+            return &self.singletons[x..x + 1];
+        }
         let (start, len) = self.spans[id as usize];
         &self.items[start as usize..][..len as usize]
+    }
+
+    #[inline]
+    fn hash_slice(slice: &[u32]) -> u32 {
+        let mut h = slice.len() as u32;
+        for &x in slice {
+            h = fold(h, x);
+        }
+        mix(h, slice.len() as u32)
     }
 
     #[inline]
@@ -141,14 +162,14 @@ impl Lists {
         if slice.is_empty() {
             return 0;
         }
-        if slice.len() == 1 && (slice[0] as usize) < self.reserved_singletons {
-            return slice[0] + 1;
+        if slice.len() == 1 && (slice[0] as usize) < SINGLETON_CAP {
+            let x = slice[0] as usize;
+            if x >= self.singletons.len() {
+                self.ensure_singletons(x + 1);
+            }
+            return SINGLETON_BIT | slice[0];
         }
-        let mut h = slice.len() as u32;
-        for &x in slice {
-            h = fold(h, x);
-        }
-        let hash = mix(h, slice.len() as u32);
+        let hash = Self::hash_slice(slice);
         let items = &self.items;
         let spans = &self.spans;
         let next_id = spans.len();
@@ -172,9 +193,16 @@ impl Lists {
         }
     }
 
+    /// O(delta_lists) rollback using backward-shift deletion on `Index`.
     pub(crate) fn rollback(&mut self, ckpt: ListsCheckpoint) {
         if self.spans.len() <= ckpt.spans_len {
             return;
+        }
+        for id in (ckpt.spans_len..self.spans.len()).rev() {
+            let (st, ln) = self.spans[id];
+            let slice = &self.items[st as usize..][..ln as usize];
+            let hash = Self::hash_slice(slice);
+            self.index.remove(id, hash);
         }
         self.items.truncate(ckpt.items_len);
         self.spans.truncate(ckpt.spans_len);
@@ -183,23 +211,6 @@ impl Lists {
         }
         if self.spans.capacity() > self.spans.len().saturating_mul(2).saturating_add(1_024) {
             self.spans.shrink_to(self.spans.len() + 256);
-        }
-        self.index.drop_storage();
-        let items = &self.items;
-        let spans = &self.spans;
-        let start_id = 1 + self.reserved_singletons;
-        for id in start_id..spans.len() {
-            let (st, ln) = spans[id];
-            let slice = &items[st as usize..][..ln as usize];
-            let mut h = slice.len() as u32;
-            for &x in slice {
-                h = fold(h, x);
-            }
-            let hash = mix(h, slice.len() as u32);
-            let _ = self.index.register(id, hash, |other| {
-                let (ost, oln) = spans[other];
-                &items[ost as usize..][..oln as usize] == slice
-            });
         }
     }
 
@@ -289,6 +300,25 @@ pub(crate) struct OwnedCheckpoint {
     projs_len: usize,
     nat64s_len: usize,
     lists: ListsCheckpoint,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnedFullCheckpoint {
+    expr: OwnedCheckpoint,
+    decls_len: usize,
+    partials_len: usize,
+    inds_len: usize,
+    ctors_len: usize,
+    recs_len: usize,
+    groups_len: usize,
+    by_name_len: usize,
+    extra_theorems_len: usize,
+    first_decline: Option<NameId>,
+    unsafe_skipped: usize,
+    trust_axioms: usize,
+    inductive_block_count: usize,
+    synced_decls: usize,
+    synced_blocks: usize,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -641,16 +671,21 @@ fn register_name(
     by_name: &mut Vec<u32>,
     name: NameId,
     encoded_id: u32,
+    undo: &mut Option<&mut Vec<(u32, u32)>>,
 ) -> R<()> {
     let ni = name.0 as usize;
     if ni >= by_name.len() {
         by_name.resize(ni + 1, u32::MAX);
     }
-    if by_name[ni] != u32::MAX {
+    let prev = by_name[ni];
+    if prev != u32::MAX {
         return Err(V2Error::invalid(
             "DUP_DECL",
             format!("duplicate declaration: {}", format_name(arena, name)),
         ));
+    }
+    if let Some(log) = undo.as_deref_mut() {
+        log.push((name.0, prev));
     }
     by_name[ni] = encoded_id;
     Ok(())
@@ -683,6 +718,23 @@ impl OwnedProgram {
     }
 
     pub(crate) fn from_arena(arena: &GlobalArena, policy: CheckPolicy, workers: usize) -> R<Self> {
+        Self::from_arena_with_freeze(arena, policy, workers, true)
+    }
+
+    pub(crate) fn from_arena_unfrozen(
+        arena: &GlobalArena,
+        policy: CheckPolicy,
+        workers: usize,
+    ) -> R<Self> {
+        Self::from_arena_with_freeze(arena, policy, workers, false)
+    }
+
+    fn from_arena_with_freeze(
+        arena: &GlobalArena,
+        policy: CheckPolicy,
+        workers: usize,
+        freeze: bool,
+    ) -> R<Self> {
         let mut owned = Self::new();
         owned.lists = Lists::with_singletons(arena.levels.len());
         owned.decls.reserve(arena.decls.len());
@@ -717,7 +769,9 @@ impl OwnedProgram {
                 }
             }
         }
-        owned.freeze();
+        if freeze {
+            owned.freeze();
+        }
         Ok(owned)
     }
 
@@ -739,7 +793,8 @@ impl OwnedProgram {
         let num_levels = arena.levels.len();
         let num_bignats = arena.cold_bignats.len();
         let num_strings = arena.cold_strings.len();
-        let reserved_singletons = self.lists.reserved_singletons;
+        self.lists.ensure_singletons(num_levels);
+        let reserved_singletons = self.lists.singletons.len();
 
         // Allocate via OS zero-page CoW so page faults happen in parallel across workers.
         let mut exprs = vec![SrcExpr(0, 0); n];
@@ -816,7 +871,7 @@ impl OwnedProgram {
                                         ));
                                     }
                                     if (lid.0 as usize) < reserved_singletons {
-                                        lid.0 + 1
+                                        SINGLETON_BIT | lid.0
                                     } else {
                                         let local_id = out.lists.intern(&[lid.0]);
                                         out.const2_pos.push((off as u32, local_id));
@@ -1340,6 +1395,16 @@ impl OwnedProgram {
         decl_start: usize,
         policy: CheckPolicy,
     ) -> R<SyncWaveDelta> {
+        self.sync_decls_tracked(arena, decl_start, policy, None)
+    }
+
+    pub(crate) fn sync_decls_tracked(
+        &mut self,
+        arena: &GlobalArena,
+        decl_start: usize,
+        policy: CheckPolicy,
+        mut by_name_undo: Option<&mut Vec<(u32, u32)>>,
+    ) -> R<SyncWaveDelta> {
         if arena.decls.len() >= PARTIAL_BIT as usize {
             return Err(V2Error::invalid(
                 "TOO_MANY_DECLS",
@@ -1419,6 +1484,7 @@ impl OwnedProgram {
                                         &mut self.by_name,
                                         bd.name(),
                                         SKIPPED_UNSAFE,
+                                        &mut by_name_undo,
                                     )?;
                                 }
                                 wave_unsafe_skipped += block_slice.len();
@@ -1435,7 +1501,13 @@ impl OwnedProgram {
                         let d = &arena.decls[raw_idx as usize];
                         let name = d.name();
                         let new_id = self.decls.len() as u32;
-                        register_name(arena, &mut self.by_name, name, new_id)?;
+                        register_name(
+                            arena,
+                            &mut self.by_name,
+                            name,
+                            new_id,
+                            &mut by_name_undo,
+                        )?;
                         let entry = match d {
                             Decl::Inductive(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -1594,7 +1666,13 @@ impl OwnedProgram {
                                 ));
                             }
                             CheckPolicy::OleanLibrary => {
-                                register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                                register_name(
+                                    arena,
+                                    &mut self.by_name,
+                                    *name,
+                                    SKIPPED_UNSAFE,
+                                    &mut by_name_undo,
+                                )?;
                                 wave_unsafe_skipped += 1;
                                 decl_idx += 1;
                                 continue;
@@ -1602,7 +1680,7 @@ impl OwnedProgram {
                         }
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id)?;
+                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -1643,7 +1721,13 @@ impl OwnedProgram {
                             ));
                         }
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                            register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                            register_name(
+                                arena,
+                                &mut self.by_name,
+                                *name,
+                                SKIPPED_UNSAFE,
+                                &mut by_name_undo,
+                            )?;
                             wave_unsafe_skipped += 1;
                             decl_idx += 1;
                             continue;
@@ -1662,6 +1746,7 @@ impl OwnedProgram {
                                     &mut self.by_name,
                                     *name,
                                     PARTIAL_BIT | pidx,
+                                    &mut by_name_undo,
                                 )?;
                                 check_dup_level_params(arena, *name, level_params)?;
                                 let ty_src =
@@ -1684,7 +1769,7 @@ impl OwnedProgram {
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id)?;
+                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
@@ -1723,7 +1808,7 @@ impl OwnedProgram {
                     all: _,
                 } => {
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id)?;
+                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
@@ -1758,7 +1843,13 @@ impl OwnedProgram {
                                 ));
                             }
                             CheckPolicy::OleanLibrary => {
-                                register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                                register_name(
+                                    arena,
+                                    &mut self.by_name,
+                                    *name,
+                                    SKIPPED_UNSAFE,
+                                    &mut by_name_undo,
+                                )?;
                                 wave_unsafe_skipped += 1;
                                 decl_idx += 1;
                                 continue;
@@ -1766,7 +1857,7 @@ impl OwnedProgram {
                         }
                     }
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id)?;
+                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
@@ -1791,7 +1882,7 @@ impl OwnedProgram {
                     kind,
                 } => {
                     let new_id = self.decls.len() as u32;
-                    register_name(arena, &mut self.by_name, *name, new_id)?;
+                    register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
@@ -1900,6 +1991,69 @@ impl OwnedProgram {
         }
         self.lists.rollback(ckpt.lists);
         self.synced_exprs = ckpt.exprs_len;
+    }
+
+    pub(crate) fn full_checkpoint(&self) -> OwnedFullCheckpoint {
+        OwnedFullCheckpoint {
+            expr: self.checkpoint(),
+            decls_len: self.decls.len(),
+            partials_len: self.compiler_partials.len(),
+            inds_len: self.inds.len(),
+            ctors_len: self.ctors.len(),
+            recs_len: self.recs.len(),
+            groups_len: self.groups.len(),
+            by_name_len: self.by_name.len(),
+            extra_theorems_len: self.extra_theorems.len(),
+            first_decline: self.first_decline,
+            unsafe_skipped: self.unsafe_skipped,
+            trust_axioms: self.trust_axioms,
+            inductive_block_count: self.inductive_block_count,
+            synced_decls: self.synced_decls,
+            synced_blocks: self.synced_blocks,
+        }
+    }
+
+    pub(crate) fn rollback_full(
+        &mut self,
+        ckpt: OwnedFullCheckpoint,
+        by_name_undo: &mut Vec<(u32, u32)>,
+        decl_upgrade_undo: &mut Vec<(usize, DeclEntry)>,
+    ) {
+        for (v2_idx, old_entry) in decl_upgrade_undo.drain(..).rev() {
+            if v2_idx < self.decls.len() {
+                self.decls[v2_idx] = old_entry;
+            }
+        }
+        for (name_idx, prev) in by_name_undo.drain(..).rev() {
+            let ni = name_idx as usize;
+            if ni < self.by_name.len() {
+                self.by_name[ni] = prev;
+            }
+        }
+        self.by_name.truncate(ckpt.by_name_len);
+        if self.by_name.capacity() > self.by_name.len().saturating_mul(2).saturating_add(16_384) {
+            self.by_name.shrink_to(self.by_name.len() + 4_096);
+        }
+        self.decls.truncate(ckpt.decls_len);
+        if self.decls.capacity() > self.decls.len().saturating_mul(2).saturating_add(16_384) {
+            self.decls.shrink_to(self.decls.len() + 4_096);
+        }
+        self.compiler_partials.truncate(ckpt.partials_len);
+        self.inds.truncate(ckpt.inds_len);
+        self.ctors.truncate(ckpt.ctors_len);
+        self.recs.truncate(ckpt.recs_len);
+        self.groups.truncate(ckpt.groups_len);
+        if self.groups.capacity() > self.groups.len().saturating_mul(2).saturating_add(16_384) {
+            self.groups.shrink_to(self.groups.len() + 4_096);
+        }
+        self.extra_theorems.truncate(ckpt.extra_theorems_len);
+        self.first_decline = ckpt.first_decline;
+        self.unsafe_skipped = ckpt.unsafe_skipped;
+        self.trust_axioms = ckpt.trust_axioms;
+        self.inductive_block_count = ckpt.inductive_block_count;
+        self.synced_decls = ckpt.synced_decls;
+        self.synced_blocks = ckpt.synced_blocks;
+        self.rollback_ephemeral(ckpt.expr);
     }
 
     pub(crate) fn freeze(&mut self) {

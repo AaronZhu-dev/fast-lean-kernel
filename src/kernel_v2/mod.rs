@@ -14,6 +14,7 @@
 //! - **Parallel inductive & declaration verification**: Lock-free group chunk
 //!   scheduler over immutable `ProgramView<'a>` with zero serial Stage 1 bottleneck.
 
+pub mod builtins_pin;
 mod capture;
 mod compute;
 mod equality;
@@ -38,13 +39,14 @@ use std::time::Instant;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
-use crate::arena::intern::GlobalArena;
+use crate::arena::intern::{ArenaCheckpoint, GlobalArena};
 use crate::kernel::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
     decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
-    CheckConfig, CheckStats, ElidedProofDepGraph,
+    CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
 use crate::kernel::CheckPolicy;
+use crate::sched::session_cache::CacheStats;
 use crate::types::{Decl, KernelError, KernelOutcome};
 
 use self::capture::Captures;
@@ -55,9 +57,9 @@ use self::locals::{absent, mark, merge};
 use self::nat::Primitives;
 use self::readback::format_name;
 use self::source::{
-    DeclEntry, DeclKind, List, Name, OwnedProgram, ProgramView, BVAR_MASK, E, NAT_COLD_BIG,
-    NAT_INLINE_U32, NAT_TABLE_U64, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST,
-    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+    DeclEntry, DeclKind, List, Name, OwnedFullCheckpoint, OwnedProgram, ProgramView, BVAR_MASK, E,
+    NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR,
+    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 
 pub(crate) type V = u32;
@@ -2189,11 +2191,27 @@ where
     })
 }
 
-/// Incremental multi-wave `kernel_v2` verification session for `--lazy-proofs` and
-/// `.olean + .kproof` overlays. Maintains an incrementally synchronized `OwnedProgram`
-/// whose ephemeral theorem proof expressions are rolled back in lockstep with
-/// `GlobalArena::rollback(proof_ckpt)`.
-pub struct StreamingV2Session {
+#[derive(Clone, Copy, Debug)]
+pub struct V2Checkpoint {
+    owned: OwnedFullCheckpoint,
+    elided_deps: ElidedDepsCheckpoint,
+    names_cutoff: u32,
+    verified_decl_len: usize,
+    waves_verified: usize,
+    stats: CheckStats,
+}
+
+struct PendingDeltaUndo {
+    ckpt: V2Checkpoint,
+    by_name_undo: Vec<(u32, u32)>,
+    decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+}
+
+/// Incremental, transactional multi-wave `kernel_v2` verification session backing:
+/// - `--lazy-proofs` streaming wave verification with ephemeral proof reclamation,
+/// - `.olean + .kproof` overlays with axiom-to-theorem upgrades,
+/// - `--serve-kproof` persistent JSONL daemon with zero-leak per-request rollback.
+pub struct V2Session {
     config: CheckConfig,
     owned: OwnedProgram,
     naturals: SharedNaturals,
@@ -2203,9 +2221,13 @@ pub struct StreamingV2Session {
     waves_verified: usize,
     stats: CheckStats,
     failed: bool,
+    pending_delta: Option<Box<PendingDeltaUndo>>,
 }
 
-impl StreamingV2Session {
+/// Backwards-compatible alias for `--lazy-proofs` callers and existing tests.
+pub type StreamingV2Session = V2Session;
+
+impl V2Session {
     pub fn new(config: CheckConfig) -> Self {
         Self {
             config,
@@ -2217,7 +2239,194 @@ impl StreamingV2Session {
             waves_verified: 0,
             stats: CheckStats::default(),
             failed: false,
+            pending_delta: None,
         }
+    }
+
+    /// Verify a base `GlobalArena` once and return a persistent `V2Session` ready for
+    /// incremental `.kproof` deltas / `--serve-kproof` requests with O(delta) rollback.
+    pub fn from_arena(
+        arena: &GlobalArena,
+        config: CheckConfig,
+    ) -> (Result<Self, KernelOutcome>, CheckStats) {
+        let mut stats = CheckStats {
+            total_decls: arena.decls.len(),
+            ..CheckStats::default()
+        };
+        let setup_start = Timer::now();
+        let workers = resolve_threads(config.num_threads);
+        let owned = match OwnedProgram::from_arena_unfrozen(arena, config.policy, workers) {
+            Ok(p) => p,
+            Err(err) => {
+                stats.dag_time = setup_start.elapsed();
+                return (Err(err.into_outcome()), stats);
+            }
+        };
+        if !arena.extra_theorems.is_empty() {
+            if let Err(outcome) = validate_extra_theorems_against_arena(
+                arena,
+                &arena.extra_theorems,
+                arena.decls.len(),
+            ) {
+                stats.dag_time = setup_start.elapsed();
+                return (Err(outcome), stats);
+            }
+            if let Err(outcome) =
+                check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+            {
+                stats.dag_time = setup_start.elapsed();
+                return (Err(outcome), stats);
+            }
+        }
+        stats.dag_time = setup_start.elapsed();
+        stats.unsafe_skipped = owned.unsafe_skipped;
+        stats.trust_axioms = owned.trust_axioms;
+        stats.inductive_blocks = owned.inductive_block_count;
+
+        let check_start = Timer::now();
+        let naturals = SharedNaturals::default();
+        let checked_res: R<usize> = (|| {
+            let program = owned.view(arena);
+            let prim = Primitives::new(&program);
+            let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
+            if program.first_decline.is_none() {
+                checked += run_compiler_partials(
+                    &program,
+                    &program.compiler_partials,
+                    &prim,
+                    &naturals,
+                    workers,
+                )?;
+                checked +=
+                    run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
+            }
+            Ok(checked)
+        })();
+        stats.check_time = check_start.elapsed();
+
+        match checked_res {
+            Ok(checked) => {
+                stats.safe_checked = checked;
+                if let Some(decline_name) = owned.first_decline {
+                    return (
+                        Err(KernelOutcome::Declined(format!(
+                            "unsupported compiler axiom: {}",
+                            format_name(arena, decline_name)
+                        ))),
+                        stats,
+                    );
+                }
+                let session = Self {
+                    config,
+                    owned,
+                    naturals,
+                    elided_proof_deps: ElidedProofDepGraph::default(),
+                    arena_id: Some(arena.arena_id()),
+                    verified_decl_len: arena.decls.len(),
+                    waves_verified: 0,
+                    stats,
+                    failed: false,
+                    pending_delta: None,
+                };
+                (Ok(session), stats)
+            }
+            Err(e) => (Err(e.into_outcome()), stats),
+        }
+    }
+
+    #[inline]
+    pub fn cache_stats(&self) -> CacheStats {
+        CacheStats::default()
+    }
+
+    pub fn checkpoint(&self, arena: &GlobalArena) -> V2Checkpoint {
+        V2Checkpoint {
+            owned: self.owned.full_checkpoint(),
+            elided_deps: self.elided_proof_deps.checkpoint(),
+            names_cutoff: arena.names.len() as u32,
+            verified_decl_len: self.verified_decl_len,
+            waves_verified: self.waves_verified,
+            stats: self.stats,
+        }
+    }
+
+    /// Begin an RAII transaction over `(self, arena)` that automatically rolls back both
+    /// `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
+    pub fn begin_tx<'a>(&'a mut self, arena: &'a mut GlobalArena) -> V2Transaction<'a> {
+        let arena_ckpt = arena.checkpoint();
+        let v2_ckpt = self.checkpoint(arena);
+        V2Transaction {
+            session: self,
+            arena,
+            arena_ckpt,
+            v2_ckpt,
+            committed: false,
+        }
+    }
+
+    /// Verify a `.kproof` delta (newly appended decls `verified_decl_len..arena.decls.len()`,
+    /// plus `upgraded_indices` and `extra_theorems`) under `wave_policy` without poisoning
+    /// the committed base on error. Caller MUST invoke `rollback_delta()` before rolling
+    /// back `arena` (matching `KProofDaemonBackend::rollback_after_check`).
+    pub fn check_delta_with_policy(
+        &mut self,
+        arena: &GlobalArena,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_indices: &[usize],
+        wave_policy: CheckPolicy,
+    ) -> (KernelOutcome, CheckStats) {
+        if self.pending_delta.is_some() {
+            self.rollback_delta();
+        }
+        let wave_decl_start = self.verified_decl_len;
+        let base_ckpt = self.checkpoint(arena);
+        let mut by_name_undo: Vec<(u32, u32)> = Vec::new();
+        let mut decl_upgrade_undo: Vec<(usize, DeclEntry)> = Vec::new();
+
+        let (outcome, delta_stats) = self.verify_delta_inner(
+            arena,
+            wave_decl_start,
+            num_threads,
+            upgraded_indices,
+            extra_theorems,
+            wave_policy,
+            Some(&mut by_name_undo),
+            Some(&mut decl_upgrade_undo),
+            false,
+        );
+
+        // Always stash undo state so `rollback_delta()` restores the base identically whether
+        // the delta request was Accepted, Rejected, or Declined.
+        self.pending_delta = Some(Box::new(PendingDeltaUndo {
+            ckpt: base_ckpt,
+            by_name_undo,
+            decl_upgrade_undo,
+        }));
+        (outcome, delta_stats)
+    }
+
+    /// Roll back the most recent `check_delta_with_policy()` call in O(delta) time,
+    /// restoring `OwnedProgram`, `by_name`, upgraded base decls, `SharedNaturals`, and
+    /// `ElidedProofDepGraph` to the committed base checkpoint.
+    pub fn rollback_delta(&mut self) {
+        self.failed = false;
+        let Some(mut undo) = self.pending_delta.take() else {
+            return;
+        };
+        for &(_, old_entry) in &undo.decl_upgrade_undo {
+            self.naturals.remove_name(old_entry.name);
+        }
+        self.naturals.retain_names_below(undo.ckpt.names_cutoff);
+        self.owned.rollback_full(
+            undo.ckpt.owned,
+            &mut undo.by_name_undo,
+            &mut undo.decl_upgrade_undo,
+        );
+        self.elided_proof_deps.rollback(undo.ckpt.elided_deps);
+        self.verified_decl_len = undo.ckpt.verified_decl_len;
+        self.waves_verified = undo.ckpt.waves_verified;
+        self.stats = undo.ckpt.stats;
     }
 
     #[inline]
@@ -2565,25 +2774,64 @@ impl StreamingV2Session {
         extra_theorems: &[Decl],
         wave_policy: CheckPolicy,
     ) -> KernelOutcome {
+        let (outcome, _) = self.verify_delta_inner(
+            arena,
+            wave_decl_start,
+            self.config.num_threads,
+            materialized_theorem_slots,
+            extra_theorems,
+            wave_policy,
+            None,
+            None,
+            true,
+        );
+        outcome
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn verify_delta_inner(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        num_threads: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+        wave_policy: CheckPolicy,
+        by_name_undo: Option<&mut Vec<(u32, u32)>>,
+        mut decl_upgrade_undo: Option<&mut Vec<(usize, DeclEntry)>>,
+        poison_on_error: bool,
+    ) -> (KernelOutcome, CheckStats) {
+        let mut delta_stats = CheckStats::default();
         if self.failed {
-            return KernelOutcome::Rejected(KernelError::new(
-                "SESSION_FAILED",
-                "streaming v2 session already aborted after a prior error",
-            ));
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "SESSION_FAILED",
+                    "streaming v2 session already aborted after a prior error",
+                )),
+                delta_stats,
+            );
         }
         if let Err(outcome) = self.check_arena_identity(arena) {
-            return outcome;
+            if !poison_on_error {
+                self.failed = false;
+            }
+            return (outcome, delta_stats);
         }
         if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
-            self.failed = true;
-            return KernelOutcome::Rejected(KernelError::new(
-                "INVALID_WAVE_RANGE",
-                format!(
-                    "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
-                    self.verified_decl_len,
-                    arena.decls.len()
-                ),
-            ));
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!(
+                        "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
+                        self.verified_decl_len,
+                        arena.decls.len()
+                    ),
+                )),
+                delta_stats,
+            );
         }
 
         let setup_start = Timer::now();
@@ -2591,15 +2839,22 @@ impl StreamingV2Session {
         let mut seen_upgraded: Set<usize> = Set::default();
         for &slot in materialized_theorem_slots {
             if slot >= arena.decls.len() {
-                self.stats.dag_time += setup_start.elapsed();
-                self.failed = true;
-                return KernelOutcome::Rejected(KernelError::new(
-                    "INVALID_WAVE_RANGE",
-                    format!(
-                        "materialized theorem slot {slot} exceeds arena decl count {}",
-                        arena.decls.len()
-                    ),
-                ));
+                let dt = setup_start.elapsed();
+                self.stats.dag_time += dt;
+                delta_stats.dag_time = dt;
+                if poison_on_error {
+                    self.failed = true;
+                }
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "INVALID_WAVE_RANGE",
+                        format!(
+                            "materialized theorem slot {slot} exceeds arena decl count {}",
+                            arena.decls.len()
+                        ),
+                    )),
+                    delta_stats,
+                );
             }
             if decl_unit_span(arena, slot).2 {
                 let name = format_name(arena, arena.decls[slot].name());
@@ -2610,9 +2865,13 @@ impl StreamingV2Session {
                     ),
                 );
                 prefix_decl_name(&mut err, &name);
-                self.stats.dag_time += setup_start.elapsed();
-                self.failed = true;
-                return KernelOutcome::Rejected(err);
+                let dt = setup_start.elapsed();
+                self.stats.dag_time += dt;
+                delta_stats.dag_time = dt;
+                if poison_on_error {
+                    self.failed = true;
+                }
+                return (KernelOutcome::Rejected(err), delta_stats);
             }
             if !matches!(arena.decls[slot], Decl::Theorem { .. }) {
                 let name = format_name(arena, arena.decls[slot].name());
@@ -2621,9 +2880,13 @@ impl StreamingV2Session {
                     format!("materialized slot {slot} ({name}) must be a Theorem"),
                 );
                 prefix_decl_name(&mut err, &name);
-                self.stats.dag_time += setup_start.elapsed();
-                self.failed = true;
-                return KernelOutcome::Rejected(err);
+                let dt = setup_start.elapsed();
+                self.stats.dag_time += dt;
+                delta_stats.dag_time = dt;
+                if poison_on_error {
+                    self.failed = true;
+                }
+                return (KernelOutcome::Rejected(err), delta_stats);
             }
             if slot < wave_decl_start && seen_upgraded.insert(slot) {
                 upgraded_base_indices.push(slot);
@@ -2633,18 +2896,26 @@ impl StreamingV2Session {
         if let Err(outcome) =
             validate_extra_theorems_against_arena(arena, extra_theorems, arena.decls.len())
         {
-            self.stats.dag_time += setup_start.elapsed();
-            self.failed = true;
-            return outcome;
+            let dt = setup_start.elapsed();
+            self.stats.dag_time += dt;
+            delta_stats.dag_time = dt;
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (outcome, delta_stats);
         }
         if let Err(outcome) = check_reexport_and_upgrade_cycles(
             arena,
             &upgraded_base_indices,
             extra_theorems,
         ) {
-            self.stats.dag_time += setup_start.elapsed();
-            self.failed = true;
-            return outcome;
+            let dt = setup_start.elapsed();
+            self.stats.dag_time += dt;
+            delta_stats.dag_time = dt;
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (outcome, delta_stats);
         }
         if let Err(outcome) = check_wave_theorem_cycles(
             arena,
@@ -2653,30 +2924,49 @@ impl StreamingV2Session {
             extra_theorems,
             &self.elided_proof_deps,
         ) {
-            self.stats.dag_time += setup_start.elapsed();
-            self.failed = true;
-            return outcome;
+            let dt = setup_start.elapsed();
+            self.stats.dag_time += dt;
+            delta_stats.dag_time = dt;
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (outcome, delta_stats);
         }
 
         let wave_decls = arena.decls.len() - wave_decl_start;
         self.stats.total_decls += wave_decls;
+        delta_stats.total_decls = wave_decls;
 
         if let Err(err) = self.owned.sync_exprs(arena) {
-            self.stats.dag_time += setup_start.elapsed();
-            self.failed = true;
-            return err.into_outcome();
+            let dt = setup_start.elapsed();
+            self.stats.dag_time += dt;
+            delta_stats.dag_time = dt;
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (err.into_outcome(), delta_stats);
         }
-        let delta = match self.owned.sync_decls(arena, wave_decl_start, wave_policy) {
+        let delta = match self
+            .owned
+            .sync_decls_tracked(arena, wave_decl_start, wave_policy, by_name_undo)
+        {
             Ok(d) => d,
             Err(err) => {
-                self.stats.dag_time += setup_start.elapsed();
-                self.failed = true;
-                return err.into_outcome();
+                let dt = setup_start.elapsed();
+                self.stats.dag_time += dt;
+                delta_stats.dag_time = dt;
+                if poison_on_error {
+                    self.failed = true;
+                }
+                return (err.into_outcome(), delta_stats);
             }
         };
         self.stats.unsafe_skipped += delta.unsafe_skipped;
         self.stats.trust_axioms += delta.trust_axioms;
         self.stats.inductive_blocks += delta.inductive_blocks;
+        delta_stats.unsafe_skipped = delta.unsafe_skipped;
+        delta_stats.trust_axioms = delta.trust_axioms;
+        delta_stats.inductive_blocks = delta.inductive_blocks;
 
         let mut overlay_theorems: Vec<DeclEntry> =
             Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
@@ -2701,6 +2991,9 @@ impl StreamingV2Session {
                 }
                 let v2_idx = raw as usize;
                 let entry = self.owned.translate_theorem_decl(arena, decl)?;
+                if let Some(undo) = decl_upgrade_undo.as_deref_mut() {
+                    undo.push((v2_idx, self.owned.decls[v2_idx]));
+                }
                 self.owned.decls[v2_idx].kind = entry.kind;
                 overlay_theorems.push(self.owned.decls[v2_idx]);
             }
@@ -2710,17 +3003,25 @@ impl StreamingV2Session {
             }
             Ok(())
         })();
-        self.stats.dag_time += setup_start.elapsed();
+        let dt = setup_start.elapsed();
+        self.stats.dag_time += dt;
+        delta_stats.dag_time = dt;
         if let Err(e) = prep_res {
-            self.failed = true;
-            return e.into_outcome();
+            if poison_on_error {
+                self.failed = true;
+            }
+            return (e.into_outcome(), delta_stats);
         }
 
         let check_start = Timer::now();
-        let workers = resolve_threads(self.config.num_threads);
+        let workers = resolve_threads(num_threads);
         let checked_res: R<usize> = (|| {
             let program = self.owned.view(arena);
             let prim = Primitives::new(&program);
+            // Verify delta declarations first so upgraded/re-exported theorems only see
+            // verified declarations; run upgraded/re-exported theorems unconditionally
+            // before returning any later `first_decline` so an ill-typed theorem always
+            // rejects (exit 1) rather than being masked by `Lean.trustCompiler` (exit 2).
             let mut checked = run_groups(
                 &program,
                 &program.groups[delta.groups_start..],
@@ -2728,6 +3029,7 @@ impl StreamingV2Session {
                 &self.naturals,
                 workers,
             )?;
+            checked += run_theorems(&program, &overlay_theorems, &prim, &self.naturals, workers)?;
             if program.first_decline.is_none() {
                 checked += run_compiler_partials(
                     &program,
@@ -2736,22 +3038,28 @@ impl StreamingV2Session {
                     &self.naturals,
                     workers,
                 )?;
-                checked +=
-                    run_theorems(&program, &overlay_theorems, &prim, &self.naturals, workers)?;
             }
             Ok(checked)
         })();
-        self.stats.check_time += check_start.elapsed();
+        let ct = check_start.elapsed();
+        self.stats.check_time += ct;
+        delta_stats.check_time = ct;
 
         match checked_res {
             Ok(checked) => {
                 self.stats.safe_checked += checked;
+                delta_stats.safe_checked = checked;
                 if let Some(decline_name) = self.owned.first_decline {
-                    self.failed = true;
-                    return KernelOutcome::Declined(format!(
-                        "unsupported compiler axiom: {}",
-                        format_name(arena, decline_name)
-                    ));
+                    if poison_on_error {
+                        self.failed = true;
+                    }
+                    return (
+                        KernelOutcome::Declined(format!(
+                            "unsupported compiler axiom: {}",
+                            format_name(arena, decline_name)
+                        )),
+                        delta_stats,
+                    );
                 }
                 self.verified_decl_len = arena.decls.len();
                 self.elided_proof_deps.record_theorem_vals(
@@ -2760,12 +3068,84 @@ impl StreamingV2Session {
                     extra_theorems,
                 );
                 self.waves_verified += 1;
-                KernelOutcome::Accepted
+                (KernelOutcome::Accepted, delta_stats)
             }
             Err(e) => {
-                self.failed = true;
-                e.into_outcome()
+                if poison_on_error {
+                    self.failed = true;
+                }
+                (e.into_outcome(), delta_stats)
             }
+        }
+    }
+}
+
+/// RAII transactional guard over `(V2Session, GlobalArena)`.
+/// Automatically rolls back both `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
+pub struct V2Transaction<'a> {
+    session: &'a mut V2Session,
+    arena: &'a mut GlobalArena,
+    arena_ckpt: ArenaCheckpoint,
+    v2_ckpt: V2Checkpoint,
+    committed: bool,
+}
+
+impl<'a> V2Transaction<'a> {
+    #[inline]
+    pub fn arena(&self) -> &GlobalArena {
+        self.arena
+    }
+
+    #[inline]
+    pub fn arena_mut(&mut self) -> &mut GlobalArena {
+        self.arena
+    }
+
+    pub fn verify_delta_with_policy(
+        &mut self,
+        num_threads: usize,
+        extra_theorems: &[Decl],
+        upgraded_indices: &[usize],
+        wave_policy: CheckPolicy,
+    ) -> (KernelOutcome, CheckStats) {
+        self.session.check_delta_with_policy(
+            self.arena,
+            num_threads,
+            extra_theorems,
+            upgraded_indices,
+            wave_policy,
+        )
+    }
+
+    pub fn commit(mut self) {
+        self.session.pending_delta = None;
+        self.committed = true;
+    }
+
+    pub fn rollback(self) {
+        drop(self);
+    }
+}
+
+impl Drop for V2Transaction<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            if self.session.pending_delta.is_some() {
+                self.session.rollback_delta();
+            } else {
+                // Even if `verify_delta_with_policy` was never called, restore names/stats cleanly.
+                self.session
+                    .naturals
+                    .retain_names_below(self.v2_ckpt.names_cutoff);
+                self.session
+                    .elided_proof_deps
+                    .rollback(self.v2_ckpt.elided_deps);
+                self.session.verified_decl_len = self.v2_ckpt.verified_decl_len;
+                self.session.waves_verified = self.v2_ckpt.waves_verified;
+                self.session.stats = self.v2_ckpt.stats;
+                self.session.failed = false;
+            }
+            self.arena.rollback(self.arena_ckpt);
         }
     }
 }

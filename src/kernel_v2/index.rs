@@ -111,6 +111,43 @@ impl Index {
             pos = (pos + 1) & mask;
         }
     }
+
+    /// O(probe) backward-shift deletion for `(id, hash)` without rebuilding the table.
+    pub(crate) fn remove(&mut self, id: usize, hash: u32) {
+        if self.entries.is_empty() {
+            return;
+        }
+        let target = u64::from(hash) | ((id as u64) << 32);
+        let mask = self.entries.len() - 1;
+        let mut pos = (hash >> self.shift) as usize;
+        loop {
+            let slot = self.entries[pos];
+            if slot == 0 {
+                return;
+            }
+            if slot == target {
+                break;
+            }
+            pos = (pos + 1) & mask;
+        }
+        let mut hole = pos;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let slot = self.entries[cur];
+            if slot == 0 {
+                self.entries[hole] = 0;
+                return;
+            }
+            let home = ((slot as u32) >> self.shift) as usize;
+            let dist_cur = cur.wrapping_sub(home) & mask;
+            let dist_hole = hole.wrapping_sub(home) & mask;
+            if dist_hole < dist_cur {
+                self.entries[hole] = slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+    }
 }
 
 /// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.

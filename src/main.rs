@@ -9,13 +9,13 @@ use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
 use fast_lean_kernel::io::check_file_with_config;
-use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
+use fast_lean_kernel::kernel_v2::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
     check_arena_chunk_parallel, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
     CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel_v2::{check_arena_v2, check_file_v2, StreamingV2Session};
+use fast_lean_kernel::kernel_v2::{check_arena_v2, check_file_v2, StreamingV2Session, V2Session};
 use fast_lean_kernel::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
     load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
@@ -199,7 +199,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         diff_receipt: None,
         no_regressions: false,
         verify_builtins: false,
-        kernel_v2: false,
+        kernel_v2: true,
         stats: false,
         json: false,
         help: false,
@@ -480,9 +480,6 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     }
     if !cli.help && cli.lazy_proofs && cli.olean_modules.is_empty() {
         return Err("--lazy-proofs requires at least one --olean module".to_string());
-    }
-    if cli.serve_kproof && cli.kernel_v2 {
-        return Err("cannot combine --serve-kproof with --kernel-v2 yet".to_string());
     }
 
     Ok(cli)
@@ -3467,7 +3464,7 @@ fn clamp_daemon_request_threads(requested: Option<usize>, ceiling: usize) -> usi
 struct KProofDaemonBackend {
     arena: GlobalArena,
     base_ckpt: ArenaCheckpoint,
-    session: IncrementalCheckSession,
+    session: V2Session,
     default_threads: usize,
     default_allowed_axioms: Option<Vec<String>>,
     default_check_axioms_of: Vec<String>,
@@ -3485,7 +3482,7 @@ struct KProofDaemonBackend {
 impl KProofDaemonBackend {
     fn new(
         arena: GlobalArena,
-        session: IncrementalCheckSession,
+        session: V2Session,
         default_threads: usize,
         default_allowed_axioms: Option<Vec<String>>,
         default_check_axioms_of: Vec<String>,
@@ -3981,9 +3978,7 @@ impl DaemonBackend for KProofDaemonBackend {
         if let Some(mut delta) = self.pending_merge_delta.take() {
             delta.restore_base(&mut self.arena);
         }
-        // Upgraded-axiom requests bypass `session_cache` in `check_delta`, so the verified
-        // base cache `< base_decl_len` is never polluted and never needs a full base wipe.
-        self.session.rollback_delta(None);
+        self.session.rollback_delta();
         self.arena.rollback(self.base_ckpt);
         self.visited_decl_gen.truncate(self.base_ckpt.decls_len);
         self.visited_expr_gen.truncate(self.base_ckpt.exprs_len);
@@ -4074,7 +4069,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
         policy,
         ..CheckConfig::default()
     };
-    let (session_res, base_stats) = IncrementalCheckSession::new(&arena, config);
+    let (session_res, base_stats) = V2Session::from_arena(&arena, config);
     let session = match session_res {
         Ok(s) => s,
         Err(outcome) => exit_for_outcome(&outcome),
@@ -4222,7 +4217,7 @@ fn read_ndjson_from_reader<R: Read>(
     read_ndjson_from_reader_with_engine(
         reader,
         config,
-        false,
+        true,
         audit_needed,
         verify_builtins_flag,
         allowed,
@@ -4302,7 +4297,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     read_ndjson_from_reader_for_receipt_with_engine(
         reader,
         config,
-        false,
+        true,
         audit_needed,
         verify_builtins_flag,
         allowed,
@@ -5543,7 +5538,7 @@ mod tests {
             });
         }
 
-        let (session_res, _) = IncrementalCheckSession::new(
+        let (session_res, _) = V2Session::from_arena(
             &arena,
             CheckConfig {
                 num_threads: 1,
@@ -5618,7 +5613,7 @@ mod tests {
             all: vec![n_out].into(),
         });
 
-        let (session_res, _) = IncrementalCheckSession::new(
+        let (session_res, _) = V2Session::from_arena(
             &arena,
             CheckConfig {
                 num_threads: 1,
