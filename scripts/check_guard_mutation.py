@@ -653,8 +653,18 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
     pkg = manifest["package"]
     pkg_name = pkg["name"]
     crate_name = pkg_name.replace("-", "_")
-    edition = str(pkg.get("edition", "2021"))
-    pkg_version = str(pkg.get("version", "0.1.0"))
+    ws_pkg = manifest.get("workspace", {}).get("package", {})
+    if not isinstance(ws_pkg, dict):
+        ws_pkg = {}
+
+    def _resolve_pkg_field(tbl: dict, key: str, default: str) -> str:
+        val = tbl.get(key)
+        if isinstance(val, dict) and val.get("workspace") is True:
+            val = ws_pkg.get(key)
+        return str(val) if val is not None else default
+
+    edition = _resolve_pkg_field(pkg, "edition", "2021")
+    pkg_version = _resolve_pkg_field(pkg, "version", "0.1.0")
 
     ws_members_raw = manifest.get("workspace", {}).get("members", [])
     ws_members = [m for m in ws_members_raw if isinstance(m, str)] if isinstance(ws_members_raw, list) else []
@@ -690,8 +700,8 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
             pkg_name=m_pkg_name,
             crate_name=m_crate_name,
             rel_dir=rel_norm,
-            edition=str(m_pkg.get("edition", edition)),
-            pkg_version=str(m_pkg.get("version", pkg_version)),
+            edition=_resolve_pkg_field(m_pkg, "edition", edition),
+            pkg_version=_resolve_pkg_field(m_pkg, "version", pkg_version),
             lib_src_rel=m_lib,
             direct_deps=_parse_direct_deps(m_doc),
             features=set(),
