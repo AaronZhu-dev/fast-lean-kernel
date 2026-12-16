@@ -435,6 +435,7 @@ pub(crate) struct DenseMemo<K, V> {
     entries: Vec<(K, V, u32)>,
     max_cap: usize,
     gen: u32,
+    active: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -453,6 +454,7 @@ impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
             entries: Vec::new(),
             max_cap,
             gen: 1,
+            active: false,
         }
     }
 
@@ -463,6 +465,7 @@ impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
 
     #[inline]
     pub(crate) fn clear_o1(&mut self) {
+        self.active = false;
         self.entries.clear();
         self.gen = self.gen.wrapping_add(1);
         if self.gen == 0 {
@@ -535,8 +538,16 @@ impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
     }
 
     #[inline]
-    pub(crate) fn get_prehashed(&self, key: &Prehashed<K>) -> Option<&V> {
-        self.probe(key).ok().map(|index| &self.entries[index].1)
+    pub(crate) fn get_prehashed(&mut self, key: &Prehashed<K>) -> Option<&V> {
+        let index = self.probe(key).ok()?;
+        self.active = true;
+        Some(&self.entries[index].1)
+    }
+
+    /// Report hits and writes since the last collection. Tracing or
+    /// rebuilding the index does not count as evaluator activity.
+    pub(crate) fn take_activity(&mut self) -> bool {
+        std::mem::take(&mut self.active)
     }
 
     #[inline]
@@ -550,6 +561,7 @@ impl<K: Copy + Eq, V: Copy> DenseMemo<K, V> {
         } else if cap == self.max_cap && len * 4 >= cap * 3 {
             self.clear_o1();
         }
+        self.active = true;
         match self.probe(&key) {
             Ok(i) => Some(std::mem::replace(&mut self.entries[i].1, value)),
             Err(pos) => {

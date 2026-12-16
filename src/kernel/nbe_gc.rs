@@ -311,7 +311,7 @@ impl Collector {
         fvars: &GenMap<DeltaKey, ValId>,
         closed: &GenMap<DeltaKey, ValId>,
         thunk_delta: Option<&mut GenMap<DeltaKey, ValId>>,
-        val_app_memo: Option<&mut AppMemo>,
+        mut val_app_memo: Option<&mut AppMemo>,
         memo_app_keys: &[Prehashed<ValAppMemoKey>],
         lam_nat_memo: Option<&mut GenMap<(ValId, u64), ValId>>,
         defeq_gc: Option<&mut DefEqGcRoots<'_>>,
@@ -424,16 +424,20 @@ impl Collector {
             dgc.ds.for_each_stack_root(|r| pending.push(r));
         }
         drain_mark_queue(tc, self.floor, self.big_floor, vals, envs, spines, bigs, pending);
-        // Ephemeron pass for `val_app_memo` and `lam_nat_memo`: retain entries whose key ValIds
-        // are already live (so cached recursive results such as `List.brecOn` and `(V_1, idx)`
-        // survive GC), while dropping entries whose keys are dead (no dead pinning or ABA).
+        // Active recursive applications and lambda results are ephemerons:
+        // a live key keeps its result reachable. A dormant table can retain
+        // an expanding graph as shared thunks are forced elsewhere. After
+        // a whole interval without an application hit or write, treat its
+        // results as weak until the table is used again. Outstanding calls
+        // still own their key roots and may publish into the same generation.
+        let trace_apps = val_app_memo.as_deref_mut().is_some_and(AppMemo::take_activity);
         let has_ephemerons = val_app_memo.as_deref().is_some_and(|m| !m.is_empty())
             || lam_nat_memo.as_deref().is_some_and(|m| !m.is_empty());
         if has_ephemerons {
             let floor_vals = self.floor.vals;
             loop {
                 let mut newly_marked = false;
-                if let Some(vam) = val_app_memo.as_deref() {
+                if let Some(vam) = val_app_memo.as_deref().filter(|_| trace_apps) {
                     for (k, &v) in vam.entries_current() {
                         if k.all_vals_live(|id| {
                             let idx = id.0 as usize;
@@ -465,12 +469,13 @@ impl Collector {
                 drain_mark_queue(tc, self.floor, self.big_floor, vals, envs, spines, bigs, pending);
             }
             if let Some(vam) = val_app_memo {
-                vam.retain_current(|k, _| {
-                    k.all_vals_live(|id| {
-                        let idx = id.0 as usize;
-                        idx < floor_vals || bitset_test(vals, idx - floor_vals)
-                    })
-                });
+                // Only retain handles reachable at the fixed point. This
+                // includes results reached through the lambda memo.
+                let live = |id: ValId| {
+                    let idx = id.0 as usize;
+                    idx < floor_vals || bitset_test(vals, idx - floor_vals)
+                };
+                vam.retain_current(|k, &v| live(v) && k.all_vals_live(live));
             }
             if let Some(lnm) = lam_nat_memo {
                 lnm.retain_current(|&(lam_val, _), _| {
@@ -535,7 +540,7 @@ impl Collector {
         if recycled_any {
             // Prevent ABA aliasing: any cache keyed by untraced ValId/EnvId/SpineId must be
             // invalidated before recycled handles are handed out to new nodes.
-            // (`val_app_memo` and `lam_nat_memo` are ephemeron-retained above, so surviving handles are live.)
+            // Both application and lambda memo handles were checked for liveness above.
             tc.scratch.nbe_intern.clear_o1();
             if let Some(td) = thunk_delta {
                 td.clear_o1();
@@ -1330,6 +1335,73 @@ mod tests {
         tc.nbe.rollback(mark);
         assert_eq!(tc.nbe.alloc_val(NbeVal::Sort(LevelId(3))), dead);
         tc.nbe.end_reuse_scope(outer);
+    }
+
+    #[test]
+    fn idle_application_results_release_graphs_without_stale_hits() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let scope = tc.nbe.begin_reuse_scope();
+        let mut gc = Collector::new(&tc);
+        let root = tc.nbe.alloc_val(NbeVal::LitNatSmall(50));
+        let child = tc.nbe.alloc_val(NbeVal::LitNatSmall(51));
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg: child, prev: EMPTY_SPINE });
+        let result = tc.nbe.alloc_val(NbeVal::ConstLazy {
+            name: NameId::ANONYMOUS,
+            levels: EMPTY_LEVEL_SLICE,
+            spine,
+        });
+        let alias = tc.nbe.alloc_val(NbeVal::LitNatSmall(52));
+        let key = |id| Prehashed::new(ValAppMemoKey {
+            name: NameId(id),
+            levels: EMPTY_LEVEL_SLICE,
+            arity: 1,
+            args: [
+                SmallValKey::Leaf(SmallValLeaf::Val(root)),
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+                SmallValKey::Unused,
+            ],
+        });
+        let mut apps = AppMemo::new(16, 128);
+        let generation = apps.generation();
+        apps.insert_prehashed(key(1), result);
+        apps.insert_prehashed(key(2), alias);
+        let mut lambdas = GenMap::with_capacity_pow2(16);
+        lambdas.insert((root, 7), alias);
+        let empty = GenMap::with_capacity_pow2(16);
+        let mut collect = |tc: &mut TcState<'_>, apps: &mut AppMemo| {
+            let kept = gc.collect_with_roots(
+                tc, &EvalState::ReturnVal(root), &mut [], &empty, &empty,
+                None, Some(apps), &[], Some(&mut lambdas), None,
+            );
+            assert_eq!(kept, 0);
+        };
+        // Writes, then a hit, each preserve the full reachable result graph.
+        collect(&mut tc, &mut apps);
+        assert_eq!(apps.get_prehashed(&key(1)), Some(&result));
+        collect(&mut tc, &mut apps);
+        assert!(!tc.nbe.reuse_slots().vals.contains(&child.0));
+        assert!(!tc.nbe.reuse_slots().spines.contains(&spine.0));
+        assert_eq!(apps.get_prehashed(&key(3)), None);
+
+        // A miss alone must not keep it alive. The second result is
+        // reachable through the lambda memo after the fixed point.
+        collect(&mut tc, &mut apps);
+        assert_eq!(apps.generation(), generation);
+        assert!(tc.nbe.reuse_slots().vals.contains(&result.0));
+        assert!(tc.nbe.reuse_slots().vals.contains(&child.0));
+        assert!(tc.nbe.reuse_slots().spines.contains(&spine.0));
+        assert!(!tc.nbe.reuse_slots().vals.contains(&alias.0));
+        let a = tc.nbe.alloc_val(NbeVal::LitNatSmall(70));
+        let b = tc.nbe.alloc_val(NbeVal::LitNatSmall(71));
+        assert!([a, b].contains(&result));
+        assert_eq!(apps.get_prehashed(&key(1)), None);
+        assert_eq!(apps.get_prehashed(&key(2)), Some(&alias));
+        apps.insert_prehashed(key(1), b);
+        collect(&mut tc, &mut apps);
+        assert_eq!(apps.get_prehashed(&key(1)), Some(&b));
+        tc.nbe.end_reuse_scope(scope);
     }
 
     #[test]
