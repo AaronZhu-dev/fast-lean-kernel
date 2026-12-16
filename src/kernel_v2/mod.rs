@@ -836,7 +836,13 @@ impl<'a> Check<'a> {
     #[inline(always)]
     fn eval_cache_key(&self, e: E, env: Env) -> Env {
         let usage = self.p.uses[e as usize];
-        if (usage & BVAR_MASK) != 0 {
+        if (usage & 1) != 0 {
+            if usage == 1 {
+                self.h.env[env as usize].slot
+            } else {
+                env
+            }
+        } else if (usage & BVAR_MASK) != 0 {
             let first = self.outer(env, usage.trailing_zeros());
             // For this fixed expression a single low bit and no open
             // universes make that slot the entire substitution. HIGH_USE
@@ -3216,6 +3222,42 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 mod eval_workspace_tests {
     use super::*;
     use crate::arena::intern::ExprInput;
+
+    #[test]
+    fn compact_capture_trims_all_low_masks_and_preserves_shared_suffixes() {
+        let mut arena = GlobalArena::new();
+        let mut bodies = vec![arena.intern_expr(ExprInput::BVar(0))];
+        for i in 1..source::HIGH_USE.trailing_zeros() {
+            let arg_id = arena.intern_expr(ExprInput::BVar(i));
+            for j in 0..bodies.len() {
+                let fn_id = bodies[j];
+                bodies.push(arena.intern_expr(ExprInput::App { fn_id, arg_id }));
+            }
+        }
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut rows = vec![0];
+        for i in 0..15 {
+            let x = if i % 4 == 0 { 1 } else { c.v(Val::Small(i)) };
+            rows.push(c.push(*rows.last().unwrap(), x));
+        }
+        for (mask, body) in bodies.into_iter().enumerate() {
+            let len = (usize::BITS - mask.leading_zeros()) as usize;
+            for env in [rows[len], rows[15]] {
+                let mut expected = 0;
+                for n in (0..len).rev() {
+                    let v = c.slot(env, n as u32).unwrap();
+                    expected = c.push(expected, if mask & (1 << n) == 0 { 1 } else { v });
+                }
+                assert_eq!(c.capture(body.0, env).unwrap(), Scope(body.0, expected));
+            }
+            if len > 1 {
+                assert!(c.capture(body.0, rows[len - 1]).is_err());
+            }
+        }
+    }
 
     #[test]
     fn ancestor_and_single_slot_keys_respect_free_variables() {

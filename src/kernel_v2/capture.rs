@@ -222,16 +222,47 @@ impl Check<'_> {
         if top.slot == 0 || (needs & BVAR_MASK) < 2 {
             return Ok(Scope(e, root));
         }
-        let captures = &mut self.h.captures;
-        let short = [Word::low(needs)];
-        let words: &[Word] = if (needs & HIGH_USE) == 0 {
-            &short
-        } else {
-            if !captures.masks.contains_key(&e) {
-                captures.resolve(self.p, e);
+        if needs & HIGH_USE == 0 {
+            // Bit zero is bound here. The other low bits are an exact
+            // mask of at most thirteen outer slots. Consume one bit per
+            // link, retaining the oldest unchanged suffix when possible.
+            let mut bits = (needs & BVAR_MASK) >> 1;
+            let mut xs = [1; HIGH_USE.trailing_zeros() as usize - 1];
+            let mut old = env;
+            let mut scope = root;
+            let mut last = 0;
+            let mut len = 0;
+            while bits != 0 {
+                let row = &self.h.env[old as usize];
+                if row.slot == 0 {
+                    return Err(V2Error::invalid("LOOSE_BVAR", "escaping bound variable"));
+                }
+                old = row.jump[1];
+                if bits & 1 != 0 {
+                    xs[len] = row.slot;
+                } else if row.slot != 1 {
+                    last = len + 1;
+                    scope = old;
+                }
+                bits >>= 1;
+                len += 1;
             }
-            captures.masks[&e].as_slice()
-        };
+            if old != root {
+                scope = root;
+                last = len;
+            } else if last == 0 {
+                return Ok(Scope(e, env));
+            }
+            for &slot in xs[..last].iter().rev() {
+                scope = self.push(scope, slot);
+            }
+            return Ok(Scope(e, scope));
+        }
+        let captures = &mut self.h.captures;
+        if !captures.masks.contains_key(&e) {
+            captures.resolve(self.p, e);
+        }
+        let words = captures.masks[&e].as_slice();
         let xs = &mut captures.slots;
         xs.clear();
         let mut scope = root;
