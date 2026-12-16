@@ -2082,18 +2082,6 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                         state = InferState::Return(cached);
                         continue;
                     }
-                    if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
-                        if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
-                            if let Some(ce) = ClosedExprId::try_from_arena(env.arena, e) {
-                                if let Some(hit) = sc.get_infer_type(ce, tc.current_decl_id) {
-                                    let hit_id = hit.expr_id();
-                                    tc.scratch.infer_cache.insert(e.0, hit_id.0);
-                                    state = InferState::Return(hit_id);
-                                    continue;
-                                }
-                            }
-                        }
-                    }
                 } else if let Some(&top_fv) = bvar_env.last() {
                     if let Some(&cached) = open_cache.get(&(e.0, top_fv.0)) {
                         state = InferState::Return(cached);

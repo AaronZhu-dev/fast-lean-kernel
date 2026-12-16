@@ -44,11 +44,14 @@ struct CongruenceTrial {
     depth: usize,
     ctx_len: usize,
     failures: usize,
+    step_limit: u32,
 }
 
-// Count failed shortcuts, not pairs. Deep successful congruences can avoid
-// evaluating a recursor on an arbitrarily large literal.
+// Count failed shortcuts and total eval steps. A hard step budget prevents a single
+// diverging or discarded argument from burning millions of steps before abandoning speculation.
 const CONGRUENCE_FAILURE_LIMIT: usize = 16;
+const CONGRUENCE_STEP_BUDGET: u32 = 3_072;
+const COMPOUND_SCALAR_STEP_THRESHOLD: u32 = 3_072;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CongruenceKind {
@@ -577,10 +580,12 @@ enum DefEqValState {
         cur1: ValId,
         cur2: ValId,
         first_iter: bool,
+        observed: bool,
     },
     ContinueLazyDelta {
         cur1: ValId,
         cur2: ValId,
+        observed: bool,
     },
     ForallValLoop {
         e1: ExprId,
@@ -822,7 +827,11 @@ fn unwrap_val_spine_into(tc: &mut TcState<'_>, mut spine: SpineId) -> usize {
 impl CongruenceKind {
     fn fallback(self, tc: &TcState<'_>, cur1: ValId, cur2: ValId) -> DefEqValState {
         match self {
-            Self::Definition | Self::Projection => DefEqValState::ContinueLazyDelta { cur1, cur2 },
+            Self::Definition | Self::Projection => DefEqValState::ContinueLazyDelta {
+                cur1,
+                cur2,
+                observed: false,
+            },
             Self::NatRec | Self::Closure => DefEqValState::CheckPairWhnfCore { v1: cur1, v2: cur2 },
             Self::Binder => match (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)) {
                 (
@@ -905,6 +914,7 @@ impl DefEqValScratch {
                 depth: self.stack.len(),
                 ctx_len: tc.local_ctx.len(),
                 failures: 0,
+                step_limit: self.eval_steps.saturating_add(CONGRUENCE_STEP_BUDGET),
             });
         }
         self.stack.push(DefEqValFrame::Congruence {
@@ -957,6 +967,100 @@ fn try_scalar_eval_cached<'a>(
     res
 }
 
+/// O(1) sound check for values already known to inhabit `Prop` (without readback or type inference):
+/// either cached positive in `val_prop_cache`, or an application/constant headed by a registered
+/// `Decl::Theorem` (whose type and every prefix application necessarily inhabit `Prop` via `imax(_, 0) = 0`).
+#[inline]
+fn is_fast_known_proof_val(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    v: ValId,
+    ds: &DefEqValScratch,
+) -> bool {
+    if ds.val_prop_cache.get(&v).is_some_and(Option::is_some) {
+        return true;
+    }
+    match *tc.nbe.get_val(v) {
+        NbeVal::ConstLazy { name, .. } | NbeVal::MemoConst { name, .. } => env
+            .get_registered(tc.decl_cutoff, name)
+            .is_some_and(|did| matches!(env.arena.get_decl(did), Decl::Theorem { .. })),
+        NbeVal::Thunk { expr, .. } => {
+            let mut cur = tc.pool.strip_mdata(expr);
+            let mut steps = 0usize;
+            while steps < 16 {
+                let Some(hot) = tc.pool.get_expr(cur) else {
+                    return false;
+                };
+                match hot.tag {
+                    ExprTag::App => {
+                        cur = tc.pool.strip_mdata(ExprId(hot.a));
+                        steps += 1;
+                    }
+                    ExprTag::Const => {
+                        return env
+                            .get_registered(tc.decl_cutoff, NameId(hot.a))
+                            .is_some_and(|did| {
+                                matches!(env.arena.get_decl(did), Decl::Theorem { .. })
+                            });
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Lam
+                    | ExprTag::ForallE
+                    | ExprTag::LetE
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::Proj
+                    | ExprTag::MData
+                    | ExprTag::FVar => return false,
+                }
+            }
+            false
+        }
+        NbeVal::Sort(_)
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::NeutralFVar { .. }
+        | NbeVal::NeutralBVar { .. }
+        | NbeVal::NeutralProj { .. }
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_) => false,
+    }
+}
+
+/// Filter a same-head spine comparison in `tc.scratch.val_buf[v_mark..a1_end]` vs `[a1_end..a2_end]`,
+/// skipping pointer-equal pairs and pairs where both arguments are O(1)-verified proofs (`Prop`).
+fn build_same_head_pairs_skip_proofs(
+    tc: &mut TcState<'_>,
+    env: &KernelEnv<'_>,
+    ds: &DefEqValScratch,
+    v_mark: usize,
+    a1_end: usize,
+    a2_end: usize,
+) -> PairSliceRef {
+    let n = a1_end - v_mark;
+    debug_assert_eq!(a2_end - a1_end, n);
+    let diff_mark = a2_end;
+    for i in 0..n {
+        let a1 = tc.scratch.val_buf[v_mark + i];
+        let a2 = tc.scratch.val_buf[a1_end + i];
+        if a1 == a2 {
+            continue;
+        }
+        if is_fast_known_proof_val(env, tc, a1, ds) && is_fast_known_proof_val(env, tc, a2, ds) {
+            continue;
+        }
+        tc.scratch.val_buf.push(a1);
+        tc.scratch.val_buf.push(a2);
+    }
+    let diff_end = tc.scratch.val_buf.len();
+    if diff_end == diff_mark {
+        return EMPTY_PAIR_SLICE;
+    }
+    build_val_interleaved_pairs_cheap_first_into(tc, env, None, diff_mark, diff_end)
+}
+
 fn is_def_eq_val_loop<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -973,13 +1077,12 @@ fn is_def_eq_val_loop<'a>(
     loop {
         match state {
             DefEqValState::CheckPair { v1, v2 } => {
+                ds.eval_steps = ds.eval_steps.saturating_add(1);
                 // Let successful returns finish without interruption, even
                 // after many failures inside the final argument.
-                if ds
-                    .trial
-                    .as_ref()
-                    .is_some_and(|t| t.failures >= CONGRUENCE_FAILURE_LIMIT)
-                {
+                if ds.trial.as_ref().is_some_and(|t| {
+                    t.failures >= CONGRUENCE_FAILURE_LIMIT || ds.eval_steps >= t.step_limit
+                }) {
                     state = ds.abandon_congruence(tc);
                     continue;
                 }
@@ -1123,44 +1226,7 @@ fn is_def_eq_val_loop<'a>(
                 state = DefEqValState::CheckPairWhnfCore { v1, v2 };
             }
 
-            DefEqValState::CheckPairWhnfCore { mut v1, mut v2 } => {
-                // P4 scalar observation shortcut BEFORE `whnf_core`: when one side is already a
-                // concrete scalar (`Nat` literal or `Bool` ctor) and the other is a closed
-                // reducible expression, evaluate via the call-by-need scalar machine.
-                let mut failed_scalar_1 = false;
-                let mut failed_scalar_2 = false;
-                if ds.trial.is_none() {
-                    if crate::kernel::scalar_eval::is_scalar_val(env, tc, v1)
-                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, v2)
-                    {
-                        if let Some(s2) = try_scalar_eval_cached(env, tc, v2, ds) {
-                            if let Some(next_state) =
-                                try_structural_fast_paths_val(env, tc, v1, s2, ds)?
-                            {
-                                state = next_state;
-                                continue;
-                            }
-                            v2 = s2;
-                        } else {
-                            failed_scalar_2 = true;
-                        }
-                    } else if crate::kernel::scalar_eval::is_scalar_val(env, tc, v2)
-                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, v1)
-                    {
-                        if let Some(s1) = try_scalar_eval_cached(env, tc, v1, ds) {
-                            if let Some(next_state) =
-                                try_structural_fast_paths_val(env, tc, s1, v2, ds)?
-                            {
-                                state = next_state;
-                                continue;
-                            }
-                            v1 = s1;
-                        } else {
-                            failed_scalar_1 = true;
-                        }
-                    }
-                }
-
+            DefEqValState::CheckPairWhnfCore { v1, v2 } => {
                 let orig_e1 = match *tc.nbe.get_val(v1) {
                     NbeVal::Thunk {
                         expr,
@@ -1193,14 +1259,8 @@ fn is_def_eq_val_loop<'a>(
                 };
 
                 // Step 3: Value-level `whnf_core` (`DeltaMode::Off`) on both sides.
-                let w1 = whnf_core_val_cached(env, tc, v1, v2, collector, ds)?;
-                let w2 = whnf_core_val_cached(env, tc, v2, w1, collector, ds)?;
-                if failed_scalar_1 && w1 != v1 {
-                    ds.scalar_cache.insert(w1, None);
-                }
-                if failed_scalar_2 && w2 != v2 {
-                    ds.scalar_cache.insert(w2, None);
-                }
+                let mut w1 = whnf_core_val_cached(env, tc, v1, v2, collector, ds)?;
+                let mut w2 = whnf_core_val_cached(env, tc, v2, w1, collector, ds)?;
 
                 // Step 4: Safe structural fast-paths (before `infer_type`).
                 if let Some(next_state) = try_structural_fast_paths_val(env, tc, w1, w2, ds)? {
@@ -1226,11 +1286,46 @@ fn is_def_eq_val_loop<'a>(
                     continue;
                 }
 
+                // Step 5.5: One-shot demand scalar observation AFTER `whnf_core` & proof-irrelevance.
+                // Avoids entering the scalar VM on trivial beta/zeta/proj reductions (`beta-ladder`),
+                // Props, or open terms, and sets `observed = true` so later delta steps do not re-trigger.
+                let mut observed = false;
+                if ds.trial.is_none() {
+                    if crate::kernel::scalar_eval::is_scalar_val(env, tc, w1)
+                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, w2)
+                    {
+                        observed = true;
+                        if let Some(s2) = try_scalar_eval_cached(env, tc, w2, ds) {
+                            if let Some(next_state) =
+                                try_structural_fast_paths_val(env, tc, w1, s2, ds)?
+                            {
+                                state = next_state;
+                                continue;
+                            }
+                            w2 = s2;
+                        }
+                    } else if crate::kernel::scalar_eval::is_scalar_val(env, tc, w2)
+                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, w1)
+                    {
+                        observed = true;
+                        if let Some(s1) = try_scalar_eval_cached(env, tc, w1, ds) {
+                            if let Some(next_state) =
+                                try_structural_fast_paths_val(env, tc, s1, w2, ds)?
+                            {
+                                state = next_state;
+                                continue;
+                            }
+                            w1 = s1;
+                        }
+                    }
+                }
+
                 // Step 6: Lazy Delta + Same-Head Spine Loop directly in `NbeVal`.
                 state = DefEqValState::Step6Loop {
                     cur1: w1,
                     cur2: w2,
                     first_iter: true,
+                    observed,
                 };
             }
 
@@ -1238,6 +1333,7 @@ fn is_def_eq_val_loop<'a>(
                 cur1,
                 cur2,
                 first_iter,
+                observed,
             } => {
                 if !first_iter {
                     if let Some(next_state) =
@@ -1454,6 +1550,12 @@ fn is_def_eq_val_loop<'a>(
                                     if a1 == a2 {
                                         continue;
                                     }
+                                    if !use_used_mask
+                                        && is_fast_known_proof_val(env, tc, a1, ds)
+                                        && is_fast_known_proof_val(env, tc, a2, ds)
+                                    {
+                                        continue;
+                                    }
                                     let key = if a1.0 <= a2.0 {
                                         (a1.0, a2.0)
                                     } else {
@@ -1540,11 +1642,27 @@ fn is_def_eq_val_loop<'a>(
                     continue;
                 }
 
-                state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
+                state = DefEqValState::ContinueLazyDelta {
+                    cur1,
+                    cur2,
+                    observed,
+                };
             }
 
-            DefEqValState::ContinueLazyDelta { mut cur1, mut cur2 } => {
+            DefEqValState::ContinueLazyDelta {
+                mut cur1,
+                mut cur2,
+                mut observed,
+            } => {
                 ds.eval_steps = ds.eval_steps.saturating_add(1);
+                if ds
+                    .trial
+                    .as_ref()
+                    .is_some_and(|t| ds.eval_steps >= t.step_limit)
+                {
+                    state = ds.abandon_congruence(tc);
+                    continue;
+                }
                 let p1 = delta_priority_val(env, tc, cur1);
                 let p2 = delta_priority_val(env, tc, cur2);
                 match (p1, p2) {
@@ -1574,6 +1692,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur1,
                                 cur2,
                                 first_iter: false,
+                                observed,
                             };
                         } else {
                             state = DefEqValState::PostDelta { cur1, cur2 };
@@ -1581,16 +1700,19 @@ fn is_def_eq_val_loop<'a>(
                     }
                     (Some(_), None) => {
                         if ds.trial.is_none()
+                            && !observed
                             && crate::kernel::scalar_eval::is_scalar_val(env, tc, cur2)
                             && crate::kernel::scalar_eval::is_reducible_closed_candidate(
                                 env, tc, cur1,
                             )
                         {
+                            observed = true;
                             if let Some(s1) = try_scalar_eval_cached(env, tc, cur1, ds) {
                                 state = DefEqValState::Step6Loop {
                                     cur1: s1,
                                     cur2,
                                     first_iter: false,
+                                    observed,
                                 };
                                 continue;
                             }
@@ -1612,6 +1734,7 @@ fn is_def_eq_val_loop<'a>(
                                     cur1: w1,
                                     cur2,
                                     first_iter: false,
+                                    observed,
                                 };
                             }
                         } else if proj_val_head_should_reduce_before_delta(env, tc, cur2, cur1) {
@@ -1622,6 +1745,7 @@ fn is_def_eq_val_loop<'a>(
                                     cur1,
                                     cur2: next2,
                                     first_iter: false,
+                                    observed,
                                 };
                                 continue;
                             }
@@ -1635,6 +1759,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
+                                observed,
                             };
                         } else {
                             let Some(next1) =
@@ -1647,21 +1772,25 @@ fn is_def_eq_val_loop<'a>(
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
+                                observed,
                             };
                         }
                     }
                     (None, Some(_)) => {
                         if ds.trial.is_none()
+                            && !observed
                             && crate::kernel::scalar_eval::is_scalar_val(env, tc, cur1)
                             && crate::kernel::scalar_eval::is_reducible_closed_candidate(
                                 env, tc, cur2,
                             )
                         {
+                            observed = true;
                             if let Some(s2) = try_scalar_eval_cached(env, tc, cur2, ds) {
                                 state = DefEqValState::Step6Loop {
                                     cur1,
                                     cur2: s2,
                                     first_iter: false,
+                                    observed,
                                 };
                                 continue;
                             }
@@ -1683,6 +1812,7 @@ fn is_def_eq_val_loop<'a>(
                                     cur1,
                                     cur2: w2,
                                     first_iter: false,
+                                    observed,
                                 };
                             }
                         } else if proj_val_head_should_reduce_before_delta(env, tc, cur1, cur2) {
@@ -1693,6 +1823,7 @@ fn is_def_eq_val_loop<'a>(
                                     cur1: next1,
                                     cur2,
                                     first_iter: false,
+                                    observed,
                                 };
                                 continue;
                             }
@@ -1706,6 +1837,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
+                                observed,
                             };
                         } else {
                             let Some(next2) =
@@ -1718,12 +1850,16 @@ fn is_def_eq_val_loop<'a>(
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
+                                observed,
                             };
                         }
                     }
                     (Some(prio1), Some(prio2)) => {
                         if ds.trial.is_none()
-                            && ds.eval_steps >= 64
+                            && !observed
+                            && ds.eval_steps >= COMPOUND_SCALAR_STEP_THRESHOLD
+                            && crate::kernel::scalar_eval::is_nat_op_candidate(env, tc, cur1)
+                            && crate::kernel::scalar_eval::is_nat_op_candidate(env, tc, cur2)
                             && crate::kernel::scalar_eval::is_reducible_closed_candidate(
                                 env, tc, cur1,
                             )
@@ -1731,15 +1867,17 @@ fn is_def_eq_val_loop<'a>(
                                 env, tc, cur2,
                             )
                         {
+                            observed = true;
                             if let Some(s1) = try_scalar_eval_cached(env, tc, cur1, ds) {
-                                let next2 = try_scalar_eval_cached(env, tc, cur2, ds)
-                                    .unwrap_or(cur2);
-                                state = DefEqValState::Step6Loop {
-                                    cur1: s1,
-                                    cur2: next2,
-                                    first_iter: false,
-                                };
-                                continue;
+                                if let Some(s2) = try_scalar_eval_cached(env, tc, cur2, ds) {
+                                    state = DefEqValState::Step6Loop {
+                                        cur1: s1,
+                                        cur2: s2,
+                                        first_iter: false,
+                                        observed,
+                                    };
+                                    continue;
+                                }
                             }
                         }
                         let order = delta_order_val(env, tc, cur1, cur2, prio1, prio2);
@@ -1754,6 +1892,7 @@ fn is_def_eq_val_loop<'a>(
                                 cur1: next1,
                                 cur2,
                                 first_iter: false,
+                                observed,
                             };
                         } else if order.is_lt() {
                             let Some(next2) =
@@ -1766,30 +1905,21 @@ fn is_def_eq_val_loop<'a>(
                                 cur1,
                                 cur2: next2,
                                 first_iter: false,
+                                observed,
                             };
                         } else {
-                            let same_const = matches!(
-                                (*tc.nbe.get_val(cur1), *tc.nbe.get_val(cur2)),
-                                (
-                                    NbeVal::ConstLazy { name: n1, .. },
-                                    NbeVal::ConstLazy { name: n2, .. }
-                                ) if n1 == n2
-                            );
                             if let Some(w1) = try_eval_native_nat_val_before_unfold(
                                 env, tc, cur1, cur2, collector, ds,
                             )? {
-                                let next_cur2 = if same_const {
-                                    try_eval_native_nat_val_before_unfold(
-                                        env, tc, cur2, w1, collector, ds,
-                                    )?
-                                    .unwrap_or(cur2)
-                                } else {
-                                    cur2
-                                };
+                                let next_cur2 = try_eval_native_nat_val_before_unfold(
+                                    env, tc, cur2, w1, collector, ds,
+                                )?
+                                .unwrap_or(cur2);
                                 state = DefEqValState::Step6Loop {
                                     cur1: w1,
                                     cur2: next_cur2,
                                     first_iter: false,
+                                    observed,
                                 };
                                 continue;
                             }
@@ -1799,20 +1929,15 @@ fn is_def_eq_val_loop<'a>(
                                 state = DefEqValState::PostDelta { cur1, cur2 };
                                 continue;
                             };
-                            let mut next_cur2 = cur2;
-                            if same_const {
-                                if let Some(next2) = step_delta_or_native_nat_val(
-                                    env, tc, cur2, next1, collector, ds,
-                                )? {
-                                    next_cur2 = next2;
-                                } else {
-                                    next_cur2 = cur2;
-                                }
-                            }
+                            let next_cur2 = step_delta_or_native_nat_val(
+                                env, tc, cur2, next1, collector, ds,
+                            )?
+                            .unwrap_or(cur2);
                             state = DefEqValState::Step6Loop {
                                 cur1: next1,
                                 cur2: next_cur2,
                                 first_iter: false,
+                                observed,
                             };
                         }
                     }
@@ -2124,8 +2249,8 @@ fn is_def_eq_val_loop<'a>(
                             tc.scratch.val_buf.truncate(v_mark);
                             state = DefEqValState::Return(false);
                         } else {
-                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
-                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            let pairs = build_same_head_pairs_skip_proofs(
+                                tc, env, ds, v_mark, a1_end, a2_end,
                             );
                             tc.scratch.val_buf.truncate(v_mark);
                             state = enter_val_and_list_buf(
@@ -2150,8 +2275,8 @@ fn is_def_eq_val_loop<'a>(
                             tc.scratch.val_buf.truncate(v_mark);
                             state = DefEqValState::Return(false);
                         } else {
-                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
-                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            let pairs = build_same_head_pairs_skip_proofs(
+                                tc, env, ds, v_mark, a1_end, a2_end,
                             );
                             tc.scratch.val_buf.truncate(v_mark);
                             if sv1 == sv2 {
@@ -2196,8 +2321,8 @@ fn is_def_eq_val_loop<'a>(
                             tc.scratch.val_buf.truncate(v_mark);
                             state = DefEqValState::Return(false);
                         } else {
-                            let pairs = build_val_pairs_with_prefix_cheap_first_into(
-                                tc, env, None, v_mark, a1_end, a1_end, a2_end,
+                            let pairs = build_same_head_pairs_skip_proofs(
+                                tc, env, ds, v_mark, a1_end, a2_end,
                             );
                             tc.scratch.val_buf.truncate(v_mark);
                             state = enter_val_and_list_buf(

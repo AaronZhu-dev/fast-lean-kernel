@@ -2359,7 +2359,8 @@ impl GlobalArena {
         body: ExprId,
         non_dep: bool,
     ) -> Option<ExprId> {
-        if (ty.0 as usize) >= self.expr_hot.len()
+        if self.expr_table.len == 0
+            || (ty.0 as usize) >= self.expr_hot.len()
             || (value.0 as usize) >= self.expr_hot.len()
             || (body.0 as usize) >= self.expr_hot.len()
         {
@@ -2386,7 +2387,8 @@ impl GlobalArena {
         field_idx: u32,
         struct_expr: ExprId,
     ) -> Option<ExprId> {
-        if (struct_name.0 as usize) >= self.names.len()
+        if self.expr_table.len == 0
+            || (struct_name.0 as usize) >= self.names.len()
             || (struct_expr.0 as usize) >= self.expr_hot.len()
         {
             return None;
@@ -2406,7 +2408,7 @@ impl GlobalArena {
 
     #[inline]
     pub fn lookup_mdata(&self, inner: ExprId) -> Option<ExprId> {
-        if (inner.0 as usize) >= self.expr_hot.len() {
+        if self.expr_table.len == 0 || (inner.0 as usize) >= self.expr_hot.len() {
             return None;
         }
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
@@ -2421,6 +2423,9 @@ impl GlobalArena {
 
     #[inline]
     pub fn lookup_nat_u64(&self, v: u64) -> Option<ExprId> {
+        if self.expr_table.len == 0 {
+            return None;
+        }
         let lo = v as u32;
         let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
@@ -2435,6 +2440,9 @@ impl GlobalArena {
 
     #[inline]
     pub fn lookup_nat_big(&self, v: &BigUint) -> Option<ExprId> {
+        if self.expr_table.len == 0 {
+            return None;
+        }
         if let Some(small) = v.to_u64() {
             return self.lookup_nat_u64(small);
         }
@@ -2451,6 +2459,9 @@ impl GlobalArena {
 
     #[inline]
     pub fn lookup_str(&self, s: &str) -> Option<ExprId> {
+        if self.expr_table.len == 0 {
+            return None;
+        }
         let h = hash_expr_str(s);
         let expr_hot = &self.expr_hot;
         let cold_strings = &self.cold_strings;

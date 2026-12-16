@@ -1745,12 +1745,38 @@ fn run_chunk_stage2_worker<'a>(
     unsafe_skipped: &AtomicUsize,
     trust_axioms: &AtomicUsize,
 ) -> (Result<(), (u32, KernelOutcome)>, TopKTracker) {
+    #[derive(Default)]
+    struct LocalDeclCounts {
+        safe_checked: usize,
+        unsafe_skipped: usize,
+        trust_axioms: usize,
+    }
+    impl LocalDeclCounts {
+        fn flush(
+            &self,
+            safe_checked: &AtomicUsize,
+            unsafe_skipped: &AtomicUsize,
+            trust_axioms: &AtomicUsize,
+        ) {
+            if self.safe_checked > 0 {
+                safe_checked.fetch_add(self.safe_checked, Ordering::Relaxed);
+            }
+            if self.unsafe_skipped > 0 {
+                unsafe_skipped.fetch_add(self.unsafe_skipped, Ordering::Relaxed);
+            }
+            if self.trust_axioms > 0 {
+                trust_axioms.fetch_add(self.trust_axioms, Ordering::Relaxed);
+            }
+        }
+    }
+
     let total = stage2_slice.len();
     let profile_enabled = top_k > 0;
     let mut local_top_k = TopKTracker::new(top_k);
+    let mut local_counts = LocalDeclCounts::default();
     let taper_div = workers.saturating_mul(8).max(1);
     loop {
-        if cancelled.load(Ordering::Acquire) {
+        if cancelled.load(Ordering::Relaxed) {
             break;
         }
         let cur = next.load(Ordering::Relaxed);
@@ -1766,22 +1792,22 @@ fn run_chunk_stage2_worker<'a>(
         }
         let hi = (lo + step).min(total);
         for &d_idx in &stage2_slice[lo..hi] {
-            if cancelled.load(Ordering::Acquire) {
+            if cancelled.load(Ordering::Relaxed) {
                 break;
             }
             let decl_id = DeclId(d_idx);
             tc.set_decl_context(d_idx, decl_id);
             let started = profile_enabled.then(ElapsedTimer::now);
-            let res = check_single_decl_parallel(
+            let res = check_single_decl_parallel_local(
                 env,
                 parallel_env,
                 &mut tc,
                 decl_id,
                 d_idx,
                 policy,
-                safe_checked,
-                unsafe_skipped,
-                trust_axioms,
+                &mut local_counts.safe_checked,
+                &mut local_counts.unsafe_skipped,
+                &mut local_counts.trust_axioms,
             );
             if let Some(t0) = started {
                 let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
@@ -1789,10 +1815,12 @@ fn run_chunk_stage2_worker<'a>(
             }
             if let Err(outcome) = res {
                 cancelled.store(true, Ordering::Release);
+                local_counts.flush(safe_checked, unsafe_skipped, trust_axioms);
                 return (Err((d_idx, outcome)), local_top_k);
             }
         }
     }
+    local_counts.flush(safe_checked, unsafe_skipped, trust_axioms);
     (Ok(()), local_top_k)
 }
 
@@ -1938,6 +1966,7 @@ pub fn check_arena_chunk_parallel_with_profile(
         }
         decl_idx += 1;
     }
+    drop(seen_names);
 
     let mut parallel_env = ParallelEnv::new(arena);
     let session_cache = (config.cache_shard_limit > 0).then(|| {
@@ -5123,6 +5152,44 @@ fn check_single_decl_parallel<'a>(
     unsafe_skipped: &AtomicUsize,
     trust_axioms: &AtomicUsize,
 ) -> Result<(), KernelOutcome> {
+    let mut local_safe = 0usize;
+    let mut local_unsafe = 0usize;
+    let mut local_trust = 0usize;
+    let res = check_single_decl_parallel_local(
+        env,
+        parallel_env,
+        tc,
+        decl_id,
+        cutoff,
+        policy,
+        &mut local_safe,
+        &mut local_unsafe,
+        &mut local_trust,
+    );
+    if local_safe > 0 {
+        safe_checked.fetch_add(local_safe, Ordering::Relaxed);
+    }
+    if local_unsafe > 0 {
+        unsafe_skipped.fetch_add(local_unsafe, Ordering::Relaxed);
+    }
+    if local_trust > 0 {
+        trust_axioms.fetch_add(local_trust, Ordering::Relaxed);
+    }
+    res
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_single_decl_parallel_local<'a>(
+    env: &KernelEnv<'a>,
+    parallel_env: &ParallelEnv,
+    tc: &mut TcState<'a>,
+    decl_id: DeclId,
+    cutoff: u32,
+    policy: CheckPolicy,
+    safe_checked: &mut usize,
+    unsafe_skipped: &mut usize,
+    trust_axioms: &mut usize,
+) -> Result<(), KernelOutcome> {
     let arena = env.arena;
     let map_err = |res: Result<(), KernelError>, name: NameId| -> Result<(), KernelOutcome> {
         map_kernel_outcome(arena, name, res)
@@ -5149,7 +5216,7 @@ fn check_single_decl_parallel<'a>(
                     )));
                 }
             } else if *is_unsafe {
-                unsafe_skipped.fetch_add(1, Ordering::Relaxed);
+                *unsafe_skipped += 1;
                 return Ok(());
             }
 
@@ -5161,9 +5228,9 @@ fn check_single_decl_parallel<'a>(
             map_err(infer_and_ensure_sort(env, tc, *ty), *name)?;
             tc.mark_decl_succeeded();
             if policy == CheckPolicy::OleanLibrary && env.well_known.is_decline_axiom(*name) {
-                trust_axioms.fetch_add(1, Ordering::Relaxed);
+                *trust_axioms += 1;
             }
-            safe_checked.fetch_add(1, Ordering::Relaxed);
+            *safe_checked += 1;
             Ok(())
         }
         Decl::Definition {
@@ -5185,7 +5252,7 @@ fn check_single_decl_parallel<'a>(
                 )))
             }
             (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                unsafe_skipped.fetch_add(1, Ordering::Relaxed);
+                *unsafe_skipped += 1;
                 Ok(())
             }
             (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) | (_, DefinitionSafety::Safe) => {
@@ -5196,7 +5263,7 @@ fn check_single_decl_parallel<'a>(
                 tc.prepare_for_monotonic_decl(env, level_params);
                 map_err(check_typed_value(env, tc, *name, *ty, *val, false), *name)?;
                 tc.mark_decl_succeeded();
-                safe_checked.fetch_add(1, Ordering::Relaxed);
+                *safe_checked += 1;
                 Ok(())
             }
         },
@@ -5215,7 +5282,7 @@ fn check_single_decl_parallel<'a>(
                         format!("unsafe opaque: {}", quot::name_to_string(arena, *name)),
                     )));
                 }
-                unsafe_skipped.fetch_add(1, Ordering::Relaxed);
+                *unsafe_skipped += 1;
                 return Ok(());
             }
             map_err(
@@ -5225,7 +5292,7 @@ fn check_single_decl_parallel<'a>(
             tc.prepare_for_monotonic_decl(env, level_params);
             map_err(check_typed_value(env, tc, *name, *ty, *val, false), *name)?;
             tc.mark_decl_succeeded();
-            safe_checked.fetch_add(1, Ordering::Relaxed);
+            *safe_checked += 1;
             Ok(())
         }
         Decl::Theorem {
@@ -5242,7 +5309,7 @@ fn check_single_decl_parallel<'a>(
             tc.prepare_for_monotonic_decl(env, level_params);
             map_err(check_typed_value(env, tc, *name, *ty, *val, true), *name)?;
             tc.mark_decl_succeeded();
-            safe_checked.fetch_add(1, Ordering::Relaxed);
+            *safe_checked += 1;
             Ok(())
         }
         Decl::Quot {
@@ -5273,7 +5340,7 @@ fn check_single_decl_parallel<'a>(
                 prefix_decl_name(&mut e, &quot::name_to_string(arena, *name));
                 return Err(KernelOutcome::Rejected(e));
             }
-            safe_checked.fetch_add(1, Ordering::Relaxed);
+            *safe_checked += 1;
             Ok(())
         }
         Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {

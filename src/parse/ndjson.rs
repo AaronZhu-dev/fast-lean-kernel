@@ -946,8 +946,10 @@ struct NdjsonParser {
 
 impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
-        // Heuristic pre-sizing: lean4export NDJSON averages ~52-55 bytes per expression line.
-        let est_exprs = (byte_len / 55).min(1 << 26);
+        // Heuristic pre-sizing: lean4export NDJSON averages ~52 bytes per expression line.
+        // Cap at `1 << 28` (~268M) so Mathlib (~107M exprs) reserves once without mid-parse
+        // doubling + `shrink_to_fit()` peak RSS spikes.
+        let est_exprs = (byte_len / 52).min(1 << 28);
         let est_names = (est_exprs / 8).min(1 << 20);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 19);

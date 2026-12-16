@@ -230,6 +230,13 @@ impl ScalarEvalScratch {
         self.env_map.clear();
     }
 
+    /// Release large temporary `BigUint` payloads and oversized buffers right after a run
+    /// so heavy evaluations never stay pinned across subsequent monotonic declarations.
+    pub(crate) fn release_after_run(&mut self) {
+        self.bigs.clear();
+        self.shrink_if_bloated();
+    }
+
     pub(crate) fn shrink_if_bloated(&mut self) {
         if self.cells.capacity() > 65_536 {
             self.cells = Vec::new();
@@ -237,7 +244,7 @@ impl ScalarEvalScratch {
         if self.packed.capacity() > 65_536 {
             self.packed = Vec::new();
         }
-        if self.bigs.capacity() > 4_096 {
+        if self.bigs.capacity() > 1_024 {
             self.bigs = Vec::new();
         }
         if self.args.capacity() > 8_192 {
@@ -408,6 +415,63 @@ pub(crate) fn scalar_to_nbe_val(
     }
 }
 
+/// Returns `true` iff `val` is headed by a native `Nat` arithmetic/comparison primitive
+/// (used to gate compound-vs-compound scalar observation after deep lazy-delta unfolding).
+#[inline]
+pub(crate) fn is_nat_op_candidate(env: &KernelEnv<'_>, tc: &TcState<'_>, val: ValId) -> bool {
+    match *tc.nbe.get_val(val) {
+        NbeVal::ConstLazy { name, spine, .. } | NbeVal::MemoConst { name, spine, .. } => {
+            spine != EMPTY_SPINE
+                && (env.well_known.nat_bin_op(name).is_some()
+                    || Some(name) == env.well_known.nat_succ)
+        }
+        NbeVal::Thunk { expr, lsubst, .. } => {
+            if !lsubst.is_empty() {
+                return false;
+            }
+            let mut cur = tc.pool.strip_mdata(expr);
+            let mut steps = 0usize;
+            while steps < 16 {
+                let Some(hot) = tc.pool.get_expr(cur) else {
+                    return false;
+                };
+                match hot.tag {
+                    ExprTag::App => {
+                        cur = tc.pool.strip_mdata(ExprId(hot.a));
+                        steps += 1;
+                    }
+                    ExprTag::Const => {
+                        let name = NameId(hot.a);
+                        return steps > 0
+                            && (env.well_known.nat_bin_op(name).is_some()
+                                || Some(name) == env.well_known.nat_succ);
+                    }
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::Lam
+                    | ExprTag::ForallE
+                    | ExprTag::LetE
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::Proj
+                    | ExprTag::MData
+                    | ExprTag::FVar => return false,
+                }
+            }
+            false
+        }
+        NbeVal::Sort(_)
+        | NbeVal::Lam { .. }
+        | NbeVal::Pi { .. }
+        | NbeVal::NeutralFVar { .. }
+        | NbeVal::NeutralBVar { .. }
+        | NbeVal::NeutralProj { .. }
+        | NbeVal::LitNatSmall(_)
+        | NbeVal::LitNatBig(_)
+        | NbeVal::LitStr(_) => false,
+    }
+}
+
 /// Evaluate a closed `NbeVal` to a scalar (`Nat` literal or `Bool` constructor) on demand.
 /// Returns `None` on any stuck/open/unverified/over-budget term so the caller falls back cleanly.
 pub(crate) fn eval_val_to_scalar<'a>(
@@ -425,6 +489,7 @@ pub(crate) fn eval_val_to_scalar<'a>(
         let mut vm = ScalarMachine::new(env, tc, &mut scratch, &mut prims);
         vm.translate_val(val, 0).and_then(|root| vm.run(root))
     };
+    scratch.release_after_run();
     tc.scalar_prims = prims;
     tc.scalar_scratch = scratch;
     result
@@ -1112,6 +1177,19 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         self.update = 0;
     }
 
+    /// Share evaluated WHNF results for `Thunk`, `App`, and `Proj` DAG nodes when no
+    /// outer arguments are pending on the spine (zero extra per-pop spine overhead).
+    #[inline(always)]
+    fn begin_value_update(&mut self, t: T) {
+        if self.s.args.len() == self.base {
+            if self.update != 0 {
+                self.need(Need::Memo);
+            }
+            self.s.cells[t as usize] = Cell::Busy;
+            self.update = t;
+        }
+    }
+
     #[inline]
     fn fields(&self, id: T) -> Option<(NameId, Fields)> {
         if (id & KIND) == SYM {
@@ -1262,10 +1340,8 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                 };
                 self.alloc(Cell::Lam(ExprId(hot.b), cell_env))?
             }
-            NbeVal::Sort(_)
-            | NbeVal::Pi { .. }
-            | NbeVal::NeutralFVar { .. }
-            | NbeVal::NeutralBVar { .. } => 0,
+            NbeVal::Sort(_) | NbeVal::Pi { .. } => 0,
+            NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } => return None,
         };
         self.s.val_map.insert(val, r);
         Some(r)
@@ -1826,17 +1902,36 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         if let (Some((n, a)), Some((m, b))) = (self.fields(x), self.fields(y)) {
             if n == m {
                 if let Some(did) = self.env.get_registered(self.tc.decl_cutoff, n) {
-                    if matches!(
-                        self.env.arena.get_decl(did),
+                    match self.env.arena.get_decl(did) {
                         Decl::Quot {
                             kind: QuotKind::Ctor,
                             ..
+                        } => {
+                            return match (self.element(a, 0), self.element(b, 0)) {
+                                (Some(lx), Some(ly)) => self.same_atom(lx, ly),
+                                _ => false,
+                            };
                         }
-                    ) {
-                        return match (self.element(a, 0), self.element(b, 0)) {
-                            (Some(lx), Some(ly)) => self.same_atom(lx, ly),
-                            _ => false,
-                        };
+                        Decl::Constructor(ctor)
+                            if ctor.level_params.is_empty()
+                                && ctor.num_params == 0
+                                && a.len == ctor.num_fields
+                                && b.len == ctor.num_fields =>
+                        {
+                            return a
+                                .slice(&self.s.packed)
+                                .iter()
+                                .zip(b.slice(&self.s.packed))
+                                .all(|(&l, &r)| self.same_atom(l, r));
+                        }
+                        Decl::Axiom { .. }
+                        | Decl::Definition { .. }
+                        | Decl::Theorem { .. }
+                        | Decl::Opaque { .. }
+                        | Decl::Quot { .. }
+                        | Decl::Inductive(_)
+                        | Decl::Constructor(_)
+                        | Decl::Recursor(_) => {}
                     }
                 }
             }
@@ -2474,6 +2569,17 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                                 };
                                 continue;
                             }
+                            Decl::Inductive(ind)
+                                if ind.level_params.is_empty()
+                                    && arity == 0
+                                    && self
+                                        .tc
+                                        .pool
+                                        .get_expr(self.tc.pool.strip_mdata(ind.ty))
+                                        .is_some_and(|h| h.tag == ExprTag::Sort) =>
+                            {
+                                t
+                            }
                             Decl::Inductive(ind) if ind.level_params.is_empty() && arity == 1 => {
                                 // Monomorphic `Nat -> Sort _` inductive family (e.g. `Fin n`) for `Eq.rec` K.
                                 let nat_n = self.env.well_known.nat?;
@@ -2587,23 +2693,19 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                 Atom(t) if (t & KIND) == NUM => t,
                 Atom(t) => match self.s.cells[t as usize] {
                     Cell::App(f, a) => {
+                        self.begin_value_update(t);
                         self.s.args.push(a);
                         next = Atom(f);
                         continue;
                     }
                     Cell::Proj(i, s) => {
+                        self.begin_value_update(t);
                         self.need(Need::Project(i));
                         next = Atom(s);
                         continue;
                     }
                     Cell::Thunk(e, env) => {
-                        if self.s.args.len() == self.base {
-                            if self.update != 0 {
-                                self.need(Need::Memo);
-                            }
-                            self.s.cells[t as usize] = Cell::Busy;
-                            self.update = t;
-                        }
+                        self.begin_value_update(t);
                         next = Code(e, env);
                         continue;
                     }

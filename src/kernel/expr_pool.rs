@@ -269,6 +269,7 @@ pub struct ExprPool<'a> {
     scratch_exprs: Vec<ExprHot>,
     scratch_cold_levels: Vec<LevelId>,
     scratch_cold_bignats: Vec<BigUint>,
+    scratch_cold_bignat_bytes: usize,
     scratch_cold_strings: Vec<Box<str>>,
     scratch_cold_binders: Vec<ColdBinder>,
     scratch_table: ScratchInternTable,
@@ -388,6 +389,7 @@ impl<'a> ExprPool<'a> {
             scratch_exprs: Vec::new(),
             scratch_cold_levels: Vec::new(),
             scratch_cold_bignats: Vec::new(),
+            scratch_cold_bignat_bytes: 0,
             scratch_cold_strings: Vec::new(),
             scratch_cold_binders: Vec::new(),
             scratch_table: ScratchInternTable::default(),
@@ -402,6 +404,12 @@ impl<'a> ExprPool<'a> {
         self.scratch_exprs.len()
     }
 
+    /// Total payload bytes retained in `scratch_cold_bignats`.
+    #[inline]
+    pub fn scratch_cold_bignat_bytes(&self) -> usize {
+        self.scratch_cold_bignat_bytes
+    }
+
     /// Clear all scratch expression and level allocations in O(1) (keeping Vec capacities).
     ///
     /// **INVARIANT**: Callers rolling back or clearing scratch expressions MUST also clear
@@ -410,6 +418,7 @@ impl<'a> ExprPool<'a> {
         self.scratch_exprs.clear();
         self.scratch_cold_levels.clear();
         self.scratch_cold_bignats.clear();
+        self.scratch_cold_bignat_bytes = 0;
         self.scratch_cold_strings.clear();
         self.scratch_cold_binders.clear();
         self.scratch_table.clear_o1();
@@ -945,6 +954,9 @@ impl<'a> ExprPool<'a> {
             return ExprId(slot | SCRATCH_EXPR_BIT);
         }
         let idx = self.scratch_cold_bignats.len() as u32;
+        self.scratch_cold_bignat_bytes = self
+            .scratch_cold_bignat_bytes
+            .saturating_add(((v.bits() as usize).saturating_add(7)) / 8);
         self.scratch_cold_bignats.push(v.clone());
         self.push_scratch(
             h,

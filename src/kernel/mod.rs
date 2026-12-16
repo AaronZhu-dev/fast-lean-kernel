@@ -1473,6 +1473,7 @@ pub struct TcState<'a> {
 
 impl<'a> TcState<'a> {
     const PERSIST_SCRATCH_EXPR_LIMIT: usize = 393_216;
+    const PERSIST_SCRATCH_BIGNAT_BYTES_LIMIT: usize = 24 * 1024 * 1024;
     const PERSIST_LEVEL_LIMIT: usize = 65_536;
     const PERSIST_INFER_LIMIT: usize = 393_216;
     const PERSIST_WHNF_LIMIT: usize = 262_144;
@@ -1565,7 +1566,8 @@ impl<'a> TcState<'a> {
             && self.decl_cutoff >= self.last_persist_cutoff
             && (self.decl_cutoff != u32::MAX || self.current_decl_id.0 >= self.last_persist_decl_id);
         let within_budget = self.pool.scratch_len() < Self::PERSIST_SCRATCH_EXPR_LIMIT
-            && self.pool.levels.len() < Self::PERSIST_LEVEL_LIMIT
+            && self.pool.scratch_cold_bignat_bytes() < Self::PERSIST_SCRATCH_BIGNAT_BYTES_LIMIT
+            && self.pool.levels.scratch_len() < Self::PERSIST_LEVEL_LIMIT
             && self.scratch.infer_cache.len() < Self::PERSIST_INFER_LIMIT
             && self.scratch.infer_only_cache.len() < Self::PERSIST_INFER_LIMIT
             && self.scratch.checked_binders.len() < Self::PERSIST_INFER_LIMIT
@@ -1582,6 +1584,7 @@ impl<'a> TcState<'a> {
         self.local_ctx.clear_scope();
         self.scratch.reset_for_monotonic_decl(clear_poly);
         self.nbe.reset_small_nat_arena();
+        self.scalar_scratch.shrink_if_bloated();
         if clear_poly {
             self.allowed_level_params.clear();
             self.allowed_level_params
