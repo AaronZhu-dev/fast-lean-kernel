@@ -581,6 +581,7 @@ enum ArgPlan {
 
 const RUN: usize = 8;
 const APP_SLOTS: usize = 256;
+const APP_SETS: usize = APP_SLOTS / 4;
 
 #[derive(Clone, Copy)]
 enum AppHead {
@@ -591,11 +592,57 @@ enum AppHead {
 }
 
 struct AppPlan {
-    root: ExprId,
-    standalone: bool,
     head: AppHead,
-    len: usize,
+    len: u8,
     args: [ArgPlan; RUN],
+}
+
+// Keep four conflicting applications in place. Only the order byte
+// changes on hits, never the arrays of instructions.
+struct PlanSet {
+    tags: [u32; 4],
+    order: u8,
+    plans: [Option<AppPlan>; 4],
+}
+
+impl Default for PlanSet {
+    fn default() -> Self {
+        Self { tags: [0; 4], order: 0b11_10_01_00, plans: [None, None, None, None] }
+    }
+}
+
+impl PlanSet {
+    #[inline]
+    fn lookup(
+        &mut self,
+        e: ExprId,
+        standalone: bool,
+        decode: impl FnOnce() -> Option<AppPlan>,
+    ) -> Option<&AppPlan> {
+        // The set index already identifies the low bits. Preserve all
+        // remaining bits and the argument state, reserving zero for empty.
+        let tag = ((e.0 / APP_SETS as u32) << 1) + u32::from(standalone) + 1;
+        let mut order = self.order;
+        let mut rank = 0;
+        while rank < 6 && self.tags[(order & 3) as usize] != tag {
+            order >>= 2;
+            rank += 2;
+        }
+        let idx = (order & 3) as usize;
+        if rank == 6 && self.tags[idx] != tag {
+            self.plans[idx] = Some(decode()?);
+            self.tags[idx] = tag;
+        }
+        if rank != 0 {
+            let mask = (1u8 << rank) - 1;
+            // The low pair is the most recent. Move this index to the
+            // front and shift only the more recent indices back one place.
+            self.order = (self.order & !(mask | 3 << rank))
+                | ((self.order & mask) << 2)
+                | idx as u8;
+        }
+        self.plans[idx].as_ref()
+    }
 }
 
 struct ScalarMachine<'a, 'b> {
@@ -1225,14 +1272,11 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     // after exactly RUN applications belongs to the next fuel step.
     fn decode_app(
         &mut self,
-        root: ExprId,
         standalone: bool,
         a: ExprId,
         b: ExprId,
     ) -> Option<AppPlan> {
         let mut plan = AppPlan {
-            root,
-            standalone,
             head: AppHead::Code(a),
             len: 1,
             args: [ArgPlan::Immediate(0); RUN],
@@ -1261,7 +1305,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         }
         plan.args[0] = self.decode_arg(b)?;
         let mut f = a;
-        while plan.len < RUN {
+        while (plan.len as usize) < RUN {
             f = self.tc.pool.strip_mdata(f);
             let fh = self.tc.pool.get_expr(f)?;
             if fh.flags & expr_flags::HAS_FVAR != 0 {
@@ -1269,7 +1313,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             }
             match fh.tag {
                 ExprTag::App => {
-                    plan.args[plan.len] = self.decode_arg(ExprId(fh.b))?;
+                    plan.args[plan.len as usize] = self.decode_arg(ExprId(fh.b))?;
                     plan.len += 1;
                     f = ExprId(fh.a);
                 }
@@ -2509,7 +2553,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     fn drive<const SYMBOLIC: bool>(&mut self, initial: Control) -> Option<ScalarResult> {
         // Plans observe immutable syntax and registrations for this run only.
         // Collection can move values, so read every slot again on execution.
-        let mut plans: Vec<Option<AppPlan>> = Vec::new();
+        let mut plans: Vec<PlanSet> = Vec::new();
         let batch = !SYMBOLIC;
         let mut next = initial;
 
@@ -2566,19 +2610,16 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                                 // Don't allocate a table for short reductions.
                                 let short;
                                 let plan = if self.fuel < 1024 {
-                                    short = self.decode_app(e, standalone, a, b)?;
+                                    short = self.decode_app(standalone, a, b)?;
                                     &short
                                 } else {
                                     if plans.is_empty() {
-                                        plans.resize_with(APP_SLOTS, || None);
+                                        plans.resize_with(APP_SETS, PlanSet::default);
                                     }
-                                    let slot = &mut plans[e.0 as usize & (APP_SLOTS - 1)];
-                                    match slot {
-                                        Some(p) if p.root == e && p.standalone == standalone => p,
-                                        _ => slot.insert(self.decode_app(e, standalone, a, b)?),
-                                    }
+                                    let set = &mut plans[e.0 as usize & (APP_SETS - 1)];
+                                    set.lookup(e, standalone, || self.decode_app(standalone, a, b))?
                                 };
-                                for &arg in &plan.args[..plan.len] {
+                                for &arg in &plan.args[..plan.len as usize] {
                                     let cell = self.execute_arg(arg, env)?;
                                     self.s.args.push(cell);
                                 }
@@ -5174,13 +5215,41 @@ mod tests {
     }
 
     #[test]
+    fn application_set_rejects_aliases_and_evicts_only_the_oldest_plan() {
+        let mut set = PlanSet::default();
+        let step = APP_SETS as u32;
+        let make = |i| Some(AppPlan {
+            head: AppHead::Slot(i),
+            args: [ArgPlan::Immediate(0); RUN],
+            len: 1,
+        });
+        // The first two keys differ only by the pending argument state.
+        let keys = [(0, false), (0, true), (step, true), (!(step - 1), true)];
+        for (i, &(raw, state)) in keys.iter().enumerate() {
+            assert!(set.lookup(ExprId(raw), state, || make(i as u32)).is_some());
+        }
+        for i in [2, 0, 3, 2, 0] {
+            let (raw, state) = keys[i];
+            let plan = set.lookup(ExprId(raw), state, || panic!("unexpected miss")).unwrap();
+            assert!(matches!(plan.head, AppHead::Slot(j) if j == i as u32));
+        }
+        // Failed decoding must leave even the least recent entry intact.
+        assert!(set.lookup(ExprId(2 * step), false, || None).is_none());
+        assert!(set.lookup(ExprId(0), true, || None).is_some());
+        assert!(set.lookup(ExprId(2 * step), false, || make(4)).is_some());
+        assert!(set.lookup(ExprId(keys[3].0), true, || None).is_none());
+        assert!(set.lookup(ExprId(0), false, || None).is_some());
+        assert!(set.lookup(ExprId(0), true, || None).is_some());
+        assert!(set.lookup(ExprId(step), true, || None).is_some());
+    }
+
+    #[test]
     fn decoded_application_preserves_order_batch_boundary_and_current_slots() {
         let mut a = GlobalArena::new();
         let slot = a.intern_bvar(0);
         let wide = a.intern_nat_u64(u64::MAX);
         let inner = a.intern_app(slot, wide);
         let marked = a.intern_mdata(slot);
-        let root = a.intern_app(inner, marked);
         let mut chain = slot;
         let mut left = slot;
         for _ in 0..RUN {
@@ -5192,7 +5261,7 @@ mod tests {
         let mut s = ScalarEvalScratch::default();
         let mut prims = ScalarPrimsCache::default();
         let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 4096);
-        let p = m.decode_app(root, true, inner, marked).unwrap();
+        let p = m.decode_app(true, inner, marked).unwrap();
         assert_eq!(p.len, 2);
         assert!(matches!(p.head, AppHead::Slot(0)));
         for n in [3, 17] {
@@ -5203,8 +5272,8 @@ mod tests {
             m.collect(&mut Atom(NUM)).unwrap();
         }
         assert_eq!(m.execute_arg(p.args[0], 0), None);
-        let p = m.decode_app(chain, false, left, slot).unwrap();
-        assert_eq!(p.len, RUN);
+        let p = m.decode_app(false, left, slot).unwrap();
+        assert_eq!(p.len as usize, RUN);
         assert!(matches!(p.head, AppHead::Code(e) if e == slot));
     }
 
@@ -5222,7 +5291,6 @@ mod tests {
         }
         let collision = a.intern_app(good, root);
         assert_eq!(collision.0 - root.0, APP_SLOTS as u32);
-        let malformed = a.intern_app(bad, arg);
         let penv = ParallelEnv::new(&a);
         let env = KernelEnv::new_parallel(&a, &penv, None, crate::kernel::CheckPolicy::StrictArena);
         let mut tc = TcState::new(&a);
@@ -5231,8 +5299,8 @@ mod tests {
         for cutoff in [a.decls.len() as u32, 0] {
             tc.set_decl_context(cutoff, DeclId(cutoff));
             let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 4096);
-            assert!(m.decode_app(malformed, true, bad, arg).is_none());
-            assert_eq!(m.decode_app(root, true, good, arg).is_some(), cutoff != 0);
+            assert!(m.decode_app(true, bad, arg).is_none());
+            assert_eq!(m.decode_app(true, good, arg).is_some(), cutoff != 0);
             m.fuel = 1024;
             assert_eq!(
                 m.drive::<false>(Code(collision, 0)),
