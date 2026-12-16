@@ -1331,7 +1331,7 @@ fn check_eq_and_quot_family(
     let pin_prog = PinProgram::from_arena(arena);
     let view = pin_prog.view(arena);
     let mut prim = Primitives::new(&view);
-    prim.ops.clear();
+    prim.clear_ops();
     let naturals = SharedNaturals::default();
     let mut checker = Check::new(&view, prim, &naturals);
     checker.limit = u32::MAX;
@@ -2122,7 +2122,7 @@ impl PinProgram {
                 }
                 let Some(&hot) = arena.expr_hot.get(id.0 as usize) else {
                     let e = owned.exprs.len() as E;
-                    owned.exprs.push(SrcExpr::new(TAG_BVAR, 0, 0));
+                    owned.exprs.push(SrcExpr::new(TAG_BVAR, 0, 0).raw());
                     uses.push(0);
                     expr_map.insert(id.0, e);
                     continue;
@@ -2225,7 +2225,7 @@ impl PinProgram {
                     ExprTag::MData => unreachable!(),
                 };
                 let e = owned.exprs.len() as E;
-                owned.exprs.push(src);
+                owned.exprs.push(src.raw());
                 let u = if has_arena_uses {
                     arena.expr_uses[id.0 as usize]
                 } else {
@@ -2488,7 +2488,7 @@ impl<'a> PinTc<'a> {
         expr_map: &'a FxHashMap<u32, E>,
     ) -> Self {
         let mut prim = Primitives::new(program);
-        prim.ops.clear();
+        prim.clear_ops();
         let mut c = Check::new(program, prim, naturals);
         c.limit = u32::MAX;
         c.allow_partials = false;
@@ -2502,7 +2502,7 @@ impl<'a> PinTc<'a> {
     fn enable_verified_nat_ops(&mut self, verified: &VerifiedNatOps) {
         let mut insert = |opt: Option<NameId>, op: NatOp| {
             if let Some(n) = opt {
-                self.c.prim.ops.insert(n.0, op);
+                self.c.prim.insert_op(n.0, op);
             }
         };
         insert(verified.add, NatOp::Add);

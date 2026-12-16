@@ -88,15 +88,39 @@ pub(crate) struct Primitives {
     pub(crate) no: Name,
     pub(crate) eq_refl: Name,
     pub(crate) nat_canonical: bool,
+    pub(crate) min_op: Name,
+    pub(crate) max_op: Name,
     pub(crate) ops: Map<Name, NatOp>,
 }
 
 impl Primitives {
+    #[inline(always)]
+    pub(crate) fn nat_op(&self, n: Name) -> Option<NatOp> {
+        if n < self.min_op || n > self.max_op {
+            return None;
+        }
+        self.ops.get(&n).copied()
+    }
+
+    pub(crate) fn clear_ops(&mut self) {
+        self.ops.clear();
+        self.min_op = u32::MAX;
+        self.max_op = 0;
+    }
+
+    pub(crate) fn insert_op(&mut self, n: Name, op: NatOp) {
+        self.ops.insert(n, op);
+        self.min_op = self.min_op.min(n);
+        self.max_op = self.max_op.max(n);
+    }
+
     pub(crate) fn new(p: &ProgramView<'_>) -> Self {
         let wk = &p.well_known;
         let id = |opt: Option<crate::types::NameId>| opt.map_or(0, |n| n.0);
 
         let mut ops = Map::default();
+        let mut min_op = u32::MAX;
+        let mut max_op = 0u32;
         let pairs = [
             (wk.nat_add, NatOp::Add),
             (wk.nat_sub, NatOp::Sub),
@@ -116,6 +140,8 @@ impl Primitives {
         for (opt, op) in pairs {
             if let Some(n) = opt {
                 ops.insert(n.0, op);
+                min_op = min_op.min(n.0);
+                max_op = max_op.max(n.0);
             }
         }
 
@@ -234,6 +260,8 @@ impl Primitives {
             no: id(wk.bool_false),
             eq_refl,
             nat_canonical,
+            min_op,
+            max_op,
             ops,
         }
     }
@@ -259,6 +287,9 @@ impl Check<'_> {
     }
 
     pub(crate) fn validate_nat(&mut self) -> R<()> {
+        if self.limit > self.nat_valid_after {
+            return Ok(());
+        }
         if self.prim.nat == 0 {
             return Err(V2Error::invalid(
                 "MISSING_NAT",
@@ -317,10 +348,17 @@ impl Check<'_> {
                 "Nat.succ must have signature `Nat.succ : Nat -> Nat`",
             ));
         }
+        let max_ix = self.p.by_name[self.prim.nat as usize]
+            .max(self.p.by_name[self.prim.zero as usize])
+            .max(self.p.by_name[self.prim.succ as usize]);
+        self.nat_valid_after = max_ix;
         Ok(())
     }
 
     pub(crate) fn validate_string(&mut self) -> R<()> {
+        if self.limit > self.string_valid_after {
+            return Ok(());
+        }
         if self.prim.string == 0 {
             return Err(V2Error::invalid("MISSING_STRING", "missing String type"));
         }
@@ -414,6 +452,11 @@ impl Check<'_> {
                             }
                         });
                         if ba_ok && utf8_ok {
+                            let max_ix = self.p.by_name[self.prim.string as usize]
+                                .max(self.p.by_name[ctor_name as usize])
+                                .max(self.p.by_name[ba_n as usize])
+                                .max(self.p.by_name[utf8_n as usize]);
+                            self.string_valid_after = max_ix;
                             return Ok(());
                         }
                     }
@@ -721,7 +764,7 @@ impl Check<'_> {
             self.node(f),
             Val::Const(k, 0)
                 if (n == 1 && k == self.prim.succ && k != 0)
-                    || (n == 2 && self.prim.ops.contains_key(&k))
+                    || (n == 2 && self.prim.nat_op(k).is_some())
         )
     }
 
@@ -752,7 +795,7 @@ impl Check<'_> {
         let Val::Const(k, 0) = self.node(f) else {
             return Ok(None);
         };
-        if !matches!(self.prim.ops.get(&k), Some(NatOp::Shr)) {
+        if !matches!(self.prim.nat_op(k), Some(NatOp::Shr)) {
             return Ok(None);
         }
         let Some(x) = self.number(self.slice(a)[0])? else {
@@ -850,7 +893,7 @@ impl Check<'_> {
             (Val::Const(n, 0), 2) => {
                 let a = self.slice(v)[0];
                 let b = self.slice(v)[1];
-                let Some(&op) = self.prim.ops.get(&n) else {
+                let Some(op) = self.prim.nat_op(n) else {
                     return Ok(NatStep::Fallback);
                 };
                 if matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
@@ -1116,7 +1159,7 @@ impl Check<'_> {
                         (Val::Const(n, 0), 2) => {
                             let a = self.slice(nat_v)[0];
                             let b = self.slice(nat_v)[1];
-                            let Some(&op) = self.prim.ops.get(&n) else {
+                            let Some(op) = self.prim.nat_op(n) else {
                                 if orig == 0 {
                                     return Ok(NatStep::Fallback);
                                 }
@@ -1512,7 +1555,7 @@ impl Check<'_> {
                         Val::Const(n, _) => {
                             if n == self.prim.zero
                                 || n == self.prim.succ
-                                || self.prim.ops.contains_key(&n)
+                                || self.prim.nat_op(n).is_some()
                             {
                                 continue;
                             }
@@ -1611,7 +1654,7 @@ impl Check<'_> {
                             let n = node.a();
                             if n == self.prim.zero
                                 || n == self.prim.succ
-                                || self.prim.ops.contains_key(&n)
+                                || self.prim.nat_op(n).is_some()
                             {
                                 continue;
                             }

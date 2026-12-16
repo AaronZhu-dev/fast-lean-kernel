@@ -1688,7 +1688,7 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
                 .iter()
                 .position(|d| matches!(d, Decl::Definition { .. }))
                 .unwrap();
-            a.decl_meta[idx].used_args = 0;
+            a.decl_meta[idx].used_args = 1;
         }),
         ("dup_decl.flksnap", |a: &mut GlobalArena| {
             let dup = a.decls[0].clone();

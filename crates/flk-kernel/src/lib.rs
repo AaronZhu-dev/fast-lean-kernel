@@ -462,28 +462,28 @@ impl Heap {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.val.len() > 524_288 || self.env.len() > 524_288 {
+        if self.val.len() > 1_048_576 || self.env.len() > 1_048_576 {
             *self = Self::new();
             return;
         }
         self.env.clear();
-        if self.env.capacity() > 131_072 {
-            self.env.shrink_to(16_384);
+        if self.env.capacity() > 524_288 {
+            self.env.shrink_to(32_768);
         }
         self.val.clear();
-        if self.val.capacity() > 262_144 {
-            self.val.shrink_to(32_768);
+        if self.val.capacity() > 524_288 {
+            self.val.shrink_to(65_536);
         }
         self.memo.clear();
-        if self.memo.capacity() > 262_144 {
-            self.memo.shrink_to(32_768);
+        if self.memo.capacity() > 524_288 {
+            self.memo.shrink_to(65_536);
         }
         self.args.clear();
-        if self.args.capacity() > 262_144 {
-            self.args.shrink_to(32_768);
+        if self.args.capacity() > 524_288 {
+            self.args.shrink_to(65_536);
         }
-        self.ids.clear_and_shrink(262_144);
-        self.eids.clear_and_shrink(262_144);
+        self.ids.clear_and_shrink(524_288);
+        self.eids.clear_and_shrink(524_288);
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -500,17 +500,17 @@ impl Heap {
         if self.big.capacity() > 1_024 {
             self.big.shrink_to(64);
         }
-        if self.equal.capacity() > 4_096 {
+        if self.equal.capacity() > 8_192 {
             self.equal = Map::default();
         } else {
             self.equal.clear();
         }
-        if self.checked_binders.capacity() > 4_096 {
+        if self.checked_binders.capacity() > 8_192 {
             self.checked_binders = Map::default();
         } else {
             self.checked_binders.clear();
         }
-        self.levels = Levels::new();
+        self.levels.clear();
         self.unique = 0;
         self.init();
     }
@@ -519,7 +519,6 @@ impl Heap {
     pub(crate) fn maybe_clear(&mut self) {
         if self.val.len() > 262_144
             || self.env.len() > 262_144
-            || self.eval.len() > 650_000
             || self.big_bytes > (16 << 20)
         {
             self.clear();
@@ -530,10 +529,12 @@ impl Heap {
 pub(crate) struct Check<'a> {
     pub(crate) p: &'a ProgramView<'a>,
     pub(crate) h: Heap,
-    pub(crate) compute: ComputeScratch,
+    pub(crate) compute: Option<ComputeScratch>,
     pub(crate) limit: u32,
     pub(crate) allow_partials: bool,
     pub(crate) prim: Primitives,
+    pub(crate) nat_valid_after: u32,
+    pub(crate) string_valid_after: u32,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
     pub(crate) steps: u64,
@@ -548,10 +549,12 @@ impl<'a> Check<'a> {
         Self {
             p,
             h: Heap::new(),
-            compute: ComputeScratch::default(),
+            compute: None,
             limit: 0,
             allow_partials: false,
             prim,
+            nat_valid_after: u32::MAX,
+            string_valid_after: u32::MAX,
             naturals,
             depth: 0,
             steps: 0,
@@ -1131,7 +1134,9 @@ impl<'a> Check<'a> {
 
     /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.
     fn eval_let_chain(&mut self, first_e: E, first_env: Env, first_key: Env) -> R<V> {
-        let mut chain: Vec<(E, Env, V, V)> = Vec::new();
+        let mut inline: [(E, Env, V, V); 16] = [(0, 0, 0, 0); 16];
+        let mut inline_len = 0usize;
+        let mut spill: Vec<(E, Env, V, V)> = Vec::new();
         let mut cur_e = first_e;
         let mut cur_env = first_env;
         let mut cur_key = first_key;
@@ -1140,7 +1145,7 @@ impl<'a> Check<'a> {
             if node.tag() != TAG_LET {
                 break self.eval(cur_e, cur_env)?;
             }
-            if !chain.is_empty() {
+            if inline_len > 0 {
                 cur_key = self.eval_cache_key(cur_e, cur_env);
                 let cached = self.h.eval.get(cur_e, cur_key);
                 if cached != 0 {
@@ -1156,12 +1161,22 @@ impl<'a> Check<'a> {
             })();
             self.depth -= 1;
             let (ty_v, val_v) = res?;
-            chain.push((cur_e, cur_key, ty_v, val_v));
+            let entry = (cur_e, cur_key, ty_v, val_v);
+            if inline_len < inline.len() {
+                inline[inline_len] = entry;
+                inline_len += 1;
+            } else {
+                spill.push(entry);
+            }
             cur_env = self.push(cur_env, val_v);
             cur_e = node.b();
         };
         let mut acc = tail_val;
-        for (e, k, ty_v, val_v) in chain.into_iter().rev() {
+        for (e, k, ty_v, val_v) in spill.into_iter().rev() {
+            acc = self.v(Val::Let(ty_v, val_v, acc));
+            self.h.eval.put(e, k, acc);
+        }
+        for &(e, k, ty_v, val_v) in inline[..inline_len].iter().rev() {
             acc = self.v(Val::Let(ty_v, val_v, acc));
             self.h.eval.put(e, k, acc);
         }
@@ -2441,12 +2456,79 @@ impl Drop for BarrierAbortGuard<'_> {
     }
 }
 
+#[cfg(feature = "native-io")]
+#[derive(Clone, Copy, Default)]
+struct HeavyProofHeads {
+    eq_refl: Option<u32>,
+    of_decide: Option<u32>,
+    decide: Option<u32>,
+    bv_verify: Option<u32>,
+}
+
+#[cfg(feature = "native-io")]
+impl HeavyProofHeads {
+    fn from_program(program: &ProgramView<'_>) -> Self {
+        Self {
+            eq_refl: program.well_known.eq_refl.map(|n| n.0),
+            of_decide: program
+                .arena
+                .lookup_name_path(&["of_decide_eq_true"])
+                .map(|n| n.0),
+            decide: program
+                .arena
+                .lookup_name_path(&["Decidable", "decide"])
+                .map(|n| n.0),
+            bv_verify: program
+                .arena
+                .lookup_name_path(&["Std", "Tactic", "BVDecide", "Reflect", "Bool", "verifyCert"])
+                .map(|n| n.0),
+        }
+    }
+
+    #[inline]
+    fn is_compute_proof_root(&self, program: &ProgramView<'_>, mut rhs: E) -> bool {
+        if self.eq_refl.is_none()
+            && self.of_decide.is_none()
+            && self.decide.is_none()
+            && self.bv_verify.is_none()
+        {
+            return false;
+        }
+        // Peel up to 8 outer lambdas, then up to 8 app spines to inspect the proof root head.
+        for _ in 0..8 {
+            let n = program.expr(rhs);
+            if n.tag() == TAG_LAM {
+                rhs = n.b();
+            } else {
+                break;
+            }
+        }
+        let mut cur = rhs;
+        for _ in 0..8 {
+            let n = program.expr(cur);
+            match n.tag() {
+                TAG_APP => cur = n.a(),
+                TAG_CONST => {
+                    let k = Some(n.a());
+                    return k == self.eq_refl
+                        || k == self.of_decide
+                        || k == self.decide
+                        || k == self.bv_verify;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
 /// O(1)-amortized static cost estimate for a verification group (inductive block or decl).
 #[cfg(feature = "native-io")]
 fn estimate_group_weight(
     program: &ProgramView<'_>,
     g: source::Group,
     prev_max_e: &mut u32,
+    heavy_heads: &HeavyProofHeads,
 ) -> u64 {
     let span = (g.end - g.first) as u64;
     let first = program.decls[g.first as usize];
@@ -2459,7 +2541,11 @@ fn estimate_group_weight(
         }
         DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
             cur_max_e = cur_max_e.max(rhs);
-            bonus = 4;
+            bonus = if heavy_heads.is_compute_proof_root(program, rhs) {
+                4096
+            } else {
+                4
+            };
         }
         DeclKind::Ind(ind_idx) => {
             for ix in (g.first + 1)..g.end {
@@ -2508,8 +2594,9 @@ impl DualQueuePlan {
         let mut weights = Vec::with_capacity(n);
         let mut prev_max_e = 0u32;
         let mut sum = 0u64;
+        let heavy_heads = HeavyProofHeads::from_program(program);
         for &g in groups {
-            let w = estimate_group_weight(program, g, &mut prev_max_e);
+            let w = estimate_group_weight(program, g, &mut prev_max_e, &heavy_heads);
             weights.push(w);
             sum = sum.saturating_add(w);
         }
@@ -2596,7 +2683,7 @@ fn run_dual_queue_worker(
             if g.first < h_max_decl {
                 checker.h.clear();
             }
-            h_max_decl = h_max_decl.max(g.first);
+            h_max_decl = g.first;
             ran_q1 = true;
             match checker.check_group(g) {
                 Ok(n) => checked += n,
@@ -2620,9 +2707,9 @@ fn run_dual_queue_worker(
     } else if q2_len < 16_384 {
         64
     } else {
-        2048
+        512
     };
-    let denom = workers.saturating_mul(4).max(1);
+    let denom = workers.saturating_mul(16).max(1);
     loop {
         let cur = q2_next.load(Ordering::Relaxed);
         if cur >= q2_len {

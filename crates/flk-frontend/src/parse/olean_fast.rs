@@ -703,16 +703,9 @@ impl RemapBuf {
             self.exprs.push(out);
         }
 
-        // Arity and argument-use bits are invariant under interning, but the
-        // cached body head is a shard-local NameId, just like Const expression
-        // heads. Translate it at every merge, including intermediate ranges.
-        dst.decl_meta.extend(std::mem::take(&mut src.decl_meta).into_iter().map(|DeclMeta {
-            lam_arity, used_args, body_head,
-        }| DeclMeta {
-            lam_arity,
-            used_args,
-            body_head: self.name(body_head),
-        }));
+        // `DeclMeta` is zero-initialized (unused by the v2 kernel); extend in O(n) without name remap.
+        let src_meta = std::mem::take(&mut src.decl_meta);
+        dst.decl_meta.resize(dst.decl_meta.len() + src_meta.len(), DeclMeta::default());
         let src_decls = std::mem::take(&mut src.decls);
         dst.decls.reserve(src_decls.len());
         for mut d in src_decls {
@@ -1508,23 +1501,37 @@ mod tests {
         // name layout at each level and check against the actual destination
         // names, not the source numeric IDs or the remapper's own expectations.
         for stage in 0..3 {
-            let source_head = src.get_decl_meta(src.get_decl_id(
-                src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap()).unwrap()).body_head;
+            let src_wrapper = src.get_decl(src.get_decl_id(
+                src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap()).unwrap());
+            let source_target = src.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
+            let Decl::Definition { val: src_val, .. } = *src_wrapper else {
+                panic!("wrapper must be Definition");
+            };
+            let _ = src_val;
             let mut dst = GlobalArena::new();
             for i in 0..src.names.len() + 19 {
                 dst.intern_name_str(NameId::ANONYMOUS, &format!("padding_{stage}_{i}"));
             }
             RemapBuf::new().remap_into(&mut dst, src).unwrap();
             let expected = dst.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
-            assert_ne!(source_head, expected, "test must exercise NameId relocation");
+            assert_ne!(source_target, expected, "test must exercise NameId relocation");
             let wrapper_id = dst.get_decl_id(dst.lookup_name_str(
                 NameId::ANONYMOUS, "wrapper").unwrap()).unwrap();
-            let meta = dst.get_decl_meta(wrapper_id);
-            assert_eq!(meta.body_head, expected);
-            assert_eq!((meta.lam_arity, meta.used_args), (1, 1));
+            let Decl::Definition { val, .. } = *dst.get_decl(wrapper_id) else {
+                panic!("wrapper must be Definition");
+            };
+            let lam = dst.get_expr(val);
+            assert_eq!(lam.tag, ExprTag::Lam);
+            let mdata = dst.get_expr(ExprId(lam.b));
+            assert_eq!(mdata.tag, ExprTag::MData);
+            let app = dst.get_expr(ExprId(mdata.a));
+            assert_eq!(app.tag, ExprTag::App);
+            let head = dst.get_expr(ExprId(app.a));
+            assert_eq!(head.tag, ExprTag::Const);
+            assert_eq!(NameId(head.a), expected);
             let identity_id = dst.get_decl_id(dst.lookup_name_str(
                 NameId::ANONYMOUS, "identity").unwrap()).unwrap();
-            assert_eq!(dst.get_decl_meta(identity_id).body_head, NameId::ANONYMOUS);
+            assert_eq!(dst.get_decl_meta(identity_id), DeclMeta::default());
             src = dst;
         }
     }

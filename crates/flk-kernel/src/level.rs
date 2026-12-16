@@ -86,6 +86,42 @@ impl Levels {
         s
     }
 
+    pub(crate) fn clear(&mut self) {
+        self.nodes.clear();
+        self.depth.clear();
+        self.nz.clear();
+        if self.ids.capacity() > 4_096 {
+            self.ids = Map::default();
+        } else {
+            self.ids.clear();
+        }
+        self.lists.clear();
+        self.subs.clear();
+        if self.subs_map.capacity() > 4_096 {
+            self.subs_map = Map::default();
+        } else {
+            self.subs_map.clear();
+        }
+        if self.done.capacity() > 4_096 {
+            self.done = Map::default();
+        } else {
+            self.done.clear();
+        }
+        if self.lists_done.capacity() > 4_096 {
+            self.lists_done = Map::default();
+        } else {
+            self.lists_done.clear();
+        }
+        if self.le.capacity() > 4_096 {
+            self.le = Map::default();
+        } else {
+            self.le.clear();
+        }
+        self.intern(KLevel::Zero, false); // 0 = Zero
+        self.succ(0); // 1 = Succ(Zero)
+        self.bind(0, 0); // sub 0 = empty substitution
+    }
+
     #[inline]
     pub(crate) fn view_node(&self, u: U) -> LevelView {
         match self.nodes[u as usize] {
@@ -392,6 +428,7 @@ impl Levels {
         let r = match (self.nodes[a as usize], self.nodes[b as usize]) {
             (KLevel::Succ(_), KLevel::Succ(_)) => unreachable!("Succ pair peeled above"),
             (KLevel::Max(x, y), _) => self.leq(x, b)? && self.leq(y, b)?,
+            (_, KLevel::Succ(y)) if a == y => true,
             (_, KLevel::Max(x, y)) if a == x || a == y => true,
             (_, KLevel::IMax(_, y)) if a == y => true,
             (
@@ -461,17 +498,18 @@ impl Levels {
         seen: &mut Map<U, u32>,
     ) -> R<u32> {
         let mut stack: Vec<(U, bool)> = vec![(root, false)];
+        let mut chain: Vec<U> = Vec::new();
         while let Some((a, post)) = stack.pop() {
             if seen.contains_key(&a) {
                 continue;
             }
             if !post {
                 let mut cur = a;
-                let mut chain: Vec<U> = Vec::new();
+                chain.clear();
                 loop {
                     if seen.contains_key(&cur) {
                         let mut v = seen[&cur];
-                        for node_id in chain.into_iter().rev() {
+                        for &node_id in chain.iter().rev() {
                             v += 1;
                             seen.insert(node_id, v);
                         }
@@ -485,7 +523,7 @@ impl Levels {
                         KLevel::Zero => {
                             seen.insert(cur, 0);
                             let mut v = 0;
-                            for node_id in chain.into_iter().rev() {
+                            for &node_id in chain.iter().rev() {
                                 v += 1;
                                 seen.insert(node_id, v);
                             }
@@ -495,14 +533,14 @@ impl Levels {
                             let mut v = u32::from(known.contains(&(n, true)))
                                 + if high == Some(n) { HIGH_VALUE } else { 0 };
                             seen.insert(cur, v);
-                            for node_id in chain.into_iter().rev() {
+                            for &node_id in chain.iter().rev() {
                                 v += 1;
                                 seen.insert(node_id, v);
                             }
                             break;
                         }
                         KLevel::Max(x, y) | KLevel::IMax(x, y) => {
-                            for node_id in chain {
+                            for &node_id in &chain {
                                 stack.push((node_id, true));
                             }
                             stack.push((cur, true));
@@ -547,43 +585,44 @@ impl Levels {
         seen: &mut Map<U, PosState>,
     ) -> R<PosState> {
         let mut stack: Vec<(U, bool)> = vec![(root, false)];
+        let mut imax_chain: Vec<U> = Vec::new();
         while let Some((mut a, post)) = stack.pop() {
             if seen.contains_key(&a) {
                 continue;
             }
             if !post {
-                let mut imax_chain: Vec<U> = Vec::new();
+                imax_chain.clear();
                 loop {
                     if a == 0 {
-                        for id in imax_chain {
+                        for &id in &imax_chain {
                             seen.insert(id, PosState::Zero);
                         }
                         seen.insert(0, PosState::Zero);
                         break;
                     }
                     if self.nonzero(a) {
-                        for id in imax_chain {
+                        for &id in &imax_chain {
                             seen.insert(id, PosState::Positive);
                         }
                         seen.insert(a, PosState::Positive);
                         break;
                     }
                     if let Some(&st) = seen.get(&a) {
-                        for id in imax_chain {
+                        for &id in &imax_chain {
                             seen.insert(id, st);
                         }
                         break;
                     }
                     match self.nodes[a as usize] {
                         KLevel::Zero => {
-                            for id in imax_chain {
+                            for &id in &imax_chain {
                                 seen.insert(id, PosState::Zero);
                             }
                             seen.insert(a, PosState::Zero);
                             break;
                         }
                         KLevel::Succ(_) => {
-                            for id in imax_chain {
+                            for &id in &imax_chain {
                                 seen.insert(id, PosState::Positive);
                             }
                             seen.insert(a, PosState::Positive);
@@ -595,7 +634,7 @@ impl Levels {
                                 Some((_, false)) => PosState::Zero,
                                 Some((_, true)) => PosState::Positive,
                             };
-                            for id in imax_chain {
+                            for &id in &imax_chain {
                                 seen.insert(id, st);
                             }
                             seen.insert(a, st);
@@ -606,7 +645,7 @@ impl Levels {
                             a = y;
                         }
                         KLevel::Max(x, y) => {
-                            for id in imax_chain {
+                            for &id in &imax_chain {
                                 stack.push((id, true));
                             }
                             stack.push((a, true));

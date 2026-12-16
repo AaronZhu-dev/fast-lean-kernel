@@ -44,6 +44,7 @@ impl Fingerprint for Val {
 #[derive(Default)]
 pub(crate) struct Index {
     entries: Vec<u64>,
+    len: usize,
     shift: u32,
 }
 
@@ -69,6 +70,7 @@ impl Index {
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
+        self.len = 0;
         if self.entries.len() > max_len {
             self.entries = Vec::new();
             self.shift = 0;
@@ -79,6 +81,7 @@ impl Index {
 
     pub(crate) fn drop_storage(&mut self) {
         self.entries = Vec::new();
+        self.len = 0;
         self.shift = 0;
     }
 
@@ -94,7 +97,7 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        if next_id * 4 >= self.entries.len() * 3 {
+        if (self.len + 1) * 4 >= self.entries.len() * 3 {
             self.grow();
         }
         let mask = self.entries.len() - 1;
@@ -103,6 +106,7 @@ impl Index {
             let slot = self.entries[pos];
             if slot == 0 {
                 self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
+                self.len += 1;
                 return None;
             }
             if (slot as u32) == hash && same((slot >> 32) as usize) {
@@ -130,6 +134,7 @@ impl Index {
             }
             pos = (pos + 1) & mask;
         }
+        self.len = self.len.saturating_sub(1);
         let mut hole = pos;
         let mut cur = (hole + 1) & mask;
         loop {
@@ -150,22 +155,34 @@ impl Index {
     }
 }
 
+/// 16-byte cache-line-aligned direct-mapped evaluation cache entry (`4` entries per 64B line,
+/// zero cache-line straddling, O(1) generation-stamped invalidation).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
+struct ValueCacheEntry {
+    a: u32,
+    b: u32,
+    v: V,
+    gen: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<ValueCacheEntry>() == 16);
+
 /// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
-/// Packed `[a, b, v]` (`12 B`, align 4) avoids 4B/slot `(u64, u32)` tail padding AND keeps
-/// key + value in one cache line (`2^18 * 12 B = 3.0 MiB` per worker).
+/// Uses a generation stamp so `Heap::clear()` invalidates in O(1) without a 4 MiB `memset`.
 pub(crate) struct ValueCache {
-    slots: Box<[[u32; 3]; 1 << Self::BITS]>,
-    writes: usize,
+    slots: Box<[ValueCacheEntry; 1 << Self::BITS]>,
+    gen: u32,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![[0u32; 3]; 1 << Self::BITS]
+            slots: vec![ValueCacheEntry::default(); 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed ValueCache slot count"),
-            writes: 0,
+            gen: 1,
         }
     }
 }
@@ -181,9 +198,9 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn get(&self, a: u32, b: u32) -> V {
-        let [ka, kb, v] = self.slots[Self::pos(a, b)];
-        if ka == a && kb == b {
-            v
+        let e = self.slots[Self::pos(a, b)];
+        if e.gen == self.gen && e.a == a && e.b == b {
+            e.v
         } else {
             0
         }
@@ -191,17 +208,20 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
-        self.writes += 1;
-        self.slots[Self::pos(a, b)] = [a, b, v];
+        self.slots[Self::pos(a, b)] = ValueCacheEntry {
+            a,
+            b,
+            v,
+            gen: self.gen,
+        };
     }
 
+    #[inline]
     pub(crate) fn clear(&mut self) {
-        self.slots.fill([0, 0, 0]);
-        self.writes = 0;
-    }
-
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.writes
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(ValueCacheEntry::default());
+            self.gen = 1;
+        }
     }
 }

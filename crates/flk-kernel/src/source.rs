@@ -61,31 +61,42 @@ pub(crate) const HIGH_USE: u16 = expr_uses::HIGH;
 pub(crate) const OPEN_LEVELS: u16 = expr_uses::OPEN_LEVELS;
 pub(crate) const BVAR_MASK: u16 = expr_uses::LOW_MASK | expr_uses::HIGH;
 
-/// Compact 8-byte hot source expression node.
+/// Compact 8-byte hot source expression node (packed in a single `u64` so
+/// `OwnedProgram::exprs: Vec<u64>` allocates via OS demand-zero CoW pages).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct SrcExpr(pub(crate) u32, pub(crate) u32);
+pub(crate) struct SrcExpr(pub(crate) u64);
 
 const _: () = assert!(std::mem::size_of::<SrcExpr>() == 8);
 
 impl SrcExpr {
     #[inline(always)]
     pub(crate) const fn new(tag: u32, a: u32, b: u32) -> Self {
-        Self((tag << 28) | (a & A_MASK), b)
+        Self((((tag << 28) | (a & A_MASK)) as u64) | ((b as u64) << 32))
+    }
+
+    #[inline(always)]
+    pub(crate) const fn raw(self) -> u64 {
+        self.0
+    }
+
+    #[inline(always)]
+    pub(crate) const fn from_raw(raw: u64) -> Self {
+        Self(raw)
     }
 
     #[inline(always)]
     pub(crate) const fn tag(self) -> u32 {
-        self.0 >> 28
+        (self.0 as u32) >> 28
     }
 
     #[inline(always)]
     pub(crate) const fn a(self) -> u32 {
-        self.0 & A_MASK
+        (self.0 as u32) & A_MASK
     }
 
     #[inline(always)]
     pub(crate) const fn b(self) -> u32 {
-        self.1
+        (self.0 >> 32) as u32
     }
 }
 
@@ -220,6 +231,24 @@ impl Lists {
         self.items.shrink_to_fit();
         self.spans.shrink_to_fit();
     }
+
+    /// Clear all interned lists in-place while preserving moderate reusable capacity.
+    pub(crate) fn clear(&mut self) {
+        self.items.clear();
+        if self.items.capacity() > 65_536 {
+            self.items.shrink_to(4_096);
+        }
+        self.spans.clear();
+        if self.spans.capacity() > 16_384 {
+            self.spans.shrink_to(1_024);
+        }
+        self.spans.push((0, 0));
+        self.index.clear_and_shrink(32_768);
+        if self.singletons.capacity() > 65_536 {
+            self.singletons.truncate(4_096);
+            self.singletons.shrink_to(4_096);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -333,7 +362,7 @@ pub(crate) struct SyncWaveDelta {
 /// Owned, incrementally extendable hot source tables for `kernel_v2`.
 /// Shared by both one-shot `check_arena_v2` and multi-wave `StreamingV2Session`.
 pub(crate) struct OwnedProgram {
-    pub(crate) exprs: Vec<SrcExpr>,
+    pub(crate) exprs: Vec<u64>,
     pub(crate) lets: Vec<(E, E)>,
     pub(crate) projs: Vec<(Name, u32)>,
     pub(crate) nat64s: Vec<u64>,
@@ -358,6 +387,7 @@ pub(crate) struct OwnedProgram {
     pub(crate) synced_exprs: usize,
     pub(crate) synced_decls: usize,
     pub(crate) synced_blocks: usize,
+    pub(crate) has_any_mdata: bool,
     pub(crate) cached_well_known: WellKnownNames,
     pub(crate) cached_type_anns: [Option<Name>; 4],
     pub(crate) cached_wk_names_len: usize,
@@ -367,7 +397,7 @@ pub(crate) struct ProgramView<'a> {
     pub(crate) owned: &'a OwnedProgram,
     pub(crate) arena: &'a GlobalArena,
     /// Direct slice caches eliminating double indirection through `owned` on the hottest reads.
-    pub(crate) exprs: &'a [SrcExpr],
+    pub(crate) exprs: &'a [u64],
     pub(crate) decls: &'a [DeclEntry],
     pub(crate) by_name: &'a [u32],
     pub(crate) uses: Cow<'a, [u16]>,
@@ -555,7 +585,7 @@ pub(crate) fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
     )
 }
 
-fn compute_uses_fallback(exprs: &[SrcExpr], lets: &[(E, E)], levels: &[LevelNode], lists: &Lists) -> Vec<u16> {
+fn compute_uses_fallback(exprs: &[u64], lets: &[(E, E)], levels: &[LevelNode], lists: &Lists) -> Vec<u16> {
     let mut level_open = vec![false; levels.len()];
     for (i, &ln) in levels.iter().enumerate() {
         level_open[i] = match ln {
@@ -585,7 +615,7 @@ fn compute_uses_fallback(exprs: &[SrcExpr], lets: &[(E, E)], levels: &[LevelNode
                 }
                 visited[i] = 1;
                 stack.push((i, true));
-                let node = exprs[i];
+                let node = SrcExpr::from_raw(exprs[i]);
                 match node.tag() {
                     TAG_APP | TAG_LAM | TAG_PI => {
                         let a = node.a() as usize;
@@ -614,7 +644,7 @@ fn compute_uses_fallback(exprs: &[SrcExpr], lets: &[(E, E)], levels: &[LevelNode
                     _ => {}
                 }
             } else {
-                let node = exprs[i];
+                let node = SrcExpr::from_raw(exprs[i]);
                 uses[i] = match node.tag() {
                     TAG_BVAR => expr_uses::bvar(node.b()),
                     TAG_SORT => {
@@ -717,6 +747,7 @@ impl OwnedProgram {
             synced_exprs: 0,
             synced_decls: 0,
             synced_blocks: 0,
+            has_any_mdata: false,
             cached_well_known: WellKnownNames::default(),
             cached_type_anns: [None; 4],
             cached_wk_names_len: 0,
@@ -834,8 +865,9 @@ impl OwnedProgram {
         self.lists.ensure_singletons(num_levels);
         let reserved_singletons = self.lists.singletons.len();
 
-        // Allocate via OS zero-page CoW so page faults happen in parallel across workers.
-        let mut exprs = vec![SrcExpr(0, 0); n];
+        // Allocate via OS demand-zero CoW (`vec![0u64; n]` routes to `alloc_zeroed`)
+        // so page faults happen in parallel across workers instead of single-core memset.
+        let mut exprs = vec![0u64; n];
         let eff = workers.min(16).min(n / 16_384).max(1);
         let chunk_len = n.div_ceil(eff);
 
@@ -878,7 +910,7 @@ impl OwnedProgram {
                     for (off, (&hot, dst)) in hot_slice.iter().zip(out_slice.iter_mut()).enumerate()
                     {
                         let idx = base_idx + off;
-                        *dst = match hot.tag {
+                        let src_expr = match hot.tag {
                             ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
                             ExprTag::Sort => {
                                 if (hot.a as usize) >= num_levels {
@@ -1031,6 +1063,7 @@ impl OwnedProgram {
                             }
                             ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
                         };
+                        *dst = src_expr.raw();
                     }
                     Ok(out)
                 }));
@@ -1128,32 +1161,33 @@ impl OwnedProgram {
                 scope.spawn(move || {
                     if patch.let_base != 0 {
                         for &off in &chunk.let_pos {
-                            let cur = out_slice[off as usize];
+                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] =
-                                SrcExpr::new(TAG_LET, cur.a() + patch.let_base, cur.b());
+                                SrcExpr::new(TAG_LET, cur.a() + patch.let_base, cur.b()).raw();
                         }
                     }
                     if patch.proj_base != 0 {
                         for &off in &chunk.proj_pos {
-                            let cur = out_slice[off as usize];
+                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] =
-                                SrcExpr::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b());
+                                SrcExpr::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b()).raw();
                         }
                     }
                     if patch.nat64_base != 0 {
                         for &off in &chunk.nat64_pos {
-                            let cur = out_slice[off as usize];
+                            let cur = SrcExpr::from_raw(out_slice[off as usize]);
                             out_slice[off as usize] = SrcExpr::new(
                                 TAG_NAT,
                                 NAT_TABLE_U64,
                                 cur.b() + patch.nat64_base,
-                            );
+                            )
+                            .raw();
                         }
                     }
                     for &(off, local_id) in &chunk.const2_pos {
-                        let cur = out_slice[off as usize];
+                        let cur = SrcExpr::from_raw(out_slice[off as usize]);
                         let gid = patch.list_remap[local_id as usize];
-                        out_slice[off as usize] = SrcExpr::new(TAG_CONST, cur.a(), gid);
+                        out_slice[off as usize] = SrcExpr::new(TAG_CONST, cur.a(), gid).raw();
                     }
                     if has_mdata {
                         let resolve = |id: u32| -> u32 {
@@ -1163,19 +1197,20 @@ impl OwnedProgram {
                                 id
                             }
                         };
-                        for cur in out_slice.iter_mut() {
+                        for slot in out_slice.iter_mut() {
+                            let cur = SrcExpr::from_raw(*slot);
                             match cur.tag() {
                                 TAG_APP | TAG_LAM | TAG_PI => {
                                     let a = resolve(cur.a());
                                     let b = resolve(cur.b());
                                     if a != cur.a() || b != cur.b() {
-                                        *cur = SrcExpr::new(cur.tag(), a, b);
+                                        *slot = SrcExpr::new(cur.tag(), a, b).raw();
                                     }
                                 }
                                 TAG_LET | TAG_PROJ => {
                                     let b = resolve(cur.b());
                                     if b != cur.b() {
-                                        *cur = SrcExpr::new(cur.tag(), cur.a(), b);
+                                        *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
                                     }
                                 }
                                 _ => {}
@@ -1199,6 +1234,7 @@ impl OwnedProgram {
                 let inner = mdata_target[&idx];
                 exprs[idx as usize] = exprs[inner as usize];
             }
+            self.has_any_mdata = true;
         }
 
         self.exprs = exprs;
@@ -1393,12 +1429,15 @@ impl OwnedProgram {
                 }
                 ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
             };
-            self.exprs.push(src);
+            self.exprs.push(src.raw());
         }
 
         // Canonically rewrite children pointing to `MData` so `ExprId` pointer equality
         // and `ValueCache` keys never fragment across `MData` wrappers.
-        if !mdata_indices.is_empty() || start > 0 {
+        if !mdata_indices.is_empty() {
+            self.has_any_mdata = true;
+        }
+        if !mdata_indices.is_empty() || self.has_any_mdata {
             let strip_if_mdata = |id: u32| -> R<u32> {
                 if arena.expr_hot[id as usize].tag == ExprTag::MData {
                     let inner = strip_mdata(arena, id)?;
@@ -1413,19 +1452,20 @@ impl OwnedProgram {
                     Ok(id)
                 }
             };
-            for cur in &mut self.exprs[start..n] {
+            for slot in &mut self.exprs[start..n] {
+                let cur = SrcExpr::from_raw(*slot);
                 match cur.tag() {
                     TAG_APP | TAG_LAM | TAG_PI => {
                         let a = strip_if_mdata(cur.a())?;
                         let b = strip_if_mdata(cur.b())?;
                         if a != cur.a() || b != cur.b() {
-                            *cur = SrcExpr::new(cur.tag(), a, b);
+                            *slot = SrcExpr::new(cur.tag(), a, b).raw();
                         }
                     }
                     TAG_LET | TAG_PROJ => {
                         let b = strip_if_mdata(cur.b())?;
                         if b != cur.b() {
-                            *cur = SrcExpr::new(cur.tag(), cur.a(), b);
+                            *slot = SrcExpr::new(cur.tag(), cur.a(), b).raw();
                         }
                     }
                     _ => {}
@@ -2154,8 +2194,8 @@ impl OwnedProgram {
     }
 
     pub(crate) fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
-        let uses: Cow<'a, [u16]> = if arena.expr_uses.len() == self.exprs.len() {
-            Cow::Borrowed(&arena.expr_uses)
+        let uses: Cow<'a, [u16]> = if arena.expr_uses.len() >= self.exprs.len() {
+            Cow::Borrowed(&arena.expr_uses[..self.exprs.len()])
         } else {
             Cow::Owned(compute_uses_fallback(
                 &self.exprs,
@@ -2212,7 +2252,7 @@ impl OwnedProgram {
 impl<'a> ProgramView<'a> {
     #[inline(always)]
     pub(crate) fn expr(&self, e: E) -> SrcExpr {
-        self.exprs[e as usize]
+        SrcExpr::from_raw(self.exprs[e as usize])
     }
 
     #[inline(always)]

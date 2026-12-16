@@ -1331,19 +1331,7 @@ impl GlobalArena {
             if (parts.decl_meta[i].body_head.0 as usize) >= n_names {
                 return Err(bad("invalid decl_meta body_head index in snapshot"));
             }
-            let expected_meta = match d {
-                Decl::Definition { val, .. } => {
-                    Self::compute_decl_meta_from_exprs(&parts.expr_hot, *val)
-                }
-                Decl::Axiom { .. }
-                | Decl::Theorem { .. }
-                | Decl::Opaque { .. }
-                | Decl::Quot { .. }
-                | Decl::Inductive(_)
-                | Decl::Constructor(_)
-                | Decl::Recursor(_) => DeclMeta::default(),
-            };
-            if parts.decl_meta[i] != expected_meta {
+            if parts.decl_meta[i] != DeclMeta::default() {
                 return Err(bad("snapshot decl_meta mismatch recomputed value"));
             }
             if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
@@ -1425,11 +1413,19 @@ impl GlobalArena {
         })
     }
 
-    /// Release `expr_hot` and all expression lookup tables once expressions have been lowered
-    /// into compact 8-byte `SrcExpr` tables for one-shot verification.
+    /// Release `expr_hot`, cold binder/level tables, declaration tables, and all expression
+    /// lookup tables once expressions and declarations have been lowered into `OwnedProgram`
+    /// for one-shot consuming verification.
     pub fn release_expr_hot_and_tables(&mut self) {
         self.drop_expr_intern_tables();
         self.expr_hot = Vec::new();
+        self.cold_binders = Vec::new();
+        self.cold_levels = Vec::new();
+        self.decls = Vec::new();
+        self.decl_by_name = FxHashMap::default();
+        self.decl_meta = Vec::new();
+        self.inductive_blocks = Vec::new();
+        self.extra_theorems = Vec::new();
     }
 
     /// Fast iterative structural alpha-equivalence within the same `GlobalArena`
@@ -3283,16 +3279,13 @@ impl GlobalArena {
     // Declarations & Precomputed `used_args`
     // -------------------------------------------------------------------------
 
-    /// Append a declaration, compute its `DeclMeta` (for `Definition`), and index its first occurrence in `decl_by_name`.
+    /// Append a declaration and index its first occurrence in `decl_by_name`.
+    /// `DeclMeta` is zero-initialized (unused by the unified v2 kernel).
     pub fn push_decl(&mut self, decl: Decl) -> DeclId {
-        let meta = match &decl {
-            Decl::Definition { val, .. } => self.compute_decl_meta(*val),
-            Decl::Axiom { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => DeclMeta::default(),
-        };
         let id = DeclId(self.decls.len() as u32);
         let name = decl.name();
         self.decls.push(decl);
-        self.decl_meta.push(meta);
+        self.decl_meta.push(DeclMeta::default());
         // Keep the first occurrence so Role 3 (`decl.rs`) can detect duplicate decl names cleanly.
         self.decl_by_name.entry(name).or_insert(id);
         id
@@ -3333,161 +3326,6 @@ impl GlobalArena {
         };
         self.inductive_blocks.push(span);
         span
-    }
-
-    /// Compute leading lambda arity, `body_head`, and conservative `used_args` bitmask (iterative, DAG-safe).
-    fn compute_decl_meta(&self, expr: ExprId) -> DeclMeta {
-        Self::compute_decl_meta_from_exprs(&self.expr_hot, expr)
-    }
-
-    fn compute_decl_meta_from_exprs(expr_hot: &[ExprHot], mut expr: ExprId) -> DeclMeta {
-        let mut arity: u16 = 0;
-        let mut body_after_64 = expr;
-        let mut peel_steps: usize = 0;
-        let max_peel_steps = expr_hot.len().saturating_add(1);
-        loop {
-            if peel_steps >= max_peel_steps {
-                break;
-            }
-            let Some(&hot) = expr_hot.get(expr.0 as usize) else {
-                break;
-            };
-            peel_steps += 1;
-            match hot.tag {
-                ExprTag::Lam => {
-                    if arity == u16::MAX {
-                        break;
-                    }
-                    arity += 1;
-                    expr = ExprId(hot.b);
-                    if arity <= 64 {
-                        body_after_64 = expr;
-                    }
-                }
-                ExprTag::MData => {
-                    expr = ExprId(hot.a);
-                    if arity < 64 {
-                        body_after_64 = expr;
-                    }
-                }
-                ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
-            }
-        }
-
-        // After peeling all leading Lam / MData nodes, strip MData and follow App.a to the head.
-        let mut head_expr = expr;
-        let mut body_head = NameId::ANONYMOUS;
-        let mut head_steps: usize = 0;
-        while head_steps < max_peel_steps {
-            let Some(&hot) = expr_hot.get(head_expr.0 as usize) else {
-                break;
-            };
-            head_steps += 1;
-            match hot.tag {
-                ExprTag::MData | ExprTag::App => {
-                    head_expr = ExprId(hot.a);
-                }
-                ExprTag::Const => {
-                    body_head = NameId(hot.a);
-                    break;
-                }
-                ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
-            }
-        }
-
-        let tracked = (arity as u32).min(64);
-        if tracked == 0 {
-            return DeclMeta {
-                lam_arity: 0,
-                used_args: 0,
-                body_head,
-            };
-        }
-        let full_mask: u64 = if tracked == 64 {
-            u64::MAX
-        } else {
-            (1u64 << tracked) - 1
-        };
-
-        let mut used: u64 = 0;
-        let mut stack: Vec<(ExprId, u32)> = Vec::with_capacity(32);
-        stack.push((body_after_64, 0));
-
-        // Lazy visited set & step cap prevent exponential blowup on heavily shared DAGs.
-        const VISIT_SET_THRESHOLD: usize = 64;
-        const MAX_STEPS: usize = 2048;
-        let mut visited: Option<FxHashSet<(u32, u32)>> = None;
-        let mut steps: usize = 0;
-
-        while let Some((cur, depth)) = stack.pop() {
-            let Some(&hot) = expr_hot.get(cur.0 as usize) else {
-                continue;
-            };
-            // O(1) subtree pruning via precomputed `loose_bvar_range`!
-            if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
-                continue;
-            }
-            steps += 1;
-            if steps > MAX_STEPS {
-                // Conservative fallback: mark all tracked args as potentially used.
-                return DeclMeta {
-                    lam_arity: arity,
-                    used_args: full_mask,
-                    body_head,
-                };
-            }
-            if steps > VISIT_SET_THRESHOLD {
-                let set = visited.get_or_insert_with(FxHashSet::default);
-                if !set.insert((cur.0, depth)) {
-                    continue;
-                }
-            }
-
-            match hot.tag {
-                ExprTag::BVar => {
-                    if hot.a >= depth {
-                        let rel = hot.a - depth;
-                        if rel < tracked {
-                            let arg_idx = (tracked - 1) - rel;
-                            used |= 1u64 << arg_idx;
-                            if used == full_mask {
-                                break;
-                            }
-                        }
-                    }
-                }
-                ExprTag::App => {
-                    stack.push((ExprId(hot.b), depth));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Lam | ExprTag::ForallE => {
-                    stack.push((ExprId(hot.b), depth.saturating_add(1)));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::LetE => {
-                    stack.push((ExprId(hot.c), depth.saturating_add(1)));
-                    stack.push((ExprId(hot.b), depth));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Proj => {
-                    stack.push((ExprId(hot.c), depth));
-                }
-                ExprTag::MData => {
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Sort
-                | ExprTag::Const
-                | ExprTag::LitNat
-                | ExprTag::LitStr
-                | ExprTag::FVar => {}
-            }
-        }
-
-        DeclMeta {
-            lam_arity: arity,
-            used_args: used,
-            body_head,
-        }
     }
 
     #[inline]
@@ -4095,8 +3933,7 @@ mod tests {
             all: Box::new([nf]),
         });
         let meta = arena.get_decl_meta(did);
-        assert_eq!(meta.lam_arity, 3);
-        assert_eq!(meta.used_args, 0b001);
+        assert_eq!(meta, DeclMeta::default());
         assert_eq!(arena.get_decl_id(nf), Some(did));
         assert_eq!(arena.get_decl(did).name(), nf);
     }
@@ -4181,73 +4018,21 @@ mod tests {
     }
 
     #[test]
-    fn decl_meta_body_head_handles_lams_mdata_apps_and_non_const_heads() {
+    fn decl_meta_is_zero_initialized_in_v2() {
         let mut arena = GlobalArena::new();
-        let n_rec = arena.intern_name_str(NameId::ANONYMOUS, "Bool.rec");
         let n_d1 = arena.intern_name_str(NameId::ANONYMOUS, "d1");
-        let n_d2 = arena.intern_name_str(NameId::ANONYMOUS, "d2");
-        let n_d3 = arena.intern_name_str(NameId::ANONYMOUS, "d3");
         let n_d4 = arena.intern_name_str(NameId::ANONYMOUS, "d4");
         let prop = arena.intern_sort(LevelId::ZERO);
-        let b0 = arena.intern_bvar(0);
-        let c_rec = arena.intern_const(n_rec, &[]);
-
-        // Case 1: 0 leading lambdas, MData + App spine -> Const head
-        let md_rec = arena.intern_mdata(c_rec);
-        let app1 = arena.intern_app(md_rec, prop);
-        let app2 = arena.intern_app(app1, prop);
-        let md_app2 = arena.intern_mdata(app2);
         let d1 = arena.push_decl(Decl::Definition {
             name: n_d1,
             level_params: Box::new([]),
             ty: prop,
-            val: md_app2,
+            val: prop,
             hints: ReducibilityHints::Regular(1),
             safety: DefinitionSafety::Safe,
             all: Box::new([n_d1]),
         });
-        let m1 = arena.get_decl_meta(d1);
-        assert_eq!(m1.lam_arity, 0);
-        assert_eq!(m1.body_head, n_rec);
-
-        // Case 2: leading MData + Lam + MData + Lam + App(MData(Const), #0) -> Const head
-        let app_b0 = arena.intern_app(md_rec, b0);
-        let inner_md = arena.intern_mdata(app_b0);
-        let lam_inner = arena.intern_lam(NameId::ANONYMOUS, prop, inner_md, BinderInfo::Default);
-        let mid_md = arena.intern_mdata(lam_inner);
-        let lam_outer = arena.intern_lam(NameId::ANONYMOUS, prop, mid_md, BinderInfo::Default);
-        let outer_md = arena.intern_mdata(lam_outer);
-        let d2 = arena.push_decl(Decl::Definition {
-            name: n_d2,
-            level_params: Box::new([]),
-            ty: prop,
-            val: outer_md,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n_d2]),
-        });
-        let m2 = arena.get_decl_meta(d2);
-        assert_eq!(m2.lam_arity, 2);
-        assert_eq!(m2.used_args, 0b10);
-        assert_eq!(m2.body_head, n_rec);
-
-        // Case 3: non-Const head (`fun x => x prop`) -> NameId::ANONYMOUS
-        let bvar_app = arena.intern_app(b0, prop);
-        let lam_bvar = arena.intern_lam(NameId::ANONYMOUS, prop, bvar_app, BinderInfo::Default);
-        let d3 = arena.push_decl(Decl::Definition {
-            name: n_d3,
-            level_params: Box::new([]),
-            ty: prop,
-            val: lam_bvar,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n_d3]),
-        });
-        let m3 = arena.get_decl_meta(d3);
-        assert_eq!(m3.lam_arity, 1);
-        assert_eq!(m3.body_head, NameId::ANONYMOUS);
-
-        // Case 4: Non-Definition decl gets DeclMeta::default() with body_head == ANONYMOUS
+        assert_eq!(arena.get_decl_meta(d1), DeclMeta::default());
         let d4 = arena.push_decl(Decl::Axiom {
             name: n_d4,
             level_params: Box::new([]),

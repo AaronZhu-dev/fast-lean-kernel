@@ -561,6 +561,8 @@ impl Check<'_> {
         let mut spec_failed = false;
         let mut path_buf = [(0u32, 0u32); 32];
         let mut path_len = 0usize;
+        let mut prev_a: V = 0;
+        let mut prev_b: V = 0;
 
         loop {
             if a == b || path_buf[..path_len].iter().rev().any(|&(l, r)| l == b || r == a) {
@@ -586,6 +588,8 @@ impl Check<'_> {
                     proof_tested = false;
                     observed = false;
                     path_len = 0;
+                    prev_a = 0;
+                    prev_b = 0;
                     continue;
                 }
                 (Val::App(f, ..), Val::App(g, ..))
@@ -618,24 +622,32 @@ impl Check<'_> {
                 _ => {}
             }
 
-            if self.budget == u64::MAX {
-                for &(l, r) in path_buf[..path_len].iter().rev() {
-                    if l != a
-                        && self.head(l) == self.head(b)
-                        && matches!(self.node(b), Val::App(..))
-                        && self.speculate(l, b, true)? == Some(true)
-                    {
-                        return Ok(true);
-                    }
-                    if r != b
-                        && self.head(r) == self.head(a)
-                        && matches!(self.node(a), Val::App(..))
-                        && self.speculate(a, r, true)? == Some(true)
-                    {
-                        return Ok(true);
+            if self.budget == u64::MAX && path_len > 0 {
+                let check_b = b != prev_b && matches!(self.node(b), Val::App(..));
+                let check_a = a != prev_a && matches!(self.node(a), Val::App(..));
+                if check_b || check_a {
+                    let hb_head = if check_b { self.head(b) } else { 0 };
+                    let ha_head = if check_a { self.head(a) } else { 0 };
+                    for &(l, r) in path_buf[..path_len].iter().rev() {
+                        if check_b
+                            && l != a
+                            && self.head(l) == hb_head
+                            && self.speculate(l, b, true)? == Some(true)
+                        {
+                            return Ok(true);
+                        }
+                        if check_a
+                            && r != b
+                            && self.head(r) == ha_head
+                            && self.speculate(a, r, true)? == Some(true)
+                        {
+                            return Ok(true);
+                        }
                     }
                 }
             }
+            prev_a = a;
+            prev_b = b;
             if path_len < 32 {
                 path_buf[path_len] = (a, b);
                 path_len += 1;
@@ -685,12 +697,15 @@ impl Check<'_> {
                     proof_tested = false;
                     observed = false;
                     path_len = 0;
+                    prev_a = 0;
+                    prev_b = 0;
                     continue;
                 }
             }
 
-            if (self.delta_height(a).is_some() && self.literal_eta(b, a)?)
-                || (self.delta_height(b).is_some() && self.literal_eta(a, b)?)
+            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
+            if (ha.is_some() && self.literal_eta(b, a)?)
+                || (hb.is_some() && self.literal_eta(a, b)?)
             {
                 return Ok(true);
             }
@@ -720,7 +735,6 @@ impl Check<'_> {
                 _ => {}
             }
 
-            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
             if !sep_tested && self.budget == u64::MAX && (ha.is_some() || hb.is_some()) {
                 let closed_pair = self.top(a) == 0 && self.top(b) == 0;
                 let local_steps = self.steps.saturating_sub(start_steps);
@@ -782,7 +796,7 @@ impl Check<'_> {
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
-                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -797,7 +811,7 @@ impl Check<'_> {
             }
             let try_nat_b = nb
                 && ((closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
             if try_nat_b {
                 match self.reduce_nat(b)? {
                     NatStep::Reduced(v) if v != b => {
@@ -1199,13 +1213,16 @@ impl Check<'_> {
                 mut try_right,
             } = stage
             {
-                if self.budget == u64::MAX {
-                    while next_idx > 0 {
+                if self.budget == u64::MAX && path_len > 0 {
+                    let prev = path_buf[path_len - 1];
+                    let check_b = b != prev.1 && matches!(self.node(b), Val::App(..));
+                    let check_a = a != prev.0 && matches!(self.node(a), Val::App(..));
+                    while next_idx > 0 && (check_b || check_a) {
                         let (l, r) = path_buf[next_idx - 1];
                         if !try_right {
-                            if l != a
+                            if check_b
+                                && l != a
                                 && self.head(l) == self.head(b)
-                                && matches!(self.node(b), Val::App(..))
                                 && self.can_speculate_app(l, b)
                             {
                                 let pairs = self.collect_ordered_diff_args(l, b);
@@ -1235,9 +1252,9 @@ impl Check<'_> {
                             }
                             try_right = true;
                         } else {
-                            if r != b
+                            if check_a
+                                && r != b
                                 && self.head(r) == self.head(a)
-                                && matches!(self.node(a), Val::App(..))
                                 && self.can_speculate_app(a, r)
                             {
                                 let pairs = self.collect_ordered_diff_args(a, r);
@@ -1408,7 +1425,7 @@ impl Check<'_> {
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
             let try_nat_a = na
                 && ((closed && self.allow_reduce_nat(a, b))
-                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
             if try_nat_a {
                 match self.reduce_nat(a)? {
                     NatStep::Reduced(v) if v != a => {
@@ -1424,7 +1441,7 @@ impl Check<'_> {
             }
             let try_nat_b = nb
                 && ((closed && self.allow_reduce_nat(b, a))
-                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.nat_op(k) == Some(NatOp::Sub)));
             if try_nat_b {
                 match self.reduce_nat(b)? {
                     NatStep::Reduced(v) if v != b => {

@@ -946,13 +946,14 @@ struct NdjsonParser {
 
 impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
-        // Heuristic pre-sizing: lean4export NDJSON averages ~52 bytes per expression line.
-        // Cap at `1 << 28` (~268M) so Mathlib (~107M exprs) reserves once without mid-parse
-        // doubling + `shrink_to_fit()` peak RSS spikes.
-        let est_exprs = (byte_len / 52).min(1 << 28);
-        let est_names = (est_exprs / 8).min(1 << 20);
+        // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
+        // on large corpora (Mathlib: 59.1 B/expr). Using `/ 59` avoids triggering a 2+ GiB
+        // synchronous `shrink_to_fit` copy while capping `est_names` at 16M avoids 3 rounds
+        // of name-table doubling on Mathlib (4.27M names).
+        let est_exprs = (byte_len / 59).min(1 << 28);
+        let est_names = (est_exprs / 24).clamp(16, 1 << 24);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
-        let est_decls = (est_exprs / 32).min(1 << 19);
+        let est_decls = (est_exprs / 32).min(1 << 20);
 
         Self {
             arena: GlobalArena::with_capacity_uninterned_exprs(
@@ -2724,10 +2725,7 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     };
     let result = match parse_err {
         Some(err) => Err(err),
-        None => {
-            parser.arena.shrink_excess_capacity();
-            Ok(parser.arena)
-        }
+        None => Ok(parser.arena),
     };
     Ok((result, summary))
 }

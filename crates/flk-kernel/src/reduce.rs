@@ -338,7 +338,8 @@ impl Check<'_> {
                                 "unsaturated major premise type",
                             ));
                         };
-                        let mut c = self.apps(ctor, params);
+                        let c = self.apps(ctor, params);
+                        let mut projs = SmallArgs::new();
                         if r.k {
                             let ct = self.known_type(c)?;
                             if self.eq(ct, ty)? {
@@ -347,9 +348,9 @@ impl Check<'_> {
                         } else if !self.prop(ty)? {
                             for i in 0..info.fields {
                                 let p = self.v(Val::Proj(ind, i, major));
-                                c = self.app(c, p);
+                                projs.push(p);
                             }
-                            major = c;
+                            major = self.apps(c, &projs);
                         }
                     }
                 }
@@ -475,6 +476,7 @@ impl Check<'_> {
             if next == v {
                 break;
             }
+            self.charge_step()?;
             v = self.core_inner(next)?;
             if v == anchor {
                 break;
@@ -1129,13 +1131,14 @@ impl Check<'_> {
                                         "unsaturated major premise type",
                                     ));
                                 };
-                                let mut c = self.apps(ctor, params);
+                                let c = self.apps(ctor, params);
                                 if !self.prop(ty)? {
+                                    let mut projs = SmallArgs::new();
                                     for i in 0..info.fields {
                                         let p = self.v(Val::Proj(ind, i, major));
-                                        c = self.app(c, p);
+                                        projs.push(p);
                                     }
-                                    major = c;
+                                    major = self.apps(c, &projs);
                                 }
                             }
                         }

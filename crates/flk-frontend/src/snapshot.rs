@@ -1905,7 +1905,7 @@ mod tests {
             assert!(err.detail.contains("flags"), "{err}");
         }
 
-        // 4. Tampered `decl_meta` (forge `used_args = 0` on `my_id = fun x => x`).
+        // 4. Tampered `decl_meta` (forge nonzero `used_args = 1` on `my_id`).
         {
             let mut arena = sample_rich_arena(true);
             let def_idx = arena
@@ -1913,7 +1913,7 @@ mod tests {
                 .iter()
                 .position(|d| matches!(d, Decl::Definition { .. }))
                 .unwrap();
-            arena.decl_meta[def_idx].used_args = 0;
+            arena.decl_meta[def_idx].used_args = 1;
             let (bytes, _) = encode_snapshot_bytes(&arena, &opts).unwrap();
             let err = decode_snapshot_bytes(&bytes, 1).unwrap_err();
             assert_eq!(err.code, "SNAPSHOT_CORRUPT");

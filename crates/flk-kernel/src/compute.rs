@@ -302,10 +302,11 @@ pub(crate) struct ComputeScratch {
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
     prims: VerifiedPrims,
-    /// Direct-mapped L1 cache `(expr_id, state)` for `is_erased_src_expr`:
-    /// `0` = empty, `1` = not erased, `2` = erased. Invalidated when `limit` changes.
-    erased_cache: Box<[(u32, u8); 4096]>,
+    /// Direct-mapped L1 cache `(expr_id, (gen << 2) | state)` for `is_erased_src_expr`:
+    /// `state`: `0` = empty, `1` = not erased, `2` = erased. O(1) generation bump when `limit` changes.
+    erased_cache: Box<[(u32, u32); 4096]>,
     erased_limit: u32,
+    erased_gen: u32,
 }
 
 impl Default for ComputeScratch {
@@ -326,11 +327,12 @@ impl Default for ComputeScratch {
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::default(),
-            erased_cache: vec![(0u32, 0u8); 4096]
+            erased_cache: vec![(0u32, 0u32); 4096]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed erased_cache size"),
             erased_limit: u32::MAX,
+            erased_gen: 1,
         }
     }
 }
@@ -355,63 +357,67 @@ impl ComputeScratch {
             self.mask_cache.clear();
         }
         if self.erased_limit != limit {
-            self.erased_cache.fill((0, 0));
+            self.erased_gen = self.erased_gen.wrapping_add(1) & 0x3fff_ffff;
+            if self.erased_gen == 0 {
+                self.erased_cache.fill((0, 0));
+                self.erased_gen = 1;
+            }
             self.erased_limit = limit;
         }
     }
 
     fn reset_and_shrink(&mut self) {
         self.cells.clear();
-        if self.cells.capacity() > 16_384 {
+        if self.cells.capacity() > 131_072 {
             self.cells = Vec::new();
         }
         self.packed.clear();
-        if self.packed.capacity() > 16_384 {
+        if self.packed.capacity() > 131_072 {
             self.packed = Vec::new();
         }
         self.bigs.clear();
-        if self.bigs.capacity() > 1_024 {
+        if self.bigs.capacity() > 4_096 {
             self.bigs = Vec::new();
         }
         self.alt_cells.clear();
-        if self.alt_cells.capacity() > 16_384 {
+        if self.alt_cells.capacity() > 131_072 {
             self.alt_cells = Vec::new();
         }
         self.alt_packed.clear();
-        if self.alt_packed.capacity() > 16_384 {
+        if self.alt_packed.capacity() > 131_072 {
             self.alt_packed = Vec::new();
         }
         self.alt_bigs.clear();
-        if self.alt_bigs.capacity() > 1_024 {
+        if self.alt_bigs.capacity() > 4_096 {
             self.alt_bigs = Vec::new();
         }
         self.saved.clear();
-        if self.saved.capacity() > 256 {
+        if self.saved.capacity() > 1_024 {
             self.saved = Vec::new();
         }
         self.args.clear();
-        if self.args.capacity() > 4_096 {
+        if self.args.capacity() > 16_384 {
             self.args = Vec::new();
         }
         self.frames.clear();
-        if self.frames.capacity() > 4_096 {
+        if self.frames.capacity() > 16_384 {
             self.frames = Vec::new();
         }
         self.extra_roots.clear();
-        if self.extra_roots.capacity() > 4_096 {
+        if self.extra_roots.capacity() > 16_384 {
             self.extra_roots = Vec::new();
         }
-        if self.closed.capacity() > 4_096 {
+        if self.closed.capacity() > 16_384 {
             self.closed = Map::default();
         } else {
             self.closed.clear();
         }
-        if self.lengths.capacity() > 4_096 {
+        if self.lengths.capacity() > 16_384 {
             self.lengths = Map::default();
         } else {
             self.lengths.clear();
         }
-        if self.val_memo.capacity() > 4_096 {
+        if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
         } else {
             self.val_memo.clear();
@@ -798,9 +804,10 @@ impl<'a> Machine<'a> {
     #[inline(always)]
     fn is_erased_src_expr(&mut self, e: E) -> bool {
         let slot = (e.wrapping_mul(0x9e37_79b1) >> 20) as usize;
-        let (k, state) = self.s.erased_cache[slot];
-        if state != 0 && k == e {
-            return state == 2;
+        let gen_prefix = self.s.erased_gen << 2;
+        let (k, tag) = self.s.erased_cache[slot];
+        if k == e && (tag & !3) == gen_prefix {
+            return (tag & 3) == 2;
         }
         let mut cur = e;
         let mut erased = false;
@@ -815,7 +822,7 @@ impl<'a> Machine<'a> {
                 _ => break,
             }
         }
-        self.s.erased_cache[slot] = (e, if erased { 2 } else { 1 });
+        self.s.erased_cache[slot] = (e, gen_prefix | if erased { 2 } else { 1 });
         erased
     }
 
@@ -2600,7 +2607,7 @@ impl<'a> Machine<'a> {
         match d.kind {
             DeclKind::Def { rhs, .. } => {
                 if arity >= 2 {
-                    if let Some(&op) = self.prim.ops.get(&name) {
+                    if let Some(op) = self.prim.nat_op(name) {
                         if SYMBOLIC {
                             if arity == 2
                                 && self.s.args == [2, 1]
@@ -3838,7 +3845,7 @@ fn ensure_verified_list_length(
                 let ok_ih = is_ih_cell(&mut m, a0);
                 max_d = max_d.max(m.max_decl_seen);
                 ok_ih
-            } else if prim.ops.get(&head_name) == Some(&NatOp::Add) && m.s.args.len() == 2 {
+            } else if prim.nat_op(head_name) == Some(NatOp::Add) && m.s.args.len() == 2 {
                 let a0 = m.s.args[1]; // lhs
                 let a1 = m.s.args[0]; // rhs
                 let ok1 = is_ih_cell(&mut m, a0) && is_one_cell(&mut m, a1);
@@ -4286,7 +4293,7 @@ impl Check<'_> {
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
         let short_probe = self.top(root) != 0;
-        let mut scratch = std::mem::take(&mut self.compute);
+        let mut scratch = self.compute.take().unwrap_or_default();
         let scalar_opt = {
             let mut machine = Machine::new(
                 self.p,
@@ -4302,7 +4309,7 @@ impl Check<'_> {
                 .and_then(|final_t| machine.extract_scalar(final_t))
         };
         scratch.reset_and_shrink();
-        self.compute = scratch;
+        self.compute = Some(scratch);
 
         let Some(scalar) = scalar_opt else {
             return Ok(None);
@@ -4411,7 +4418,7 @@ impl Check<'_> {
     ///   congruence.
     pub(crate) fn separated(&mut self, a: V, b: V) -> bool {
         let is_closed = self.top(a) == 0 && self.top(b) == 0;
-        let mut scratch = std::mem::take(&mut self.compute);
+        let mut scratch = self.compute.take().unwrap_or_default();
         let separated = if is_closed {
             let mut m = Machine::new(
                 self.p,
@@ -4541,7 +4548,7 @@ impl Check<'_> {
             false
         };
         scratch.reset_and_shrink();
-        self.compute = scratch;
+        self.compute = Some(scratch);
         separated
     }
 }
