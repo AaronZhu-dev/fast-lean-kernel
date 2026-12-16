@@ -1693,6 +1693,507 @@ fn check_arena_dag_parallel(
     (outcome, stats, slow_samples)
 }
 
+#[derive(Clone, Copy)]
+enum ChunkStage1Unit {
+    IndBlock(InductiveBlockSpan),
+    Quot(u32),
+}
+
+#[cfg(feature = "native-io")]
+#[allow(clippy::too_many_arguments)]
+fn run_chunk_stage2_worker<'a>(
+    arena: &'a GlobalArena,
+    env: &KernelEnv<'a>,
+    parallel_env: &ParallelEnv,
+    mut tc: TcState<'a>,
+    stage2_slice: &[u32],
+    workers: usize,
+    base_chunk: usize,
+    policy: CheckPolicy,
+    top_k: usize,
+    next: &AtomicUsize,
+    cancelled: &AtomicBool,
+    safe_checked: &AtomicUsize,
+    unsafe_skipped: &AtomicUsize,
+    trust_axioms: &AtomicUsize,
+) -> (Result<(), (u32, KernelOutcome)>, TopKTracker) {
+    let total = stage2_slice.len();
+    let profile_enabled = top_k > 0;
+    let mut local_top_k = TopKTracker::new(top_k);
+    let taper_div = workers.saturating_mul(8).max(1);
+    loop {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
+        let cur = next.load(Ordering::Relaxed);
+        if cur >= total {
+            break;
+        }
+        // Taper chunk size in the tail so heavy end-of-file theorems distribute evenly
+        // across all workers without stragglers while keeping contiguous locality in the body.
+        let step = ((total - cur) / taper_div).clamp(1, base_chunk);
+        let lo = next.fetch_add(step, Ordering::Relaxed);
+        if lo >= total {
+            break;
+        }
+        let hi = (lo + step).min(total);
+        for &d_idx in &stage2_slice[lo..hi] {
+            if cancelled.load(Ordering::Acquire) {
+                break;
+            }
+            let decl_id = DeclId(d_idx);
+            tc.set_decl_context(d_idx, decl_id);
+            let started = profile_enabled.then(ElapsedTimer::now);
+            let res = check_single_decl_parallel(
+                env,
+                parallel_env,
+                &mut tc,
+                decl_id,
+                d_idx,
+                policy,
+                safe_checked,
+                unsafe_skipped,
+                trust_axioms,
+            );
+            if let Some(t0) = started {
+                let elapsed_ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                local_top_k.record(decl_id, arena.decls[d_idx as usize].name(), elapsed_ns);
+            }
+            if let Err(outcome) = res {
+                cancelled.store(true, Ordering::Release);
+                return (Err((d_idx, outcome)), local_top_k);
+            }
+        }
+    }
+    (Ok(()), local_top_k)
+}
+
+/// Fast lock-free continuous-chunk parallel arena verification without constructing a full
+/// declaration dependency `DeclDag` or `WeightedSchedule`.
+///
+/// Exact declaration-order visibility (`dep_decl_id < cutoff`) is enforced identically to
+/// sequential and DAG verification via `ParallelEnv`:
+/// - Pre-scan validates `inductive_blocks` spans and detects duplicate names (and earlier
+///   `StrictArena` decline axioms) in a single O(N) pass over declaration headers.
+/// - Stage 1 verifies all structural units (`inductive_blocks` and `Decl::Quot`) strictly
+///   in ascending declaration order so every `ParallelEnv` inductive/quotient `OnceLock`
+///   slot is published before Stage 2 begins.
+/// - Stage 2 verifies all remaining declarations (`Axiom`/`Definition`/`Opaque`/`Theorem`)
+///   in lock-free contiguous ascending chunks (`AtomicUsize::fetch_add`), giving each worker
+///   thread its own uncontended `TcState` and strong cache locality across adjacent decls.
+pub fn check_arena_chunk_parallel(
+    arena: &GlobalArena,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats) {
+    let (outcome, stats, _) = check_arena_chunk_parallel_with_profile(arena, config, 0);
+    (outcome, stats)
+}
+
+/// Like [`check_arena_chunk_parallel`], also recording the `top_k` slowest checked
+/// declaration units when `top_k > 0`.
+pub fn check_arena_chunk_parallel_with_profile(
+    arena: &GlobalArena,
+    config: CheckConfig,
+    top_k: usize,
+) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
+    let effective_threads = resolve_effective_threads(config.num_threads);
+    if effective_threads <= 1 && config.policy == CheckPolicy::StrictArena {
+        return check_arena_sequential(arena, config.cache_shard_limit, top_k);
+    }
+
+    let setup_start = ElapsedTimer::now();
+    let mut stats = CheckStats {
+        total_decls: arena.decls.len(),
+        ..CheckStats::default()
+    };
+
+    if let Err(e) = validate_inductive_block_spans(arena) {
+        stats.dag_time = setup_start.elapsed();
+        return (KernelOutcome::Rejected(e), stats, Vec::new());
+    }
+    if arena.decls.len() >= u32::MAX as usize {
+        stats.dag_time = setup_start.elapsed();
+        return (
+            KernelOutcome::Rejected(KernelError::new(
+                "TOO_MANY_DECLS",
+                format!(
+                    "arena declaration count {} exceeds u32 index capacity",
+                    arena.decls.len()
+                ),
+            )),
+            stats,
+            Vec::new(),
+        );
+    }
+
+    let well_known = (config.policy == CheckPolicy::StrictArena)
+        .then(|| WellKnownNames::from_arena(arena));
+    let mut seen_names = vec![false; arena.num_names()];
+    let mut stage1_units: Vec<ChunkStage1Unit> =
+        Vec::with_capacity(arena.inductive_blocks.len().saturating_add(4));
+    let mut stage2_decls: Vec<u32> = Vec::with_capacity(arena.decls.len());
+    let mut first_decline: Option<(usize, NameId)> = None;
+
+    let mut block_idx = 0usize;
+    let mut decl_idx = 0usize;
+    while decl_idx < arena.decls.len() {
+        if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+            if span.types_start as usize == decl_idx {
+                for idx in span.types_start..span.recs_end {
+                    let name = arena.decls[idx as usize].name();
+                    let name_idx = name.0 as usize;
+                    if name_idx >= seen_names.len() {
+                        seen_names.resize(name_idx + 1, false);
+                    }
+                    if seen_names[name_idx] {
+                        let dup_name = quot::name_to_string(arena, name);
+                        let mut e = KernelError::new(
+                            "DUP_DECL",
+                            format!("duplicate declaration: {dup_name}"),
+                        );
+                        prefix_decl_name(&mut e, &dup_name);
+                        stats.dag_time = setup_start.elapsed();
+                        return (KernelOutcome::Rejected(e), stats, Vec::new());
+                    }
+                    seen_names[name_idx] = true;
+                }
+                stage1_units.push(ChunkStage1Unit::IndBlock(span));
+                decl_idx = span.recs_end as usize;
+                block_idx += 1;
+                continue;
+            }
+        }
+
+        let decl = &arena.decls[decl_idx];
+        if let (Some(wk), Decl::Axiom { name, .. }) = (well_known.as_ref(), decl) {
+            if wk.is_decline_axiom(*name) {
+                first_decline = Some((decl_idx, *name));
+                break;
+            }
+        }
+        let name = decl.name();
+        let name_idx = name.0 as usize;
+        if name_idx >= seen_names.len() {
+            seen_names.resize(name_idx + 1, false);
+        }
+        if seen_names[name_idx] {
+            let dup_name = quot::name_to_string(arena, name);
+            let mut e = KernelError::new("DUP_DECL", format!("duplicate declaration: {dup_name}"));
+            prefix_decl_name(&mut e, &dup_name);
+            stats.dag_time = setup_start.elapsed();
+            return (KernelOutcome::Rejected(e), stats, Vec::new());
+        }
+        seen_names[name_idx] = true;
+
+        match decl {
+            Decl::Quot { .. } => stage1_units.push(ChunkStage1Unit::Quot(decl_idx as u32)),
+            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
+                stats.dag_time = setup_start.elapsed();
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "ORPHAN_IND_DECL",
+                        "inductive/constructor/recursor declaration outside inductive block",
+                    )),
+                    stats,
+                    Vec::new(),
+                );
+            }
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Opaque { .. }
+            | Decl::Theorem { .. } => {
+                if !(config.policy == CheckPolicy::OleanLibrary && is_compiler_partial(arena, decl))
+                {
+                    stage2_decls.push(decl_idx as u32);
+                }
+            }
+        }
+        decl_idx += 1;
+    }
+
+    let mut parallel_env = ParallelEnv::new(arena);
+    let session_cache = (config.cache_shard_limit > 0).then(|| {
+        MonotonicSessionCache::new_with_policy(arena, config.cache_shard_limit, config.policy)
+    });
+    stats.dag_time = setup_start.elapsed();
+
+    let check_start = ElapsedTimer::now();
+    let safe_checked = AtomicUsize::new(0);
+    let inductive_blocks = AtomicUsize::new(0);
+    let unsafe_skipped = AtomicUsize::new(0);
+    let trust_axioms = AtomicUsize::new(0);
+    let profile_enabled = top_k > 0;
+    let mut merged_top_k = TopKTracker::new(top_k);
+
+    let stage_res: Result<(), KernelOutcome> = {
+        let env_policy = session_cache
+            .as_ref()
+            .and_then(MonotonicSessionCache::policy)
+            .unwrap_or(config.policy);
+        let env = KernelEnv::new_parallel(arena, &parallel_env, session_cache.as_ref(), env_policy);
+
+        // Stage 1: check inductive blocks and quotient declarations in ascending order.
+        let mut stage1_tc = TcState::new(arena);
+        let mut ind_scratch = InductiveScratch::default();
+        let mut stage1_err: Option<KernelOutcome> = None;
+        for &unit in &stage1_units {
+            match unit {
+                ChunkStage1Unit::IndBlock(span) => {
+                    let cutoff = span.types_start;
+                    let decl_id = DeclId(cutoff);
+                    stage1_tc.set_decl_context(cutoff, decl_id);
+                    let started = profile_enabled.then(ElapsedTimer::now);
+                    let res = check_inductive_span_parallel(
+                        &env,
+                        &parallel_env,
+                        &mut stage1_tc,
+                        &mut ind_scratch,
+                        span,
+                        config.policy,
+                        &safe_checked,
+                        &inductive_blocks,
+                        &unsafe_skipped,
+                    );
+                    if let Some(t0) = started {
+                        let elapsed_ns =
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        merged_top_k.record(
+                            decl_id,
+                            arena.decls[cutoff as usize].name(),
+                            elapsed_ns,
+                        );
+                    }
+                    if let Err(outcome) = res {
+                        stage1_err = Some(outcome);
+                        break;
+                    }
+                }
+                ChunkStage1Unit::Quot(d_idx) => {
+                    let decl_id = DeclId(d_idx);
+                    stage1_tc.set_decl_context(d_idx, decl_id);
+                    let started = profile_enabled.then(ElapsedTimer::now);
+                    let res = check_single_decl_parallel(
+                        &env,
+                        &parallel_env,
+                        &mut stage1_tc,
+                        decl_id,
+                        d_idx,
+                        config.policy,
+                        &safe_checked,
+                        &unsafe_skipped,
+                        &trust_axioms,
+                    );
+                    if let Some(t0) = started {
+                        let elapsed_ns =
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        merged_top_k.record(
+                            decl_id,
+                            arena.decls[d_idx as usize].name(),
+                            elapsed_ns,
+                        );
+                    }
+                    if let Err(outcome) = res {
+                        stage1_err = Some(outcome);
+                        break;
+                    }
+                }
+            }
+        }
+
+        if let Some(outcome) = stage1_err {
+            Err(outcome)
+        } else if stage2_decls.is_empty() {
+            Ok(())
+        } else {
+            #[cfg(feature = "native-io")]
+            let total = stage2_decls.len();
+            #[cfg(feature = "native-io")]
+            let use_parallel = effective_threads > 1 && total > 1;
+            #[cfg(not(feature = "native-io"))]
+            let use_parallel = false;
+
+            if !use_parallel {
+                let mut err: Option<KernelOutcome> = None;
+                for &d_idx in &stage2_decls {
+                    let decl_id = DeclId(d_idx);
+                    stage1_tc.set_decl_context(d_idx, decl_id);
+                    let started = profile_enabled.then(ElapsedTimer::now);
+                    let res = check_single_decl_parallel(
+                        &env,
+                        &parallel_env,
+                        &mut stage1_tc,
+                        decl_id,
+                        d_idx,
+                        config.policy,
+                        &safe_checked,
+                        &unsafe_skipped,
+                        &trust_axioms,
+                    );
+                    if let Some(t0) = started {
+                        let elapsed_ns =
+                            u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                        merged_top_k.record(
+                            decl_id,
+                            arena.decls[d_idx as usize].name(),
+                            elapsed_ns,
+                        );
+                    }
+                    if let Err(outcome) = res {
+                        err = Some(outcome);
+                        break;
+                    }
+                }
+                match err {
+                    Some(outcome) => Err(outcome),
+                    None => Ok(()),
+                }
+            } else {
+                #[cfg(feature = "native-io")]
+                {
+                    // Reuse `stage1_tc` on worker 0 and release `ind_scratch` before spawning.
+                    drop(ind_scratch);
+                    let workers = effective_threads.min(total);
+                    let base_chunk = if total < 4_096 {
+                        1
+                    } else if total < 80_000 {
+                        16
+                    } else {
+                        (total / (workers * 32)).clamp(128, 1024)
+                    };
+                    let next = AtomicUsize::new(0);
+                    let cancelled = AtomicBool::new(false);
+                    let stage2_slice = stage2_decls.as_slice();
+
+                    let mut earliest_err: Option<(u32, KernelOutcome)> = None;
+                    std::thread::scope(|scope| {
+                        let mut handles = Vec::with_capacity(workers.saturating_sub(1));
+                        for _ in 1..workers {
+                            let env_ref = &env;
+                            let penv_ref = &parallel_env;
+                            let next_ref = &next;
+                            let cancelled_ref = &cancelled;
+                            let safe_ref = &safe_checked;
+                            let unsafe_ref = &unsafe_skipped;
+                            let trust_ref = &trust_axioms;
+                            match std::thread::Builder::new().spawn_scoped(scope, move || {
+                                let tc = TcState::new(arena);
+                                run_chunk_stage2_worker(
+                                    arena,
+                                    env_ref,
+                                    penv_ref,
+                                    tc,
+                                    stage2_slice,
+                                    workers,
+                                    base_chunk,
+                                    config.policy,
+                                    top_k,
+                                    next_ref,
+                                    cancelled_ref,
+                                    safe_ref,
+                                    unsafe_ref,
+                                    trust_ref,
+                                )
+                            }) {
+                                Ok(h) => handles.push(h),
+                                Err(_) => break,
+                            }
+                        }
+                        let (w0_res, w0_top) = run_chunk_stage2_worker(
+                            arena,
+                            &env,
+                            &parallel_env,
+                            stage1_tc,
+                            stage2_slice,
+                            workers,
+                            base_chunk,
+                            config.policy,
+                            top_k,
+                            &next,
+                            &cancelled,
+                            &safe_checked,
+                            &unsafe_skipped,
+                            &trust_axioms,
+                        );
+                        merged_top_k.merge_from(w0_top);
+                        if let Err(e) = w0_res {
+                            earliest_err = Some(e);
+                        }
+                        for handle in handles {
+                            match handle.join() {
+                                Ok((res, w_top)) => {
+                                    merged_top_k.merge_from(w_top);
+                                    if let Err((d_idx, outcome)) = res {
+                                        let replace = earliest_err
+                                            .as_ref()
+                                            .is_none_or(|(prev, _)| d_idx < *prev);
+                                        if replace {
+                                            earliest_err = Some((d_idx, outcome));
+                                        }
+                                    }
+                                }
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            }
+                        }
+                    });
+                    match earliest_err {
+                        Some((_, outcome)) => Err(outcome),
+                        None => Ok(()),
+                    }
+                }
+                #[cfg(not(feature = "native-io"))]
+                {
+                    unreachable!()
+                }
+            }
+        }
+    };
+
+    let stage_res = stage_res.and_then(|()| {
+        if let Some((_, decline_name)) = first_decline {
+            return Err(KernelOutcome::Declined(format!(
+                "unsupported compiler axiom: {}",
+                quot::name_to_string(arena, decline_name)
+            )));
+        }
+        if config.policy == CheckPolicy::OleanLibrary {
+            safe_checked.fetch_add(
+                check_compiler_partials_from(arena, &mut parallel_env, 0, &[])?,
+                Ordering::Relaxed,
+            );
+        }
+        Ok(())
+    });
+
+    stats.safe_checked = safe_checked.load(Ordering::Relaxed);
+    stats.inductive_blocks = inductive_blocks.load(Ordering::Relaxed);
+    stats.unsafe_skipped = unsafe_skipped.load(Ordering::Relaxed);
+    stats.trust_axioms = trust_axioms.load(Ordering::Relaxed);
+
+    let stage_res = stage_res.and_then(|()| {
+        if arena.extra_theorems.is_empty() {
+            return Ok(());
+        }
+        let env = KernelEnv::new_parallel(arena, &parallel_env, None, config.policy);
+        verify_arena_extra_theorems(arena, &env, &mut stats)
+    });
+
+    stats.check_time = check_start.elapsed();
+    stats.cache_stats = session_cache
+        .as_ref()
+        .map_or_else(CacheStats::default, MonotonicSessionCache::stats);
+
+    let slow_samples = if profile_enabled {
+        merged_top_k.into_sorted_samples(arena)
+    } else {
+        Vec::new()
+    };
+    let outcome = match stage_res {
+        Ok(()) => KernelOutcome::Accepted,
+        Err(outcome) => outcome,
+    };
+    (outcome, stats, slow_samples)
+}
+
 /// Persistent incremental verification session for daemon mode (`--serve-kproof`).
 ///
 /// Verifies a preloaded base arena once, checkpoints `ParallelEnv` and keeps a

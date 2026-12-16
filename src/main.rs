@@ -1,5 +1,9 @@
 #![deny(unsafe_code)]
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
@@ -7,7 +11,7 @@ use fast_lean_kernel::daemon::{
 use fast_lean_kernel::io::check_file_with_config;
 use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
-    check_arena_with_config, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
+    check_arena_chunk_parallel, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
     CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
@@ -2875,7 +2879,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        let (mut outcome, stats) = check_arena_with_config(&arena, config);
+        let (mut outcome, stats) = check_arena_chunk_parallel(&arena, config);
         enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
         let audit = audit_axioms(
             &arena,
@@ -2976,7 +2980,7 @@ fn check_ndjson_parse_result_for_audit(
         }
         Ok(mut arena) => {
             arena.finalize_readonly();
-            let (mut outcome, stats) = check_arena_with_config(&arena, config);
+            let (mut outcome, stats) = check_arena_chunk_parallel(&arena, config);
             enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
             let audit = audit_axioms(
                 &arena,
@@ -3971,7 +3975,7 @@ fn check_ndjson_parse_result_plain(
         ),
         Ok(mut arena) => {
             arena.finalize_readonly();
-            check_arena_with_config(&arena, config)
+            check_arena_chunk_parallel(&arena, config)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
