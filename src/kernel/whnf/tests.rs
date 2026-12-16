@@ -1,6 +1,148 @@
 use super::*;
 use crate::arena::intern::GlobalArena;
-use crate::types::{LevelNode, QuotKind, ReducibilityHints};
+use crate::types::{BinderInfo, LevelNode, QuotKind, ReducibilityHints};
+
+#[test]
+fn closure_readback_preserves_scope_and_skips_dead_captures() {
+    let mut a = GlobalArena::new();
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let level = a.intern_level(LevelNode::Param(u));
+    let sort = a.intern_sort(level);
+    let x = a.intern_bvar(0);
+    let y = a.intern_bvar(1);
+    let z = a.intern_bvar(2);
+    let far = a.intern_bvar(4);
+    let dom = a.intern_app(z, sort);
+    let body = a.intern_app(far, y);
+    let inner = a.intern_lam(u, x, body, BinderInfo::Implicit);
+    let lam = a.intern_lam(u, dom, inner, BinderInfo::Default);
+    let pi = a.intern_forall(u, dom, inner, BinderInfo::Default);
+    let mut tc = TcState::new(&a);
+    let p = tc.scratch.nbe_levels.intern_names_as_levels(&[u]);
+    let args = tc.scratch.nbe_levels.intern_levels(&[LevelId::ZERO]);
+    let lsubst = tc.scratch.nbe_levels.intern_subst(p, args);
+    let open = tc.nbe.alloc_val(NbeVal::NeutralBVar {
+        idx: 0,
+        spine: EMPTY_SPINE,
+    });
+    let mut env = tc.nbe.alloc_env(NbeEnvFrame {
+        val: open,
+        prev: EMPTY_ENV,
+        len: 1,
+    });
+    for len in 2..=3 {
+        let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(100 + u64::from(len)));
+        env = tc.nbe.alloc_env(NbeEnvFrame {
+            val,
+            prev: env,
+            len,
+        });
+    }
+
+    let prop = tc.pool.mk_sort(LevelId::ZERO);
+    let domain = tc.pool.mk_app(x, prop);
+    let lifted = tc.pool.mk_app(z, y);
+    let nested = tc.pool.mk_lam(u, x, lifted, BinderInfo::Implicit);
+    for v in [
+        NbeVal::Lam {
+            expr: lam,
+            env,
+            lsubst,
+        },
+        NbeVal::Pi {
+            expr: pi,
+            env,
+            lsubst,
+        },
+        NbeVal::Thunk {
+            expr: lam,
+            env,
+            lsubst,
+            alloc_delta: DeltaMode::Off,
+        },
+    ] {
+        let expected = if matches!(v, NbeVal::Pi { .. }) {
+            tc.pool.mk_forall(u, domain, nested, BinderInfo::Default)
+        } else {
+            tc.pool.mk_lam(u, domain, nested, BinderInfo::Default)
+        };
+        let id = tc.nbe.alloc_val(v);
+        let mut rs = ReadbackScratch::new();
+        // Exactly two memo entries fit: the referenced argument and this root.
+        assert_eq!(
+            try_canonical_readback_pair(&mut tc, id, id, &mut rs, 2).unwrap(),
+            Some((expected, expected))
+        );
+        assert!(tc.scratch.val_buf.is_empty());
+    }
+
+    // Universe substitution applies to syntax, never to captured arguments.
+    let captured = tc.nbe.alloc_val(NbeVal::Sort(level));
+    let env = tc.nbe.alloc_env(NbeEnvFrame {
+        val: captured,
+        prev: EMPTY_ENV,
+        len: 1,
+    });
+    let app = tc.pool.mk_app(x, sort);
+    let v = tc.nbe.alloc_val(NbeVal::Thunk {
+        expr: app,
+        env,
+        lsubst,
+        alloc_delta: DeltaMode::Off,
+    });
+    let expected = tc.pool.mk_app(sort, prop);
+    let mut rs = ReadbackScratch::new();
+    assert_eq!(readback_val_inner(&mut tc, v, &mut rs).unwrap(), expected);
+}
+
+#[test]
+fn partial_readback_lowers_unbound_indices_and_rejects_missing_values() {
+    let mut a = GlobalArena::new();
+    let x = a.intern_bvar(0);
+    let y = a.intern_bvar(1);
+    let high = a.intern_bvar(65_536);
+    let body = a.intern_app(high, y);
+    let mut tc = TcState::new(&a);
+    let lam = tc
+        .pool
+        .mk_lam(NameId::ANONYMOUS, x, body, BinderInfo::Default);
+    let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(99));
+    let env = tc.nbe.alloc_env(NbeEnvFrame {
+        val,
+        prev: EMPTY_ENV,
+        len: 1,
+    });
+    let v = tc.nbe.alloc_val(NbeVal::Lam {
+        expr: lam,
+        env,
+        lsubst: EMPTY_LEVEL_SUBST,
+    });
+    let arg = tc.pool.mk_nat_u64(99);
+    let lowered = tc.pool.mk_bvar(65_535);
+    let result = tc.pool.mk_app(lowered, arg);
+    let expected = tc
+        .pool
+        .mk_lam(NameId::ANONYMOUS, arg, result, BinderInfo::Default);
+    let mut rs = ReadbackScratch::new();
+    assert_eq!(readback_val_inner(&mut tc, v, &mut rs).unwrap(), expected);
+    assert_eq!(tc.pool.try_instantiate_from(lam, 1, |_| None), None);
+    assert_eq!(
+        tc.pool
+            .try_instantiate_from(lam, 1, |_| Some(ExprId::INVALID)),
+        None
+    );
+    let malformed = tc.nbe.alloc_val(NbeVal::Pi {
+        expr: lam,
+        env,
+        lsubst: EMPTY_LEVEL_SUBST,
+    });
+    assert_eq!(
+        readback_val_inner(&mut tc, malformed, &mut rs)
+            .unwrap_err()
+            .code,
+        "INVALID_EXPR"
+    );
+}
 
 #[test]
 fn sparse_decl_analysis_caches_only_unfolded_definitions() {

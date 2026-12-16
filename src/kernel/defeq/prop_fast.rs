@@ -1154,8 +1154,8 @@ fn val_type_is_prop_inner<'a>(
 }
 
 /// Value-level Prop / non-Prop check for `NbeVal::Lam` with `LetE`/`BVar`/`FVar`/`Proj`/`App`/nested-`Lam`
-/// bodies: opens the `Lam`/`LetE` telescope directly in `NbeVal` without `finish_lam_pi_readback`
-/// on the closure body. Strictly enforces Defense #2 (`ensure_sort`) on every domain and `LetE` type.
+/// bodies: opens the `Lam`/`LetE` telescope directly in `NbeVal` without reading back
+/// the closure body. Strictly enforces Defense #2 (`ensure_sort`) on every domain and `LetE` type.
 /// Returns `Ok(Some(None))` when proven non-Prop, `Ok(Some(Some(pi_ty_val)))`
 /// when proven Prop (reading back only the small body type `body_ty_val`), or `Ok(None)` to fall back.
 pub(super) fn check_lam_val_is_prop_fast<'a>(

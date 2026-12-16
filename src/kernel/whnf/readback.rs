@@ -34,25 +34,6 @@ pub(super) fn push_env_capped_to_val_buf(
     }
 }
 
-#[inline]
-pub(super) fn env_needed_vals(pool: &ExprPool<'_>, domain_ty: ExprId, body: ExprId) -> usize {
-    let dom_lbr = pool
-        .get_expr(domain_ty)
-        .map(|h| h.loose_bvar_range)
-        .unwrap_or(u16::MAX);
-    let bod_lbr = pool
-        .get_expr(body)
-        .map(|h| h.loose_bvar_range)
-        .unwrap_or(u16::MAX);
-    if dom_lbr == 0 && bod_lbr <= 1 {
-        0
-    } else if dom_lbr != u16::MAX && bod_lbr != u16::MAX {
-        (dom_lbr as usize).max((bod_lbr as usize).saturating_sub(1))
-    } else {
-        usize::MAX
-    }
-}
-
 // ============================================================================
 // Iterative Readback (`NbeVal` -> `ExprId`, zero OS stack recursion)
 // ============================================================================
@@ -75,14 +56,7 @@ pub(super) enum RbTask {
         head: RbHead,
         spine_vals: ValSliceRef,
     },
-    FinishLamPi {
-        val_id: ValId,
-        is_lam: bool,
-        expr: ExprId,
-        env_vals: ValSliceRef,
-        lsubst: LevelSubstId,
-    },
-    FinishThunk {
+    FinishClosure {
         val_id: ValId,
         expr: ExprId,
         env_vals: ValSliceRef,
@@ -553,131 +527,37 @@ fn readback_val_inner_bounded<'a>(
                             stack.push(RbTask::Enter(struct_val));
                         }
                     }
-                    NbeVal::Lam {
-                        expr,
-                        env: c_env,
-                        lsubst,
-                        ..
-                    } => {
-                        let Some(hot) = tc.pool.get_expr(expr) else {
-                            return Err(KernelError::new(
-                                "INVALID_EXPR",
-                                format!("ExprId({}) out of bounds", expr.0),
-                            ));
-                        };
-                        let domain_ty = ExprId(hot.a);
-                        let body = ExprId(hot.b);
-                        let needed = if c_env == EMPTY_ENV {
-                            0
-                        } else {
-                            env_needed_vals(&tc.pool, domain_ty, body)
-                        };
-                        let env_vals = push_env_capped_to_val_buf(tc, c_env, needed);
-                        if env_vals.len == 0 {
-                            let res = if lsubst.is_empty() {
-                                expr
+                    value @ (NbeVal::Lam { expr, env, lsubst }
+                    | NbeVal::Pi { expr, env, lsubst }
+                    | NbeVal::Thunk { expr, env, lsubst, .. }) => {
+                        let hot = tc.pool.get_expr(expr).ok_or_else(|| {
+                            KernelError::new("INVALID_EXPR", format!("ExprId({}) out of bounds", expr.0))
+                        })?;
+                        if !matches!(value, NbeVal::Thunk { .. }) {
+                            let tag = if matches!(value, NbeVal::Lam { .. }) {
+                                ExprTag::Lam
                             } else {
-                                finish_lam_pi_readback(
-                                    &mut tc.pool,
-                                    &tc.scratch.nbe_levels,
-                                    true,
-                                    expr,
-                                    &[],
-                                    lsubst,
-                                )?
+                                ExprTag::ForallE
                             };
-                            memo.insert(vid, res);
-                        } else {
-                            stack.push(RbTask::FinishLamPi {
-                                val_id: vid,
-                                is_lam: true,
-                                expr,
-                                env_vals,
-                                lsubst,
-                            });
-                            for &ev in get_val_slice(&tc.scratch.val_buf, env_vals).iter().rev() {
-                                if !memo.contains_key(&ev) {
-                                    stack.push(RbTask::Enter(ev));
-                                }
-                            }
-                        }
-                    }
-                    NbeVal::Pi {
-                        expr,
-                        env: c_env,
-                        lsubst,
-                    } => {
-                        let Some(hot) = tc.pool.get_expr(expr) else {
-                            return Err(KernelError::new(
-                                "INVALID_EXPR",
-                                format!("ExprId({}) out of bounds", expr.0),
-                            ));
-                        };
-                        let domain_ty = ExprId(hot.a);
-                        let body = ExprId(hot.b);
-                        let needed = if c_env == EMPTY_ENV {
-                            0
-                        } else {
-                            env_needed_vals(&tc.pool, domain_ty, body)
-                        };
-                        let env_vals = push_env_capped_to_val_buf(tc, c_env, needed);
-                        if env_vals.len == 0 {
-                            let res = if lsubst.is_empty() {
-                                expr
-                            } else {
-                                finish_lam_pi_readback(
-                                    &mut tc.pool,
-                                    &tc.scratch.nbe_levels,
-                                    false,
-                                    expr,
-                                    &[],
-                                    lsubst,
-                                )?
-                            };
-                            memo.insert(vid, res);
-                        } else {
-                            stack.push(RbTask::FinishLamPi {
-                                val_id: vid,
-                                is_lam: false,
-                                expr,
-                                env_vals,
-                                lsubst,
-                            });
-                            for &ev in get_val_slice(&tc.scratch.val_buf, env_vals).iter().rev() {
-                                if !memo.contains_key(&ev) {
-                                    stack.push(RbTask::Enter(ev));
-                                }
-                            }
-                        }
-                    }
-                    NbeVal::Thunk {
-                        expr,
-                        env: t_env,
-                        lsubst,
-                        ..
-                    } => {
-                        let needed = if t_env == EMPTY_ENV {
-                            0
-                        } else {
-                            let lbr = tc
-                                .pool
-                                .get_expr(expr)
-                                .map(|h| h.loose_bvar_range)
-                                .unwrap_or(u16::MAX);
-                            if lbr == u16::MAX {
-                                usize::MAX
-                            } else {
-                                lbr as usize
-                            }
-                        };
-                        let env_vals = push_env_capped_to_val_buf(tc, t_env, needed);
-                        if env_vals.len == 0 {
-                            if tc.pool.get_expr(expr).is_none() {
+                            if hot.tag != tag
+                                || tc.pool.get_expr(ExprId(hot.a)).is_none()
+                                || tc.pool.get_expr(ExprId(hot.b)).is_none()
+                            {
                                 return Err(KernelError::new(
                                     "INVALID_EXPR",
-                                    format!("ExprId({}) out of bounds", expr.0),
+                                    "invalid binder or child in closure readback",
                                 ));
                             }
+                        }
+                        // The root range includes the domain and discounts the
+                        // innermost variable of the body. Saturation means the
+                        // exact range is unknown, so keep the full chain.
+                        let needed = match hot.loose_bvar_range {
+                            u16::MAX => usize::MAX,
+                            n => n as usize,
+                        };
+                        let env_vals = push_env_capped_to_val_buf(tc, env, needed);
+                        if env_vals.len == 0 {
                             let e1 = subst_expr_with_id(
                                 &mut tc.pool,
                                 &tc.scratch.nbe_levels,
@@ -686,15 +566,33 @@ fn readback_val_inner_bounded<'a>(
                             );
                             memo.insert(vid, e1);
                         } else {
-                            stack.push(RbTask::FinishThunk {
+                            stack.push(RbTask::FinishClosure {
                                 val_id: vid,
                                 expr,
                                 env_vals,
                                 lsubst,
                             });
-                            for &ev in get_val_slice(&tc.scratch.val_buf, env_vals).iter().rev() {
-                                if !memo.contains_key(&ev) {
-                                    stack.push(RbTask::Enter(ev));
+                            // Schedule only known live entries, keeping the full
+                            // slice for de Bruijn indexing and partial environments.
+                            // Scratch expressions and high indices use the dense path.
+                            use crate::arena::intern::expr_uses;
+                            let values = get_val_slice(&tc.scratch.val_buf, env_vals);
+                            let uses = tc.pool.arena().get_expr_uses(expr);
+                            if uses & expr_uses::HIGH == 0 && values.len() <= 14 {
+                                let mut mask = uses & ((1u16 << values.len()) - 1);
+                                while mask != 0 {
+                                    let i = mask.ilog2();
+                                    let ev = values[i as usize];
+                                    if !memo.contains_key(&ev) {
+                                        stack.push(RbTask::Enter(ev));
+                                    }
+                                    mask ^= 1 << i;
+                                }
+                            } else {
+                                for &ev in values.iter().rev() {
+                                    if !memo.contains_key(&ev) {
+                                        stack.push(RbTask::Enter(ev));
+                                    }
                                 }
                             }
                         }
@@ -729,68 +627,23 @@ fn readback_val_inner_bounded<'a>(
                 memo.insert(val_id, acc);
             }
 
-            RbTask::FinishLamPi {
-                val_id,
-                is_lam,
-                expr,
-                env_vals,
-                lsubst,
-            } => {
-                let expr_mark = tc.scratch.expr_buf.len();
-                let ev_start = env_vals.start as usize;
-                let ev_end = ev_start + env_vals.len as usize;
-                for i in ev_start..ev_end {
-                    let ev = tc.scratch.val_buf[i];
-                    tc.scratch.expr_buf.push(memo[&ev]);
-                }
-                pop_val_slice(&mut tc.scratch.val_buf, env_vals);
-                let res = finish_lam_pi_readback(
-                    &mut tc.pool,
-                    &tc.scratch.nbe_levels,
-                    is_lam,
-                    expr,
-                    &tc.scratch.expr_buf[expr_mark..],
-                    lsubst,
-                );
-                tc.scratch.expr_buf.truncate(expr_mark);
-                memo.insert(val_id, res?);
-            }
-
-            RbTask::FinishThunk {
+            RbTask::FinishClosure {
                 val_id,
                 expr,
                 env_vals,
                 lsubst,
             } => {
-                let expr_mark = tc.scratch.expr_buf.len();
-                let ev_start = env_vals.start as usize;
-                let ev_end = ev_start + env_vals.len as usize;
-                for i in ev_start..ev_end {
-                    let ev = tc.scratch.val_buf[i];
-                    tc.scratch.expr_buf.push(memo[&ev]);
-                }
-                pop_val_slice(&mut tc.scratch.val_buf, env_vals);
-                if tc.pool.get_expr(expr).is_none() {
-                    tc.scratch.expr_buf.truncate(expr_mark);
-                    return Err(KernelError::new(
-                        "INVALID_EXPR",
-                        format!("ExprId({}) out of bounds", expr.0),
-                    ));
-                }
+                let values = get_val_slice(&tc.scratch.val_buf, env_vals);
+                // Substitute levels in the original syntax only. Traverse
+                // the entire closure at depth zero so the shared DAG walker
+                // handles domains, nested bodies and lifting of open arguments.
                 let e1 = subst_expr_with_id(&mut tc.pool, &tc.scratch.nbe_levels, expr, lsubst);
-                let res = if tc.scratch.expr_buf.len() == expr_mark {
-                    Ok(e1)
-                } else {
-                    tc.pool
-                        .try_instantiate_bvars(e1, &tc.scratch.expr_buf[expr_mark..])
-                        .ok_or_else(|| {
-                            KernelError::new(
-                                "INVALID_EXPR",
-                                "out-of-bounds ExprId in thunk readback",
-                            )
-                        })
-                };
-                tc.scratch.expr_buf.truncate(expr_mark);
+                let res = tc.pool
+                    .try_instantiate_from(e1, values.len(), |i| memo.get(&values[i]).copied())
+                    .ok_or_else(|| {
+                        KernelError::new("INVALID_EXPR", "out-of-bounds ExprId in closure readback")
+                    });
+                pop_val_slice(&mut tc.scratch.val_buf, env_vals);
                 memo.insert(val_id, res?);
             }
         }
@@ -818,272 +671,6 @@ pub(super) fn subst_expr_with_id(
     let a_view = store.get_levels(la);
     let a_slice = a_view.as_slice();
     with_name_slice_from_levels(store, lp, |params| pool.subst_levels(expr, params, a_slice))
-}
-
-pub(super) fn finish_lam_pi_readback(
-    pool: &mut ExprPool<'_>,
-    store: &NbeLevelStore,
-    is_lam: bool,
-    expr: ExprId,
-    env_exprs: &[ExprId],
-    lsubst: LevelSubstId,
-) -> Result<ExprId, KernelError> {
-    let Some(hot) = pool.get_expr(expr) else {
-        return Err(KernelError::new(
-            "INVALID_EXPR",
-            format!("ExprId({}) out of bounds", expr.0),
-        ));
-    };
-    let dom = ExprId(hot.a);
-    let body = ExprId(hot.b);
-    if pool.get_expr(dom).is_none() || pool.get_expr(body).is_none() {
-        return Err(KernelError::new(
-            "INVALID_EXPR",
-            "out-of-bounds ExprId in binder readback",
-        ));
-    }
-    let cb = pool.get_binder(expr).unwrap_or(ColdBinder {
-        name: NameId::ANONYMOUS,
-        info: BinderInfo::Default,
-    });
-    let dom1 = subst_expr_with_id(pool, store, dom, lsubst);
-    let dom2 = if env_exprs.is_empty() {
-        dom1
-    } else {
-        pool.try_instantiate_bvars(dom1, env_exprs).ok_or_else(|| {
-            KernelError::new("INVALID_EXPR", "out-of-bounds ExprId in domain readback")
-        })?
-    };
-    let body1 = subst_expr_with_id(pool, store, body, lsubst);
-    let body2 = if env_exprs.is_empty() {
-        body1
-    } else {
-        instantiate_bvars_under_binder(pool, body1, env_exprs, 1)
-    };
-    Ok(if is_lam {
-        pool.mk_lam(cb.name, dom2, body2, cb.info)
-    } else {
-        pool.mk_forall(cb.name, dom2, body2, cb.info)
-    })
-}
-
-/// Iterative, DAG-memoized substitution of `args[0] .. args[k-1]` starting at binder depth `init_depth`
-/// (preserving all `BVar(j)` with `j < init_depth`, substituting `BVar(init_depth + i) -> shift(args[i], init_depth + delta)`,
-/// and lowering `BVar(m)` with `m >= init_depth + k` to `BVar(m - k)`).
-pub(crate) fn instantiate_bvars_under_binder(
-    pool: &mut ExprPool<'_>,
-    body: ExprId,
-    args: &[ExprId],
-    init_depth: u32,
-) -> ExprId {
-    if args.is_empty() {
-        return body;
-    }
-    if init_depth == 0 {
-        return pool.instantiate_bvars(body, args);
-    }
-    let root_hot = match pool.get_expr(body) {
-        Some(h) => h,
-        None => return body,
-    };
-    if root_hot.loose_bvar_range != u16::MAX && (root_hot.loose_bvar_range as u32) <= init_depth {
-        return body;
-    }
-    let n_args = u32::try_from(args.len()).expect("instantiate_bvars_under_binder: args overflow");
-
-    enum Task {
-        Enter(ExprId, u32),
-        Finish {
-            orig: ExprId,
-            depth: u32,
-            hot: crate::types::ExprHot,
-        },
-    }
-
-    let mut shifted_arg_cache: FxHashMap<(usize, u32), ExprId> = FxHashMap::default();
-    let mut memo: FxHashMap<(ExprId, u32), ExprId> = FxHashMap::default();
-    let mut stack = vec![Task::Enter(body, init_depth)];
-
-    while let Some(task) = stack.pop() {
-        match task {
-            Task::Enter(id, depth) => {
-                if memo.contains_key(&(id, depth)) {
-                    continue;
-                }
-                let hot = pool.get_expr(id).expect("ExprId out of bounds");
-                if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
-                    memo.insert((id, depth), id);
-                    continue;
-                }
-                match hot.tag {
-                    ExprTag::BVar => {
-                        let res = if hot.a < depth {
-                            id
-                        } else {
-                            let rel = (hot.a - depth) as usize;
-                            if rel < args.len() {
-                                let arg = args[rel];
-                                if depth == 0
-                                    || pool.get_expr(arg).is_some_and(|h| h.loose_bvar_range == 0)
-                                {
-                                    arg
-                                } else if let Some(&cached) = shifted_arg_cache.get(&(rel, depth)) {
-                                    cached
-                                } else {
-                                    let s = pool.shift_bvars(arg, depth as i32, 0);
-                                    shifted_arg_cache.insert((rel, depth), s);
-                                    s
-                                }
-                            } else {
-                                pool.mk_bvar(hot.a - n_args)
-                            }
-                        };
-                        memo.insert((id, depth), res);
-                    }
-                    ExprTag::Sort
-                    | ExprTag::Const
-                    | ExprTag::LitNat
-                    | ExprTag::LitStr
-                    | ExprTag::FVar => {
-                        memo.insert((id, depth), id);
-                    }
-                    ExprTag::App
-                    | ExprTag::Lam
-                    | ExprTag::ForallE
-                    | ExprTag::LetE
-                    | ExprTag::Proj
-                    | ExprTag::MData => {
-                        stack.push(Task::Finish {
-                            orig: id,
-                            depth,
-                            hot,
-                        });
-                        match hot.tag {
-                            ExprTag::App => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                if !memo.contains_key(&(c1, depth)) {
-                                    stack.push(Task::Enter(c1, depth));
-                                }
-                                if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::Lam | ExprTag::ForallE => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                let nd = depth + 1;
-                                if !memo.contains_key(&(c1, nd)) {
-                                    stack.push(Task::Enter(c1, nd));
-                                }
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::LetE => {
-                                let c0 = ExprId(hot.a);
-                                let c1 = ExprId(hot.b);
-                                let c2 = ExprId(hot.c);
-                                let nd = depth + 1;
-                                if !memo.contains_key(&(c2, nd)) {
-                                    stack.push(Task::Enter(c2, nd));
-                                }
-                                if !memo.contains_key(&(c1, depth)) {
-                                    stack.push(Task::Enter(c1, depth));
-                                }
-                                if c0 != c1 && !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::Proj => {
-                                let c0 = ExprId(hot.c);
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::MData => {
-                                let c0 = ExprId(hot.a);
-                                if !memo.contains_key(&(c0, depth)) {
-                                    stack.push(Task::Enter(c0, depth));
-                                }
-                            }
-                            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => unreachable!(),
-                        }
-                    }
-                }
-            }
-            Task::Finish { orig, depth, hot } => {
-                let res = match hot.tag {
-                    ExprTag::App => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            pool.mk_app(c0, c1)
-                        }
-                    }
-                    ExprTag::Lam => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
-                                name: NameId::ANONYMOUS,
-                                info: BinderInfo::Default,
-                            });
-                            pool.mk_lam(cb.name, c0, c1, cb.info)
-                        }
-                    }
-                    ExprTag::ForallE => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b {
-                            orig
-                        } else {
-                            let cb = pool.get_binder(orig).unwrap_or(ColdBinder {
-                                name: NameId::ANONYMOUS,
-                                info: BinderInfo::Default,
-                            });
-                            pool.mk_forall(cb.name, c0, c1, cb.info)
-                        }
-                    }
-                    ExprTag::LetE => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        let c1 = memo[&(ExprId(hot.b), depth)];
-                        let c2 = memo[&(ExprId(hot.c), depth + 1)];
-                        if c0.0 == hot.a && c1.0 == hot.b && c2.0 == hot.c {
-                            orig
-                        } else {
-                            let non_dep = (hot.flags & crate::types::expr_flags::NON_DEP_LET) != 0;
-                            pool.mk_let(NameId::ANONYMOUS, c0, c1, c2, non_dep)
-                        }
-                    }
-                    ExprTag::Proj => {
-                        let c0 = memo[&(ExprId(hot.c), depth)];
-                        if c0.0 == hot.c {
-                            orig
-                        } else {
-                            pool.mk_proj(NameId(hot.a), hot.b, c0)
-                        }
-                    }
-                    ExprTag::MData => {
-                        let c0 = memo[&(ExprId(hot.a), depth)];
-                        if c0.0 == hot.a {
-                            orig
-                        } else {
-                            pool.mk_mdata(c0)
-                        }
-                    }
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => orig,
-                };
-                memo.insert((orig, depth), res);
-            }
-        }
-    }
-
-    memo[&(body, init_depth)]
 }
 
 // ============================================================================

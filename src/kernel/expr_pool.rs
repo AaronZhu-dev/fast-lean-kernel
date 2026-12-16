@@ -1264,25 +1264,46 @@ impl<'a> ExprPool<'a> {
         if args.len() == 1 {
             return self.try_instantiate_bvar0(body, args[0]);
         }
-        let n_args = u32::try_from(args.len()).ok()?;
-        let root_hot = self.get_expr(body)?;
         for &arg in args {
             self.get_expr(arg)?;
         }
-        if root_hot.loose_bvar_range == 0 {
+        self.try_instantiate_from(body, args.len(), |i| Some(args[i]))
+    }
+
+    /// Substitution from a stable indexed environment. A missing value
+    /// within the supplied range is an error only if the term needs it.
+    /// Entries outside the range remain loose and are lowered as usual.
+    pub(super) fn try_instantiate_from(
+        &mut self,
+        body: ExprId,
+        len: usize,
+        resolve: impl Fn(usize) -> Option<ExprId>,
+    ) -> Option<ExprId> {
+        let n_args = u32::try_from(len).ok()?;
+        let root_hot = self.get_expr(body)?;
+        if len == 0 || root_hot.loose_bvar_range == 0 {
             return Some(body);
         }
         if root_hot.tag == ExprTag::BVar {
             let idx = root_hot.a as usize;
-            return Some(if idx < args.len() {
-                args[idx]
+            return Some(if idx < len {
+                let arg = resolve(idx)?;
+                self.get_expr(arg)?;
+                arg
             } else {
                 self.mk_bvar(root_hot.a - n_args)
             });
         }
 
         if root_hot.tag == ExprTag::App {
-            if let Some(result) = self.instantiate_app(root_hot, args) {
+            if let Some(result) = self.map_app_vars(root_hot, |pool, id, index| {
+                if index >= n_args {
+                    return None;
+                }
+                let arg = resolve(index as usize)?;
+                pool.get_expr(arg)?;
+                (arg != id).then_some(arg)
+            }) {
                 return Some(result);
             }
         }
@@ -1292,10 +1313,12 @@ impl<'a> ExprPool<'a> {
                 return Some(id);
             };
             let rel = rel as usize;
-            let Some(&arg) = args.get(rel) else {
+            if rel >= len {
                 return Some(pool.mk_bvar(hot.a - n_args));
-            };
-            if depth == 0 || pool.get_expr(arg)?.loose_bvar_range == 0 {
+            }
+            let arg = resolve(rel)?;
+            let closed = pool.get_expr(arg)?.loose_bvar_range == 0;
+            if depth == 0 || closed {
                 return Some(arg);
             }
             if let Some(&cached) = shifted_arg_cache.get(&(rel, depth)) {

@@ -15,7 +15,7 @@ use crate::kernel::nat_fast::{
 use crate::kernel::{defeq, infer, ExprStore, KernelEnv, ReentryGuard, TcState};
 use crate::sched::ClosedExprId;
 use crate::types::{
-    expr_flags, BinderInfo, ColdBinder, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
+    expr_flags, Decl, DefinitionSafety, EnvId, ExprId, ExprTag, FVarId,
     KernelError, LevelId, LevelNode, NameId, RecursorInfo, ReducibilityHints, SpineId, ValId,
 };
 
