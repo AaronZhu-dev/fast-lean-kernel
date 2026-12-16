@@ -15,6 +15,7 @@ use fast_lean_kernel::kernel::decl::{
     CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
+use fast_lean_kernel::kernel_v2::{check_arena_v2, check_file_v2};
 use fast_lean_kernel::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
     load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
@@ -79,6 +80,7 @@ struct CliArgs {
     diff_receipt: Option<(String, String)>,
     no_regressions: bool,
     verify_builtins: bool,
+    kernel_v2: bool,
     stats: bool,
     json: bool,
     help: bool,
@@ -130,6 +132,7 @@ fn print_usage() {
          \x20 --timing-sidecar-out <P> Write timing/RSS telemetry JSON sidecar separately from receipt\n\
          \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
          \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
+         \x20 --kernel-v2              Use experimental single-value-domain kernel v2 engine\n\
          \x20 --stats                  Print verification statistics to stderr\n\
          \x20 --json                   Print benchmark + Receipt v1 JSON summary to stdout\n\
          \x20 -h, --help               Show this help message"
@@ -196,6 +199,7 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         diff_receipt: None,
         no_regressions: false,
         verify_builtins: false,
+        kernel_v2: false,
         stats: false,
         json: false,
         help: false,
@@ -277,6 +281,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             }
             "--verify-builtins" => {
                 cli.verify_builtins = true;
+            }
+            "--kernel-v2" => {
+                cli.kernel_v2 = true;
             }
             "--stats" => {
                 cli.stats = true;
@@ -2880,7 +2887,11 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        let (mut outcome, stats) = check_arena_chunk_parallel(&arena, config);
+        let (mut outcome, stats) = if cli.kernel_v2 {
+            check_arena_v2(&arena, config)
+        } else {
+            check_arena_chunk_parallel(&arena, config)
+        };
         enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
         let audit = audit_axioms(
             &arena,
@@ -4224,7 +4235,11 @@ fn main() {
                     total_wall,
                 )
             } else {
-                let (outcome, stats) = check_file_with_config(path, config);
+                let (outcome, stats) = if cli.kernel_v2 {
+                    check_file_v2(path, config)
+                } else {
+                    check_file_with_config(path, config)
+                };
                 (
                     path.to_string(),
                     outcome,
@@ -4259,7 +4274,11 @@ fn main() {
                     total_wall,
                 )
             } else {
-                let (outcome, stats) = check_file_with_config(&in_path, config);
+                let (outcome, stats) = if cli.kernel_v2 {
+                    check_file_v2(&in_path, config)
+                } else {
+                    check_file_with_config(&in_path, config)
+                };
                 (
                     in_path,
                     outcome,

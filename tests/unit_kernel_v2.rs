@@ -1,0 +1,246 @@
+//! Unit and differential tests for `kernel_v2` against `kernel` (v1).
+
+use fast_lean_kernel::arena::intern::{ExprInput, GlobalArena};
+use fast_lean_kernel::kernel::decl::{check_arena_chunk_parallel, CheckConfig};
+use fast_lean_kernel::kernel::CheckPolicy;
+use fast_lean_kernel::kernel_v2::check_arena_v2;
+use fast_lean_kernel::parse::ndjson::parse_ndjson;
+use fast_lean_kernel::types::{
+    BinderInfo, Decl, DefinitionSafety, ExprId, KernelOutcome, LevelId, LevelNode, NameId,
+    ReducibilityHints,
+};
+
+fn build_deep_right_app_arena(depth: usize) -> GlobalArena {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+
+    let a_name = arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let f_name = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let deep_name = arena.intern_name_str(NameId::ANONYMOUS, "deepApp");
+    let b_name = arena.intern_name_str(NameId::ANONYMOUS, "v");
+
+    let a_const = arena.intern_expr(ExprInput::Const {
+        name: a_name,
+        levels: &[],
+    });
+    let f_const = arena.intern_expr(ExprInput::Const {
+        name: f_name,
+        levels: &[],
+    });
+    let x_const = arena.intern_expr(ExprInput::Const {
+        name: x_name,
+        levels: &[],
+    });
+    let f_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: a_const,
+        body: a_const,
+        binder_info: BinderInfo::Default,
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: a_name,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: f_name,
+        level_params: Box::new([]),
+        ty: f_ty,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_name,
+        level_params: Box::new([]),
+        ty: a_const,
+        is_unsafe: false,
+    });
+
+    let mut cur = x_const;
+    for _ in 0..depth {
+        cur = arena.intern_expr(ExprInput::App {
+            fn_id: f_const,
+            arg_id: cur,
+        });
+    }
+    let _ = prop;
+    arena.push_decl(Decl::Definition {
+        name: deep_name,
+        level_params: Box::new([]),
+        ty: a_const,
+        val: cur,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([deep_name]),
+    });
+    arena.finalize_readonly();
+    arena
+}
+
+fn build_deep_let_chain_arena(depth: usize) -> GlobalArena {
+    let mut arena = GlobalArena::new();
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let a_name = arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let d_name = arena.intern_name_str(NameId::ANONYMOUS, "deepLet");
+    let b_name = arena.intern_name_str(NameId::ANONYMOUS, "v");
+
+    let a_const = arena.intern_expr(ExprInput::Const {
+        name: a_name,
+        levels: &[],
+    });
+    let x_const = arena.intern_expr(ExprInput::Const {
+        name: x_name,
+        levels: &[],
+    });
+    arena.push_decl(Decl::Axiom {
+        name: a_name,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_name,
+        level_params: Box::new([]),
+        ty: a_const,
+        is_unsafe: false,
+    });
+
+    let mut body = arena.intern_expr(ExprInput::BVar(0));
+    for _ in 0..depth {
+        body = arena.intern_expr(ExprInput::LetE {
+            binder_name: b_name,
+            ty: a_const,
+            value: x_const,
+            body,
+            non_dep: false,
+        });
+    }
+    let val = arena.intern_expr(ExprInput::LetE {
+        binder_name: b_name,
+        ty: a_const,
+        value: x_const,
+        body,
+        non_dep: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: d_name,
+        level_params: Box::new([]),
+        ty: a_const,
+        val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d_name]),
+    });
+    arena.finalize_readonly();
+    arena
+}
+
+#[test]
+fn deep_right_app_and_let_chain_succeed_on_small_1mib_stack() {
+    let app_arena = build_deep_right_app_arena(2000);
+    let let_arena = build_deep_let_chain_arena(2000);
+
+    let handle = std::thread::Builder::new()
+        .name("small-stack-v2".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let cfg = CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 0,
+            };
+            let (out1, _) = check_arena_v2(&app_arena, cfg);
+            assert!(
+                matches!(out1, KernelOutcome::Accepted),
+                "deep right App failed on 1 MiB stack: {out1:?}"
+            );
+            let (out2, _) = check_arena_v2(&let_arena, cfg);
+            assert!(
+                matches!(out2, KernelOutcome::Accepted),
+                "deep Let chain failed on 1 MiB stack: {out2:?}"
+            );
+        })
+        .expect("spawn 1 MiB thread");
+    handle.join().expect("1 MiB thread panicked or overflowed");
+}
+
+#[test]
+fn differential_v1_v2_on_ndjson_valid_and_invalid_cases() {
+    let valid_ndjson = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"u"}}
+{"in":2,"str":{"pre":0,"str":"id"}}
+{"in":3,"str":{"pre":0,"str":"alpha"}}
+{"in":4,"str":{"pre":0,"str":"x"}}
+{"il":1,"param":1}
+{"ie":0,"sort":1}
+{"ie":1,"bvar":0}
+{"ie":2,"bvar":1}
+{"ie":3,"forallE":{"name":4,"type":1,"body":2,"binderInfo":"default"}}
+{"ie":4,"forallE":{"name":3,"type":0,"body":3,"binderInfo":"implicit"}}
+{"ie":5,"lam":{"name":4,"type":1,"body":1,"binderInfo":"default"}}
+{"ie":6,"lam":{"name":3,"type":0,"body":5,"binderInfo":"implicit"}}
+{"def":{"all":[2],"hints":{"regular":1},"levelParams":[1],"name":2,"safety":"safe","type":4,"value":6}}
+"#;
+
+    let mut valid_arena = parse_ndjson(valid_ndjson).expect("parse valid ndjson");
+    valid_arena.finalize_readonly();
+    let cfg = CheckConfig::default();
+    let (v1_out, _) = check_arena_chunk_parallel(&valid_arena, cfg);
+    let (v2_out, _) = check_arena_v2(&valid_arena, cfg);
+    assert!(matches!(v1_out, KernelOutcome::Accepted));
+    assert!(matches!(v2_out, KernelOutcome::Accepted));
+
+    // Reject a theorem whose type is Type (not Prop) identically in v1 and v2.
+    let bad_thm_ndjson = br#"{"meta":{"format":{"version":"3.1.0"}}}
+{"in":1,"str":{"pre":0,"str":"badThm"}}
+{"il":1,"succ":0}
+{"ie":0,"sort":0}
+{"ie":1,"sort":1}
+{"thm":{"all":[1],"levelParams":[],"name":1,"type":1,"value":0}}
+"#;
+    let mut bad_arena = parse_ndjson(bad_thm_ndjson).expect("parse bad ndjson");
+    bad_arena.finalize_readonly();
+    let (v1_bad, _) = check_arena_chunk_parallel(&bad_arena, cfg);
+    let (v2_bad, _) = check_arena_v2(&bad_arena, cfg);
+    assert!(matches!(v1_bad, KernelOutcome::Rejected(_)));
+    assert!(matches!(v2_bad, KernelOutcome::Rejected(_)));
+}
+
+#[test]
+fn decline_axiom_respects_earlier_rejection_precedence() {
+    // Invalid declaration BEFORE Lean.trustCompiler must reject (exit 1), not decline (exit 2).
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let bad_name = arena.intern_name_str(NameId::ANONYMOUS, "badThm");
+    let lean_ns = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+    let trust = arena.intern_name_str(lean_ns, "trustCompiler");
+
+    arena.push_decl(Decl::Theorem {
+        name: bad_name,
+        level_params: Box::new([]),
+        ty: type0,
+        val: prop,
+        all: Box::new([bad_name]),
+    });
+    arena.push_decl(Decl::Axiom {
+        name: trust,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.finalize_readonly();
+    let (out, _) = check_arena_v2(&arena, CheckConfig::default());
+    assert!(
+        matches!(out, KernelOutcome::Rejected(_)),
+        "expected Rejected before Declined, got {out:?}"
+    );
+    let _ = ExprId::INVALID;
+}

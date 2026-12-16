@@ -1,0 +1,614 @@
+//! Worker-local canonical universe level pool and universal decision procedure.
+//!
+//! Each worker interns normalized universe levels independently of the global
+//! arena numbering. `leq(a, b)` decides universal inequality over all free
+//! universe parameters, including guarded `IMax` case splits without Cartesian
+//! blowup on independent right-hand guards.
+
+use rustc_hash::FxHashMap as Map;
+
+use super::source::{List, Lists, Name, ProgramView};
+use super::{V2Error, R};
+use crate::types::LevelNode;
+
+pub(crate) type U = u32;
+
+// Exceeds the maximum finite offset at the comparison depth limit (8192).
+const HIGH_VALUE: u32 = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum KLevel {
+    Zero,
+    Succ(U),
+    Max(U, U),
+    IMax(U, U),
+    Param(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PosState {
+    Zero,
+    Positive,
+    Undecided(u32),
+}
+
+#[derive(Default)]
+struct Form {
+    min: u32,
+    args: Vec<(u32, u32)>,
+}
+
+pub(crate) struct Levels {
+    nodes: Vec<KLevel>,
+    depth: Vec<u16>,
+    nz: Vec<bool>,
+    ids: Map<KLevel, U>,
+    pub(crate) lists: Lists,
+    subs: Vec<(List, List)>,
+    subs_map: Map<(List, List), u32>,
+    done: Map<(U, u32), U>,
+    lists_done: Map<(List, u32), List>,
+    le: Map<(U, U), bool>,
+}
+
+impl Default for Levels {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Levels {
+    pub(crate) fn new() -> Self {
+        let mut s = Self {
+            nodes: Vec::with_capacity(64),
+            depth: Vec::with_capacity(64),
+            nz: Vec::with_capacity(64),
+            ids: Map::default(),
+            lists: Lists::new(),
+            subs: Vec::with_capacity(16),
+            subs_map: Map::default(),
+            done: Map::default(),
+            lists_done: Map::default(),
+            le: Map::default(),
+        };
+        s.intern(KLevel::Zero, false); // 0 = Zero
+        s.succ(0); // 1 = Succ(Zero)
+        s.bind(0, 0); // sub 0 = empty substitution
+        s
+    }
+
+    #[inline]
+    fn intern(&mut self, k: KLevel, nz: bool) -> U {
+        if let Some(&id) = self.ids.get(&k) {
+            return id;
+        }
+        let id = self.nodes.len() as U;
+        let below = match k {
+            KLevel::Succ(a) => self.depth[a as usize],
+            KLevel::Max(a, b) | KLevel::IMax(a, b) => {
+                self.depth[a as usize].max(self.depth[b as usize])
+            }
+            KLevel::Zero | KLevel::Param(_) => 0,
+        };
+        self.depth.push(below.saturating_add(1));
+        self.nodes.push(k);
+        self.nz.push(nz);
+        self.ids.insert(k, id);
+        id
+    }
+
+    #[inline(always)]
+    pub(crate) fn nonzero(&self, x: U) -> bool {
+        self.nz[x as usize]
+    }
+
+    #[inline]
+    pub(crate) fn param(&mut self, n: u32) -> U {
+        self.intern(KLevel::Param(n), false)
+    }
+
+    #[inline]
+    pub(crate) fn succ(&mut self, l: U) -> U {
+        self.intern(KLevel::Succ(l), true)
+    }
+
+    pub(crate) fn max(&mut self, a: U, b: U) -> U {
+        if a == 0 || a == b {
+            return b;
+        }
+        if b == 0 {
+            return a;
+        }
+        if let KLevel::Succ(x) = self.nodes[a as usize] {
+            if x == b {
+                return a;
+            }
+        }
+        if let KLevel::Succ(x) = self.nodes[b as usize] {
+            if x == a {
+                return b;
+            }
+        }
+        let nz = self.nonzero(a) || self.nonzero(b);
+        self.intern(KLevel::Max(a.min(b), a.max(b)), nz)
+    }
+
+    pub(crate) fn imax(&mut self, a: U, b: U) -> U {
+        if a == 0 || b == 0 || a == b {
+            return b;
+        }
+        if self.nonzero(b) {
+            return self.max(a, b);
+        }
+        self.intern(KLevel::IMax(a, b), false)
+    }
+
+    pub(crate) fn bind(&mut self, params: List, us: List) -> u32 {
+        if params == 0 && us == 0 && !self.subs.is_empty() {
+            return 0;
+        }
+        if let Some(&s) = self.subs_map.get(&(params, us)) {
+            return s;
+        }
+        let s = self.subs.len() as u32;
+        self.subs.push((params, us));
+        self.subs_map.insert((params, us), s);
+        s
+    }
+
+    pub(crate) fn fresh(&mut self, p: &ProgramView<'_>, params: List) -> List {
+        if params == 0 {
+            return 0;
+        }
+        let mut args = Vec::with_capacity(p.lists.get(params).len());
+        for &n in p.lists.get(params) {
+            args.push(self.param(n));
+        }
+        self.lists.intern(&args)
+    }
+
+    pub(crate) fn instantiate(&mut self, p: &ProgramView<'_>, l: U, s: u32) -> R<U> {
+        if l == 0 {
+            return Ok(0);
+        }
+        if let Some(&v) = self.done.get(&(l, s)) {
+            return Ok(v);
+        }
+        self.instantiate_inner(p, l, s, 0)
+    }
+
+    fn instantiate_inner(&mut self, p: &ProgramView<'_>, l: U, s: u32, depth: usize) -> R<U> {
+        if l == 0 {
+            return Ok(0);
+        }
+        if let Some(&v) = self.done.get(&(l, s)) {
+            return Ok(v);
+        }
+        if depth >= 256 {
+            return self.instantiate_iter(p, l, s);
+        }
+        let Some(&node) = p.levels.get(l as usize) else {
+            return Err(V2Error::invalid("INVALID_LEVEL", "missing universe level"));
+        };
+        let v = match node {
+            LevelNode::Zero => 0,
+            LevelNode::Param(name) => {
+                let (xs, vs) = self.subs[s as usize];
+                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                    return Err(V2Error::invalid(
+                        "UNDECLARED_LEVEL_PARAM",
+                        format!("undeclared universe {}", p.display_name(name.0)),
+                    ));
+                };
+                self.lists.get(vs)[i]
+            }
+            LevelNode::Succ(x) => {
+                let a = self.instantiate_inner(p, x.0, s, depth + 1)?;
+                self.succ(a)
+            }
+            LevelNode::Max(x, y) => {
+                let a = self.instantiate_inner(p, x.0, s, depth + 1)?;
+                let b = self.instantiate_inner(p, y.0, s, depth + 1)?;
+                self.max(a, b)
+            }
+            LevelNode::IMax(x, y) => {
+                let a = self.instantiate_inner(p, x.0, s, depth + 1)?;
+                let b = self.instantiate_inner(p, y.0, s, depth + 1)?;
+                self.imax(a, b)
+            }
+        };
+        self.done.insert((l, s), v);
+        Ok(v)
+    }
+
+    #[cold]
+    fn instantiate_iter(&mut self, p: &ProgramView<'_>, root: U, s: u32) -> R<U> {
+        let mut stack: Vec<(U, bool)> = vec![(root, false)];
+        while let Some((l, post)) = stack.pop() {
+            if l == 0 || self.done.contains_key(&(l, s)) {
+                continue;
+            }
+            let Some(&node) = p.levels.get(l as usize) else {
+                return Err(V2Error::invalid("INVALID_LEVEL", "missing universe level"));
+            };
+            if !post {
+                stack.push((l, true));
+                match node {
+                    LevelNode::Zero | LevelNode::Param(_) => {}
+                    LevelNode::Succ(x) => {
+                        if x.0 != 0 && !self.done.contains_key(&(x.0, s)) {
+                            stack.push((x.0, false));
+                        }
+                    }
+                    LevelNode::Max(x, y) | LevelNode::IMax(x, y) => {
+                        if y.0 != 0 && !self.done.contains_key(&(y.0, s)) {
+                            stack.push((y.0, false));
+                        }
+                        if x.0 != 0 && !self.done.contains_key(&(x.0, s)) {
+                            stack.push((x.0, false));
+                        }
+                    }
+                }
+            } else {
+                let v = match node {
+                    LevelNode::Zero => 0,
+                    LevelNode::Param(name) => {
+                        let (xs, vs) = self.subs[s as usize];
+                        let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                            return Err(V2Error::invalid(
+                                "UNDECLARED_LEVEL_PARAM",
+                                format!("undeclared universe {}", p.display_name(name.0)),
+                            ));
+                        };
+                        self.lists.get(vs)[i]
+                    }
+                    LevelNode::Succ(x) => {
+                        let a = if x.0 == 0 { 0 } else { self.done[&(x.0, s)] };
+                        self.succ(a)
+                    }
+                    LevelNode::Max(x, y) => {
+                        let a = if x.0 == 0 { 0 } else { self.done[&(x.0, s)] };
+                        let b = if y.0 == 0 { 0 } else { self.done[&(y.0, s)] };
+                        self.max(a, b)
+                    }
+                    LevelNode::IMax(x, y) => {
+                        let a = if x.0 == 0 { 0 } else { self.done[&(x.0, s)] };
+                        let b = if y.0 == 0 { 0 } else { self.done[&(y.0, s)] };
+                        self.imax(a, b)
+                    }
+                };
+                self.done.insert((l, s), v);
+            }
+        }
+        Ok(if root == 0 { 0 } else { self.done[&(root, s)] })
+    }
+
+    pub(crate) fn apply(&mut self, p: &ProgramView<'_>, xs: List, s: u32) -> R<List> {
+        if xs == 0 {
+            return Ok(0);
+        }
+        if let Some(&r) = self.lists_done.get(&(xs, s)) {
+            return Ok(r);
+        }
+        let slice = p.lists.get(xs);
+        let mut out = [0u32; 8];
+        let r = if slice.len() <= 8 {
+            for (idx, &l) in slice.iter().enumerate() {
+                out[idx] = self.instantiate(p, l, s)?;
+            }
+            self.lists.intern(&out[..slice.len()])
+        } else {
+            let mut vec = Vec::with_capacity(slice.len());
+            for &l in slice {
+                vec.push(self.instantiate(p, l, s)?);
+            }
+            self.lists.intern(&vec)
+        };
+        self.lists_done.insert((xs, s), r);
+        Ok(r)
+    }
+
+    pub(crate) fn same_args(&mut self, x: List, y: List) -> R<bool> {
+        if x == y {
+            return Ok(true);
+        }
+        let n = self.lists.get(x).len();
+        if self.lists.get(y).len() != n {
+            return Ok(false);
+        }
+        for i in 0..n {
+            let a = self.lists.get(x)[i];
+            let b = self.lists.get(y)[i];
+            if !self.eq(a, b)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    pub(crate) fn eq(&mut self, a: U, b: U) -> R<bool> {
+        if a == b {
+            return Ok(true);
+        }
+        if a == 0 || b == 0 {
+            return Ok(false);
+        }
+        if self.nonzero(a) != self.nonzero(b) {
+            return Ok(false);
+        }
+        Ok(self.leq(a, b)? && self.leq(b, a)?)
+    }
+
+    pub(crate) fn leq(&mut self, a: U, b: U) -> R<bool> {
+        if a == b || a == 0 {
+            return Ok(true);
+        }
+        if b == 0 {
+            return Ok(false);
+        }
+        if let Some(&r) = self.le.get(&(a, b)) {
+            return Ok(r);
+        }
+        if self.depth[a as usize].max(self.depth[b as usize]) > 8192 {
+            return Err(V2Error::declined("universe comparison depth limit"));
+        }
+        let r = match (self.nodes[a as usize], self.nodes[b as usize]) {
+            (KLevel::Succ(x), KLevel::Succ(y)) => self.leq(x, y)?,
+            (KLevel::Max(x, y), _) => self.leq(x, b)? && self.leq(y, b)?,
+            (_, KLevel::Max(x, y)) if a == x || a == y => true,
+            (_, KLevel::IMax(_, y)) if a == y => true,
+            (
+                KLevel::Zero
+                | KLevel::Succ(_)
+                | KLevel::IMax(..)
+                | KLevel::Param(_),
+                KLevel::Zero
+                | KLevel::Succ(_)
+                | KLevel::Max(..)
+                | KLevel::IMax(..)
+                | KLevel::Param(_),
+            ) => self.decide(a, b, &mut Vec::new())?,
+        };
+        self.le.insert((a, b), r);
+        Ok(r)
+    }
+
+    fn decide(&self, a: U, b: U, known: &mut Vec<(Name, bool)>) -> R<bool> {
+        if known.len() > 512 {
+            return Err(V2Error::declined("universe case split depth limit"));
+        }
+        let mut need: Option<Name> = None;
+        let mut left = Form::default();
+        let mut right = Form::default();
+        let mut seen: Map<U, u32> = Map::default();
+        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
+        if let Some(var) = need {
+            known.push((var, false));
+            let zero = self.decide(a, b, known)?;
+            known.pop();
+            if !zero {
+                return Ok(false);
+            }
+            known.push((var, true));
+            let pos = self.decide(a, b, known)?;
+            known.pop();
+            return Ok(pos);
+        }
+        seen.clear();
+        self.flatten(b, 0, known, &mut right, &mut need, &mut seen)?;
+        if need.is_some() {
+            seen.clear();
+            if self.at(b, known, None, &mut seen)? < left.min {
+                return Ok(false);
+            }
+            for (n, k) in left.args {
+                seen.clear();
+                if self.at(b, known, Some(n), &mut seen)? < HIGH_VALUE + k {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        Ok(left.min <= right.min
+            && left
+                .args
+                .iter()
+                .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k)))
+    }
+
+    fn at(
+        &self,
+        a: U,
+        known: &[(Name, bool)],
+        high: Option<Name>,
+        seen: &mut Map<U, u32>,
+    ) -> R<u32> {
+        if let Some(&n) = seen.get(&a) {
+            return Ok(n);
+        }
+        let v = match self.nodes[a as usize] {
+            KLevel::Zero => 0,
+            KLevel::Param(n) => {
+                u32::from(known.contains(&(n, true)))
+                    + if high == Some(n) { HIGH_VALUE } else { 0 }
+            }
+            KLevel::Succ(x) => self.at(x, known, high, seen)? + 1,
+            KLevel::Max(x, y) => self
+                .at(x, known, high, seen)?
+                .max(self.at(y, known, high, seen)?),
+            KLevel::IMax(x, y) => {
+                let r = self.at(y, known, high, seen)?;
+                if r == 0 {
+                    0
+                } else {
+                    r.max(self.at(x, known, high, seen)?)
+                }
+            }
+        };
+        seen.insert(a, v);
+        Ok(v)
+    }
+
+    fn positive(
+        &self,
+        a: U,
+        known: &[(Name, bool)],
+        seen: &mut Map<U, PosState>,
+    ) -> R<PosState> {
+        if a == 0 {
+            return Ok(PosState::Zero);
+        }
+        if self.nonzero(a) {
+            return Ok(PosState::Positive);
+        }
+        if let Some(&st) = seen.get(&a) {
+            return Ok(st);
+        }
+        let r = match self.nodes[a as usize] {
+            KLevel::Zero => PosState::Zero,
+            KLevel::Succ(_) => PosState::Positive,
+            KLevel::Param(n) => match known.iter().find(|x| x.0 == n) {
+                None => PosState::Undecided(n),
+                Some((_, false)) => PosState::Zero,
+                Some((_, true)) => PosState::Positive,
+            },
+            KLevel::IMax(_, y) => self.positive(y, known, seen)?,
+            KLevel::Max(x, y) => match self.positive(x, known, seen)? {
+                PosState::Positive => PosState::Positive,
+                PosState::Zero => self.positive(y, known, seen)?,
+                PosState::Undecided(nx) => match self.positive(y, known, seen)? {
+                    PosState::Positive => PosState::Positive,
+                    PosState::Zero => PosState::Undecided(nx),
+                    PosState::Undecided(ny) => PosState::Undecided(nx.max(ny)),
+                },
+            },
+        };
+        seen.insert(a, r);
+        Ok(r)
+    }
+
+    fn flatten(
+        &self,
+        a: U,
+        add: u32,
+        known: &[(Name, bool)],
+        out: &mut Form,
+        need: &mut Option<Name>,
+        seen: &mut Map<U, u32>,
+    ) -> R<()> {
+        if seen.get(&a).is_some_and(|&n| n >= add) {
+            return Ok(());
+        }
+        seen.insert(a, add);
+        match self.nodes[a as usize] {
+            KLevel::Zero => out.min = out.min.max(add),
+            KLevel::Param(n) => match known.iter().find(|x| x.0 == n) {
+                Some((_, false)) => out.min = out.min.max(add),
+                k => {
+                    let off = add + u32::from(k.is_some());
+                    out.args.push((n, off));
+                    out.min = out.min.max(off);
+                }
+            },
+            KLevel::Succ(x) => self.flatten(x, add + 1, known, out, need, seen)?,
+            KLevel::Max(x, y) => {
+                self.flatten(x, add, known, out, need, seen)?;
+                self.flatten(y, add, known, out, need, seen)?;
+            }
+            KLevel::IMax(x, y) => {
+                match self.positive(y, known, &mut Map::default())? {
+                    PosState::Positive => {
+                        self.flatten(x, add, known, out, need, seen)?;
+                        self.flatten(y, add, known, out, need, seen)?;
+                    }
+                    PosState::Undecided(guard) => {
+                        *need = Some(guard);
+                    }
+                    PosState::Zero => {
+                        out.min = out.min.max(add);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn independent_imax_guards_avoid_cartesian_blowup() {
+        let mut l = Levels::new();
+        let (mut a, mut b, mut c) = (0, 0, 0);
+        for i in 0..20u32 {
+            let x = l.param(3 * i + 1);
+            let y = l.param(3 * i + 2);
+            let z = l.param(3 * i + 3);
+            let yz = l.max(y, z);
+            let u = l.imax(x, yz);
+            let xy = l.imax(x, y);
+            let xz = l.imax(x, z);
+            let v = l.max(xy, xz);
+            a = l.max(a, u);
+            b = l.max(b, v);
+            c = l.max(c, if i == 19 { xy } else { v });
+        }
+        assert!(l.eq(a, b).unwrap());
+        assert!(!l.eq(a, c).unwrap());
+    }
+
+    #[test]
+    fn leq_matches_concrete_grid_assignments() {
+        let mut l = Levels::new();
+        let a = l.param(1);
+        let b = l.param(2);
+        let c = l.param(3);
+        let grid = [0u32, 1, 2, 3, 4, 5, 6, 7, 8, 64];
+        let mut rows = vec![Vec::new(); 4];
+        for x in grid {
+            for y in grid {
+                for z in grid {
+                    for (r, v) in rows.iter_mut().zip([0, x, y, z]) {
+                        r.push(v);
+                    }
+                }
+            }
+        }
+        let mut levels: Vec<(U, Vec<u32>)> = [0, a, b, c].into_iter().zip(rows).collect();
+        let mut seed = 1u32;
+        let mut pick = |n: usize| {
+            seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+            ((seed as usize) >> 8) % n
+        };
+        for _ in 0..6 {
+            let n = levels.len();
+            for _ in 0..16 {
+                let (x, v) = &levels[pick(n)];
+                let (y, w) = &levels[pick(n)];
+                let pair = match pick(4) {
+                    0 => (l.succ(*x), v.iter().map(|a| a + 1).collect()),
+                    1 => (
+                        l.max(*x, *y),
+                        v.iter().zip(w).map(|(&a, &b)| a.max(b)).collect(),
+                    ),
+                    _ => (
+                        l.imax(*x, *y),
+                        v.iter()
+                            .zip(w)
+                            .map(|(&a, &b)| if b == 0 { 0 } else { a.max(b) })
+                            .collect(),
+                    ),
+                };
+                levels.push(pair);
+            }
+        }
+        for (a, x) in &levels {
+            for (b, y) in &levels {
+                let expected = x.iter().zip(y).all(|(a, b)| a <= b);
+                assert_eq!(l.leq(*a, *b).unwrap(), expected);
+            }
+        }
+    }
+}

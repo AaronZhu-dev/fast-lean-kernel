@@ -5,6 +5,7 @@ pub mod types;
 pub mod arena;
 pub mod parse;
 pub mod kernel;
+pub mod kernel_v2;
 pub mod sched;
 #[cfg(feature = "native-io")]
 pub mod io;
