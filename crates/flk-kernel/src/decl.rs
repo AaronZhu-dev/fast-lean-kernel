@@ -1270,6 +1270,174 @@ pub(crate) struct ElidedDepsCheckpoint {
     heads_len: usize,
     chunks_len: usize,
     pool_len: usize,
+    upward_edges_len: usize,
+}
+
+/// Precomputed direct unit dependencies of one lazy wave's theorem proofs.
+pub(crate) struct WaveTheoremDeps {
+    pub(crate) entries: Vec<(usize, Vec<u32>)>,
+    pub(crate) upward_edges: Vec<(u32, u32)>,
+}
+
+/// Collect direct unit dependencies of every materialized theorem slot and extra theorem
+/// in one pass (parallelized across `workers` when `native-io` is enabled).
+pub(crate) fn collect_wave_theorem_deps(
+    arena: &GlobalArena,
+    slots: &[usize],
+    extra_theorems: &[Decl],
+    workers: usize,
+) -> WaveTheoremDeps {
+    let mut tasks: Vec<(usize, ExprId)> = Vec::with_capacity(slots.len() + extra_theorems.len());
+    for &slot in slots {
+        if let Some(Decl::Theorem { val, .. }) = arena.decls.get(slot) {
+            tasks.push((slot, *val));
+        }
+    }
+    for extra in extra_theorems {
+        if let Decl::Theorem { name, val, .. } = extra {
+            if let Some(did) = arena.get_decl_id(*name) {
+                tasks.push((did.0 as usize, *val));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return WaveTheoremDeps {
+            entries: Vec::new(),
+            upward_edges: Vec::new(),
+        };
+    }
+    let wk = WellKnownNames::from_arena(arena);
+    type DepScanChunk = (Vec<(usize, Vec<u32>)>, Vec<(u32, u32)>);
+    let scan_slice = |slice: &[(usize, ExprId)]| -> DepScanChunk {
+        let mut expr_stack: Vec<ExprId> = Vec::new();
+        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+        let mut seen_units: FxHashSet<u32> = FxHashSet::default();
+        let mut out: Vec<(usize, Vec<u32>)> = Vec::with_capacity(slice.len());
+        let mut upward_edges: Vec<(u32, u32)> = Vec::new();
+        let num_exprs = arena.num_exprs();
+
+        for &(slot, val) in slice {
+            expr_stack.clear();
+            seen_exprs.clear();
+            seen_units.clear();
+            let mut deps: Vec<u32> = Vec::new();
+            expr_stack.push(val);
+            let slot_u32 = slot as u32;
+
+            let mut add_name_dep = |cname: NameId| {
+                if let Some(did) = arena.get_decl_id(cname) {
+                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                    let dep_u32 = dep_unit as u32;
+                    if seen_units.insert(dep_u32) {
+                        if dep_u32 >= slot_u32 {
+                            upward_edges.push((slot_u32, dep_u32));
+                        }
+                        deps.push(dep_u32);
+                    }
+                }
+            };
+
+            let mut saw_lit_nat = false;
+            let mut saw_lit_str = false;
+            let mut saw_nat_cmp = false;
+            while let Some(eid) = expr_stack.pop() {
+                if (eid.0 as usize) >= num_exprs || !seen_exprs.insert(eid) {
+                    continue;
+                }
+                let e = arena.get_expr(eid);
+                match e.tag {
+                    ExprTag::Const => {
+                        let cname = NameId(e.a);
+                        add_name_dep(cname);
+                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                            saw_nat_cmp = true;
+                        }
+                    }
+                    ExprTag::Proj => {
+                        add_name_dep(NameId(e.a));
+                        expr_stack.push(ExprId(e.c));
+                    }
+                    ExprTag::MData => expr_stack.push(ExprId(e.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b)]);
+                    }
+                    ExprTag::LetE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
+                    }
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                }
+            }
+            if saw_lit_nat {
+                if let Some(n) = wk.nat {
+                    add_name_dep(n);
+                }
+            }
+            if saw_lit_str {
+                for n in [
+                    wk.string,
+                    wk.string_of_list,
+                    wk.string_mk,
+                    wk.list,
+                    wk.char_,
+                    wk.char_of_nat,
+                    wk.nat,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    add_name_dep(n);
+                }
+            }
+            if saw_nat_cmp {
+                if let Some(n) = wk.bool_ {
+                    add_name_dep(n);
+                }
+            }
+            if !deps.is_empty() {
+                out.push((slot, deps));
+            }
+        }
+        (out, upward_edges)
+    };
+
+    #[cfg(feature = "native-io")]
+    {
+        let eff = workers.min(tasks.len() / 64).clamp(1, 32);
+        if eff > 1 {
+            let chunk_len = tasks.len().div_ceil(eff);
+            let parts: Vec<DepScanChunk> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(eff);
+                for chunk in tasks.chunks(chunk_len) {
+                    handles.push(scope.spawn(move || scan_slice(chunk)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("wave dep scan worker panicked"))
+                    .collect()
+            });
+            let total_entries: usize = parts.iter().map(|(v, _)| v.len()).sum();
+            let mut entries = Vec::with_capacity(total_entries);
+            let mut upward_edges = Vec::new();
+            for (part, part_upward) in parts {
+                upward_edges.extend(part_upward);
+                entries.extend(part);
+            }
+            return WaveTheoremDeps {
+                entries,
+                upward_edges,
+            };
+        }
+    }
+    #[cfg(not(feature = "native-io"))]
+    let _ = workers;
+
+    let (entries, upward_edges) = scan_slice(&tasks);
+    WaveTheoremDeps {
+        entries,
+        upward_edges,
+    }
 }
 
 /// Compact flat-pool dependency graph retaining direct unit dependencies of verified theorem
@@ -1283,9 +1451,36 @@ pub(crate) struct ElidedProofDepGraph {
     heads: Vec<u32>,
     chunks: Vec<ElidedDepChunk>,
     pool: Vec<u32>,
+    upward_edges: Vec<(u32, u32)>,
 }
 
 impl ElidedProofDepGraph {
+    /// Record precomputed theorem proof dependencies from `collect_wave_theorem_deps`
+    /// without re-traversing expression ASTs.
+    pub(crate) fn record_precomputed(&mut self, wave: &WaveTheoremDeps) {
+        self.upward_edges.extend_from_slice(&wave.upward_edges);
+        for (slot, deps) in &wave.entries {
+            if deps.is_empty() {
+                continue;
+            }
+            let slot = *slot;
+            if slot >= self.heads.len() {
+                self.heads.resize(slot + 1, u32::MAX);
+            }
+            let start = self.pool.len() as u32;
+            let len = deps.len() as u32;
+            self.pool.extend_from_slice(deps);
+            let chunk_idx = self.chunks.len() as u32;
+            let prev = self.heads[slot];
+            self.chunks.push(ElidedDepChunk {
+                slot: slot as u32,
+                start,
+                len,
+                next: prev,
+            });
+            self.heads[slot] = chunk_idx;
+        }
+    }
     pub(crate) fn record_theorem_vals(
         &mut self,
         arena: &GlobalArena,
@@ -1381,6 +1576,12 @@ impl ElidedProofDepGraph {
             if deps.is_empty() {
                 return;
             }
+            let slot_u32 = slot as u32;
+            for &dep in &deps {
+                if dep >= slot_u32 {
+                    self.upward_edges.push((slot_u32, dep));
+                }
+            }
             if slot >= self.heads.len() {
                 self.heads.resize(slot + 1, u32::MAX);
             }
@@ -1417,6 +1618,7 @@ impl ElidedProofDepGraph {
             heads_len: self.heads.len(),
             chunks_len: self.chunks.len(),
             pool_len: self.pool.len(),
+            upward_edges_len: self.upward_edges.len(),
         }
     }
 
@@ -1433,6 +1635,7 @@ impl ElidedProofDepGraph {
         }
         self.heads.truncate(ckpt.heads_len);
         self.pool.truncate(ckpt.pool_len);
+        self.upward_edges.truncate(ckpt.upward_edges_len);
     }
 
     fn extend_deps_for_decl(
@@ -1456,6 +1659,84 @@ impl ElidedProofDepGraph {
             cur = chunk.next;
         }
     }
+}
+
+/// Sound, exact cycle detection for a streaming lazy wave using the upward-closure interval
+/// bound theorem:
+/// - All durable declarations (already verified by `verify_wave_durable`) satisfy `dep < unit`,
+///   so the ONLY edges `(x -> y)` with `y >= x` in the entire arena come from
+///   `elided_proof_deps.upward_edges ∪ wave_deps.upward_edges`.
+/// - Merging all upward edges `[x, y]` into disjoint sorted intervals `[L_i, R_i]` gives for
+///   every vertex `u` its exact backward-climbing lower bound `lo(u)` (`L_i` if `u ∈ [L_i, R_i]`,
+///   else `u`). No vertex `< lo(u)` can ever reach `u`.
+/// - Therefore, a wave theorem at `u` can only close a cycle if it has a new edge `(u -> v)`
+///   with `v >= lo(u)`, and any cycle through `u` must remain strictly within `[lo(u), N)`.
+pub(crate) fn check_wave_theorem_cycles_with_deps(
+    arena: &GlobalArena,
+    extra_theorems: &[Decl],
+    wave_deps: &WaveTheoremDeps,
+    elided_proof_deps: &ElidedProofDepGraph,
+) -> Result<(), KernelOutcome> {
+    let total_upward = elided_proof_deps.upward_edges.len() + wave_deps.upward_edges.len();
+    if total_upward == 0 || wave_deps.entries.is_empty() {
+        return Ok(());
+    }
+
+    let mut raw_intervals: Vec<(u32, u32)> = Vec::with_capacity(total_upward);
+    raw_intervals.extend_from_slice(&elided_proof_deps.upward_edges);
+    raw_intervals.extend_from_slice(&wave_deps.upward_edges);
+    raw_intervals.sort_unstable();
+
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw_intervals.len());
+    for (l, r) in raw_intervals {
+        if let Some(last) = merged.last_mut() {
+            if l <= last.1 {
+                if r > last.1 {
+                    last.1 = r;
+                }
+                continue;
+            }
+        }
+        merged.push((l, r));
+    }
+
+    let lo_of = |u: u32| -> u32 {
+        let pos = merged.partition_point(|&(l, _)| l <= u);
+        if pos > 0 && u <= merged[pos - 1].1 {
+            merged[pos - 1].0
+        } else {
+            u
+        }
+    };
+
+    // Group suspect units by their exact `lo(u)` bound so an unrelated early-wave local upward
+    // cluster never drags a later wave's DFS down to slot 0.
+    let mut suspects_by_lo: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    let mut seen_suspect: FxHashSet<usize> = FxHashSet::default();
+    for (slot, deps) in &wave_deps.entries {
+        let slot_u32 = *slot as u32;
+        let lo = lo_of(slot_u32);
+        if deps.iter().any(|&dep| dep >= lo) && seen_suspect.insert(*slot) {
+            suspects_by_lo.entry(lo).or_default().push(*slot);
+        }
+    }
+    if suspects_by_lo.is_empty() {
+        return Ok(());
+    }
+
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            extra_by_idx.entry(did.0 as usize).or_default().push(extra);
+        }
+    }
+
+    let mut groups: Vec<(u32, Vec<usize>)> = suspects_by_lo.into_iter().collect();
+    groups.sort_unstable_by_key(|&(lo, _)| lo);
+    for (lo, units) in groups {
+        run_wave_cycle_dfs(arena, &units, lo as usize, &extra_by_idx, elided_proof_deps)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_wave_theorem_cycles(

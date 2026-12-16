@@ -4,7 +4,8 @@ use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_fast::{discover, load_and_merge_ranges, postorder, Buffered, DecodedShard, Remap},
     olean_loader::{
-        clamp_loader_threads, metadata_with_private, LoadOptions, LoadedInputDigest,
+        clamp_loader_threads, metadata_with_private, metadata_with_private_reader,
+        open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest,
         ModuleClosureSummary, OleanSearchPath, ResolveCache, DEFAULT_MAX_OLEAN_FILE_BYTES,
     },
 };
@@ -14,7 +15,7 @@ use std::{
     fs::{self, File},
     io::{self, BufReader, Read},
     ops::Deref,
-    path::Path,
+    path::{Path, PathBuf},
     sync::Mutex,
     time::Instant,
 };
@@ -290,8 +291,11 @@ pub(super) fn reconcile(public: &mut GlobalArena, mut private: GlobalArena) -> R
     Ok(count)
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 struct SidecarExpectation {
+    canonical_root: PathBuf,
+    public_bytes: u64,
+    public_id: Option<FileIdentity>,
     has_private: bool,
     has_server: bool,
     private_bytes: u64,
@@ -301,8 +305,10 @@ struct SidecarExpectation {
 }
 
 impl SidecarExpectation {
-    fn total_sidecar_bytes(self) -> u64 {
-        self.private_bytes.saturating_add(self.server_bytes)
+    fn total_bytes(&self) -> u64 {
+        self.public_bytes
+            .saturating_add(self.private_bytes)
+            .saturating_add(self.server_bytes)
     }
 }
 
@@ -312,16 +318,37 @@ fn load_parts(
     expected: SidecarExpectation,
     digest_sink: Option<&Mutex<Vec<LoadedInputDigest>>>,
 ) -> Result<DecodedShard> {
+    let (resolved, pub_file, pub_len) =
+        open_regular_contained_file(&file.path, &expected.canonical_root, &file.path).map_err(
+            |_| {
+                KernelError::new(
+                    "olean_changed_since_discovery",
+                    "public module path became unreadable or escaped root between discovery and decode",
+                )
+            },
+        )?;
+    let public_id = Some(FileIdentity::from_metadata(
+        &pub_file.metadata().map_err(io_error)?,
+    ));
+    if resolved != file.path || pub_len != expected.public_bytes || public_id != expected.public_id
+    {
+        return Err(KernelError::new(
+            "olean_changed_since_discovery",
+            "public module path, size, or file identity changed between discovery and decode",
+        ));
+    }
+    let pub_bytes = read_exact_file(pub_file, pub_len, "module")?;
     let private_loaded = read_sibling_bytes_with_identity(&file.path, "olean.private")?;
     let server_loaded = read_sibling_bytes_with_identity(&file.path, "olean.server")?;
     let private_id = private_loaded.as_ref().map(|(_, id)| *id);
     let server_id = server_loaded.as_ref().map(|(_, id)| *id);
     let private = private_loaded.map(|(b, _)| b);
     let server = server_loaded.map(|(b, _)| b);
-    // Discovery and sidecar loading are separated in time. Fail closed on any
-    // sidecar disappearance, appearance, size/inode/ctime change, or metadata drift instead
-    // of silently downgrading to public `.olean`.
-    if private.is_some() != expected.has_private
+    // Discovery and loading are separated in time. Fail closed on any public/sidecar
+    // disappearance, appearance, size/inode/ctime change, or metadata drift instead
+    // of silently downgrading or mixing snapshots.
+    if pub_bytes.len() as u64 != expected.public_bytes
+        || private.is_some() != expected.has_private
         || server.is_some() != expected.has_server
         || private.as_ref().map_or(0, |b| b.len() as u64) != expected.private_bytes
         || server.as_ref().map_or(0, |b| b.len() as u64) != expected.server_bytes
@@ -335,7 +362,7 @@ fn load_parts(
     }
     let current = if let Some(priv_bytes) = private.as_deref() {
         metadata_with_private(
-            &file.bytes,
+            &pub_bytes,
             Some((io::Cursor::new(priv_bytes), priv_bytes.len() as u64)),
             || {
                 Ok(server
@@ -345,12 +372,12 @@ fn load_parts(
         )
     } else if let Some(srv_bytes) = server.as_deref() {
         metadata_with_private(
-            &file.bytes,
+            &pub_bytes,
             Some((io::Cursor::new(srv_bytes), srv_bytes.len() as u64)),
             || Ok(None),
         )
     } else {
-        metadata_with_private::<io::Cursor<&[u8]>>(&file.bytes, None, || Ok(None))
+        metadata_with_private::<io::Cursor<&[u8]>>(&pub_bytes, None, || Ok(None))
     }
     .map_err(|_| {
         KernelError::new(
@@ -366,13 +393,15 @@ fn load_parts(
     }
 
     if let Some(sink) = digest_sink {
-        let mut batch = Vec::with_capacity(1 + usize::from(private.is_some()) + usize::from(server.is_some()));
+        let mut batch = Vec::with_capacity(
+            1 + usize::from(private.is_some()) + usize::from(server.is_some()),
+        );
         batch.push(LoadedInputDigest {
             module: module.to_owned(),
             kind: "olean",
             ext: "olean",
-            bytes: file.bytes.len() as u64,
-            sha256: crate::receipt::sha256_hex(&file.bytes),
+            bytes: pub_bytes.len() as u64,
+            sha256: crate::receipt::sha256_hex(&pub_bytes),
         });
         if let Some(ref priv_bytes) = private {
             batch.push(LoadedInputDigest {
@@ -397,37 +426,42 @@ fn load_parts(
 
     if let Some(private) = private {
         let (mut arena, constants, upgrades) =
-            lower_private_parts(&file.bytes, server.as_deref(), &private)?;
+            lower_private_parts(&pub_bytes, server.as_deref(), &private)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
             upgrades,
             has_private: true,
-            bytes: (file.bytes.len() as u64)
+            bytes: (pub_bytes.len() as u64)
                 .saturating_add(private.len() as u64)
                 .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
         })
     } else if let Some(server) = server {
-        let (mut arena, constants, upgrades) = lower_private_parts(&file.bytes, None, &server)?;
+        let (mut arena, constants, upgrades) = lower_private_parts(&pub_bytes, None, &server)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
             upgrades,
             has_private: false,
-            bytes: (file.bytes.len() as u64).saturating_add(server.len() as u64),
+            bytes: (pub_bytes.len() as u64).saturating_add(server.len() as u64),
         })
     } else {
-        let mut arena = GlobalArena::new_uninterned();
-        let stats = load_olean_into_arena(&file.bytes, &mut arena)?;
+        let est_exprs = (pub_bytes.len() / 48).clamp(64, 1 << 24);
+        let est_names = (est_exprs / 16).clamp(32, 1 << 20);
+        let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
+        let est_decls = (est_exprs / 32).clamp(16, 1 << 18);
+        let mut arena =
+            GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls);
+        let stats = load_olean_into_arena(&pub_bytes, &mut arena)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants: stats.constants,
             upgrades: 0,
             has_private: false,
-            bytes: file.bytes.len() as u64,
+            bytes: pub_bytes.len() as u64,
         })
     }
 }
@@ -485,8 +519,8 @@ fn estimate_closure_capacities(
             .max(mods.saturating_mul(2))
             .max(64)
     };
-    let raw_exprs = (with_private_bytes / 56)
-        .saturating_add(public_only_bytes / 72)
+    let raw_exprs = (with_private_bytes / 45)
+        .saturating_add(public_only_bytes / 45)
         .max(mods.saturating_mul(4));
     let raw_decls = (with_private_bytes / 4800)
         .saturating_add(public_only_bytes / 1600)
@@ -574,7 +608,10 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
     let cache = ResolveCache::new(search);
     let sidecar_stats = Mutex::new(FxHashMap::<String, SidecarExpectation>::default());
     let mut files = discover(entries, threads, |name| {
-        let (path, bytes) = cache.resolve_and_read(name)?;
+        let (canonical_root, path, pub_file, public_bytes) = cache.resolve_and_open(name)?;
+        let public_id = Some(FileIdentity::from_metadata(
+            &pub_file.metadata().map_err(io_error)?,
+        ));
         let priv_sidecar = open_sibling(&path, "olean.private")?;
         let has_private = priv_sidecar.is_some();
         let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
@@ -591,21 +628,30 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
             .map(|(f, _)| f.metadata().map(|m| FileIdentity::from_metadata(&m)))
             .transpose()
             .map_err(io_error)?;
+        let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
         let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
-            metadata_with_private(
-                &bytes,
-                Some((BufReader::new(priv_f), priv_len)),
+            let mut srv_slot =
+                srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
+            metadata_with_private_reader(
+                pub_reader,
+                Some((BufReader::with_capacity(8192, priv_f), priv_len)),
                 || Ok(srv_slot.take()),
             )?
         } else if let Some((srv_f, srv_len)) = srv_sidecar {
-            metadata_with_private(&bytes, Some((BufReader::new(srv_f), srv_len)), || Ok(None))?
+            metadata_with_private_reader(
+                pub_reader,
+                Some((BufReader::with_capacity(8192, srv_f), srv_len)),
+                || Ok(None),
+            )?
         } else {
-            metadata_with_private::<BufReader<File>>(&bytes, None, || Ok(None))?
+            metadata_with_private_reader::<BufReader<File>>(pub_reader, None, || Ok(None))?
         };
         sidecar_stats.lock().expect("sidecar stats").insert(
             name.to_owned(),
             SidecarExpectation {
+                canonical_root,
+                public_bytes,
+                public_id,
                 has_private,
                 has_server,
                 private_bytes,
@@ -614,7 +660,11 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
                 server_id,
             },
         );
-        Ok(Buffered { path, bytes, meta })
+        Ok(Buffered {
+            path,
+            bytes: Vec::new(),
+            meta,
+        })
     });
     let load_order = postorder(&files, entries, options)?;
     after_discovery();
@@ -626,7 +676,7 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
     for name in &load_order {
         let file = files.remove(name).expect("discovered module")?;
         let sidecar = sidecar_stats.remove(name).unwrap_or_default();
-        let mod_bytes = (file.bytes.len() as u64).saturating_add(sidecar.total_sidecar_bytes());
+        let mod_bytes = sidecar.total_bytes();
         if sidecar.has_private {
             with_private_bytes = with_private_bytes.saturating_add(mod_bytes);
         } else {

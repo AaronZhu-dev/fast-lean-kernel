@@ -962,6 +962,116 @@ impl GlobalArena {
         self.skip_expr_side_caches
     }
 
+    /// Bulk-append all expressions and cold expression tables from `src` into an uninterned
+    /// `self` with zero `BigUint` / `Box<str>` clones and a single `memcpy` for `expr_uses`.
+    /// Returns the base `ExprId` offset so every source `ExprId(i)` maps to `ExprId(base + i)`.
+    pub fn append_uninterned_exprs_bulk(
+        &mut self,
+        src: &mut GlobalArena,
+        name_map: &[NameId],
+        level_map: &[LevelId],
+    ) -> Result<u32, crate::types::KernelError> {
+        debug_assert!(self.skip_expr_side_caches);
+        let new_expr_len = self
+            .expr_hot
+            .len()
+            .checked_add(src.expr_hot.len())
+            .ok_or_else(|| {
+                crate::types::KernelError::new("olean_format", "expression count overflow")
+            })?;
+        if new_expr_len >= MAX_GLOBAL_EXPR_ID {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "GlobalArena ExprId space exhausted (>= 2^31)",
+            ));
+        }
+        let base_expr = self.expr_hot.len() as u32;
+        let base_binder = u32::try_from(self.cold_binders.len()).map_err(|_| {
+            crate::types::KernelError::new("olean_format", "cold_binders overflow")
+        })?;
+        let base_level = u32::try_from(self.cold_levels.len()).map_err(|_| {
+            crate::types::KernelError::new("olean_format", "cold_levels overflow")
+        })?;
+        let base_bignat = u32::try_from(self.cold_bignats.len()).map_err(|_| {
+            crate::types::KernelError::new("olean_format", "cold_bignats overflow")
+        })?;
+        let base_str = u32::try_from(self.cold_strings.len()).map_err(|_| {
+            crate::types::KernelError::new("olean_format", "cold_strings overflow")
+        })?;
+        if self.cold_binders.len().checked_add(src.cold_binders.len()).is_none_or(|n| n > u32::MAX as usize)
+            || self.cold_levels.len().checked_add(src.cold_levels.len()).is_none_or(|n| n > u32::MAX as usize)
+            || self.cold_bignats.len().checked_add(src.cold_bignats.len()).is_none_or(|n| n >= u32::MAX as usize)
+            || self.cold_strings.len().checked_add(src.cold_strings.len()).is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "cold table index space exhausted",
+            ));
+        }
+
+        for b in &mut src.cold_binders {
+            b.name = name_map[b.name.0 as usize];
+        }
+        self.cold_binders.append(&mut src.cold_binders);
+
+        for l in &mut src.cold_levels {
+            *l = level_map[l.0 as usize];
+        }
+        self.cold_levels.append(&mut src.cold_levels);
+
+        self.cold_bignats.append(&mut src.cold_bignats);
+        self.cold_strings.append(&mut src.cold_strings);
+
+        for e in &mut src.expr_hot {
+            match e.tag {
+                ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::Sort => {
+                    e.a = level_map[e.a as usize].0;
+                }
+                ExprTag::Const => {
+                    e.a = name_map[e.a as usize].0;
+                    if e.c > 0 {
+                        e.b += base_level;
+                    }
+                }
+                ExprTag::App => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                    e.c += base_binder;
+                }
+                ExprTag::LetE => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                    e.c += base_expr;
+                }
+                ExprTag::LitNat => {
+                    if e.c > 0 {
+                        e.c += base_bignat;
+                    }
+                }
+                ExprTag::LitStr => {
+                    e.a += base_str;
+                }
+                ExprTag::MData => {
+                    e.a += base_expr;
+                }
+                ExprTag::Proj => {
+                    e.a = name_map[e.a as usize].0;
+                    e.c += base_expr;
+                }
+            }
+        }
+        self.expr_hot.append(&mut src.expr_hot);
+        self.expr_uses.extend_from_slice(&src.expr_uses);
+        src.expr_uses.clear();
+        self.has_uninterned_exprs = true;
+        Ok(base_expr)
+    }
+
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
     /// verifying all internal table bounds and rebuilding `name_table`, `level_table`,
     /// `level_has_param`, and `decl_by_name` in linear time.

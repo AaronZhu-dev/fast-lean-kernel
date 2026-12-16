@@ -661,14 +661,14 @@ enum DirState {
 /// validating every leaf file (using Linux `O_PATH` + `/proc/self/fd` when available,
 /// or per-leaf `symlink_metadata` + `canonicalize` fallback) so symlink escapes and
 /// directory-swap races are never bypassed.
-pub(super) struct ResolveCache<'a> {
+pub(crate) struct ResolveCache<'a> {
     search: &'a OleanSearchPath,
     roots: Vec<RootState>,
     dirs: Vec<RwLock<FxHashMap<PathBuf, DirState>>>,
 }
 
 impl<'a> ResolveCache<'a> {
-    pub(super) fn new(search: &'a OleanSearchPath) -> Self {
+    pub(crate) fn new(search: &'a OleanSearchPath) -> Self {
         let mut roots = Vec::with_capacity(search.roots.len());
         let mut dirs = Vec::with_capacity(search.roots.len());
         for root in &search.roots {
@@ -748,7 +748,7 @@ impl<'a> ResolveCache<'a> {
         DirState::Inside(base_dir)
     }
 
-    pub(super) fn resolve_and_open(&self, module: &str) -> Result<(PathBuf, PathBuf, File, u64)> {
+    pub(crate) fn resolve_and_open(&self, module: &str) -> Result<(PathBuf, PathBuf, File, u64)> {
         let (parent_rel, leaf) = split_module_path(module)?;
         for (root_idx, root) in self.search.roots.iter().enumerate() {
             let canonical_root = match &self.roots[root_idx] {
@@ -1279,7 +1279,31 @@ pub(super) fn metadata_with_private<R: Read + Seek>(
     load_server: impl FnMut() -> Result<Option<(R, u64)>>,
 ) -> Result<Metadata> {
     let pub_len = public_bytes.len() as u64;
-    let mut pub_stream = RegionStream::Slice(public_bytes);
+    metadata_with_private_stream(RegionStream::Slice(public_bytes), pub_len, private, load_server)
+}
+
+pub(super) fn metadata_with_private_reader<R: Read + Seek>(
+    public: (R, u64),
+    private: Option<(R, u64)>,
+    load_server: impl FnMut() -> Result<Option<(R, u64)>>,
+) -> Result<Metadata> {
+    metadata_with_private_stream(
+        RegionStream::Reader {
+            input: public.0,
+            pos: 0,
+        },
+        public.1,
+        private,
+        load_server,
+    )
+}
+
+fn metadata_with_private_stream<R: Read + Seek>(
+    mut pub_stream: RegionStream<'_, R>,
+    pub_len: u64,
+    private: Option<(R, u64)>,
+    load_server: impl FnMut() -> Result<Option<(R, u64)>>,
+) -> Result<Metadata> {
     let pub_header = read_region_header(&mut pub_stream, pub_len)?;
     let pub_root_ptr = pub_header.root_ptr;
     let toolchain = pub_header.toolchain.clone();

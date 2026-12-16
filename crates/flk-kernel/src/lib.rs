@@ -76,9 +76,9 @@ use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
-    collect_unit_direct_deps, decl_unit_span, map_kernel_outcome, prefix_decl_name,
-    validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
-    ElidedDepsCheckpoint, ElidedProofDepGraph,
+    check_wave_theorem_cycles_with_deps, collect_unit_direct_deps, collect_wave_theorem_deps,
+    decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
+    CacheStats, CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
 use crate::types::{
     ConstructorInfo, Decl, DeclId, ExprId, ExprTag, FVarId, InductiveInfo, KernelError,
@@ -3865,6 +3865,7 @@ impl V2Session {
             }
         }
 
+        let workers = resolve_threads(self.config.num_threads);
         if let Err(outcome) =
             validate_extra_theorems_against_arena(arena, extra_theorems, durable_end)
         {
@@ -3872,11 +3873,12 @@ impl V2Session {
             self.failed = true;
             return outcome;
         }
-        if let Err(outcome) = check_wave_theorem_cycles(
+        let wave_deps =
+            collect_wave_theorem_deps(arena, materialized_theorem_slots, extra_theorems, workers);
+        if let Err(outcome) = check_wave_theorem_cycles_with_deps(
             arena,
-            wave_decl_start,
-            materialized_theorem_slots,
             extra_theorems,
+            &wave_deps,
             &self.elided_proof_deps,
         ) {
             self.stats.dag_time += setup_start.elapsed();
@@ -3893,9 +3895,8 @@ impl V2Session {
         }
 
         let mut seen_v2: Set<usize> = Set::default();
-        let mut slots_work: Vec<(usize, usize, DeclEntry)> =
-            Vec::with_capacity(materialized_theorem_slots.len());
-        let mut extra_entries: Vec<DeclEntry> = Vec::with_capacity(extra_theorems.len());
+        let mut ranked_entries: Vec<(usize, bool, DeclEntry)> =
+            Vec::with_capacity(materialized_theorem_slots.len() + extra_theorems.len());
 
         let prep_res: R<()> = (|| {
             for &slot in materialized_theorem_slots {
@@ -3923,77 +3924,53 @@ impl V2Session {
                 let entry = self.owned.translate_theorem_decl(arena, decl)?;
                 let mut target_entry = self.owned.decls[v2_idx];
                 target_entry.kind = entry.kind;
-                slots_work.push((slot, v2_idx, target_entry));
+                ranked_entries.push((v2_idx, false, target_entry));
             }
             for td in extra_theorems {
+                let raw = self
+                    .owned
+                    .by_name
+                    .get(td.name().0 as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                let v2_idx = if raw < PARTIAL_BIT {
+                    raw as usize
+                } else {
+                    usize::MAX
+                };
                 let entry = self.owned.translate_theorem_decl(arena, td)?;
-                extra_entries.push(entry);
+                ranked_entries.push((v2_idx, true, entry));
             }
             Ok(())
         })();
-        let slot_units: Vec<usize> = slots_work.iter().map(|&(slot, _, _)| slot).collect();
-        let levels = if prep_res.is_ok() {
-            partition_work_levels(arena, &slot_units)
-        } else {
-            Vec::new()
-        };
+        // Sort in deterministic ascending topological declaration order (`v2_idx`, primaries before
+        // extra re-exports) so error reporting is independent of caller slot ordering and earlier
+        // failing theorems deterministically preempt dependent sibling theorems.
+        ranked_entries.sort_by_key(|&(v2_idx, is_extra, _)| (v2_idx, is_extra));
+        let all_entries: Vec<DeclEntry> = ranked_entries.into_iter().map(|(_, _, e)| e).collect();
         self.stats.dag_time += setup_start.elapsed();
 
         let check_start = Timer::now();
-        let mut swapped: Vec<(usize, DeclKind)> = Vec::with_capacity(slots_work.len());
+        // Theorems live in `Prop` and remain opaque (`DeclKind::Axiom` stubs in `self.owned.decls`,
+        // matching all earlier demoted waves), so every theorem proof in this wave is independent
+        // and runs in ONE parallel `run_theorems` pool without sequential topological level barriers.
         let check_res: R<()> = match prep_res {
             Ok(()) => {
-                let workers = resolve_threads(self.config.num_threads);
-                let mut run_res: R<()> = Ok(());
-                for level in levels {
-                    let level_entries: Vec<DeclEntry> =
-                        level.iter().map(|&idx| slots_work[idx].2).collect();
-                    let lvl_ok = {
-                        let program = self.owned.view(arena);
-                        let prim = Primitives::new(&program);
-                        run_theorems(&program, &level_entries, &prim, &self.naturals, workers)
-                            .map(|_| ())
-                    };
-                    if let Err(e) = lvl_ok {
-                        run_res = Err(e);
-                        break;
-                    }
-                    // Expose verified theorem bodies ONLY after their topological level passes
-                    // so no dependent theorem can ever unfold an unverified (possibly diverging) body.
-                    for idx in level {
-                        let (_, v2_idx, entry) = slots_work[idx];
-                        let old_kind = self.owned.decls[v2_idx].kind;
-                        self.owned.decls[v2_idx].kind = entry.kind;
-                        swapped.push((v2_idx, old_kind));
-                    }
-                }
-                if run_res.is_ok() && !extra_entries.is_empty() {
-                    let program = self.owned.view(arena);
-                    let prim = Primitives::new(&program);
-                    run_res = run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)
-                        .map(|_| ());
-                }
-                run_res
+                let program = self.owned.view(arena);
+                let prim = Primitives::new(&program);
+                run_theorems(&program, &all_entries, &prim, &self.naturals, workers).map(|_| ())
             }
             Err(e) => Err(e),
         };
         self.stats.check_time += check_start.elapsed();
 
-        // Unconditionally restore swapped kinds and roll back ephemeral proof expressions
-        // before Phase-D arena rollback.
-        for (v2_idx, old_kind) in swapped.into_iter().rev() {
-            self.owned.decls[v2_idx].kind = old_kind;
-        }
+        // Unconditionally roll back ephemeral proof expressions before Phase-D arena rollback.
         self.owned.rollback_ephemeral(ckpt);
 
         match check_res {
             Ok(()) => {
                 self.stats.safe_checked += extra_theorems.len();
-                self.elided_proof_deps.record_theorem_vals(
-                    arena,
-                    materialized_theorem_slots,
-                    extra_theorems,
-                );
+                self.elided_proof_deps.record_precomputed(&wave_deps);
                 self.waves_verified += 1;
                 KernelOutcome::Accepted
             }

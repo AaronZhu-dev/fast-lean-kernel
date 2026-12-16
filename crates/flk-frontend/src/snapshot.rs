@@ -25,17 +25,19 @@ use std::fmt::Write as _;
 
 #[cfg(feature = "native-io")]
 use crate::parse::olean_loader::{
-    open_regular_file_nofollow, read_open_regular_file_bounded, LoadedInputDigest,
-    OleanSearchPath, DEFAULT_MAX_OLEAN_FILE_BYTES,
+    open_regular_file_nofollow, LoadedInputDigest, OleanSearchPath, ResolveCache,
+    DEFAULT_MAX_OLEAN_FILE_BYTES,
 };
 #[cfg(feature = "native-io")]
 use crate::parse::olean_private::open_sibling;
 #[cfg(feature = "native-io")]
-use crate::receipt::{sha256_hex, write_atomic};
+use std::fs::{self, File};
 #[cfg(feature = "native-io")]
-use std::path::Path;
+use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 #[cfg(feature = "native-io")]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::path::{Path, PathBuf};
+#[cfg(feature = "native-io")]
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 #[cfg(feature = "native-io")]
 use std::sync::Mutex;
 
@@ -223,45 +225,182 @@ fn compute_merkle_root(
 }
 
 // =============================================================================
-// Little-Endian Writer Helpers
+// Little-Endian Streaming Sink Helpers (Memory & Direct File I/O)
 // =============================================================================
 
-struct Writer {
+trait SnapSink {
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), KernelError>;
+    fn written(&self) -> u64;
+}
+
+#[cfg(feature = "native-io")]
+struct CountingSink {
+    written: u64,
+}
+
+#[cfg(feature = "native-io")]
+impl SnapSink for CountingSink {
+    #[inline]
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), KernelError> {
+        self.written = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
+        Ok(())
+    }
+
+    #[inline]
+    fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+struct VecSink {
     buf: Vec<u8>,
 }
 
-impl Writer {
-    fn with_capacity(cap: usize) -> Self {
+impl SnapSink for VecSink {
+    #[inline]
+    fn write_bytes(&mut self, data: &[u8]) -> Result<(), KernelError> {
+        self.buf.extend_from_slice(data);
+        Ok(())
+    }
+
+    #[inline]
+    fn written(&self) -> u64 {
+        self.buf.len() as u64
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct StreamingStripeSink<'a> {
+    out: BufWriter<&'a mut File>,
+    batch_buf: Vec<u8>,
+    batch_limit: usize,
+    stripe_size: usize,
+    threads: usize,
+    stripes: Vec<[u8; 32]>,
+    written: u64,
+}
+
+#[cfg(feature = "native-io")]
+impl<'a> StreamingStripeSink<'a> {
+    fn new(file: &'a mut File, stripe_size: usize, threads: usize) -> Self {
+        // Cap batch buffer at <= 4 stripes (64 MiB default) to bound RAM while hashing in parallel.
+        let batch_stripes = threads.clamp(1, 4);
+        let batch_limit = stripe_size.saturating_mul(batch_stripes).max(stripe_size);
         Self {
-            buf: Vec::with_capacity(cap),
+            out: BufWriter::with_capacity(1024 * 1024, file),
+            batch_buf: Vec::with_capacity(batch_limit.min(64 * 1024 * 1024)),
+            batch_limit,
+            stripe_size,
+            threads,
+            stripes: Vec::new(),
+            written: 0,
         }
     }
 
+    fn flush_batch(&mut self) -> Result<(), KernelError> {
+        if self.batch_buf.is_empty() {
+            return Ok(());
+        }
+        let digests = compute_stripe_digests(&self.batch_buf, self.stripe_size, self.threads);
+        self.stripes.extend_from_slice(&digests);
+        self.out.write_all(&self.batch_buf).map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot payload: {e}"))
+        })?;
+        self.batch_buf.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<Vec<[u8; 32]>, KernelError> {
+        self.flush_batch()?;
+        if self.stripes.is_empty() {
+            // Match `compute_stripe_digests(&[], ...)` which always emits 1 empty SHA-256 digest.
+            self.stripes.push(Sha256::new().finalize());
+        }
+        self.out.flush().map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed to flush snapshot payload: {e}"))
+        })?;
+        Ok(self.stripes)
+    }
+}
+
+#[cfg(feature = "native-io")]
+impl SnapSink for StreamingStripeSink<'_> {
     #[inline]
-    fn push_u8(&mut self, v: u8) {
-        self.buf.push(v);
+    fn write_bytes(&mut self, mut data: &[u8]) -> Result<(), KernelError> {
+        self.written = self
+            .written
+            .checked_add(data.len() as u64)
+            .ok_or_else(|| corrupt("snapshot payload length overflow"))?;
+        while !data.is_empty() {
+            let space = self.batch_limit - self.batch_buf.len();
+            let take = data.len().min(space);
+            self.batch_buf.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.batch_buf.len() == self.batch_limit {
+                self.flush_batch()?;
+            }
+        }
+        Ok(())
     }
 
     #[inline]
-    fn push_u16(&mut self, v: u16) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+    fn written(&self) -> u64 {
+        self.written
+    }
+}
+
+struct Writer<S: SnapSink> {
+    sink: S,
+}
+
+impl Writer<VecSink> {
+    fn with_capacity(cap: usize) -> Self {
+        Self {
+            sink: VecSink {
+                buf: Vec::with_capacity(cap),
+            },
+        }
+    }
+}
+
+impl<S: SnapSink> Writer<S> {
+    #[cfg(feature = "native-io")]
+    fn new(sink: S) -> Self {
+        Self { sink }
     }
 
     #[inline]
-    fn push_u32(&mut self, v: u32) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+    fn pos(&self) -> u64 {
+        self.sink.written()
     }
 
     #[inline]
-    fn push_u64(&mut self, v: u64) {
-        self.buf.extend_from_slice(&v.to_le_bytes());
+    fn push_u8(&mut self, v: u8) -> Result<(), KernelError> {
+        self.sink.write_bytes(&[v])
+    }
+
+    #[inline]
+    fn push_u16(&mut self, v: u16) -> Result<(), KernelError> {
+        self.sink.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn push_u32(&mut self, v: u32) -> Result<(), KernelError> {
+        self.sink.write_bytes(&v.to_le_bytes())
+    }
+
+    #[inline]
+    fn push_u64(&mut self, v: u64) -> Result<(), KernelError> {
+        self.sink.write_bytes(&v.to_le_bytes())
     }
 
     fn push_bytes(&mut self, b: &[u8]) -> Result<(), KernelError> {
         let len = u32::try_from(b.len()).map_err(|_| corrupt("snapshot byte slice exceeds u32"))?;
-        self.push_u32(len);
-        self.buf.extend_from_slice(b);
-        Ok(())
+        self.push_u32(len)?;
+        self.sink.write_bytes(b)
     }
 
     fn push_str(&mut self, s: &str) -> Result<(), KernelError> {
@@ -270,9 +409,9 @@ impl Writer {
 
     fn push_name_slice(&mut self, names: &[NameId]) -> Result<(), KernelError> {
         let len = u32::try_from(names.len()).map_err(|_| corrupt("name slice exceeds u32"))?;
-        self.push_u32(len);
+        self.push_u32(len)?;
         for &n in names {
-            self.push_u32(n.0);
+            self.push_u32(n.0)?;
         }
         Ok(())
     }
@@ -285,11 +424,11 @@ impl Writer {
                 ty,
                 is_unsafe,
             } => {
-                self.push_u8(0);
-                self.push_u32(name.0);
+                self.push_u8(0)?;
+                self.push_u32(name.0)?;
                 self.push_name_slice(level_params)?;
-                self.push_u32(ty.0);
-                self.push_u8(u8::from(*is_unsafe));
+                self.push_u32(ty.0)?;
+                self.push_u8(u8::from(*is_unsafe))?;
             }
             Decl::Definition {
                 name,
@@ -300,17 +439,17 @@ impl Writer {
                 safety,
                 all,
             } => {
-                self.push_u8(1);
-                self.push_u32(name.0);
+                self.push_u8(1)?;
+                self.push_u32(name.0)?;
                 self.push_name_slice(level_params)?;
-                self.push_u32(ty.0);
-                self.push_u32(val.0);
+                self.push_u32(ty.0)?;
+                self.push_u32(val.0)?;
                 match *hints {
-                    ReducibilityHints::Opaque => self.push_u8(0),
-                    ReducibilityHints::Abbrev => self.push_u8(1),
+                    ReducibilityHints::Opaque => self.push_u8(0)?,
+                    ReducibilityHints::Abbrev => self.push_u8(1)?,
                     ReducibilityHints::Regular(h) => {
-                        self.push_u8(2);
-                        self.push_u32(h);
+                        self.push_u8(2)?;
+                        self.push_u32(h)?;
                     }
                 }
                 let s_tag = match *safety {
@@ -318,7 +457,7 @@ impl Writer {
                     DefinitionSafety::Safe => 1,
                     DefinitionSafety::Partial => 2,
                 };
-                self.push_u8(s_tag);
+                self.push_u8(s_tag)?;
                 self.push_name_slice(all)?;
             }
             Decl::Theorem {
@@ -328,11 +467,11 @@ impl Writer {
                 val,
                 all,
             } => {
-                self.push_u8(2);
-                self.push_u32(name.0);
+                self.push_u8(2)?;
+                self.push_u32(name.0)?;
                 self.push_name_slice(level_params)?;
-                self.push_u32(ty.0);
-                self.push_u32(val.0);
+                self.push_u32(ty.0)?;
+                self.push_u32(val.0)?;
                 self.push_name_slice(all)?;
             }
             Decl::Opaque {
@@ -343,12 +482,12 @@ impl Writer {
                 is_unsafe,
                 all,
             } => {
-                self.push_u8(3);
-                self.push_u32(name.0);
+                self.push_u8(3)?;
+                self.push_u32(name.0)?;
                 self.push_name_slice(level_params)?;
-                self.push_u32(ty.0);
-                self.push_u32(val.0);
-                self.push_u8(u8::from(*is_unsafe));
+                self.push_u32(ty.0)?;
+                self.push_u32(val.0)?;
+                self.push_u8(u8::from(*is_unsafe))?;
                 self.push_name_slice(all)?;
             }
             Decl::Quot {
@@ -357,63 +496,63 @@ impl Writer {
                 ty,
                 kind,
             } => {
-                self.push_u8(4);
-                self.push_u32(name.0);
+                self.push_u8(4)?;
+                self.push_u32(name.0)?;
                 self.push_name_slice(level_params)?;
-                self.push_u32(ty.0);
+                self.push_u32(ty.0)?;
                 let q_tag = match *kind {
                     QuotKind::Type => 0,
                     QuotKind::Ctor => 1,
                     QuotKind::Lift => 2,
                     QuotKind::Ind => 3,
                 };
-                self.push_u8(q_tag);
+                self.push_u8(q_tag)?;
             }
             Decl::Inductive(info) => {
-                self.push_u8(5);
-                self.push_u32(info.name.0);
+                self.push_u8(5)?;
+                self.push_u32(info.name.0)?;
                 self.push_name_slice(&info.level_params)?;
-                self.push_u32(info.ty.0);
-                self.push_u32(info.num_params);
-                self.push_u32(info.num_indices);
+                self.push_u32(info.ty.0)?;
+                self.push_u32(info.num_params)?;
+                self.push_u32(info.num_indices)?;
                 self.push_name_slice(&info.all)?;
                 self.push_name_slice(&info.ctors)?;
-                self.push_u32(info.num_nested);
-                self.push_u8(u8::from(info.is_rec));
-                self.push_u8(u8::from(info.is_unsafe));
-                self.push_u8(u8::from(info.is_reflexive));
+                self.push_u32(info.num_nested)?;
+                self.push_u8(u8::from(info.is_rec))?;
+                self.push_u8(u8::from(info.is_unsafe))?;
+                self.push_u8(u8::from(info.is_reflexive))?;
             }
             Decl::Constructor(info) => {
-                self.push_u8(6);
-                self.push_u32(info.name.0);
+                self.push_u8(6)?;
+                self.push_u32(info.name.0)?;
                 self.push_name_slice(&info.level_params)?;
-                self.push_u32(info.ty.0);
-                self.push_u32(info.indep_ind.0);
-                self.push_u32(info.cidx);
-                self.push_u32(info.num_params);
-                self.push_u32(info.num_fields);
-                self.push_u8(u8::from(info.is_unsafe));
+                self.push_u32(info.ty.0)?;
+                self.push_u32(info.indep_ind.0)?;
+                self.push_u32(info.cidx)?;
+                self.push_u32(info.num_params)?;
+                self.push_u32(info.num_fields)?;
+                self.push_u8(u8::from(info.is_unsafe))?;
             }
             Decl::Recursor(info) => {
-                self.push_u8(7);
-                self.push_u32(info.name.0);
+                self.push_u8(7)?;
+                self.push_u32(info.name.0)?;
                 self.push_name_slice(&info.level_params)?;
-                self.push_u32(info.ty.0);
+                self.push_u32(info.ty.0)?;
                 self.push_name_slice(&info.all)?;
-                self.push_u32(info.num_params);
-                self.push_u32(info.num_indices);
-                self.push_u32(info.num_motives);
-                self.push_u32(info.num_minors);
+                self.push_u32(info.num_params)?;
+                self.push_u32(info.num_indices)?;
+                self.push_u32(info.num_motives)?;
+                self.push_u32(info.num_minors)?;
                 let nrules = u32::try_from(info.rules.len())
                     .map_err(|_| corrupt("recursor rules exceed u32"))?;
-                self.push_u32(nrules);
+                self.push_u32(nrules)?;
                 for r in info.rules.iter() {
-                    self.push_u32(r.ctor.0);
-                    self.push_u32(r.nfields);
-                    self.push_u32(r.rhs.0);
+                    self.push_u32(r.ctor.0)?;
+                    self.push_u32(r.nfields)?;
+                    self.push_u32(r.rhs.0)?;
                 }
-                self.push_u8(u8::from(info.k));
-                self.push_u8(u8::from(info.is_unsafe));
+                self.push_u8(u8::from(info.k))?;
+                self.push_u8(u8::from(info.is_unsafe))?;
             }
         }
         Ok(())
@@ -421,39 +560,148 @@ impl Writer {
 }
 
 // =============================================================================
-// Bounds-Checked, OOM-Capped Reader Helpers
+// Bounds-Checked, OOM-Capped Reader Helpers (Memory & Streaming File)
 // =============================================================================
 
-struct Reader<'a> {
+trait SnapSource {
+    fn remaining(&self) -> usize;
+    fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), KernelError>;
+    fn read_byte_vec(&mut self, len: usize) -> Result<Vec<u8>, KernelError>;
+}
+
+struct SliceSource<'a> {
     data: &'a [u8],
     pos: usize,
 }
 
-impl<'a> Reader<'a> {
+impl<'a> SliceSource<'a> {
     fn new(data: &'a [u8]) -> Self {
         Self { data, pos: 0 }
     }
+}
 
+impl SnapSource for SliceSource<'_> {
     #[inline]
     fn remaining(&self) -> usize {
         self.data.len() - self.pos
     }
 
-    fn take(&mut self, n: usize) -> Result<&'a [u8], KernelError> {
+    #[inline]
+    fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), KernelError> {
         let end = self
             .pos
-            .checked_add(n)
+            .checked_add(dst.len())
             .ok_or_else(|| corrupt("snapshot read offset overflow"))?;
         if end > self.data.len() {
             return Err(corrupt("unexpected EOF in snapshot section"));
         }
-        let slice = &self.data[self.pos..end];
+        dst.copy_from_slice(&self.data[self.pos..end]);
         self.pos = end;
-        Ok(slice)
+        Ok(())
     }
 
+    fn read_byte_vec(&mut self, len: usize) -> Result<Vec<u8>, KernelError> {
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| corrupt("snapshot read offset overflow"))?;
+        if end > self.data.len() {
+            return Err(corrupt("unexpected EOF in snapshot section"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| corrupt("snapshot allocation failed"))?;
+        out.extend_from_slice(&self.data[self.pos..end]);
+        self.pos = end;
+        Ok(out)
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct FileSectionSource<'a> {
+    reader: &'a mut BufReader<File>,
+    remaining: usize,
+}
+
+#[cfg(feature = "native-io")]
+impl<'a> FileSectionSource<'a> {
+    fn new(reader: &'a mut BufReader<File>, len: usize) -> Self {
+        Self {
+            reader,
+            remaining: len,
+        }
+    }
+}
+
+#[cfg(feature = "native-io")]
+impl SnapSource for FileSectionSource<'_> {
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.remaining
+    }
+
+    #[inline]
+    fn read_exact_bytes(&mut self, dst: &mut [u8]) -> Result<(), KernelError> {
+        if dst.len() > self.remaining {
+            return Err(corrupt("unexpected EOF in snapshot section"));
+        }
+        self.reader.read_exact(dst).map_err(|e| {
+            if e.kind() == io::ErrorKind::UnexpectedEof {
+                corrupt("unexpected EOF in snapshot section")
+            } else {
+                KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot section: {e}"))
+            }
+        })?;
+        self.remaining -= dst.len();
+        Ok(())
+    }
+
+    fn read_byte_vec(&mut self, len: usize) -> Result<Vec<u8>, KernelError> {
+        if len > self.remaining {
+            return Err(corrupt("unexpected EOF in snapshot section"));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(len)
+            .map_err(|_| corrupt("snapshot allocation failed"))?;
+        out.resize(len, 0);
+        self.read_exact_bytes(&mut out)?;
+        Ok(out)
+    }
+}
+
+struct Reader<S: SnapSource> {
+    src: S,
+    scratch: Vec<u8>,
+}
+
+impl<'a> Reader<SliceSource<'a>> {
+    fn new(data: &'a [u8]) -> Self {
+        Self {
+            src: SliceSource::new(data),
+            scratch: Vec::new(),
+        }
+    }
+}
+
+impl<S: SnapSource> Reader<S> {
+    #[cfg(feature = "native-io")]
+    fn from_source(src: S) -> Self {
+        Self {
+            src,
+            scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn remaining(&self) -> usize {
+        self.src.remaining()
+    }
+
+    #[inline]
     fn read_u8(&mut self) -> Result<u8, KernelError> {
-        Ok(self.take(1)?[0])
+        let mut b = [0u8; 1];
+        self.src.read_exact_bytes(&mut b)?;
+        Ok(b[0])
     }
 
     fn read_bool(&mut self) -> Result<bool, KernelError> {
@@ -464,21 +712,25 @@ impl<'a> Reader<'a> {
         }
     }
 
+    #[inline]
     fn read_u16(&mut self) -> Result<u16, KernelError> {
-        let b = self.take(2)?;
-        Ok(u16::from_le_bytes([b[0], b[1]]))
+        let mut b = [0u8; 2];
+        self.src.read_exact_bytes(&mut b)?;
+        Ok(u16::from_le_bytes(b))
     }
 
+    #[inline]
     fn read_u32(&mut self) -> Result<u32, KernelError> {
-        let b = self.take(4)?;
-        Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        let mut b = [0u8; 4];
+        self.src.read_exact_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
     }
 
+    #[inline]
     fn read_u64(&mut self) -> Result<u64, KernelError> {
-        let b = self.take(8)?;
-        Ok(u64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ]))
+        let mut b = [0u8; 8];
+        self.src.read_exact_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
     }
 
     /// Cap vector pre-allocation by remaining bytes divided by minimum serialized element size.
@@ -495,23 +747,30 @@ impl<'a> Reader<'a> {
         Ok(v)
     }
 
-    fn read_bytes(&mut self) -> Result<&'a [u8], KernelError> {
+    fn read_bytes_into_scratch(&mut self) -> Result<&[u8], KernelError> {
         let len = self.read_u32()? as usize;
-        self.take(len)
+        if len > self.remaining() {
+            return Err(corrupt("unexpected EOF in snapshot section"));
+        }
+        if self.scratch.capacity() < len {
+            self.scratch.clear();
+            self.scratch
+                .try_reserve_exact(len)
+                .map_err(|_| corrupt("snapshot allocation failed"))?;
+        }
+        self.scratch.resize(len, 0);
+        self.src.read_exact_bytes(&mut self.scratch[..len])?;
+        Ok(&self.scratch[..len])
     }
 
     fn read_string(&mut self) -> Result<String, KernelError> {
-        let bytes = self.read_bytes()?;
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| corrupt("invalid UTF-8 string in snapshot"))?;
-        Ok(s.to_owned())
+        let len = self.read_u32()? as usize;
+        let raw = self.src.read_byte_vec(len)?;
+        String::from_utf8(raw).map_err(|_| corrupt("invalid UTF-8 string in snapshot"))
     }
 
     fn read_boxed_str(&mut self) -> Result<Box<str>, KernelError> {
-        let bytes = self.read_bytes()?;
-        let s = std::str::from_utf8(bytes)
-            .map_err(|_| corrupt("invalid UTF-8 string in snapshot"))?;
-        Ok(s.into())
+        Ok(self.read_string()?.into_boxed_str())
     }
 
     fn read_name_box_slice(&mut self) -> Result<Box<[NameId]>, KernelError> {
@@ -774,11 +1033,194 @@ pub fn encode_snapshot_bytes(
     encode_snapshot_bytes_with_stripe_size(arena, opts, SNAPSHOT_STRIPE_SIZE)
 }
 
-fn encode_snapshot_bytes_with_stripe_size(
+fn write_snapshot_sections<S: SnapSink>(
+    payload: &mut Writer<S>,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+) -> Result<Vec<(u32, u64, u64)>, KernelError> {
+    let mut toc: Vec<(u32, u64, u64)> = Vec::with_capacity(NUM_SECTIONS);
+
+    // Section 1: METADATA (modules + provenance)
+    {
+        let start = payload.pos();
+        let mod_len =
+            u32::try_from(opts.modules.len()).map_err(|_| corrupt("modules exceed u32"))?;
+        payload.push_u32(mod_len)?;
+        for m in opts.modules {
+            payload.push_str(m)?;
+        }
+        let prov_len =
+            u32::try_from(opts.provenance.len()).map_err(|_| corrupt("provenance exceeds u32"))?;
+        payload.push_u32(prov_len)?;
+        for p in opts.provenance {
+            payload.push_str(&p.module)?;
+            payload.push_str(&p.kind)?;
+            payload.push_str(&p.ext)?;
+            payload.push_u64(p.bytes)?;
+            payload.push_str(&p.sha256)?;
+        }
+        toc.push((SEC_METADATA, start, payload.pos() - start));
+    }
+
+    // Section 2: NAMES
+    {
+        let start = payload.pos();
+        let n = u32::try_from(arena.names.len()).map_err(|_| corrupt("names exceed u32"))?;
+        payload.push_u32(n)?;
+        for node in &arena.names {
+            match node {
+                NameNode::Anonymous => payload.push_u8(0)?,
+                NameNode::Str { parent, s } => {
+                    payload.push_u8(1)?;
+                    payload.push_u32(parent.0)?;
+                    payload.push_str(s)?;
+                }
+                NameNode::Num { parent, n } => {
+                    payload.push_u8(2)?;
+                    payload.push_u32(parent.0)?;
+                    payload.push_u64(*n)?;
+                }
+            }
+        }
+        toc.push((SEC_NAMES, start, payload.pos() - start));
+    }
+
+    // Section 3: LEVELS
+    {
+        let start = payload.pos();
+        let n = u32::try_from(arena.levels.len()).map_err(|_| corrupt("levels exceed u32"))?;
+        payload.push_u32(n)?;
+        for &lv in &arena.levels {
+            match lv {
+                LevelNode::Zero => payload.push_u8(0)?,
+                LevelNode::Succ(u) => {
+                    payload.push_u8(1)?;
+                    payload.push_u32(u.0)?;
+                }
+                LevelNode::Max(u, v) => {
+                    payload.push_u8(2)?;
+                    payload.push_u32(u.0)?;
+                    payload.push_u32(v.0)?;
+                }
+                LevelNode::IMax(u, v) => {
+                    payload.push_u8(3)?;
+                    payload.push_u32(u.0)?;
+                    payload.push_u32(v.0)?;
+                }
+                LevelNode::Param(p) => {
+                    payload.push_u8(4)?;
+                    payload.push_u32(p.0)?;
+                }
+            }
+        }
+        toc.push((SEC_LEVELS, start, payload.pos() - start));
+    }
+
+    // Section 4: EXPRS (`expr_hot` + `expr_uses`)
+    {
+        let start = payload.pos();
+        let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
+        payload.push_u32(n)?;
+        for &e in &arena.expr_hot {
+            payload.push_u8(tag_to_u8(e.tag))?;
+            payload.push_u8(e.flags)?;
+            payload.push_u16(e.loose_bvar_range)?;
+            payload.push_u32(e.a)?;
+            payload.push_u32(e.b)?;
+            payload.push_u32(e.c)?;
+        }
+        for &u in &arena.expr_uses {
+            payload.push_u16(u)?;
+        }
+        toc.push((SEC_EXPRS, start, payload.pos() - start));
+    }
+
+    // Section 5: COLD_TABLES
+    {
+        let start = payload.pos();
+        let nb = u32::try_from(arena.cold_binders.len())
+            .map_err(|_| corrupt("cold_binders exceed u32"))?;
+        payload.push_u32(nb)?;
+        for &b in &arena.cold_binders {
+            payload.push_u32(b.name.0)?;
+            payload.push_u8(binder_info_to_u8(b.info))?;
+        }
+
+        let nl = u32::try_from(arena.cold_levels.len())
+            .map_err(|_| corrupt("cold_levels exceed u32"))?;
+        payload.push_u32(nl)?;
+        for &lv in &arena.cold_levels {
+            payload.push_u32(lv.0)?;
+        }
+
+        let nbig = u32::try_from(arena.cold_bignats.len())
+            .map_err(|_| corrupt("cold_bignats exceed u32"))?;
+        payload.push_u32(nbig)?;
+        for big in &arena.cold_bignats {
+            let bytes = big.to_bytes_be();
+            payload.push_bytes(&bytes)?;
+        }
+
+        let ns = u32::try_from(arena.cold_strings.len())
+            .map_err(|_| corrupt("cold_strings exceed u32"))?;
+        payload.push_u32(ns)?;
+        for s in &arena.cold_strings {
+            payload.push_str(s)?;
+        }
+        toc.push((SEC_COLD, start, payload.pos() - start));
+    }
+
+    // Section 6: DECLS + DECL_META
+    {
+        let start = payload.pos();
+        let nd = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
+        payload.push_u32(nd)?;
+        for (d, m) in arena.decls.iter().zip(arena.decl_meta.iter()) {
+            payload.push_decl(d)?;
+            payload.push_u16(m.lam_arity)?;
+            payload.push_u64(m.used_args)?;
+            payload.push_u32(m.body_head.0)?;
+        }
+        toc.push((SEC_DECLS, start, payload.pos() - start));
+    }
+
+    // Section 7: IND_BLOCKS
+    {
+        let start = payload.pos();
+        let nb = u32::try_from(arena.inductive_blocks.len())
+            .map_err(|_| corrupt("inductive_blocks exceed u32"))?;
+        payload.push_u32(nb)?;
+        for &span in &arena.inductive_blocks {
+            payload.push_u32(span.types_start)?;
+            payload.push_u32(span.types_end)?;
+            payload.push_u32(span.ctors_start)?;
+            payload.push_u32(span.ctors_end)?;
+            payload.push_u32(span.recs_start)?;
+            payload.push_u32(span.recs_end)?;
+        }
+        toc.push((SEC_IND_BLOCKS, start, payload.pos() - start));
+    }
+
+    // Section 8: EXTRA_THEOREMS
+    {
+        let start = payload.pos();
+        let ne = u32::try_from(arena.extra_theorems.len())
+            .map_err(|_| corrupt("extra_theorems exceed u32"))?;
+        payload.push_u32(ne)?;
+        for d in &arena.extra_theorems {
+            payload.push_decl(d)?;
+        }
+        toc.push((SEC_EXTRA_THEOREMS, start, payload.pos() - start));
+    }
+
+    Ok(toc)
+}
+
+fn validate_encode_inputs(
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
     stripe_size: usize,
-) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
+) -> Result<u32, KernelError> {
     if stripe_size == 0 || stripe_size > MAX_SNAPSHOT_STRIPE_SIZE {
         return Err(corrupt("invalid snapshot stripe size"));
     }
@@ -788,12 +1230,61 @@ fn encode_snapshot_bytes_with_stripe_size(
     if arena.decls.len() != arena.decl_meta.len() {
         return Err(corrupt("arena decls/decl_meta mismatch during snapshot encode"));
     }
-
     let mut flags = opts.flags & KNOWN_SNAPSHOT_FLAGS_MASK;
     if arena.is_uninterned_exprs() {
         flags |= SNAPSHOT_FLAG_UNINTERNED_EXPRS;
     }
+    Ok(flags)
+}
 
+struct EncodedHeader {
+    toc_bytes: Vec<u8>,
+    header_prefix: [u8; 48],
+    merkle_root: [u8; 32],
+}
+
+fn build_toc_and_header(
+    flags: u32,
+    policy: CheckPolicy,
+    stripe_size: usize,
+    verified_decl_len: usize,
+    payload_len: u64,
+    toc: &[(u32, u64, u64)],
+    stripes: &[[u8; 32]],
+) -> Result<EncodedHeader, KernelError> {
+    let stripe_count =
+        u32::try_from(stripes.len()).map_err(|_| corrupt("stripe count exceeds u32"))?;
+    let mut toc_bytes = Vec::with_capacity(toc.len() * TOC_ENTRY_LEN);
+    for &(sec_id, off, len) in toc {
+        toc_bytes.extend_from_slice(&sec_id.to_le_bytes());
+        toc_bytes.extend_from_slice(&off.to_le_bytes());
+        toc_bytes.extend_from_slice(&len.to_le_bytes());
+    }
+    let mut header_prefix = [0u8; 48];
+    header_prefix[0..8].copy_from_slice(SNAPSHOT_MAGIC);
+    header_prefix[8..12].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
+    header_prefix[12..16].copy_from_slice(&flags.to_le_bytes());
+    header_prefix[16..20].copy_from_slice(&policy_to_u32(policy).to_le_bytes());
+    header_prefix[20..24].copy_from_slice(&(stripe_size as u32).to_le_bytes());
+    header_prefix[24..32].copy_from_slice(&(verified_decl_len as u64).to_le_bytes());
+    header_prefix[32..40].copy_from_slice(&payload_len.to_le_bytes());
+    header_prefix[40..44].copy_from_slice(&(toc.len() as u32).to_le_bytes());
+    header_prefix[44..48].copy_from_slice(&stripe_count.to_le_bytes());
+
+    let merkle_root = compute_merkle_root(&header_prefix, &toc_bytes, stripes);
+    Ok(EncodedHeader {
+        toc_bytes,
+        header_prefix,
+        merkle_root,
+    })
+}
+
+fn encode_snapshot_bytes_with_stripe_size(
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    stripe_size: usize,
+) -> Result<(Vec<u8>, SnapshotMeta), KernelError> {
+    let flags = validate_encode_inputs(arena, opts, stripe_size)?;
     let est_payload = arena
         .expr_hot
         .len()
@@ -801,206 +1292,24 @@ fn encode_snapshot_bytes_with_stripe_size(
         .saturating_add(arena.decls.len().saturating_mul(64))
         .saturating_add(4096);
     let mut payload = Writer::with_capacity(est_payload);
-    let mut toc: Vec<(u32, u64, u64)> = Vec::with_capacity(NUM_SECTIONS);
+    let toc = write_snapshot_sections(&mut payload, arena, opts)?;
 
-    // Section 1: METADATA (modules + provenance)
-    {
-        let start = payload.buf.len() as u64;
-        let mod_len =
-            u32::try_from(opts.modules.len()).map_err(|_| corrupt("modules exceed u32"))?;
-        payload.push_u32(mod_len);
-        for m in opts.modules {
-            payload.push_str(m)?;
-        }
-        let prov_len =
-            u32::try_from(opts.provenance.len()).map_err(|_| corrupt("provenance exceeds u32"))?;
-        payload.push_u32(prov_len);
-        for p in opts.provenance {
-            payload.push_str(&p.module)?;
-            payload.push_str(&p.kind)?;
-            payload.push_str(&p.ext)?;
-            payload.push_u64(p.bytes);
-            payload.push_str(&p.sha256)?;
-        }
-        toc.push((SEC_METADATA, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 2: NAMES
-    {
-        let start = payload.buf.len() as u64;
-        let n = u32::try_from(arena.names.len()).map_err(|_| corrupt("names exceed u32"))?;
-        payload.push_u32(n);
-        for node in &arena.names {
-            match node {
-                NameNode::Anonymous => payload.push_u8(0),
-                NameNode::Str { parent, s } => {
-                    payload.push_u8(1);
-                    payload.push_u32(parent.0);
-                    payload.push_str(s)?;
-                }
-                NameNode::Num { parent, n } => {
-                    payload.push_u8(2);
-                    payload.push_u32(parent.0);
-                    payload.push_u64(*n);
-                }
-            }
-        }
-        toc.push((SEC_NAMES, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 3: LEVELS
-    {
-        let start = payload.buf.len() as u64;
-        let n = u32::try_from(arena.levels.len()).map_err(|_| corrupt("levels exceed u32"))?;
-        payload.push_u32(n);
-        for &lv in &arena.levels {
-            match lv {
-                LevelNode::Zero => payload.push_u8(0),
-                LevelNode::Succ(u) => {
-                    payload.push_u8(1);
-                    payload.push_u32(u.0);
-                }
-                LevelNode::Max(u, v) => {
-                    payload.push_u8(2);
-                    payload.push_u32(u.0);
-                    payload.push_u32(v.0);
-                }
-                LevelNode::IMax(u, v) => {
-                    payload.push_u8(3);
-                    payload.push_u32(u.0);
-                    payload.push_u32(v.0);
-                }
-                LevelNode::Param(p) => {
-                    payload.push_u8(4);
-                    payload.push_u32(p.0);
-                }
-            }
-        }
-        toc.push((SEC_LEVELS, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 4: EXPRS (`expr_hot` + `expr_uses`)
-    {
-        let start = payload.buf.len() as u64;
-        let n = u32::try_from(arena.expr_hot.len()).map_err(|_| corrupt("exprs exceed u32"))?;
-        payload.push_u32(n);
-        for &e in &arena.expr_hot {
-            payload.push_u8(tag_to_u8(e.tag));
-            payload.push_u8(e.flags);
-            payload.push_u16(e.loose_bvar_range);
-            payload.push_u32(e.a);
-            payload.push_u32(e.b);
-            payload.push_u32(e.c);
-        }
-        for &u in &arena.expr_uses {
-            payload.push_u16(u);
-        }
-        toc.push((SEC_EXPRS, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 5: COLD_TABLES
-    {
-        let start = payload.buf.len() as u64;
-        let nb = u32::try_from(arena.cold_binders.len())
-            .map_err(|_| corrupt("cold_binders exceed u32"))?;
-        payload.push_u32(nb);
-        for &b in &arena.cold_binders {
-            payload.push_u32(b.name.0);
-            payload.push_u8(binder_info_to_u8(b.info));
-        }
-
-        let nl = u32::try_from(arena.cold_levels.len())
-            .map_err(|_| corrupt("cold_levels exceed u32"))?;
-        payload.push_u32(nl);
-        for &lv in &arena.cold_levels {
-            payload.push_u32(lv.0);
-        }
-
-        let nbig = u32::try_from(arena.cold_bignats.len())
-            .map_err(|_| corrupt("cold_bignats exceed u32"))?;
-        payload.push_u32(nbig);
-        for big in &arena.cold_bignats {
-            let bytes = big.to_bytes_be();
-            payload.push_bytes(&bytes)?;
-        }
-
-        let ns = u32::try_from(arena.cold_strings.len())
-            .map_err(|_| corrupt("cold_strings exceed u32"))?;
-        payload.push_u32(ns);
-        for s in &arena.cold_strings {
-            payload.push_str(s)?;
-        }
-        toc.push((SEC_COLD, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 6: DECLS + DECL_META
-    {
-        let start = payload.buf.len() as u64;
-        let nd = u32::try_from(arena.decls.len()).map_err(|_| corrupt("decls exceed u32"))?;
-        payload.push_u32(nd);
-        for (d, m) in arena.decls.iter().zip(arena.decl_meta.iter()) {
-            payload.push_decl(d)?;
-            payload.push_u16(m.lam_arity);
-            payload.push_u64(m.used_args);
-            payload.push_u32(m.body_head.0);
-        }
-        toc.push((SEC_DECLS, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 7: IND_BLOCKS
-    {
-        let start = payload.buf.len() as u64;
-        let nb = u32::try_from(arena.inductive_blocks.len())
-            .map_err(|_| corrupt("inductive_blocks exceed u32"))?;
-        payload.push_u32(nb);
-        for &span in &arena.inductive_blocks {
-            payload.push_u32(span.types_start);
-            payload.push_u32(span.types_end);
-            payload.push_u32(span.ctors_start);
-            payload.push_u32(span.ctors_end);
-            payload.push_u32(span.recs_start);
-            payload.push_u32(span.recs_end);
-        }
-        toc.push((SEC_IND_BLOCKS, start, payload.buf.len() as u64 - start));
-    }
-
-    // Section 8: EXTRA_THEOREMS
-    {
-        let start = payload.buf.len() as u64;
-        let ne = u32::try_from(arena.extra_theorems.len())
-            .map_err(|_| corrupt("extra_theorems exceed u32"))?;
-        payload.push_u32(ne);
-        for d in &arena.extra_theorems {
-            payload.push_decl(d)?;
-        }
-        toc.push((SEC_EXTRA_THEOREMS, start, payload.buf.len() as u64 - start));
-    }
-
-    let payload_bytes = payload.buf;
+    let payload_bytes = payload.sink.buf;
     let payload_len = payload_bytes.len() as u64;
     let stripes = compute_stripe_digests(&payload_bytes, stripe_size, opts.threads);
-    let stripe_count =
-        u32::try_from(stripes.len()).map_err(|_| corrupt("stripe count exceeds u32"))?;
-
-    let mut toc_bytes = Vec::with_capacity(toc.len() * TOC_ENTRY_LEN);
-    for &(sec_id, off, len) in &toc {
-        toc_bytes.extend_from_slice(&sec_id.to_le_bytes());
-        toc_bytes.extend_from_slice(&off.to_le_bytes());
-        toc_bytes.extend_from_slice(&len.to_le_bytes());
-    }
-
-    let mut header_prefix = [0u8; 48];
-    header_prefix[0..8].copy_from_slice(SNAPSHOT_MAGIC);
-    header_prefix[8..12].copy_from_slice(&SNAPSHOT_FORMAT_VERSION.to_le_bytes());
-    header_prefix[12..16].copy_from_slice(&flags.to_le_bytes());
-    header_prefix[16..20].copy_from_slice(&policy_to_u32(opts.policy).to_le_bytes());
-    header_prefix[20..24].copy_from_slice(&(stripe_size as u32).to_le_bytes());
-    header_prefix[24..32].copy_from_slice(&(arena.decls.len() as u64).to_le_bytes());
-    header_prefix[32..40].copy_from_slice(&payload_len.to_le_bytes());
-    header_prefix[40..44].copy_from_slice(&(toc.len() as u32).to_le_bytes());
-    header_prefix[44..48].copy_from_slice(&stripe_count.to_le_bytes());
-
-    let merkle_root = compute_merkle_root(&header_prefix, &toc_bytes, &stripes);
+    let EncodedHeader {
+        toc_bytes,
+        header_prefix,
+        merkle_root,
+    } = build_toc_and_header(
+        flags,
+        opts.policy,
+        stripe_size,
+        arena.decls.len(),
+        payload_len,
+        &toc,
+        &stripes,
+    )?;
 
     let total_size = HEADER_LEN + toc_bytes.len() + stripes.len() * 32 + payload_bytes.len();
     let mut out = Vec::with_capacity(total_size);
@@ -1025,48 +1334,53 @@ fn encode_snapshot_bytes_with_stripe_size(
     Ok((out, meta))
 }
 
-/// Verify the TOC Merkle root and all parallel-striped 16 MiB SHA-256 digests, then
-/// bounds-check and reconstruct a verified `GlobalArena` from a `FLKSNAP\x01` buffer.
-pub fn decode_snapshot_bytes(
-    bytes: &[u8],
-    threads: usize,
-) -> Result<LoadedSnapshot, KernelError> {
-    if bytes.len() as u64 > MAX_SNAPSHOT_BYTES {
+struct ParsedHeader {
+    flags: u32,
+    policy: CheckPolicy,
+    stripe_size: usize,
+    verified_decl_len: u64,
+    payload_len_u64: u64,
+    payload_len: usize,
+    toc_count: usize,
+    stripe_count: usize,
+    toc_start: usize,
+    stripes_start: usize,
+    payload_start: usize,
+    expected_total: u64,
+    header_prefix: [u8; 48],
+    recorded_root: [u8; 32],
+}
+
+fn parse_snapshot_header(hdr: &[u8; HEADER_LEN], total_len: u64) -> Result<ParsedHeader, KernelError> {
+    if total_len > MAX_SNAPSHOT_BYTES {
         return Err(corrupt("snapshot exceeds maximum allowed byte size"));
     }
-    if bytes.len() < HEADER_LEN {
-        return Err(corrupt("snapshot truncated before header"));
-    }
-    if &bytes[0..8] != SNAPSHOT_MAGIC {
+    if &hdr[0..8] != SNAPSHOT_MAGIC {
         return Err(corrupt("invalid snapshot magic (expected FLKSNAP\\x01)"));
     }
-
-    let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+    let version = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
     if version != SNAPSHOT_FORMAT_VERSION {
         return Err(corrupt(format!(
             "unsupported snapshot format version {version} (expected {SNAPSHOT_FORMAT_VERSION})"
         )));
     }
-    let flags = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]);
+    let flags = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
     if (flags & !KNOWN_SNAPSHOT_FLAGS_MASK) != 0 {
         return Err(corrupt(format!("unknown snapshot flags 0x{flags:x}")));
     }
-    let policy = u32_to_policy(u32::from_le_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]))?;
-    let stripe_size =
-        u32::from_le_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]) as usize;
+    let policy = u32_to_policy(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]))?;
+    let stripe_size = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
     if stripe_size == 0 || stripe_size > MAX_SNAPSHOT_STRIPE_SIZE {
         return Err(corrupt(format!("invalid snapshot stripe size {stripe_size}")));
     }
     let verified_decl_len = u64::from_le_bytes([
-        bytes[24], bytes[25], bytes[26], bytes[27], bytes[28], bytes[29], bytes[30], bytes[31],
+        hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
     ]);
     let payload_len_u64 = u64::from_le_bytes([
-        bytes[32], bytes[33], bytes[34], bytes[35], bytes[36], bytes[37], bytes[38], bytes[39],
+        hdr[32], hdr[33], hdr[34], hdr[35], hdr[36], hdr[37], hdr[38], hdr[39],
     ]);
-    let toc_count =
-        u32::from_le_bytes([bytes[40], bytes[41], bytes[42], bytes[43]]) as usize;
-    let stripe_count =
-        u32::from_le_bytes([bytes[44], bytes[45], bytes[46], bytes[47]]) as usize;
+    let toc_count = u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]) as usize;
+    let stripe_count = u32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]) as usize;
 
     if toc_count == 0 || toc_count > 32 {
         return Err(corrupt(format!("invalid snapshot TOC count {toc_count}")));
@@ -1079,7 +1393,6 @@ pub fn decode_snapshot_bytes(
             "snapshot stripe count {stripe_count} does not match expected {expected_stripes}"
         )));
     }
-
     let toc_bytes_len = toc_count
         .checked_mul(TOC_ENTRY_LEN)
         .ok_or_else(|| corrupt("snapshot TOC size overflow"))?;
@@ -1093,45 +1406,42 @@ pub fn decode_snapshot_bytes(
     let payload_start = stripes_start
         .checked_add(stripes_bytes_len)
         .ok_or_else(|| corrupt("snapshot offset overflow"))?;
-    let expected_total = payload_start
-        .checked_add(payload_len)
+    let expected_total = (payload_start as u64)
+        .checked_add(payload_len_u64)
         .ok_or_else(|| corrupt("snapshot total size overflow"))?;
-    if bytes.len() != expected_total {
+    if total_len != expected_total {
         return Err(corrupt(format!(
-            "snapshot byte length {} does not match header total {}",
-            bytes.len(),
-            expected_total
+            "snapshot byte length {total_len} does not match header total {expected_total}"
         )));
     }
-
-    // 1. Authenticate header + TOC + stripe digest table against Merkle root FIRST.
     let mut header_prefix = [0u8; 48];
-    header_prefix.copy_from_slice(&bytes[0..48]);
+    header_prefix.copy_from_slice(&hdr[0..48]);
     let mut recorded_root = [0u8; 32];
-    recorded_root.copy_from_slice(&bytes[48..80]);
+    recorded_root.copy_from_slice(&hdr[48..80]);
 
-    let toc_slice = &bytes[toc_start..stripes_start];
-    let stripes_slice = &bytes[stripes_start..payload_start];
-    let mut recorded_stripes = Vec::with_capacity(stripe_count);
-    for &d in stripes_slice.as_chunks::<32>().0 {
-        recorded_stripes.push(d);
-    }
+    Ok(ParsedHeader {
+        flags,
+        policy,
+        stripe_size,
+        verified_decl_len,
+        payload_len_u64,
+        payload_len,
+        toc_count,
+        stripe_count,
+        toc_start,
+        stripes_start,
+        payload_start,
+        expected_total,
+        header_prefix,
+        recorded_root,
+    })
+}
 
-    let actual_root = compute_merkle_root(&header_prefix, toc_slice, &recorded_stripes);
-    if actual_root != recorded_root {
-        return Err(corrupt("snapshot Merkle root verification failed (tampered header/TOC/stripes)"));
-    }
-
-    // 2. Verify all 16 MiB payload stripes in parallel BEFORE deserializing any section!
-    let payload_slice = &bytes[payload_start..expected_total];
-    let actual_stripes = compute_stripe_digests(payload_slice, stripe_size, threads);
-    if actual_stripes != recorded_stripes {
-        return Err(corrupt(
-            "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
-        ));
-    }
-
-    // 3. Parse and validate TOC section spans.
+fn parse_toc_spans(
+    toc_slice: &[u8],
+    toc_count: usize,
+    payload_len: usize,
+) -> Result<[Option<(usize, usize)>; NUM_SECTIONS + 1], KernelError> {
     let mut sec_spans: [Option<(usize, usize)>; NUM_SECTIONS + 1] = [None; NUM_SECTIONS + 1];
     let mut toc_reader = Reader::new(toc_slice);
     for _ in 0..toc_count {
@@ -1149,218 +1459,238 @@ pub fn decode_snapshot_bytes(
         let end = off
             .checked_add(len)
             .ok_or_else(|| corrupt("section end overflow"))?;
-        if end > payload_slice.len() {
+        if end > payload_len {
             return Err(corrupt(format!("snapshot section {sec_id} out of bounds")));
         }
-        sec_spans[sec_id] = Some((off, end));
+        sec_spans[sec_id] = Some((off, len));
     }
-    let section = |id: usize| -> Result<&[u8], KernelError> {
-        let (s, e) = sec_spans[id]
-            .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
-        Ok(&payload_slice[s..e])
-    };
+    Ok(sec_spans)
+}
 
-    // Section 1: METADATA
-    let (modules, provenance) = {
-        let mut r = Reader::new(section(SEC_METADATA as usize)?);
-        let nm = r.read_u32()? as usize;
-        let mut modules = r.alloc_vec(nm, 4)?;
-        for _ in 0..nm {
-            modules.push(r.read_string()?);
-        }
-        let np = r.read_u32()? as usize;
-        let mut provenance = r.alloc_vec(np, 24)?;
-        for _ in 0..np {
-            let module = r.read_string()?;
-            let kind = r.read_string()?;
-            let ext = r.read_string()?;
-            let p_bytes = r.read_u64()?;
-            let sha256 = r.read_string()?;
-            provenance.push(SnapshotInputProvenance {
-                module,
-                kind,
-                ext,
-                bytes: p_bytes,
-                sha256,
-            });
-        }
-        r.finish()?;
-        (modules, provenance)
-    };
+fn decode_sec_metadata<S: SnapSource>(
+    r: &mut Reader<S>,
+) -> Result<(Vec<String>, Vec<SnapshotInputProvenance>), KernelError> {
+    let nm = r.read_u32()? as usize;
+    let mut modules = r.alloc_vec(nm, 4)?;
+    for _ in 0..nm {
+        modules.push(r.read_string()?);
+    }
+    let np = r.read_u32()? as usize;
+    let mut provenance = r.alloc_vec(np, 24)?;
+    for _ in 0..np {
+        let module = r.read_string()?;
+        let kind = r.read_string()?;
+        let ext = r.read_string()?;
+        let p_bytes = r.read_u64()?;
+        let sha256 = r.read_string()?;
+        provenance.push(SnapshotInputProvenance {
+            module,
+            kind,
+            ext,
+            bytes: p_bytes,
+            sha256,
+        });
+    }
+    r.finish()?;
+    Ok((modules, provenance))
+}
 
-    // Section 2: NAMES
-    let names = {
-        let mut r = Reader::new(section(SEC_NAMES as usize)?);
-        let n = r.read_u32()? as usize;
-        let mut out = r.alloc_vec(n, 1)?;
-        for _ in 0..n {
-            match r.read_u8()? {
-                0 => out.push(NameNode::Anonymous),
-                1 => {
-                    let parent = NameId(r.read_u32()?);
-                    let s = r.read_boxed_str()?;
-                    out.push(NameNode::Str { parent, s });
-                }
-                2 => {
-                    let parent = NameId(r.read_u32()?);
-                    let num = r.read_u64()?;
-                    out.push(NameNode::Num { parent, n: num });
-                }
-                t => return Err(corrupt(format!("invalid NameNode tag {t}"))),
+fn decode_sec_names<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<NameNode>, KernelError> {
+    let n = r.read_u32()? as usize;
+    let mut out = r.alloc_vec(n, 1)?;
+    for _ in 0..n {
+        match r.read_u8()? {
+            0 => out.push(NameNode::Anonymous),
+            1 => {
+                let parent = NameId(r.read_u32()?);
+                let s = r.read_boxed_str()?;
+                out.push(NameNode::Str { parent, s });
             }
-        }
-        r.finish()?;
-        out
-    };
-
-    // Section 3: LEVELS
-    let levels = {
-        let mut r = Reader::new(section(SEC_LEVELS as usize)?);
-        let n = r.read_u32()? as usize;
-        let mut out = r.alloc_vec(n, 1)?;
-        for _ in 0..n {
-            match r.read_u8()? {
-                0 => out.push(LevelNode::Zero),
-                1 => out.push(LevelNode::Succ(LevelId(r.read_u32()?))),
-                2 => {
-                    let a = LevelId(r.read_u32()?);
-                    let b = LevelId(r.read_u32()?);
-                    out.push(LevelNode::Max(a, b));
-                }
-                3 => {
-                    let a = LevelId(r.read_u32()?);
-                    let b = LevelId(r.read_u32()?);
-                    out.push(LevelNode::IMax(a, b));
-                }
-                4 => out.push(LevelNode::Param(NameId(r.read_u32()?))),
-                t => return Err(corrupt(format!("invalid LevelNode tag {t}"))),
+            2 => {
+                let parent = NameId(r.read_u32()?);
+                let num = r.read_u64()?;
+                out.push(NameNode::Num { parent, n: num });
             }
+            t => return Err(corrupt(format!("invalid NameNode tag {t}"))),
         }
-        r.finish()?;
-        out
-    };
+    }
+    r.finish()?;
+    Ok(out)
+}
 
-    // Section 4: EXPRS
-    let (expr_hot, expr_uses) = {
-        let mut r = Reader::new(section(SEC_EXPRS as usize)?);
-        let n = r.read_u32()? as usize;
-        let mut hot = r.alloc_vec(n, 18)?;
-        let mut uses = r.alloc_vec(n, 18)?;
-        for _ in 0..n {
-            let tag = u8_to_tag(r.read_u8()?)?;
-            let eflags = r.read_u8()?;
-            let loose_bvar_range = r.read_u16()?;
-            let a = r.read_u32()?;
-            let b = r.read_u32()?;
-            let c = r.read_u32()?;
-            hot.push(ExprHot {
-                tag,
-                flags: eflags,
-                loose_bvar_range,
-                a,
-                b,
-                c,
-            });
+fn decode_sec_levels<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<LevelNode>, KernelError> {
+    let n = r.read_u32()? as usize;
+    let mut out = r.alloc_vec(n, 1)?;
+    for _ in 0..n {
+        match r.read_u8()? {
+            0 => out.push(LevelNode::Zero),
+            1 => out.push(LevelNode::Succ(LevelId(r.read_u32()?))),
+            2 => {
+                let a = LevelId(r.read_u32()?);
+                let b = LevelId(r.read_u32()?);
+                out.push(LevelNode::Max(a, b));
+            }
+            3 => {
+                let a = LevelId(r.read_u32()?);
+                let b = LevelId(r.read_u32()?);
+                out.push(LevelNode::IMax(a, b));
+            }
+            4 => out.push(LevelNode::Param(NameId(r.read_u32()?))),
+            t => return Err(corrupt(format!("invalid LevelNode tag {t}"))),
         }
-        for _ in 0..n {
-            uses.push(r.read_u16()?);
-        }
-        r.finish()?;
-        (hot, uses)
-    };
+    }
+    r.finish()?;
+    Ok(out)
+}
 
-    // Section 5: COLD_TABLES
-    let (cold_binders, cold_levels, cold_bignats, cold_strings) = {
-        let mut r = Reader::new(section(SEC_COLD as usize)?);
-        let nb = r.read_u32()? as usize;
-        let mut binders = r.alloc_vec(nb, 5)?;
-        for _ in 0..nb {
-            let name = NameId(r.read_u32()?);
-            let info = u8_to_binder_info(r.read_u8()?)?;
-            binders.push(ColdBinder { name, info });
-        }
+fn decode_sec_exprs<S: SnapSource>(
+    r: &mut Reader<S>,
+) -> Result<(Vec<ExprHot>, Vec<u16>), KernelError> {
+    let n = r.read_u32()? as usize;
+    let mut hot = r.alloc_vec(n, 18)?;
+    let mut uses = r.alloc_vec(n, 18)?;
+    for _ in 0..n {
+        let tag = u8_to_tag(r.read_u8()?)?;
+        let eflags = r.read_u8()?;
+        let loose_bvar_range = r.read_u16()?;
+        let a = r.read_u32()?;
+        let b = r.read_u32()?;
+        let c = r.read_u32()?;
+        hot.push(ExprHot {
+            tag,
+            flags: eflags,
+            loose_bvar_range,
+            a,
+            b,
+            c,
+        });
+    }
+    for _ in 0..n {
+        uses.push(r.read_u16()?);
+    }
+    r.finish()?;
+    Ok((hot, uses))
+}
 
-        let nl = r.read_u32()? as usize;
-        let mut clevels = r.alloc_vec(nl, 4)?;
-        for _ in 0..nl {
-            clevels.push(LevelId(r.read_u32()?));
-        }
+struct DecodedColdTables {
+    binders: Vec<ColdBinder>,
+    levels: Vec<LevelId>,
+    bignats: Vec<BigUint>,
+    strings: Vec<Box<str>>,
+}
 
-        let nbig = r.read_u32()? as usize;
-        let mut bignats = r.alloc_vec(nbig, 4)?;
-        for _ in 0..nbig {
-            let raw = r.read_bytes()?;
-            bignats.push(BigUint::from_bytes_be(raw));
-        }
+fn decode_sec_cold<S: SnapSource>(r: &mut Reader<S>) -> Result<DecodedColdTables, KernelError> {
+    let nb = r.read_u32()? as usize;
+    let mut binders = r.alloc_vec(nb, 5)?;
+    for _ in 0..nb {
+        let name = NameId(r.read_u32()?);
+        let info = u8_to_binder_info(r.read_u8()?)?;
+        binders.push(ColdBinder { name, info });
+    }
 
-        let ns = r.read_u32()? as usize;
-        let mut strings = r.alloc_vec(ns, 4)?;
-        for _ in 0..ns {
-            strings.push(r.read_boxed_str()?);
-        }
-        r.finish()?;
-        (binders, clevels, bignats, strings)
-    };
+    let nl = r.read_u32()? as usize;
+    let mut clevels = r.alloc_vec(nl, 4)?;
+    for _ in 0..nl {
+        clevels.push(LevelId(r.read_u32()?));
+    }
 
-    // Section 6: DECLS + DECL_META
-    let (decls, decl_meta) = {
-        let mut r = Reader::new(section(SEC_DECLS as usize)?);
-        let nd = r.read_u32()? as usize;
-        let mut ds = r.alloc_vec(nd, 16)?;
-        let mut ms = r.alloc_vec(nd, 16)?;
-        for _ in 0..nd {
-            let d = r.read_decl()?;
-            let lam_arity = r.read_u16()?;
-            let used_args = r.read_u64()?;
-            let body_head = NameId(r.read_u32()?);
-            ds.push(d);
-            ms.push(DeclMeta {
-                lam_arity,
-                used_args,
-                body_head,
-            });
-        }
-        r.finish()?;
-        (ds, ms)
-    };
-    if decls.len() as u64 != verified_decl_len {
+    let nbig = r.read_u32()? as usize;
+    let mut bignats = r.alloc_vec(nbig, 4)?;
+    for _ in 0..nbig {
+        let raw = r.read_bytes_into_scratch()?;
+        bignats.push(BigUint::from_bytes_be(raw));
+    }
+
+    let ns = r.read_u32()? as usize;
+    let mut strings = r.alloc_vec(ns, 4)?;
+    for _ in 0..ns {
+        strings.push(r.read_boxed_str()?);
+    }
+    r.finish()?;
+    Ok(DecodedColdTables {
+        binders,
+        levels: clevels,
+        bignats,
+        strings,
+    })
+}
+
+fn decode_sec_decls<S: SnapSource>(
+    r: &mut Reader<S>,
+    verified_decl_len: u64,
+) -> Result<(Vec<Decl>, Vec<DeclMeta>), KernelError> {
+    let nd = r.read_u32()? as usize;
+    let mut ds = r.alloc_vec(nd, 16)?;
+    let mut ms = r.alloc_vec(nd, 16)?;
+    for _ in 0..nd {
+        let d = r.read_decl()?;
+        let lam_arity = r.read_u16()?;
+        let used_args = r.read_u64()?;
+        let body_head = NameId(r.read_u32()?);
+        ds.push(d);
+        ms.push(DeclMeta {
+            lam_arity,
+            used_args,
+            body_head,
+        });
+    }
+    r.finish()?;
+    if ds.len() as u64 != verified_decl_len {
         return Err(corrupt(format!(
             "snapshot decl count {} does not match header verified_decl_len {verified_decl_len}",
-            decls.len()
+            ds.len()
         )));
     }
+    Ok((ds, ms))
+}
 
-    // Section 7: IND_BLOCKS
-    let inductive_blocks = {
-        let mut r = Reader::new(section(SEC_IND_BLOCKS as usize)?);
-        let nb = r.read_u32()? as usize;
-        let mut out = r.alloc_vec(nb, 24)?;
-        for _ in 0..nb {
-            out.push(InductiveBlockSpan {
-                types_start: r.read_u32()?,
-                types_end: r.read_u32()?,
-                ctors_start: r.read_u32()?,
-                ctors_end: r.read_u32()?,
-                recs_start: r.read_u32()?,
-                recs_end: r.read_u32()?,
-            });
-        }
-        r.finish()?;
-        out
-    };
+fn decode_sec_ind_blocks<S: SnapSource>(
+    r: &mut Reader<S>,
+) -> Result<Vec<InductiveBlockSpan>, KernelError> {
+    let nb = r.read_u32()? as usize;
+    let mut out = r.alloc_vec(nb, 24)?;
+    for _ in 0..nb {
+        out.push(InductiveBlockSpan {
+            types_start: r.read_u32()?,
+            types_end: r.read_u32()?,
+            ctors_start: r.read_u32()?,
+            ctors_end: r.read_u32()?,
+            recs_start: r.read_u32()?,
+            recs_end: r.read_u32()?,
+        });
+    }
+    r.finish()?;
+    Ok(out)
+}
 
-    // Section 8: EXTRA_THEOREMS
-    let extra_theorems = {
-        let mut r = Reader::new(section(SEC_EXTRA_THEOREMS as usize)?);
-        let ne = r.read_u32()? as usize;
-        let mut out = r.alloc_vec(ne, 12)?;
-        for _ in 0..ne {
-            out.push(r.read_decl()?);
-        }
-        r.finish()?;
-        out
-    };
+fn decode_sec_extra_theorems<S: SnapSource>(r: &mut Reader<S>) -> Result<Vec<Decl>, KernelError> {
+    let ne = r.read_u32()? as usize;
+    let mut out = r.alloc_vec(ne, 12)?;
+    for _ in 0..ne {
+        out.push(r.read_decl()?);
+    }
+    r.finish()?;
+    Ok(out)
+}
 
+#[allow(clippy::too_many_arguments)]
+fn assemble_loaded_snapshot(
+    hdr: &ParsedHeader,
+    modules: Vec<String>,
+    provenance: Vec<SnapshotInputProvenance>,
+    names: Vec<NameNode>,
+    levels: Vec<LevelNode>,
+    expr_hot: Vec<ExprHot>,
+    expr_uses: Vec<u16>,
+    cold_binders: Vec<ColdBinder>,
+    cold_levels: Vec<LevelId>,
+    cold_bignats: Vec<BigUint>,
+    cold_strings: Vec<Box<str>>,
+    decls: Vec<Decl>,
+    decl_meta: Vec<DeclMeta>,
+    inductive_blocks: Vec<InductiveBlockSpan>,
+    extra_theorems: Vec<Decl>,
+) -> Result<LoadedSnapshot, KernelError> {
     let arena = GlobalArena::from_snapshot_parts(SnapshotArenaParts {
         names,
         levels,
@@ -1374,56 +1704,640 @@ pub fn decode_snapshot_bytes(
         decl_meta,
         inductive_blocks,
         extra_theorems,
-        uninterned_exprs: (flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
+        uninterned_exprs: (hdr.flags & SNAPSHOT_FLAG_UNINTERNED_EXPRS) != 0,
     })?;
-
     let meta = SnapshotMeta {
-        policy,
-        flags,
+        policy: hdr.policy,
+        flags: hdr.flags,
         verified_decl_len: arena.decls.len(),
         modules,
         provenance,
-        merkle_root_hex: digest_to_hex(&recorded_root),
-        stripe_count,
-        payload_bytes: payload_len_u64,
+        merkle_root_hex: digest_to_hex(&hdr.recorded_root),
+        stripe_count: hdr.stripe_count,
+        payload_bytes: hdr.payload_len_u64,
     };
     Ok(LoadedSnapshot { arena, meta })
 }
 
+/// Verify the TOC Merkle root and all parallel-striped 16 MiB SHA-256 digests, then
+/// bounds-check and reconstruct a verified `GlobalArena` from a `FLKSNAP\x01` buffer.
+pub fn decode_snapshot_bytes(
+    bytes: &[u8],
+    threads: usize,
+) -> Result<LoadedSnapshot, KernelError> {
+    if bytes.len() < HEADER_LEN {
+        return Err(corrupt("snapshot truncated before header"));
+    }
+    let mut hdr_bytes = [0u8; HEADER_LEN];
+    hdr_bytes.copy_from_slice(&bytes[..HEADER_LEN]);
+    let hdr = parse_snapshot_header(&hdr_bytes, bytes.len() as u64)?;
+
+    // 1. Authenticate header + TOC + stripe digest table against Merkle root FIRST.
+    let toc_slice = &bytes[hdr.toc_start..hdr.stripes_start];
+    let stripes_slice = &bytes[hdr.stripes_start..hdr.payload_start];
+    let mut recorded_stripes = Vec::with_capacity(hdr.stripe_count);
+    for &d in stripes_slice.as_chunks::<32>().0 {
+        recorded_stripes.push(d);
+    }
+
+    let actual_root = compute_merkle_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    if actual_root != hdr.recorded_root {
+        return Err(corrupt("snapshot Merkle root verification failed (tampered header/TOC/stripes)"));
+    }
+
+    // 2. Verify all 16 MiB payload stripes in parallel BEFORE deserializing any section!
+    let payload_slice = &bytes[hdr.payload_start..hdr.expected_total as usize];
+    let actual_stripes = compute_stripe_digests(payload_slice, hdr.stripe_size, threads);
+    if actual_stripes != recorded_stripes {
+        return Err(corrupt(
+            "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+        ));
+    }
+
+    // 3. Parse and validate TOC section spans.
+    let sec_spans = parse_toc_spans(toc_slice, hdr.toc_count, hdr.payload_len)?;
+    let section = |id: usize| -> Result<&[u8], KernelError> {
+        let (off, len) = sec_spans[id]
+            .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
+        Ok(&payload_slice[off..off + len])
+    };
+
+    let (modules, provenance) = decode_sec_metadata(&mut Reader::new(section(SEC_METADATA as usize)?))?;
+    let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES as usize)?))?;
+    let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS as usize)?))?;
+    let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS as usize)?))?;
+    let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD as usize)?))?;
+    let (cold_binders, cold_levels, cold_bignats, cold_strings) =
+        (cold.binders, cold.levels, cold.bignats, cold.strings);
+    let (decls, decl_meta) =
+        decode_sec_decls(&mut Reader::new(section(SEC_DECLS as usize)?), hdr.verified_decl_len)?;
+    let inductive_blocks =
+        decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS as usize)?))?;
+    let extra_theorems =
+        decode_sec_extra_theorems(&mut Reader::new(section(SEC_EXTRA_THEOREMS as usize)?))?;
+
+    assemble_loaded_snapshot(
+        &hdr,
+        modules,
+        provenance,
+        names,
+        levels,
+        expr_hot,
+        expr_uses,
+        cold_binders,
+        cold_levels,
+        cold_bignats,
+        cold_strings,
+        decls,
+        decl_meta,
+        inductive_blocks,
+        extra_theorems,
+    )
+}
+
 // =============================================================================
-// Native File I/O & Input Provenance Verification
+// Native Streaming File I/O & Input Provenance Verification
 // =============================================================================
 
-/// Atomically save a verified `GlobalArena` to a `.flksnap` file on disk.
+#[cfg(feature = "native-io")]
+fn create_atomic_temp_file(path: &Path) -> Result<(PathBuf, File), KernelError> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if !parent.is_dir() {
+        return Err(KernelError::new(
+            "SNAPSHOT_IO",
+            format!("output parent directory does not exist: {}", parent.display()),
+        ));
+    }
+    let file_name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("invalid snapshot output path: {}", path.display()),
+            )
+        })?;
+    loop {
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
+            Ok(f) => return Ok((tmp_path, f)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed to create temporary snapshot {}: {e}", tmp_path.display()),
+                ));
+            }
+        }
+    }
+}
+
+/// Atomically save a verified `GlobalArena` to a `.flksnap` file on disk using bounded
+/// streaming I/O (<= 64 MiB temporary stripe buffer, avoiding the 3x full-payload RAM spike).
 #[cfg(feature = "native-io")]
 pub fn save_snapshot_file(
     path: &Path,
     arena: &GlobalArena,
     opts: &SnapshotSaveOptions<'_>,
 ) -> Result<SnapshotMeta, KernelError> {
-    let (bytes, meta) = encode_snapshot_bytes(arena, opts)?;
-    write_atomic(path, &bytes)
-        .map_err(|e| KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot: {e}")))?;
+    save_snapshot_file_with_stripe_size(path, arena, opts, SNAPSHOT_STRIPE_SIZE)
+}
+
+#[cfg(feature = "native-io")]
+fn save_snapshot_file_with_stripe_size(
+    path: &Path,
+    arena: &GlobalArena,
+    opts: &SnapshotSaveOptions<'_>,
+    stripe_size: usize,
+) -> Result<SnapshotMeta, KernelError> {
+    let flags = validate_encode_inputs(arena, opts, stripe_size)?;
+
+    // Pass 1: Zero-allocation exact size & TOC measurement.
+    let mut counter = Writer::new(CountingSink { written: 0 });
+    let expected_toc = write_snapshot_sections(&mut counter, arena, opts)?;
+    let payload_len = counter.pos();
+    let payload_len_usize =
+        usize::try_from(payload_len).map_err(|_| corrupt("snapshot payload length overflow"))?;
+    let expected_stripes = payload_len_usize.div_ceil(stripe_size).max(1);
+    let toc_bytes_len = expected_toc.len() * TOC_ENTRY_LEN;
+    let prefix_len = HEADER_LEN + toc_bytes_len + expected_stripes * 32;
+    let total_size = (prefix_len as u64)
+        .checked_add(payload_len)
+        .ok_or_else(|| corrupt("snapshot total size overflow"))?;
+    if total_size > MAX_SNAPSHOT_BYTES {
+        return Err(corrupt("snapshot exceeds maximum allowed byte size"));
+    }
+
+    let (tmp_path, mut file) = create_atomic_temp_file(path)?;
+    let write_res: Result<SnapshotMeta, KernelError> = (|| {
+        // Reserve header + TOC + stripe-digest prefix; stream payload directly starting at `prefix_len`.
+        file.seek(SeekFrom::Start(prefix_len as u64)).map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed to seek snapshot file: {e}"))
+        })?;
+        let (toc, actual_payload_len, stripes) = {
+            let mut streaming =
+                Writer::new(StreamingStripeSink::new(&mut file, stripe_size, opts.threads));
+            let toc = write_snapshot_sections(&mut streaming, arena, opts)?;
+            let actual_payload_len = streaming.pos();
+            let stripes = streaming.sink.finish()?;
+            (toc, actual_payload_len, stripes)
+        };
+        if actual_payload_len != payload_len || stripes.len() != expected_stripes || toc != expected_toc {
+            return Err(corrupt("snapshot streaming length mismatch"));
+        }
+
+        let EncodedHeader {
+            toc_bytes,
+            header_prefix,
+            merkle_root,
+        } = build_toc_and_header(
+            flags,
+            opts.policy,
+            stripe_size,
+            arena.decls.len(),
+            payload_len,
+            &toc,
+            &stripes,
+        )?;
+        file.seek(SeekFrom::Start(0)).map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed to rewind snapshot header: {e}"))
+        })?;
+        {
+            let mut hdr_out = BufWriter::with_capacity(prefix_len.min(256 * 1024), &mut file);
+            hdr_out.write_all(&header_prefix).map_err(|e| {
+                KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot header: {e}"))
+            })?;
+            hdr_out.write_all(&merkle_root).map_err(|e| {
+                KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot root: {e}"))
+            })?;
+            hdr_out.write_all(&toc_bytes).map_err(|e| {
+                KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot TOC: {e}"))
+            })?;
+            for d in &stripes {
+                hdr_out.write_all(d).map_err(|e| {
+                    KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot stripes: {e}"))
+                })?;
+            }
+            hdr_out.flush().map_err(|e| {
+                KernelError::new("SNAPSHOT_IO", format!("failed to flush snapshot header: {e}"))
+            })?;
+        }
+        file.sync_all().map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed to sync snapshot file: {e}"))
+        })?;
+
+        Ok(SnapshotMeta {
+            policy: opts.policy,
+            flags,
+            verified_decl_len: arena.decls.len(),
+            modules: opts.modules.to_vec(),
+            provenance: opts.provenance.to_vec(),
+            merkle_root_hex: digest_to_hex(&merkle_root),
+            stripe_count: stripes.len(),
+            payload_bytes: payload_len,
+        })
+    })();
+    drop(file);
+    let meta = match write_res {
+        Ok(m) => m,
+        Err(err) => {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(err);
+        }
+    };
+    if let Err(e) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(KernelError::new(
+            "SNAPSHOT_IO",
+            format!(
+                "failed to rename temporary snapshot {} -> {}: {e}",
+                tmp_path.display(),
+                path.display()
+            ),
+        ));
+    }
     Ok(meta)
 }
 
-/// Safely open, bound-read, SHA-256 verify, and reconstruct a `.flksnap` snapshot file.
+#[cfg(feature = "native-io")]
+fn verify_file_stripes_bounded(
+    file: &mut File,
+    payload_start: u64,
+    payload_len: usize,
+    stripe_size: usize,
+    recorded_stripes: &[[u8; 32]],
+    threads: usize,
+) -> Result<(), KernelError> {
+    let stripe_count = recorded_stripes.len();
+    if payload_len == 0 {
+        let empty = Sha256::new().finalize();
+        if stripe_count != 1 || recorded_stripes[0] != empty {
+            return Err(corrupt(
+                "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+            ));
+        }
+        return Ok(());
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        // Cap concurrent stripe buffers at 8 (<= 128 MiB even on 48C) to keep peak RAM bounded.
+        let eff = threads.clamp(1, 8).min(stripe_count);
+        let read_exact_at = |f: &File, mut buf: &mut [u8], mut offset: u64| -> Result<(), KernelError> {
+            while !buf.is_empty() {
+                match f.read_at(buf, offset) {
+                    Ok(0) => return Err(corrupt("snapshot truncated during stripe verification")),
+                    Ok(n) => {
+                        buf = &mut buf[n..];
+                        offset += n as u64;
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => {
+                        return Err(KernelError::new(
+                            "SNAPSHOT_IO",
+                            format!("failed reading snapshot stripe: {e}"),
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        if eff > 1 {
+            let file_ref: &File = file;
+            let next = AtomicUsize::new(0);
+            let first_err: Mutex<Option<KernelError>> = Mutex::new(None);
+            std::thread::scope(|scope| {
+                let mut joins = Vec::with_capacity(eff);
+                for _ in 0..eff {
+                    let next = &next;
+                    let first_err = &first_err;
+                    joins.push(scope.spawn(move || {
+                        let mut buf = vec![0u8; stripe_size];
+                        loop {
+                            if first_err.lock().expect("stripe err").is_some() {
+                                break;
+                            }
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= stripe_count {
+                                break;
+                            }
+                            let start = idx * stripe_size;
+                            let len = (payload_len - start).min(stripe_size);
+                            if let Err(err) =
+                                read_exact_at(file_ref, &mut buf[..len], payload_start + start as u64)
+                            {
+                                let mut g = first_err.lock().expect("stripe err");
+                                if g.is_none() {
+                                    *g = Some(err);
+                                }
+                                break;
+                            }
+                            let mut h = Sha256::new();
+                            h.update(&buf[..len]);
+                            if h.finalize() != recorded_stripes[idx] {
+                                let mut g = first_err.lock().expect("stripe err");
+                                if g.is_none() {
+                                    *g = Some(corrupt(
+                                        "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                                    ));
+                                }
+                                break;
+                            }
+                        }
+                    }));
+                }
+                for j in joins {
+                    let _ = j.join();
+                }
+            });
+            if let Some(err) = first_err.into_inner().expect("stripe err") {
+                return Err(err);
+            }
+            return Ok(());
+        }
+
+        let mut buf = vec![0u8; stripe_size.min(payload_len)];
+        for (idx, expected) in recorded_stripes.iter().enumerate() {
+            let start = idx * stripe_size;
+            let len = (payload_len - start).min(stripe_size);
+            read_exact_at(file, &mut buf[..len], payload_start + start as u64)?;
+            let mut h = Sha256::new();
+            h.update(&buf[..len]);
+            if &h.finalize() != expected {
+                return Err(corrupt(
+                    "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = threads;
+        file.seek(SeekFrom::Start(payload_start)).map_err(|e| {
+            KernelError::new("SNAPSHOT_IO", format!("failed seeking snapshot payload: {e}"))
+        })?;
+        let mut buf = vec![0u8; stripe_size.min(payload_len)];
+        for (idx, expected) in recorded_stripes.iter().enumerate() {
+            let start = idx * stripe_size;
+            let len = (payload_len - start).min(stripe_size);
+            file.read_exact(&mut buf[..len]).map_err(|e| {
+                if e.kind() == io::ErrorKind::UnexpectedEof {
+                    corrupt("snapshot truncated during stripe verification")
+                } else {
+                    KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot stripe: {e}"))
+                }
+            })?;
+            let mut h = Sha256::new();
+            h.update(&buf[..len]);
+            if &h.finalize() != expected {
+                return Err(corrupt(
+                    "snapshot payload stripe SHA-256 verification failed (corrupted or tampered payload)",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Safely open, bound-verify (streaming 16 MiB stripes), and stream-reconstruct a `.flksnap`
+/// snapshot file without holding a redundant full-file copy in RAM.
 #[cfg(feature = "native-io")]
 pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot, KernelError> {
-    let (file, meta) = open_regular_file_nofollow(path, "SNAPSHOT_IO")?;
-    let bytes = read_open_regular_file_bounded(
-        file,
-        meta,
-        path,
-        MAX_SNAPSHOT_BYTES,
-        "SNAPSHOT_IO",
-        "SNAPSHOT_CORRUPT",
+    let (mut file, file_meta) = open_regular_file_nofollow(path, "SNAPSHOT_IO")?;
+    let total_len = file_meta.len();
+    if total_len > MAX_SNAPSHOT_BYTES {
+        return Err(corrupt("snapshot exceeds maximum allowed byte size"));
+    }
+    if total_len < HEADER_LEN as u64 {
+        return Err(corrupt("snapshot truncated before header"));
+    }
+    let mut hdr_bytes = [0u8; HEADER_LEN];
+    file.read_exact(&mut hdr_bytes).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            corrupt("snapshot truncated before header")
+        } else {
+            KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot header: {e}"))
+        }
+    })?;
+    let hdr = parse_snapshot_header(&hdr_bytes, total_len)?;
+
+    let prefix_meta_len = hdr.payload_start - HEADER_LEN;
+    let mut prefix_meta = vec![0u8; prefix_meta_len];
+    file.read_exact(&mut prefix_meta).map_err(|e| {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            corrupt("snapshot truncated before TOC/stripes")
+        } else {
+            KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot TOC: {e}"))
+        }
+    })?;
+    let toc_len = hdr.stripes_start - hdr.toc_start;
+    let toc_slice = &prefix_meta[..toc_len];
+    let stripes_slice = &prefix_meta[toc_len..];
+    let mut recorded_stripes = Vec::with_capacity(hdr.stripe_count);
+    for &d in stripes_slice.as_chunks::<32>().0 {
+        recorded_stripes.push(d);
+    }
+
+    // 1. Authenticate header + TOC + stripe digest table against Merkle root FIRST.
+    let actual_root = compute_merkle_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
+    if actual_root != hdr.recorded_root {
+        return Err(corrupt(
+            "snapshot Merkle root verification failed (tampered header/TOC/stripes)",
+        ));
+    }
+
+    // 2. Verify all 16 MiB payload stripes in bounded RAM BEFORE deserializing any section!
+    verify_file_stripes_bounded(
+        &mut file,
+        hdr.payload_start as u64,
+        hdr.payload_len,
+        hdr.stripe_size,
+        &recorded_stripes,
+        threads,
     )?;
-    decode_snapshot_bytes(&bytes, threads)
+
+    // Reject concurrent file growth after stripe verification.
+    let post_len = file
+        .metadata()
+        .map_err(|e| KernelError::new("SNAPSHOT_IO", format!("failed stat on snapshot: {e}")))?
+        .len();
+    if post_len != total_len {
+        return Err(corrupt("snapshot file size changed during verification"));
+    }
+
+    // 3. Parse TOC spans and stream-decode each section sequentially via 8 MiB BufReader.
+    let sec_spans = parse_toc_spans(toc_slice, hdr.toc_count, hdr.payload_len)?;
+    let span_of = |id: usize| -> Result<(u64, usize), KernelError> {
+        let (off, len) = sec_spans[id]
+            .ok_or_else(|| corrupt(format!("missing required snapshot section {id}")))?;
+        Ok((hdr.payload_start as u64 + off as u64, len))
+    };
+
+    let mut br = BufReader::with_capacity(8 * 1024 * 1024, file);
+    let mut cur_pos = u64::MAX;
+    let seek_section = |br: &mut BufReader<File>, cur: &mut u64, id: usize| -> Result<usize, KernelError> {
+        let (abs_off, len) = span_of(id)?;
+        if *cur != abs_off {
+            br.seek(SeekFrom::Start(abs_off)).map_err(|e| {
+                KernelError::new("SNAPSHOT_IO", format!("failed seeking snapshot section {id}: {e}"))
+            })?;
+        }
+        *cur = abs_off + len as u64;
+        Ok(len)
+    };
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_METADATA as usize)?;
+    let (modules, provenance) =
+        decode_sec_metadata(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_NAMES as usize)?;
+    let names = decode_sec_names(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_LEVELS as usize)?;
+    let levels =
+        decode_sec_levels(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_EXPRS as usize)?;
+    let (expr_hot, expr_uses) =
+        decode_sec_exprs(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_COLD as usize)?;
+    let cold = decode_sec_cold(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let (cold_binders, cold_levels, cold_bignats, cold_strings) =
+        (cold.binders, cold.levels, cold.bignats, cold.strings);
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_DECLS as usize)?;
+    let (decls, decl_meta) = decode_sec_decls(
+        &mut Reader::from_source(FileSectionSource::new(&mut br, len)),
+        hdr.verified_decl_len,
+    )?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_IND_BLOCKS as usize)?;
+    let inductive_blocks =
+        decode_sec_ind_blocks(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    let len = seek_section(&mut br, &mut cur_pos, SEC_EXTRA_THEOREMS as usize)?;
+    let extra_theorems =
+        decode_sec_extra_theorems(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+
+    assemble_loaded_snapshot(
+        &hdr,
+        modules,
+        provenance,
+        names,
+        levels,
+        expr_hot,
+        expr_uses,
+        cold_binders,
+        cold_levels,
+        cold_bignats,
+        cold_strings,
+        decls,
+        decl_meta,
+        inductive_blocks,
+        extra_theorems,
+    )
+}
+
+#[cfg(feature = "native-io")]
+fn stream_verify_file_hash(
+    mut file: File,
+    expected_bytes: u64,
+    expected_sha256: &str,
+    module: &str,
+    ext: &str,
+    buf: &mut [u8],
+) -> Result<(), KernelError> {
+    let meta = file.metadata().map_err(|e| {
+        KernelError::new(
+            "SNAPSHOT_INPUT_MISSING",
+            format!("failed stat on {module}.{ext}: {e}"),
+        )
+    })?;
+    if !meta.is_file() {
+        return Err(KernelError::new(
+            "SNAPSHOT_INPUT_MISSING",
+            format!("snapshot input {module} ({ext}) is not a regular file"),
+        ));
+    }
+    let file_len = meta.len();
+    if file_len > DEFAULT_MAX_OLEAN_FILE_BYTES {
+        return Err(KernelError::new(
+            "SNAPSHOT_INPUT_DRIFT",
+            format!("snapshot input {module} ({ext}) exceeds size limit ({file_len} bytes)"),
+        ));
+    }
+    if file_len != expected_bytes {
+        return Err(KernelError::new(
+            "SNAPSHOT_INPUT_DRIFT",
+            format!(
+                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {file_len}"
+            ),
+        ));
+    }
+    let mut hasher = Sha256::new();
+    let mut total: u64 = 0;
+    loop {
+        match file.read(buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.saturating_add(n as u64);
+                if total > expected_bytes {
+                    return Err(KernelError::new(
+                        "SNAPSHOT_INPUT_DRIFT",
+                        format!(
+                            "snapshot input {module} ({ext}) grew during verification (> {expected_bytes} bytes)"
+                        ),
+                    ));
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                return Err(KernelError::new(
+                    "SNAPSHOT_INPUT_MISSING",
+                    format!("failed reading snapshot input {module} ({ext}): {e}"),
+                ));
+            }
+        }
+    }
+    if total != expected_bytes {
+        return Err(KernelError::new(
+            "SNAPSHOT_INPUT_DRIFT",
+            format!(
+                "snapshot input {module} ({ext}) size mismatch: expected {expected_bytes} bytes, got {total}"
+            ),
+        ));
+    }
+    let actual_sha = digest_to_hex(&hasher.finalize());
+    if actual_sha != expected_sha256 {
+        return Err(KernelError::new(
+            "SNAPSHOT_INPUT_DRIFT",
+            format!(
+                "snapshot input {module} ({ext}) SHA-256 mismatch: expected {expected_sha256}, got {actual_sha}"
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// Re-hash every `.olean` / `.olean.private` / `.olean.server` file recorded in snapshot
-/// provenance against the active `OleanSearchPath`, failing closed on any missing file or drift.
+/// provenance against the active `OleanSearchPath` using a shared `ResolveCache` and bounded
+/// 64 KiB streaming SHA-256 buffers, failing closed on any missing file or drift.
 #[cfg(feature = "native-io")]
 pub fn verify_snapshot_inputs(
     provenance: &[SnapshotInputProvenance],
@@ -1434,31 +2348,23 @@ pub fn verify_snapshot_inputs(
         return Ok(0);
     }
 
-    let check_one = |p: &SnapshotInputProvenance| -> Result<(), KernelError> {
-        let public_path = search.resolve(&p.module).map_err(|e| {
-            KernelError::new(
-                "SNAPSHOT_INPUT_MISSING",
-                format!(
-                    "snapshot input module {} ({}) not found on search path: {e}",
-                    p.module, p.ext
-                ),
-            )
-        })?;
-
-        let bytes = match p.ext.as_str() {
-            "olean" => {
-                let (file, meta) =
-                    open_regular_file_nofollow(&public_path, "SNAPSHOT_INPUT_MISSING")?;
-                read_open_regular_file_bounded(
-                    file,
-                    meta,
-                    &public_path,
-                    DEFAULT_MAX_OLEAN_FILE_BYTES,
+    let resolve_cache = ResolveCache::new(search);
+    let check_one = |p: &SnapshotInputProvenance, buf: &mut [u8]| -> Result<(), KernelError> {
+        let (_root, public_path, pub_file, _pub_len) =
+            resolve_cache.resolve_and_open(&p.module).map_err(|e| {
+                KernelError::new(
                     "SNAPSHOT_INPUT_MISSING",
-                    "SNAPSHOT_INPUT_DRIFT",
-                )?
-            }
+                    format!(
+                        "snapshot input module {} ({}) not found on search path: {e}",
+                        p.module, p.ext
+                    ),
+                )
+            })?;
+
+        let file = match p.ext.as_str() {
+            "olean" => pub_file,
             "olean.private" | "olean.server" => {
+                drop(pub_file);
                 let Some((file, _)) = open_sibling(&public_path, &p.ext).map_err(|e| {
                     KernelError::new(
                         "SNAPSHOT_INPUT_MISSING",
@@ -1474,21 +2380,7 @@ pub fn verify_snapshot_inputs(
                         ),
                     ));
                 };
-                let meta = file.metadata().map_err(|e| {
-                    KernelError::new(
-                        "SNAPSHOT_INPUT_MISSING",
-                        format!("failed stat on {}.{}: {e}", p.module, p.ext),
-                    )
-                })?;
-                let sidecar_path = public_path.with_extension(&p.ext);
-                read_open_regular_file_bounded(
-                    file,
-                    meta,
-                    &sidecar_path,
-                    DEFAULT_MAX_OLEAN_FILE_BYTES,
-                    "SNAPSHOT_INPUT_MISSING",
-                    "SNAPSHOT_INPUT_DRIFT",
-                )?
+                file
             }
             other => {
                 return Err(KernelError::new(
@@ -1498,35 +2390,14 @@ pub fn verify_snapshot_inputs(
             }
         };
 
-        if bytes.len() as u64 != p.bytes {
-            return Err(KernelError::new(
-                "SNAPSHOT_INPUT_DRIFT",
-                format!(
-                    "snapshot input {} ({}) size mismatch: expected {} bytes, got {}",
-                    p.module,
-                    p.ext,
-                    p.bytes,
-                    bytes.len()
-                ),
-            ));
-        }
-        let actual_sha = sha256_hex(&bytes);
-        if actual_sha != p.sha256 {
-            return Err(KernelError::new(
-                "SNAPSHOT_INPUT_DRIFT",
-                format!(
-                    "snapshot input {} ({}) SHA-256 mismatch: expected {}, got {}",
-                    p.module, p.ext, p.sha256, actual_sha
-                ),
-            ));
-        }
-        Ok(())
+        stream_verify_file_hash(file, p.bytes, &p.sha256, &p.module, &p.ext, buf)
     };
 
     let eff = threads.clamp(1, 64).min(provenance.len());
     if eff <= 1 {
+        let mut buf = vec![0u8; 64 * 1024];
         for p in provenance {
-            check_one(p)?;
+            check_one(p, &mut buf)?;
         }
         return Ok(provenance.len());
     }
@@ -1539,20 +2410,23 @@ pub fn verify_snapshot_inputs(
             let next = &next;
             let first_err = &first_err;
             let check_one = &check_one;
-            joins.push(scope.spawn(move || loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                if idx >= provenance.len() {
-                    break;
-                }
-                if first_err.lock().expect("err lock").is_some() {
-                    break;
-                }
-                if let Err(err) = check_one(&provenance[idx]) {
-                    let mut guard = first_err.lock().expect("err lock");
-                    if guard.as_ref().is_none_or(|(prev, _)| idx < *prev) {
-                        *guard = Some((idx, err));
+            joins.push(scope.spawn(move || {
+                let mut buf = vec![0u8; 64 * 1024];
+                loop {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    if idx >= provenance.len() {
+                        break;
                     }
-                    break;
+                    if first_err.lock().expect("err lock").is_some() {
+                        break;
+                    }
+                    if let Err(err) = check_one(&provenance[idx], &mut buf) {
+                        let mut guard = first_err.lock().expect("err lock");
+                        if guard.as_ref().is_none_or(|(prev, _)| idx < *prev) {
+                            *guard = Some((idx, err));
+                        }
+                        break;
+                    }
                 }
             }));
         }
@@ -1569,6 +2443,8 @@ pub fn verify_snapshot_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "native-io")]
+    use crate::receipt::sha256_hex;
     use crate::kernel::decl::CheckConfig;
     use crate::kernel::{check_arena_v2, V2Session};
     use crate::types::{FVarId, KernelOutcome};
@@ -1958,5 +2834,60 @@ mod tests {
             assert_eq!(err.code, "SNAPSHOT_CORRUPT");
             assert!(err.detail.contains("non-theorem"), "{err}");
         }
+    }
+
+    #[cfg(feature = "native-io")]
+    #[test]
+    fn streaming_save_load_bit_for_bit_parity_and_tamper_rejection() {
+        let arena = sample_rich_arena(true);
+        let mods = vec!["Streaming.Test".to_string()];
+        let opts = SnapshotSaveOptions {
+            policy: CheckPolicy::StrictArena,
+            flags: SNAPSHOT_FLAG_UNINTERNED_EXPRS,
+            modules: &mods,
+            provenance: &[],
+            threads: 4,
+        };
+        // Use a small 128-byte stripe size to exercise multi-stripe batching & parallel verification.
+        let (expected_bytes, expected_meta) =
+            encode_snapshot_bytes_with_stripe_size(&arena, &opts, 128).unwrap();
+        assert!(expected_meta.stripe_count >= 4);
+
+        let dir = std::env::temp_dir().join(format!(
+            "flk_snap_stream_test_{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let path = dir.join("parity.flksnap");
+        let saved_meta = save_snapshot_file_with_stripe_size(&path, &arena, &opts, 128).unwrap();
+        assert_eq!(saved_meta, expected_meta);
+
+        let disk_bytes = fs::read(&path).unwrap();
+        assert_eq!(
+            disk_bytes, expected_bytes,
+            "streaming save_snapshot_file must match encode_snapshot_bytes bit-for-bit"
+        );
+
+        for threads in [1usize, 4] {
+            let loaded = load_snapshot_file(&path, threads).unwrap();
+            assert_eq!(loaded.meta, expected_meta);
+            assert_eq!(loaded.arena.decls.len(), arena.decls.len());
+            assert_eq!(loaded.arena.expr_hot.len(), arena.expr_hot.len());
+            assert_eq!(loaded.arena.expr_uses, arena.expr_uses);
+        }
+
+        // Flip 1 bit in the payload and ensure streaming load rejects before deserializing.
+        let mut tampered = disk_bytes;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        let bad_path = dir.join("tampered.flksnap");
+        fs::write(&bad_path, &tampered).unwrap();
+        for threads in [1usize, 4] {
+            let err = load_snapshot_file(&bad_path, threads).unwrap_err();
+            assert_eq!(err.code, "SNAPSHOT_CORRUPT");
+            assert!(err.detail.contains("SHA-256"), "{err}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -420,6 +420,7 @@ pub(super) struct RemapBuf {
     names: Vec<NameId>,
     levels: Vec<LevelId>,
     exprs: Vec<ExprId>,
+    expr_offset: Option<u32>,
     const_levels: Vec<LevelId>,
 }
 
@@ -429,6 +430,7 @@ impl RemapBuf {
             names: Vec::new(),
             levels: Vec::new(),
             exprs: Vec::new(),
+            expr_offset: None,
             const_levels: Vec::new(),
         }
     }
@@ -443,7 +445,10 @@ impl RemapBuf {
     }
     #[inline]
     fn expr(&self, e: ExprId) -> ExprId {
-        self.exprs[e.0 as usize]
+        match self.expr_offset {
+            Some(base) => ExprId(e.0 + base),
+            None => self.exprs[e.0 as usize],
+        }
     }
     fn remap_names(&self, list: &mut [NameId]) {
         for n in list {
@@ -558,81 +563,14 @@ impl RemapBuf {
         }
 
         self.exprs.clear();
-        self.exprs.reserve(src.expr_hot.len());
-        let uninterned = dst.is_uninterned_exprs();
-        for &e in &src.expr_hot {
-            let out = if uninterned {
-                match e.tag {
-                    ExprTag::BVar => dst.push_uninterned_bvar(e.a),
-                    ExprTag::Sort => dst.push_uninterned_sort(self.level(LevelId(e.a))),
-                    ExprTag::Const => {
-                        let name = self.name(NameId(e.a));
-                        match e.c {
-                            0 => dst.push_uninterned_const(name, &[]),
-                            1 => {
-                                let u = self.level(src.cold_levels[e.b as usize]);
-                                dst.push_uninterned_const(name, &[u])
-                            }
-                            _ => {
-                                let s = e.b as usize;
-                                let len = e.c as usize;
-                                let levels = &self.levels;
-                                self.const_levels.clear();
-                                self.const_levels.extend(
-                                    src.cold_levels[s..s + len]
-                                        .iter()
-                                        .map(|&u| levels[u.0 as usize]),
-                                );
-                                dst.push_uninterned_const(name, &self.const_levels)
-                            }
-                        }
-                    }
-                    ExprTag::App => {
-                        dst.push_uninterned_app(self.exprs[e.a as usize], self.exprs[e.b as usize])
-                    }
-                    ExprTag::Lam => {
-                        let b = src.cold_binders[e.c as usize];
-                        dst.push_uninterned_lam(
-                            self.name(b.name),
-                            self.exprs[e.a as usize],
-                            self.exprs[e.b as usize],
-                            b.info,
-                        )
-                    }
-                    ExprTag::ForallE => {
-                        let b = src.cold_binders[e.c as usize];
-                        dst.push_uninterned_forall(
-                            self.name(b.name),
-                            self.exprs[e.a as usize],
-                            self.exprs[e.b as usize],
-                            b.info,
-                        )
-                    }
-                    ExprTag::LetE => dst.push_uninterned_let(
-                        NameId::ANONYMOUS,
-                        self.exprs[e.a as usize],
-                        self.exprs[e.b as usize],
-                        self.exprs[e.c as usize],
-                        e.flags & expr_flags::NON_DEP_LET != 0,
-                    ),
-                    ExprTag::LitNat => {
-                        if e.c == 0 {
-                            dst.push_uninterned_nat_u64(((e.b as u64) << 32) | (e.a as u64))
-                        } else {
-                            dst.push_uninterned_nat_big(&src.cold_bignats[(e.c - 1) as usize])
-                        }
-                    }
-                    ExprTag::LitStr => dst.push_uninterned_str(&src.cold_strings[e.a as usize]),
-                    ExprTag::MData => dst.push_uninterned_mdata(self.exprs[e.a as usize]),
-                    ExprTag::Proj => dst.push_uninterned_proj(
-                        self.name(NameId(e.a)),
-                        e.b,
-                        self.exprs[e.c as usize],
-                    ),
-                    ExprTag::FVar => dst.push_uninterned_fvar(FVarId(e.a)),
-                }
-            } else {
-                match e.tag {
+        if dst.is_uninterned_exprs() {
+            let base = dst.append_uninterned_exprs_bulk(&mut src, &self.names, &self.levels)?;
+            self.expr_offset = Some(base);
+        } else {
+            self.expr_offset = None;
+            self.exprs.reserve(src.expr_hot.len());
+            for &e in &src.expr_hot {
+                let out = match e.tag {
                     ExprTag::BVar => dst.intern_bvar(e.a),
                     ExprTag::Sort => dst.intern_sort(self.level(LevelId(e.a))),
                     ExprTag::Const => {
@@ -698,9 +636,9 @@ impl RemapBuf {
                         dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
                     }
                     ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
-                }
-            };
-            self.exprs.push(out);
+                };
+                self.exprs.push(out);
+            }
         }
 
         // `DeclMeta` is zero-initialized (unused by the v2 kernel); extend in O(n) without name remap.

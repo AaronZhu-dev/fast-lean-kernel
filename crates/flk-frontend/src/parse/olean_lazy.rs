@@ -17,8 +17,8 @@ use super::{
     olean::{load_olean_into_arena, lower_private_parts},
     olean_loader::{
         clamp_loader_threads, context, merge_reexports, metadata_with_private,
-        open_regular_contained_file, read_exact_file, LoadOptions, LoadedInputDigest, Metadata,
-        OleanSearchPath, ResolveCache, Toolchain,
+        metadata_with_private_reader, open_regular_contained_file, read_exact_file, LoadOptions,
+        LoadedInputDigest, Metadata, OleanSearchPath, ResolveCache, Toolchain,
     },
     olean_private::{open_sibling, read_sibling_bytes},
 };
@@ -30,13 +30,12 @@ use std::{
     fs::File,
     io::{BufReader, Cursor},
     path::PathBuf,
-    sync::Mutex,
+    sync::{Condvar, Mutex},
     thread,
     time::{Duration, Instant},
 };
 
 type Result<T> = std::result::Result<T, KernelError>;
-type DiscoveryBatchSlot = Mutex<Vec<(String, Result<DiscoveredMeta>)>>;
 
 const DEFAULT_WAVE_BUDGET_BYTES: u64 = 32 * 1024 * 1024;
 
@@ -191,48 +190,39 @@ fn inspect_module_metadata(
     module: &str,
     include_private: bool,
 ) -> Result<DiscoveredMeta> {
-    // Read header/imports using streaming BufReader when private is absent, or public slice
-    // briefly dropped right after metadata extraction so zero file bytes remain in RAM.
-    let (canonical_root, path, meta, public_bytes, has_private, has_server, private_bytes, server_bytes) =
-        if include_private {
-            let (canonical_root, path, pub_bytes_tmp) = cache.resolve_and_read_with_root(module)?;
-            let priv_sidecar = open_sibling(&path, "olean.private")?;
-            let has_private = priv_sidecar.is_some();
-            let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-            let srv_sidecar = open_sibling(&path, "olean.server")?;
-            let has_server = srv_sidecar.is_some();
-            let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
-            let public_bytes = pub_bytes_tmp.len() as u64;
-            let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-                let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::new(f), len));
-                metadata_with_private(
-                    &pub_bytes_tmp,
-                    Some((BufReader::new(priv_f), priv_len)),
-                    || Ok(srv_slot.take()),
-                )?
-            } else if let Some((srv_f, srv_len)) = srv_sidecar {
-                metadata_with_private(&pub_bytes_tmp, Some((BufReader::new(srv_f), srv_len)), || {
-                    Ok(None)
-                })?
-            } else {
-                metadata_with_private::<BufReader<File>>(&pub_bytes_tmp, None, || Ok(None))?
-            };
-            // `pub_bytes_tmp` dropped immediately here — never retained across closure discovery!
-            (
-                canonical_root,
-                path,
-                meta,
-                public_bytes,
-                has_private,
-                has_server,
-                private_bytes,
-                server_bytes,
-            )
+    // Stream only header/import bytes via small BufReaders so discovery never loads full
+    // `.olean` payloads into memory (avoiding 2x disk reads on multi-GB Mathlib closures).
+    let (canonical_root, path, pub_file, public_bytes) = cache.resolve_and_open(module)?;
+    let (meta, has_private, has_server, private_bytes, server_bytes) = if include_private {
+        let priv_sidecar = open_sibling(&path, "olean.private")?;
+        let has_private = priv_sidecar.is_some();
+        let private_bytes = priv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let srv_sidecar = open_sibling(&path, "olean.server")?;
+        let has_server = srv_sidecar.is_some();
+        let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
+        let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
+        let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
+            let mut srv_slot =
+                srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
+            metadata_with_private_reader(
+                pub_reader,
+                Some((BufReader::with_capacity(8192, priv_f), priv_len)),
+                || Ok(srv_slot.take()),
+            )?
+        } else if let Some((srv_f, srv_len)) = srv_sidecar {
+            metadata_with_private_reader(
+                pub_reader,
+                Some((BufReader::with_capacity(8192, srv_f), srv_len)),
+                || Ok(None),
+            )?
         } else {
-            let (canonical_root, path, file, public_bytes) = cache.resolve_and_open(module)?;
-            let meta = super::olean_loader::metadata(BufReader::new(file), public_bytes)?;
-            (canonical_root, path, meta, public_bytes, false, false, 0, 0)
+            metadata_with_private_reader::<BufReader<File>>(pub_reader, None, || Ok(None))?
         };
+        (meta, has_private, has_server, private_bytes, server_bytes)
+    } else {
+        let meta = super::olean_loader::metadata(BufReader::with_capacity(8192, pub_file), public_bytes)?;
+        (meta, false, false, 0, 0)
+    };
     let entry = LazyModuleEntry {
         name: module.to_owned(),
         public_path: path,
@@ -272,75 +262,109 @@ pub fn plan_lazy_closure(
         }
     }
 
-    let mut discovered: HashMap<String, Result<DiscoveredMeta>> = HashMap::new();
-    let shared_queue = Mutex::new((queue, scheduled));
-    let shared_out = Mutex::new(&mut discovered);
-
-    // Parallel BFS discovery over metadata only.
-    loop {
-        let batch: Vec<String> = {
-            let mut q = shared_queue.lock().expect("lazy discover queue");
-            let mut items = Vec::new();
-            let batch_limit = threads.saturating_mul(4).max(1);
-            while items.len() < batch_limit {
-                if let Some(m) = q.0.pop_front() {
-                    items.push(m);
-                } else {
-                    break;
+    // Persistent worker pool for parallel BFS discovery over streaming metadata headers.
+    let mut discovered: HashMap<String, Result<DiscoveredMeta>> = if threads <= 1 {
+        let mut out = HashMap::new();
+        while let Some(name) = queue.pop_front() {
+            let res = inspect_module_metadata(&cache, &name, include_private);
+            if let Ok(ref dm) = res {
+                for imp in &dm.meta.imports {
+                    if scheduled.insert(imp.clone()) {
+                        queue.push_back(imp.clone());
+                    }
                 }
             }
-            items
-        };
-        if batch.is_empty() {
-            break;
+            out.insert(name, res);
         }
-        let workers = threads.min(batch.len()).max(1);
-        let next_idx = std::sync::atomic::AtomicUsize::new(0);
-        let batch_results: Vec<DiscoveryBatchSlot> =
-            (0..workers).map(|_| Mutex::new(Vec::new())).collect();
-
-        let run_slot = |slot: &DiscoveryBatchSlot| {
-            let mut local = Vec::new();
-            loop {
-                let i = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let Some(mod_name) = batch.get(i) else {
-                    break;
-                };
-                let res = inspect_module_metadata(&cache, mod_name, include_private);
-                local.push((mod_name.clone(), res));
+        out
+    } else {
+        struct DiscoverState {
+            queue: VecDeque<String>,
+            scheduled: FxHashSet<String>,
+            out: HashMap<String, Result<DiscoveredMeta>>,
+            in_flight: usize,
+        }
+        struct InFlightGuard<'a> {
+            state: &'a Mutex<DiscoverState>,
+            cv: &'a Condvar,
+            active: bool,
+        }
+        impl Drop for InFlightGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    if let Ok(mut s) = self.state.lock() {
+                        s.in_flight = s.in_flight.saturating_sub(1);
+                    }
+                    self.cv.notify_all();
+                }
             }
-            slot.lock().expect("worker slot").extend(local);
-        };
+        }
 
+        let state = Mutex::new(DiscoverState {
+            queue,
+            scheduled,
+            out: HashMap::new(),
+            in_flight: 0,
+        });
+        let cv = Condvar::new();
+        let worker = || loop {
+            let name = {
+                let mut s = state.lock().expect("lazy discover queue");
+                loop {
+                    if let Some(n) = s.queue.pop_front() {
+                        s.in_flight += 1;
+                        break n;
+                    }
+                    if s.in_flight == 0 {
+                        return;
+                    }
+                    s = cv.wait(s).expect("lazy discover wait");
+                }
+            };
+            let mut guard = InFlightGuard {
+                state: &state,
+                cv: &cv,
+                active: true,
+            };
+            let res = inspect_module_metadata(&cache, &name, include_private);
+            {
+                let mut s = state.lock().expect("lazy discover queue");
+                s.in_flight -= 1;
+                guard.active = false;
+                let mut added = 0usize;
+                if let Ok(ref dm) = res {
+                    for imp in &dm.meta.imports {
+                        if s.scheduled.insert(imp.clone()) {
+                            s.queue.push_back(imp.clone());
+                            added += 1;
+                        }
+                    }
+                }
+                s.out.insert(name, res);
+                if s.queue.is_empty() && s.in_flight == 0 {
+                    cv.notify_all();
+                } else if added == 1 {
+                    cv.notify_one();
+                } else if added > 1 {
+                    cv.notify_all();
+                }
+            }
+        };
         thread::scope(|scope| {
-            let mut peers = Vec::with_capacity(workers.saturating_sub(1));
-            for slot in &batch_results[1..] {
-                match thread::Builder::new().spawn_scoped(scope, || run_slot(slot)) {
+            let mut peers = Vec::with_capacity(threads - 1);
+            for _ in 1..threads {
+                match thread::Builder::new().spawn_scoped(scope, worker) {
                     Ok(peer) => peers.push(peer),
                     Err(_) => break,
                 }
             }
-            run_slot(&batch_results[0]);
+            worker();
             for peer in peers {
                 peer.join().expect("lazy discover worker panicked");
             }
         });
-
-        let mut q = shared_queue.lock().expect("lazy discover queue");
-        let mut out = shared_out.lock().expect("lazy discover out");
-        for slot in batch_results {
-            for (name, res) in slot.into_inner().expect("worker slot") {
-                if let Ok(ref dm) = res {
-                    for imp in &dm.meta.imports {
-                        if q.1.insert(imp.clone()) {
-                            q.0.push_back(imp.clone());
-                        }
-                    }
-                }
-                out.insert(name, res);
-            }
-        }
-    }
+        state.into_inner().expect("lazy discover queue").out
+    };
 
     // Deterministic postorder DFS matching `olean_fast::postorder` (cycle & toolchain checks).
     let mut state: HashMap<String, u8> = HashMap::new();
@@ -799,7 +823,12 @@ fn decode_lazy_module(
             digests,
         });
     }
-    let mut arena = GlobalArena::new_uninterned();
+    let est_exprs = (pub_bytes.len() / 64).clamp(64, 1 << 24);
+    let est_names = (est_exprs / 16).clamp(32, 1 << 20);
+    let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
+    let est_decls = (est_exprs / 32).clamp(16, 1 << 18);
+    let mut arena =
+        GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls);
     load_olean_into_arena(&pub_bytes, &mut arena)?;
     Ok(DecodedLazyModule {
         arena,
