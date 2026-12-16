@@ -15,7 +15,7 @@ use fast_lean_kernel::kernel::decl::{
     CheckConfig, CheckStats, IncrementalCheckSession, StreamingOleanSession,
 };
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel_v2::{check_arena_v2, check_file_v2};
+use fast_lean_kernel::kernel_v2::{check_arena_v2, check_file_v2, StreamingV2Session};
 use fast_lean_kernel::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
     load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
@@ -480,6 +480,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
     }
     if !cli.help && cli.lazy_proofs && cli.olean_modules.is_empty() {
         return Err("--lazy-proofs requires at least one --olean module".to_string());
+    }
+    if cli.serve_kproof && cli.kernel_v2 {
+        return Err("cannot combine --serve-kproof with --kernel-v2 yet".to_string());
     }
 
     Ok(cli)
@@ -2375,7 +2378,80 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 policy,
                 ..CheckConfig::default()
             };
-            let mut session = StreamingOleanSession::new(config);
+            enum LazySession {
+                V1(StreamingOleanSession),
+                V2(StreamingV2Session),
+            }
+            impl LazySession {
+                fn verify_wave_durable(
+                    &mut self,
+                    arena: &GlobalArena,
+                    wave_decl_start: usize,
+                ) -> KernelOutcome {
+                    match self {
+                        Self::V1(s) => s.verify_wave_durable(arena, wave_decl_start),
+                        Self::V2(s) => s.verify_wave_durable(arena, wave_decl_start),
+                    }
+                }
+                fn verify_wave_theorems_with_extras(
+                    &mut self,
+                    arena: &GlobalArena,
+                    wave_decl_start: usize,
+                    materialized_theorem_slots: &[usize],
+                    extra_theorems: &[Decl],
+                ) -> KernelOutcome {
+                    match self {
+                        Self::V1(s) => s.verify_wave_theorems_with_extras(
+                            arena,
+                            wave_decl_start,
+                            materialized_theorem_slots,
+                            extra_theorems,
+                        ),
+                        Self::V2(s) => s.verify_wave_theorems_with_extras(
+                            arena,
+                            wave_decl_start,
+                            materialized_theorem_slots,
+                            extra_theorems,
+                        ),
+                    }
+                }
+                fn verify_wave_with_extras_and_policy(
+                    &mut self,
+                    arena: &GlobalArena,
+                    wave_decl_start: usize,
+                    materialized_theorem_slots: &[usize],
+                    extra_theorems: &[Decl],
+                    wave_policy: CheckPolicy,
+                ) -> KernelOutcome {
+                    match self {
+                        Self::V1(s) => s.verify_wave_with_extras_and_policy(
+                            arena,
+                            wave_decl_start,
+                            materialized_theorem_slots,
+                            extra_theorems,
+                            wave_policy,
+                        ),
+                        Self::V2(s) => s.verify_wave_with_extras_and_policy(
+                            arena,
+                            wave_decl_start,
+                            materialized_theorem_slots,
+                            extra_theorems,
+                            wave_policy,
+                        ),
+                    }
+                }
+                fn stats(&self) -> CheckStats {
+                    match self {
+                        Self::V1(s) => s.stats(),
+                        Self::V2(s) => s.stats(),
+                    }
+                }
+            }
+            let mut session = if cli.kernel_v2 {
+                LazySession::V2(StreamingV2Session::new(config))
+            } else {
+                LazySession::V1(StreamingOleanSession::new(config))
+            };
             let audit_needed = cli.allowed_axioms.is_some() || !cli.check_axioms_of.is_empty();
             let mut axiom_tracker =
                 (receipt_summary_needed || audit_needed || !cli.kproof_files.is_empty())
@@ -2662,10 +2738,22 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 policy,
                 ..CheckConfig::default()
             };
-            let (session_res, base_stats) = IncrementalCheckSession::new(&arena, base_config);
-            let mut session = match session_res {
-                Ok(s) => s,
-                Err(mut base_outcome) => {
+            enum OverlaySession {
+                V1(IncrementalCheckSession),
+                V2(StreamingV2Session),
+            }
+            let (mut session, base_stats) = if cli.kernel_v2 {
+                let mut v2 = StreamingV2Session::new(base_config);
+                let base_outcome = v2.verify_wave_with_extras_and_policy(
+                    &arena,
+                    0,
+                    &[],
+                    &arena.extra_theorems,
+                    policy,
+                );
+                let base_stats = v2.stats();
+                if !matches!(base_outcome, KernelOutcome::Accepted) {
+                    let mut base_outcome = base_outcome;
                     let audit = audit_axioms(
                         &arena,
                         mode,
@@ -2692,6 +2780,40 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         ReceiptData::default()
                     };
                     return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                }
+                (OverlaySession::V2(v2), base_stats)
+            } else {
+                let (session_res, base_stats) = IncrementalCheckSession::new(&arena, base_config);
+                match session_res {
+                    Ok(s) => (OverlaySession::V1(s), base_stats),
+                    Err(mut base_outcome) => {
+                        let audit = audit_axioms(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            cli.allowed_axioms.as_deref(),
+                            &cli.check_axioms_of,
+                            &mut base_outcome,
+                        );
+                        let total_wall = wall_start.elapsed();
+                        let receipt_data = if receipt_summary_needed {
+                            collect_receipt_data(
+                                &arena,
+                                mode,
+                                &kproof_root_names,
+                                None,
+                                &[],
+                                &cli.check_axioms_of,
+                                None,
+                                &[],
+                                audit.as_ref(),
+                                receipt_opts,
+                            )
+                        } else {
+                            ReceiptData::default()
+                        };
+                        return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                    }
                 }
             };
 
@@ -2763,27 +2885,43 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 return (outcome, stats, audit, receipt_data, total_wall);
             }
 
-            let (mut outcome, delta_stats) = session.check_delta_with_policy(
-                &arena,
-                eff_threads,
-                &all_extra_theorems,
-                &all_upgraded_indices,
-                CheckPolicy::StrictArena,
-            );
-            let stats = CheckStats {
-                total_decls: arena.num_decls(),
-                safe_checked: base_stats.safe_checked + delta_stats.safe_checked,
-                inductive_blocks: base_stats.inductive_blocks + delta_stats.inductive_blocks,
-                unsafe_skipped: base_stats.unsafe_skipped + delta_stats.unsafe_skipped,
-                trust_axioms: base_stats.trust_axioms + delta_stats.trust_axioms,
-                dag_nodes: base_stats.dag_nodes + delta_stats.dag_nodes,
-                dag_edges: base_stats.dag_edges + delta_stats.dag_edges,
-                ideal_weighted_speedup: delta_stats
-                    .ideal_weighted_speedup
-                    .max(base_stats.ideal_weighted_speedup),
-                dag_time: base_stats.dag_time + delta_stats.dag_time,
-                check_time: base_stats.check_time + delta_stats.check_time,
-                cache_stats: session.cache_stats(),
+            let (mut outcome, stats) = match &mut session {
+                OverlaySession::V1(s) => {
+                    let (outcome, delta_stats) = s.check_delta_with_policy(
+                        &arena,
+                        eff_threads,
+                        &all_extra_theorems,
+                        &all_upgraded_indices,
+                        CheckPolicy::StrictArena,
+                    );
+                    let stats = CheckStats {
+                        total_decls: arena.num_decls(),
+                        safe_checked: base_stats.safe_checked + delta_stats.safe_checked,
+                        inductive_blocks: base_stats.inductive_blocks
+                            + delta_stats.inductive_blocks,
+                        unsafe_skipped: base_stats.unsafe_skipped + delta_stats.unsafe_skipped,
+                        trust_axioms: base_stats.trust_axioms + delta_stats.trust_axioms,
+                        dag_nodes: base_stats.dag_nodes + delta_stats.dag_nodes,
+                        dag_edges: base_stats.dag_edges + delta_stats.dag_edges,
+                        ideal_weighted_speedup: delta_stats
+                            .ideal_weighted_speedup
+                            .max(base_stats.ideal_weighted_speedup),
+                        dag_time: base_stats.dag_time + delta_stats.dag_time,
+                        check_time: base_stats.check_time + delta_stats.check_time,
+                        cache_stats: s.cache_stats(),
+                    };
+                    (outcome, stats)
+                }
+                OverlaySession::V2(s) => {
+                    let outcome = s.verify_wave_with_extras_and_policy(
+                        &arena,
+                        base_decl_len,
+                        &all_upgraded_indices,
+                        &all_extra_theorems,
+                        CheckPolicy::StrictArena,
+                    );
+                    (outcome, s.stats())
+                }
             };
             enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
             let name_to_decls = build_name_to_decls(&arena);
@@ -2882,6 +3020,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         }
 
         arena.finalize_readonly();
+        if cli.kernel_v2 {
+            arena.drop_expr_intern_tables();
+        }
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
@@ -2962,6 +3103,7 @@ fn check_ndjson_parse_result_for_audit(
     summary: &NdjsonStreamSummary,
     empty_file_msg: &'static str,
     config: CheckConfig,
+    kernel_v2: bool,
     verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
@@ -2992,7 +3134,14 @@ fn check_ndjson_parse_result_for_audit(
         }
         Ok(mut arena) => {
             arena.finalize_readonly();
-            let (mut outcome, stats) = check_arena_chunk_parallel(&arena, config);
+            if kernel_v2 {
+                arena.drop_expr_intern_tables();
+            }
+            let (mut outcome, stats) = if kernel_v2 {
+                check_arena_v2(&arena, config)
+            } else {
+                check_arena_chunk_parallel(&arena, config)
+            };
             enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
             let audit = audit_axioms(
                 &arena,
@@ -3042,6 +3191,7 @@ fn check_ndjson_parse_result_for_audit(
 fn check_ndjson_file_for_audit(
     path: &str,
     config: CheckConfig,
+    kernel_v2: bool,
     verify_builtins_flag: bool,
     allowed: Option<&[String]>,
     check_axioms_of: &[String],
@@ -3087,6 +3237,7 @@ fn check_ndjson_file_for_audit(
         &summary,
         "empty file",
         config,
+        kernel_v2,
         verify_builtins_flag,
         allowed,
         check_axioms_of,
@@ -3979,6 +4130,7 @@ fn check_ndjson_parse_result_plain(
     parse_result: Result<GlobalArena, KernelError>,
     summary: &NdjsonStreamSummary,
     config: CheckConfig,
+    kernel_v2: bool,
 ) -> (KernelOutcome, CheckStats) {
     match parse_result {
         Ok(_) if !summary.has_records => (
@@ -3987,7 +4139,12 @@ fn check_ndjson_parse_result_plain(
         ),
         Ok(mut arena) => {
             arena.finalize_readonly();
-            check_arena_chunk_parallel(&arena, config)
+            if kernel_v2 {
+                arena.drop_expr_intern_tables();
+                check_arena_v2(&arena, config)
+            } else {
+                check_arena_chunk_parallel(&arena, config)
+            }
         }
         Err(e) if e.code == "UNIMPLEMENTED" => {
             (KernelOutcome::Declined(e.detail), CheckStats::default())
@@ -3996,9 +4153,31 @@ fn check_ndjson_parse_result_plain(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn read_ndjson_from_reader<R: Read>(
     reader: &mut R,
     config: CheckConfig,
+    audit_needed: bool,
+    verify_builtins_flag: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>) {
+    read_ndjson_from_reader_with_engine(
+        reader,
+        config,
+        false,
+        audit_needed,
+        verify_builtins_flag,
+        allowed,
+        check_axioms_of,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_with_engine<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    kernel_v2: bool,
     audit_needed: bool,
     verify_builtins_flag: bool,
     allowed: Option<&[String]>,
@@ -4033,6 +4212,7 @@ fn read_ndjson_from_reader<R: Read>(
             &summary,
             "empty ndjson input",
             config,
+            kernel_v2,
             verify_builtins_flag,
             allowed,
             check_axioms_of,
@@ -4042,11 +4222,13 @@ fn read_ndjson_from_reader<R: Read>(
         );
         (outcome, stats, audit)
     } else {
-        let (outcome, stats) = check_ndjson_parse_result_plain(parse_result, &summary, config);
+        let (outcome, stats) =
+            check_ndjson_parse_result_plain(parse_result, &summary, config, kernel_v2);
         (outcome, stats, None)
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 fn read_ndjson_from_reader_for_receipt<R: Read>(
     reader: &mut R,
@@ -4060,10 +4242,40 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
     receipt_opts: ReceiptCollectOpts,
     wall_start: Instant,
 ) -> NdjsonReadOutcome {
+    read_ndjson_from_reader_for_receipt_with_engine(
+        reader,
+        config,
+        false,
+        audit_needed,
+        verify_builtins_flag,
+        allowed,
+        check_axioms_of,
+        receipt_summary_needed,
+        include_inputs,
+        receipt_opts,
+        wall_start,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_ndjson_from_reader_for_receipt_with_engine<R: Read>(
+    reader: &mut R,
+    config: CheckConfig,
+    kernel_v2: bool,
+    audit_needed: bool,
+    verify_builtins_flag: bool,
+    allowed: Option<&[String]>,
+    check_axioms_of: &[String],
+    receipt_summary_needed: bool,
+    include_inputs: bool,
+    receipt_opts: ReceiptCollectOpts,
+    wall_start: Instant,
+) -> NdjsonReadOutcome {
     if !receipt_summary_needed && !include_inputs {
-        let (outcome, stats, audit) = read_ndjson_from_reader(
+        let (outcome, stats, audit) = read_ndjson_from_reader_with_engine(
             reader,
             config,
+            kernel_v2,
             audit_needed,
             verify_builtins_flag,
             allowed,
@@ -4114,6 +4326,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 &summary,
                 "empty ndjson input",
                 config,
+                kernel_v2,
                 verify_builtins_flag,
                 allowed,
                 check_axioms_of,
@@ -4122,7 +4335,8 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 Some(wall_start),
             )
         } else {
-            let (outcome, stats) = check_ndjson_parse_result_plain(parse_result, &summary, config);
+            let (outcome, stats) =
+                check_ndjson_parse_result_plain(parse_result, &summary, config, kernel_v2);
             (
                 outcome,
                 stats,
@@ -4217,6 +4431,7 @@ fn main() {
                     check_ndjson_file_for_audit(
                         path,
                         config,
+                        cli.kernel_v2,
                         cli.verify_builtins,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
@@ -4256,6 +4471,7 @@ fn main() {
                     check_ndjson_file_for_audit(
                         &in_path,
                         config,
+                        cli.kernel_v2,
                         cli.verify_builtins,
                         cli.allowed_axioms.as_deref(),
                         &cli.check_axioms_of,
@@ -4291,9 +4507,10 @@ fn main() {
             }
         } else {
             let mut stdin = io::stdin();
-            let res = read_ndjson_from_reader_for_receipt(
+            let res = read_ndjson_from_reader_for_receipt_with_engine(
                 &mut stdin,
                 config,
+                cli.kernel_v2,
                 audit_needed,
                 cli.verify_builtins,
                 cli.allowed_axioms.as_deref(),

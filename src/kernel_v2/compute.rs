@@ -576,7 +576,9 @@ impl<'a> Machine<'a> {
                     return None;
                 };
                 let ix = *self.p.by_name.get(name as usize)?;
-                if !matches!(self.p.decls[ix as usize].kind, DeclKind::Quot(QuotKind::Ctor)) {
+                if ix >= self.limit
+                    || !matches!(self.p.decls[ix as usize].kind, DeclKind::Quot(QuotKind::Ctor))
+                {
                     return None;
                 }
                 let &inner = fields.slice(&self.packed).first()?;

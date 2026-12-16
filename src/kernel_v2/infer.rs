@@ -10,11 +10,12 @@ use super::source::{DeclEntry, DeclKind, List, Name, E, TAG_PI};
 use super::{Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
 impl Check<'_> {
-    pub(crate) fn declaration(&mut self, d: DeclEntry) -> R<()> {
+    #[inline]
+    fn decl_ctx(&mut self, d: DeclEntry) -> Env {
         // Canonical positional universe params `1..=k` allow unrelated declarations
         // in the same worker chunk to share memoized values and equality results.
         // Quot declarations keep source param names for structural signature checks.
-        let ctx = if matches!(d.kind, DeclKind::Quot(_)) {
+        if matches!(d.kind, DeclKind::Quot(_)) {
             self.fresh(d).1
         } else if d.params == 0 {
             0
@@ -26,8 +27,11 @@ impl Check<'_> {
             }
             let args = self.h.levels.lists.intern(&xs);
             self.root(d.params, args)
-        };
+        }
+    }
 
+    pub(crate) fn declaration(&mut self, d: DeclEntry) -> R<()> {
+        let ctx = self.decl_ctx(d);
         let ty = self.eval(d.ty, ctx)?;
         let level = self.sort(ty)?;
         match d.kind {
@@ -51,6 +55,32 @@ impl Check<'_> {
                 "ORPHAN_IND_DECL",
                 "orphaned structural declaration",
             )),
+        }
+    }
+
+    /// Pass 2a for `OleanLibrary` compiler-generated partial definitions: verify `ty : Sort _`.
+    pub(crate) fn declaration_type_only(&mut self, d: DeclEntry) -> R<()> {
+        let ctx = self.decl_ctx(d);
+        let ty = self.eval(d.ty, ctx)?;
+        let _ = self.sort(ty)?;
+        Ok(())
+    }
+
+    /// Pass 2b for `OleanLibrary` compiler-generated partial definitions: verify `val : ty`.
+    pub(crate) fn declaration_body_only(&mut self, d: DeclEntry) -> R<()> {
+        let ctx = self.decl_ctx(d);
+        let ty = self.eval(d.ty, ctx)?;
+        match d.kind {
+            DeclKind::Opaque(e) | DeclKind::Def { rhs: e, .. } => {
+                let rhs = self.eval(e, ctx)?;
+                self.check(rhs, ty)
+            }
+            DeclKind::Axiom
+            | DeclKind::Thm(_)
+            | DeclKind::Quot(_)
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_) => Ok(()),
         }
     }
 

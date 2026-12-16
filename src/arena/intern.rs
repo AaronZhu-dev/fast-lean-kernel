@@ -1327,6 +1327,15 @@ impl GlobalArena {
         self.level_table.drop_storage();
     }
 
+    /// Drop expression-level interning lookup tables (`expr_table`, `adjacent_pairs`,
+    /// `const0_expr`) that are never queried by `kernel_v2`, `audit_axioms`, or receipt
+    /// collection once parsing is complete.
+    pub fn drop_expr_intern_tables(&mut self) {
+        self.expr_table.drop_storage();
+        self.adjacent_pairs = Vec::new();
+        self.const0_expr = Vec::new();
+    }
+
     /// Free-bvar & open-level bitmask (`expr_uses::*`) for `id`, with conservative fallback
     /// (`expr_uses::UNKNOWN`) if `id` bypassed `GlobalArena` constructors.
     #[inline(always)]

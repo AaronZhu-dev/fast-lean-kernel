@@ -39,8 +39,13 @@ use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use crate::arena::intern::GlobalArena;
-use crate::kernel::decl::{CheckConfig, CheckStats};
-use crate::types::{KernelError, KernelOutcome};
+use crate::kernel::decl::{
+    check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
+    decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
+    CheckConfig, CheckStats, ElidedProofDepGraph,
+};
+use crate::kernel::CheckPolicy;
+use crate::types::{Decl, KernelError, KernelOutcome};
 
 use self::capture::Captures;
 use self::compute::SharedNaturals;
@@ -50,9 +55,9 @@ use self::locals::{absent, mark, merge};
 use self::nat::Primitives;
 use self::readback::format_name;
 use self::source::{
-    DeclEntry, DeclKind, List, Name, ProgramView, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32,
-    NAT_TABLE_U64, TAG_APP, TAG_BVAR, TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
-    TAG_PROJ, TAG_SORT, TAG_STR,
+    DeclEntry, DeclKind, List, Name, OwnedProgram, ProgramView, BVAR_MASK, E, NAT_COLD_BIG,
+    NAT_INLINE_U32, NAT_TABLE_U64, PARTIAL_BIT, SKIPPED_UNSAFE, TAG_APP, TAG_BVAR, TAG_CONST,
+    TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
 };
 
 pub(crate) type V = u32;
@@ -338,27 +343,68 @@ impl Heap {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.val.len() > 700_000 || self.env.len() > 1_400_000 {
+        if self.val.len() > 524_288 || self.env.len() > 524_288 {
             *self = Self::new();
             return;
         }
         self.env.clear();
+        if self.env.capacity() > 32_768 {
+            self.env.shrink_to(4_096);
+        }
         self.val.clear();
+        if self.val.capacity() > 65_536 {
+            self.val.shrink_to(8_192);
+        }
         self.memo.clear();
-        self.ids.clear();
-        self.eids.clear();
+        if self.memo.capacity() > 65_536 {
+            self.memo.shrink_to(8_192);
+        }
+        self.args.clear();
+        if self.args.capacity() > 131_072 {
+            self.args.shrink_to(16_384);
+        }
+        self.ids.clear_and_shrink(65_536);
+        self.eids.clear_and_shrink(65_536);
         self.eval.clear();
         self.roots.clear();
+        if self.roots.capacity() > 1_024 {
+            self.roots.shrink_to(64);
+        }
         self.captures.clear();
-        self.args.clear();
-        self.replaced.clear();
+        if self.replaced.capacity() > 4_096 {
+            self.replaced = Map::default();
+        } else {
+            self.replaced.clear();
+        }
         self.big_bytes = 0;
         self.big.clear();
-        self.equal.clear();
-        self.checked_binders.clear();
+        if self.big.capacity() > 1_024 {
+            self.big.shrink_to(64);
+        }
+        if self.equal.capacity() > 4_096 {
+            self.equal = Map::default();
+        } else {
+            self.equal.clear();
+        }
+        if self.checked_binders.capacity() > 4_096 {
+            self.checked_binders = Map::default();
+        } else {
+            self.checked_binders.clear();
+        }
         self.levels = Levels::new();
         self.unique = 0;
         self.init();
+    }
+
+    #[inline]
+    pub(crate) fn maybe_clear(&mut self) {
+        if self.val.len() > 262_144
+            || self.env.len() > 262_144
+            || self.eval.len() > 650_000
+            || self.big_bytes > (16 << 20)
+        {
+            self.clear();
+        }
     }
 }
 
@@ -366,6 +412,7 @@ pub(crate) struct Check<'a> {
     pub(crate) p: &'a ProgramView<'a>,
     pub(crate) h: Heap,
     pub(crate) limit: u32,
+    pub(crate) allow_partials: bool,
     pub(crate) prim: Primitives,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
@@ -379,6 +426,7 @@ impl<'a> Check<'a> {
             p,
             h: Heap::new(),
             limit: 0,
+            allow_partials: false,
             prim,
             naturals,
             depth: 0,
@@ -677,6 +725,21 @@ impl<'a> Check<'a> {
                 format!("unknown constant {}", self.p.display_name(n)),
             ));
         };
+        if ix == u32::MAX || ix == SKIPPED_UNSAFE {
+            return Err(V2Error::invalid(
+                "UNKNOWN_CONST",
+                format!("unknown constant {}", self.p.display_name(n)),
+            ));
+        }
+        if (ix & PARTIAL_BIT) != 0 {
+            if !self.allow_partials {
+                return Err(V2Error::invalid(
+                    "UNKNOWN_CONST",
+                    format!("unknown constant {}", self.p.display_name(n)),
+                ));
+            }
+            return Ok(self.p.compiler_partials[(ix & !PARTIAL_BIT) as usize]);
+        }
         if ix >= self.limit {
             return Err(V2Error::invalid(
                 "UNAVAILABLE_CONST",
@@ -1687,6 +1750,7 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.limit = g.first;
+        self.allow_partials = false;
         let res = match first_decl.kind {
             DeclKind::Ind(_) => self.inductive(g),
             DeclKind::Axiom
@@ -1701,13 +1765,36 @@ impl<'a> Check<'a> {
             let name = self.p.display_name(first_decl.name);
             return Err(err.at(&name));
         }
-        if self.h.val.len() > 350_000
-            || self.h.eval.len() > 700_000
-            || self.h.big_bytes > (24 << 20)
-        {
-            self.h.clear();
-        }
+        self.h.maybe_clear();
         Ok((g.end - g.first) as usize)
+    }
+
+    fn check_partial_type(&mut self, d: DeclEntry) -> R<()> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = true;
+        if let Err(err) = self.declaration_type_only(d) {
+            let name = self.p.display_name(d.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok(())
+    }
+
+    fn check_partial_body(&mut self, d: DeclEntry) -> R<()> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = true;
+        if let Err(err) = self.declaration_body_only(d) {
+            let name = self.p.display_name(d.name);
+            return Err(err.at(&name));
+        }
+        self.h.maybe_clear();
+        Ok(())
     }
 
     fn check_extra_theorem(&mut self, d: DeclEntry) -> R<()> {
@@ -1715,16 +1802,12 @@ impl<'a> Check<'a> {
         self.depth = 0;
         self.budget = u64::MAX;
         self.limit = self.p.decls.len() as u32;
+        self.allow_partials = false;
         if let Err(err) = self.declaration(d) {
             let name = self.p.display_name(d.name);
             return Err(err.at(&name));
         }
-        if self.h.val.len() > 350_000
-            || self.h.eval.len() > 700_000
-            || self.h.big_bytes > (24 << 20)
-        {
-            self.h.clear();
-        }
+        self.h.maybe_clear();
         Ok(())
     }
 }
@@ -1776,6 +1859,105 @@ fn resolve_threads(requested: usize) -> usize {
     }
 }
 
+fn run_groups(
+    program: &ProgramView<'_>,
+    groups: &[source::Group],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+) -> R<usize> {
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let eff = workers.min(groups.len());
+    if eff <= 1 {
+        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checked = 0usize;
+        for &g in groups {
+            checked += checker.check_group(g)?;
+        }
+        return Ok(checked);
+    }
+    #[cfg(feature = "native-io")]
+    {
+        run_parallel_groups(program, groups, prim, naturals, eff)
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
+fn run_compiler_partials(
+    program: &ProgramView<'_>,
+    partials: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+) -> R<usize> {
+    if partials.is_empty() {
+        return Ok(0);
+    }
+    // Pass 2a (all types) MUST complete before Pass 2b (all bodies) so cross-partial
+    // references (`csimp` signatures) only observe validated `Sort` types.
+    let eff = workers.min(partials.len());
+    if eff <= 1 || partials.len() < 16 {
+        let mut checker = Check::new(program, prim.clone(), naturals);
+        for &d in partials {
+            checker.check_partial_type(d)?;
+        }
+        for &d in partials {
+            checker.check_partial_body(d)?;
+        }
+        return Ok(partials.len());
+    }
+    #[cfg(feature = "native-io")]
+    {
+        run_parallel_entries(program, partials, prim, naturals, eff, |c, d| {
+            c.check_partial_type(d)
+        })?;
+        run_parallel_entries(program, partials, prim, naturals, eff, |c, d| {
+            c.check_partial_body(d)
+        })?;
+        Ok(partials.len())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
+fn run_theorems(
+    program: &ProgramView<'_>,
+    entries: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+) -> R<usize> {
+    if entries.is_empty() {
+        return Ok(0);
+    }
+    let eff = workers.min(entries.len());
+    if eff <= 1 || entries.len() < 8 {
+        let mut checker = Check::new(program, prim.clone(), naturals);
+        for &d in entries {
+            checker.check_extra_theorem(d)?;
+        }
+        return Ok(entries.len());
+    }
+    #[cfg(feature = "native-io")]
+    {
+        run_parallel_entries(program, entries, prim, naturals, eff, |c, d| {
+            c.check_extra_theorem(d)
+        })?;
+        Ok(entries.len())
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
 /// Verify an immutable `GlobalArena` using the unified single-value-domain `kernel_v2`.
 pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcome, CheckStats) {
     let mut stats = CheckStats {
@@ -1783,54 +1965,53 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
         ..CheckStats::default()
     };
     let setup_start = Timer::now();
-    let program = match ProgramView::from_arena(arena, config.policy) {
+    let owned = match OwnedProgram::from_arena(arena, config.policy) {
         Ok(p) => p,
         Err(err) => {
             stats.dag_time = setup_start.elapsed();
             return (err.into_outcome(), stats);
         }
     };
+    if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+        if let Err(outcome) =
+            validate_extra_theorems_against_arena(arena, &arena.extra_theorems, arena.decls.len())
+        {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+        if let Err(outcome) =
+            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
+        {
+            stats.dag_time = setup_start.elapsed();
+            return (outcome, stats);
+        }
+    }
+    let program = owned.view(arena);
     stats.unsafe_skipped = program.unsafe_skipped;
     stats.trust_axioms = program.trust_axioms;
-    stats.inductive_block_count_set(program.inductive_block_count);
+    stats.inductive_blocks = program.inductive_block_count;
     stats.dag_time = setup_start.elapsed();
 
     let check_start = Timer::now();
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
-    let count = program.groups.len();
-    let workers = resolve_threads(config.num_threads).min(count.max(1));
+    let workers = resolve_threads(config.num_threads);
 
-    let checked_res: R<usize> = if workers <= 1 || count <= 1 {
-        let mut checker = Check::new(&program, prim, &naturals);
-        let mut checked = 0usize;
-        for &g in &program.groups {
-            checked += match checker.check_group(g) {
-                Ok(n) => n,
-                Err(e) => {
-                    stats.check_time = check_start.elapsed();
-                    return (e.into_outcome(), stats);
-                }
-            };
-        }
-        for &td in &program.extra_theorems {
-            if let Err(e) = checker.check_extra_theorem(td) {
-                stats.check_time = check_start.elapsed();
-                return (e.into_outcome(), stats);
-            }
-            checked += 1;
+    let checked_res: R<usize> = (|| {
+        let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
+        if program.first_decline.is_none() {
+            checked += run_compiler_partials(
+                &program,
+                &program.compiler_partials,
+                &prim,
+                &naturals,
+                workers,
+            )?;
+            checked +=
+                run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
         }
         Ok(checked)
-    } else {
-        #[cfg(feature = "native-io")]
-        {
-            run_parallel(&program, &prim, &naturals, workers)
-        }
-        #[cfg(not(feature = "native-io"))]
-        {
-            unreachable!()
-        }
-    };
+    })();
 
     stats.check_time = check_start.elapsed();
     match checked_res {
@@ -1851,26 +2032,16 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
     }
 }
 
-trait StatsExt {
-    fn inductive_block_count_set(&mut self, n: usize);
-}
-
-impl StatsExt for CheckStats {
-    #[inline]
-    fn inductive_block_count_set(&mut self, n: usize) {
-        self.inductive_blocks = n;
-    }
-}
-
 #[cfg(feature = "native-io")]
-fn run_parallel(
+fn run_parallel_groups(
     program: &ProgramView<'_>,
+    groups: &[source::Group],
     prim: &Primitives,
     naturals: &SharedNaturals,
     workers: usize,
 ) -> R<usize> {
     const WORKER_STACK: usize = 8 * 1024 * 1024;
-    let count = program.groups.len();
+    let count = groups.len();
     let chunk = if count < 4096 {
         1
     } else if count < 80_000 {
@@ -1899,11 +2070,11 @@ fn run_parallel(
                             break;
                         }
                         let hi = (lo + chunk).min(count);
-                        for i in lo..hi {
+                        for &g in &groups[lo..hi] {
                             if cancelled.load(Ordering::Relaxed) {
                                 return Ok(checked);
                             }
-                            match checker.check_group(program.groups[i]) {
+                            match checker.check_group(g) {
                                 Ok(n) => checked += n,
                                 Err(e) => {
                                     cancelled.store(true, Ordering::Relaxed);
@@ -1936,15 +2107,665 @@ fn run_parallel(
         if let Some(err) = first_err {
             return Err(err);
         }
-        if !program.extra_theorems.is_empty() {
-            let mut checker = Check::new(program, prim.clone(), naturals);
-            for &td in &program.extra_theorems {
-                checker.check_extra_theorem(td)?;
-                total_checked += 1;
-            }
-        }
         Ok(total_checked)
     })
+}
+
+#[cfg(feature = "native-io")]
+fn run_parallel_entries<F>(
+    program: &ProgramView<'_>,
+    entries: &[DeclEntry],
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    check_one: F,
+) -> R<()>
+where
+    F: Fn(&mut Check<'_>, DeclEntry) -> R<()> + Sync,
+{
+    const WORKER_STACK: usize = 8 * 1024 * 1024;
+    let count = entries.len();
+    let chunk = if count < 512 {
+        1
+    } else if count < 8_192 {
+        8
+    } else {
+        (count / (workers * 32)).clamp(32, 1024)
+    };
+    let next = AtomicUsize::new(0);
+    let cancelled = AtomicBool::new(false);
+
+    std::thread::scope(|scope| {
+        let mut joins = Vec::with_capacity(workers);
+        for worker_id in 0..workers {
+            let next = &next;
+            let cancelled = &cancelled;
+            let prim = prim.clone();
+            let check_one = &check_one;
+            let join = std::thread::Builder::new()
+                .name(format!("kernel-v2-e-{worker_id}"))
+                .stack_size(WORKER_STACK)
+                .spawn_scoped(scope, move || -> R<()> {
+                    let mut checker = Check::new(program, prim, naturals);
+                    loop {
+                        let lo = next.fetch_add(chunk, Ordering::Relaxed);
+                        if lo >= count {
+                            break;
+                        }
+                        let hi = (lo + chunk).min(count);
+                        for &entry in &entries[lo..hi] {
+                            if cancelled.load(Ordering::Relaxed) {
+                                return Ok(());
+                            }
+                            if let Err(e) = check_one(&mut checker, entry) {
+                                cancelled.store(true, Ordering::Relaxed);
+                                return Err(e);
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+                .map_err(|e| V2Error::declined(format!("failed to spawn worker thread: {e}")))?;
+            joins.push(join);
+        }
+
+        let mut first_err: Option<V2Error> = None;
+        for join in joins {
+            let res = join
+                .join()
+                .unwrap_or_else(|_| Err(V2Error::declined("kernel_v2 worker thread panicked")));
+            if let Err(e) = res {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    })
+}
+
+/// Incremental multi-wave `kernel_v2` verification session for `--lazy-proofs` and
+/// `.olean + .kproof` overlays. Maintains an incrementally synchronized `OwnedProgram`
+/// whose ephemeral theorem proof expressions are rolled back in lockstep with
+/// `GlobalArena::rollback(proof_ckpt)`.
+pub struct StreamingV2Session {
+    config: CheckConfig,
+    owned: OwnedProgram,
+    naturals: SharedNaturals,
+    elided_proof_deps: ElidedProofDepGraph,
+    arena_id: Option<u64>,
+    verified_decl_len: usize,
+    waves_verified: usize,
+    stats: CheckStats,
+    failed: bool,
+}
+
+impl StreamingV2Session {
+    pub fn new(config: CheckConfig) -> Self {
+        Self {
+            config,
+            owned: OwnedProgram::new(),
+            naturals: SharedNaturals::default(),
+            elided_proof_deps: ElidedProofDepGraph::default(),
+            arena_id: None,
+            verified_decl_len: 0,
+            waves_verified: 0,
+            stats: CheckStats::default(),
+            failed: false,
+        }
+    }
+
+    #[inline]
+    pub fn stats(&self) -> CheckStats {
+        self.stats
+    }
+
+    #[inline]
+    pub fn verified_decl_len(&self) -> usize {
+        self.verified_decl_len
+    }
+
+    #[inline]
+    pub fn waves_verified(&self) -> usize {
+        self.waves_verified
+    }
+
+    fn check_arena_identity(&mut self, arena: &GlobalArena) -> Result<(), KernelOutcome> {
+        match self.arena_id {
+            Some(expected) if expected != arena.arena_id() => {
+                self.failed = true;
+                Err(KernelOutcome::Rejected(KernelError::new(
+                    "ARENA_MISMATCH",
+                    format!(
+                        "arena identity {} does not match streaming v2 session arena {expected}",
+                        arena.arena_id()
+                    ),
+                )))
+            }
+            None => {
+                self.arena_id = Some(arena.arena_id());
+                Ok(())
+            }
+            Some(_) => Ok(()),
+        }
+    }
+
+    /// Phase-A2 durable wave verification: incrementally synchronize durable declarations
+    /// in `wave_decl_start..arena.decls.len()` and verify all new logical groups + compiler
+    /// partials before ephemeral theorem proofs are materialized.
+    pub fn verify_wave_durable(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+        if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
+                    self.verified_decl_len,
+                    arena.decls.len()
+                ),
+            ));
+        }
+
+        let setup_start = Timer::now();
+        let wave_decls = arena.decls.len() - wave_decl_start;
+        self.stats.total_decls += wave_decls;
+
+        if let Err(err) = self.owned.sync_exprs(arena) {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return err.into_outcome();
+        }
+        let delta = match self.owned.sync_decls(arena, wave_decl_start, self.config.policy) {
+            Ok(d) => d,
+            Err(err) => {
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return err.into_outcome();
+            }
+        };
+        self.stats.unsafe_skipped += delta.unsafe_skipped;
+        self.stats.trust_axioms += delta.trust_axioms;
+        self.stats.inductive_blocks += delta.inductive_blocks;
+        self.stats.dag_time += setup_start.elapsed();
+
+        let check_start = Timer::now();
+        let workers = resolve_threads(self.config.num_threads);
+        let checked_res: R<usize> = (|| {
+            let program = self.owned.view(arena);
+            let prim = Primitives::new(&program);
+            let mut checked = run_groups(
+                &program,
+                &program.groups[delta.groups_start..],
+                &prim,
+                &self.naturals,
+                workers,
+            )?;
+            if program.first_decline.is_none() {
+                checked += run_compiler_partials(
+                    &program,
+                    &program.compiler_partials[delta.partials_start..],
+                    &prim,
+                    &self.naturals,
+                    workers,
+                )?;
+            }
+            Ok(checked)
+        })();
+        self.stats.check_time += check_start.elapsed();
+
+        match checked_res {
+            Ok(checked) => {
+                self.stats.safe_checked += checked;
+                if let Some(decline_name) = self.owned.first_decline {
+                    self.failed = true;
+                    return KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(arena, decline_name)
+                    ));
+                }
+                self.verified_decl_len = arena.decls.len();
+                KernelOutcome::Accepted
+            }
+            Err(e) => {
+                self.failed = true;
+                e.into_outcome()
+            }
+        }
+    }
+
+    /// Phase-C ephemeral theorem verification: cycle-check and verify all materialized wave
+    /// theorem proof bodies + `extra_theorems`, then unconditionally restore swapped slots and
+    /// roll back ephemeral expressions before Phase-D arena rollback.
+    pub fn verify_wave_theorems_with_extras(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+        let durable_end = self.verified_decl_len;
+        if durable_end != arena.decls.len() || wave_decl_start > durable_end {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "verify_wave_theorems requires verified_decl_len ({durable_end}) == arena.decls.len() ({}) and wave_decl_start ({wave_decl_start}) <= durable_end",
+                    arena.decls.len()
+                ),
+            ));
+        }
+        if materialized_theorem_slots.is_empty() && extra_theorems.is_empty() {
+            self.waves_verified += 1;
+            return KernelOutcome::Accepted;
+        }
+
+        let setup_start = Timer::now();
+        for &slot in materialized_theorem_slots {
+            if slot >= durable_end {
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!("materialized theorem slot {slot} exceeds durable_end {durable_end}"),
+                ));
+            }
+            if decl_unit_span(arena, slot).2 {
+                let name = format_name(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
+            match &arena.decls[slot] {
+                Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    if let Err(outcome) = map_kernel_outcome(
+                        arena,
+                        *name,
+                        check_header_without_dup(arena, *name, level_params, &[*ty, *val]),
+                    ) {
+                        self.stats.dag_time += setup_start.elapsed();
+                        self.failed = true;
+                        return outcome;
+                    }
+                }
+                other @ Decl::Axiom { .. }
+                | other @ Decl::Definition { .. }
+                | other @ Decl::Opaque { .. }
+                | other @ Decl::Quot { .. }
+                | other @ Decl::Inductive(_)
+                | other @ Decl::Constructor(_)
+                | other @ Decl::Recursor(_) => {
+                    let name = format_name(arena, other.name());
+                    let mut err = KernelError::new(
+                        "INVALID_MATERIALIZED_THEOREM",
+                        format!("materialized slot {slot} ({name}) must be a Theorem"),
+                    );
+                    prefix_decl_name(&mut err, &name);
+                    self.stats.dag_time += setup_start.elapsed();
+                    self.failed = true;
+                    return KernelOutcome::Rejected(err);
+                }
+            }
+        }
+
+        if let Err(outcome) =
+            validate_extra_theorems_against_arena(arena, extra_theorems, durable_end)
+        {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return outcome;
+        }
+        if let Err(outcome) = check_wave_theorem_cycles(
+            arena,
+            wave_decl_start,
+            materialized_theorem_slots,
+            extra_theorems,
+            &self.elided_proof_deps,
+        ) {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return outcome;
+        }
+
+        let ckpt = self.owned.checkpoint();
+        if let Err(err) = self.owned.sync_exprs(arena) {
+            self.owned.rollback_ephemeral(ckpt);
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return err.into_outcome();
+        }
+
+        let mut swapped: Vec<(usize, DeclKind)> =
+            Vec::with_capacity(materialized_theorem_slots.len());
+        let mut seen_v2: Set<usize> = Set::default();
+        let mut to_check: Vec<DeclEntry> =
+            Vec::with_capacity(materialized_theorem_slots.len() + extra_theorems.len());
+
+        let prep_res: R<()> = (|| {
+            for &slot in materialized_theorem_slots {
+                let decl = &arena.decls[slot];
+                let name = decl.name();
+                let raw = self
+                    .owned
+                    .by_name
+                    .get(name.0 as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if raw >= PARTIAL_BIT {
+                    return Err(V2Error::invalid(
+                        "INVALID_MATERIALIZED_THEOREM",
+                        format!(
+                            "materialized theorem {} has no logical declaration slot",
+                            format_name(arena, name)
+                        ),
+                    ));
+                }
+                let v2_idx = raw as usize;
+                if !seen_v2.insert(v2_idx) {
+                    continue;
+                }
+                let entry = self.owned.translate_theorem_decl(arena, decl)?;
+                let old_kind = self.owned.decls[v2_idx].kind;
+                self.owned.decls[v2_idx].kind = entry.kind;
+                swapped.push((v2_idx, old_kind));
+                to_check.push(self.owned.decls[v2_idx]);
+            }
+            for td in extra_theorems {
+                let entry = self.owned.translate_theorem_decl(arena, td)?;
+                to_check.push(entry);
+            }
+            Ok(())
+        })();
+        self.stats.dag_time += setup_start.elapsed();
+
+        let check_start = Timer::now();
+        let check_res: R<()> = match prep_res {
+            Ok(()) => {
+                let workers = resolve_threads(self.config.num_threads);
+                let program = self.owned.view(arena);
+                let prim = Primitives::new(&program);
+                run_theorems(&program, &to_check, &prim, &self.naturals, workers).map(|_| ())
+            }
+            Err(e) => Err(e),
+        };
+        self.stats.check_time += check_start.elapsed();
+
+        // Unconditionally restore swapped kinds and roll back ephemeral proof expressions
+        // before Phase-D arena rollback.
+        for (v2_idx, old_kind) in swapped.into_iter().rev() {
+            self.owned.decls[v2_idx].kind = old_kind;
+        }
+        self.owned.rollback_ephemeral(ckpt);
+
+        match check_res {
+            Ok(()) => {
+                self.stats.safe_checked += extra_theorems.len();
+                self.elided_proof_deps.record_theorem_vals(
+                    arena,
+                    materialized_theorem_slots,
+                    extra_theorems,
+                );
+                self.waves_verified += 1;
+                KernelOutcome::Accepted
+            }
+            Err(e) => {
+                self.failed = true;
+                e.into_outcome()
+            }
+        }
+    }
+
+    /// Incrementally verify newly appended wave declarations `wave_decl_start..arena.decls.len()`
+    /// plus any upgraded base theorem slots (`< wave_decl_start`) and `extra_theorems` under an
+    /// explicit `wave_policy` (e.g., `CheckPolicy::StrictArena` for `.kproof` overlays).
+    pub fn verify_wave_with_extras_and_policy(
+        &mut self,
+        arena: &GlobalArena,
+        wave_decl_start: usize,
+        materialized_theorem_slots: &[usize],
+        extra_theorems: &[Decl],
+        wave_policy: CheckPolicy,
+    ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.check_arena_identity(arena) {
+            return outcome;
+        }
+        if wave_decl_start != self.verified_decl_len || wave_decl_start > arena.decls.len() {
+            self.failed = true;
+            return KernelOutcome::Rejected(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "wave_decl_start {wave_decl_start} does not match verified_decl_len {} (arena has {} decls)",
+                    self.verified_decl_len,
+                    arena.decls.len()
+                ),
+            ));
+        }
+
+        let setup_start = Timer::now();
+        let mut upgraded_base_indices = Vec::new();
+        let mut seen_upgraded: Set<usize> = Set::default();
+        for &slot in materialized_theorem_slots {
+            if slot >= arena.decls.len() {
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(KernelError::new(
+                    "INVALID_WAVE_RANGE",
+                    format!(
+                        "materialized theorem slot {slot} exceeds arena decl count {}",
+                        arena.decls.len()
+                    ),
+                ));
+            }
+            if decl_unit_span(arena, slot).2 {
+                let name = format_name(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!(
+                        "materialized slot {slot} ({name}) cannot be inside an inductive block"
+                    ),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
+            if !matches!(arena.decls[slot], Decl::Theorem { .. }) {
+                let name = format_name(arena, arena.decls[slot].name());
+                let mut err = KernelError::new(
+                    "INVALID_MATERIALIZED_THEOREM",
+                    format!("materialized slot {slot} ({name}) must be a Theorem"),
+                );
+                prefix_decl_name(&mut err, &name);
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return KernelOutcome::Rejected(err);
+            }
+            if slot < wave_decl_start && seen_upgraded.insert(slot) {
+                upgraded_base_indices.push(slot);
+            }
+        }
+
+        if let Err(outcome) =
+            validate_extra_theorems_against_arena(arena, extra_theorems, arena.decls.len())
+        {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return outcome;
+        }
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(
+            arena,
+            &upgraded_base_indices,
+            extra_theorems,
+        ) {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return outcome;
+        }
+        if let Err(outcome) = check_wave_theorem_cycles(
+            arena,
+            wave_decl_start,
+            &upgraded_base_indices,
+            extra_theorems,
+            &self.elided_proof_deps,
+        ) {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return outcome;
+        }
+
+        let wave_decls = arena.decls.len() - wave_decl_start;
+        self.stats.total_decls += wave_decls;
+
+        if let Err(err) = self.owned.sync_exprs(arena) {
+            self.stats.dag_time += setup_start.elapsed();
+            self.failed = true;
+            return err.into_outcome();
+        }
+        let delta = match self.owned.sync_decls(arena, wave_decl_start, wave_policy) {
+            Ok(d) => d,
+            Err(err) => {
+                self.stats.dag_time += setup_start.elapsed();
+                self.failed = true;
+                return err.into_outcome();
+            }
+        };
+        self.stats.unsafe_skipped += delta.unsafe_skipped;
+        self.stats.trust_axioms += delta.trust_axioms;
+        self.stats.inductive_blocks += delta.inductive_blocks;
+
+        let mut overlay_theorems: Vec<DeclEntry> =
+            Vec::with_capacity(upgraded_base_indices.len() + extra_theorems.len());
+        let prep_res: R<()> = (|| {
+            for &slot in &upgraded_base_indices {
+                let decl = &arena.decls[slot];
+                let name = decl.name();
+                let raw = self
+                    .owned
+                    .by_name
+                    .get(name.0 as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                if raw >= PARTIAL_BIT {
+                    return Err(V2Error::invalid(
+                        "INVALID_MATERIALIZED_THEOREM",
+                        format!(
+                            "upgraded theorem {} has no logical declaration slot",
+                            format_name(arena, name)
+                        ),
+                    ));
+                }
+                let v2_idx = raw as usize;
+                let entry = self.owned.translate_theorem_decl(arena, decl)?;
+                self.owned.decls[v2_idx].kind = entry.kind;
+                overlay_theorems.push(self.owned.decls[v2_idx]);
+            }
+            for td in extra_theorems {
+                let entry = self.owned.translate_theorem_decl(arena, td)?;
+                overlay_theorems.push(entry);
+            }
+            Ok(())
+        })();
+        self.stats.dag_time += setup_start.elapsed();
+        if let Err(e) = prep_res {
+            self.failed = true;
+            return e.into_outcome();
+        }
+
+        let check_start = Timer::now();
+        let workers = resolve_threads(self.config.num_threads);
+        let checked_res: R<usize> = (|| {
+            let program = self.owned.view(arena);
+            let prim = Primitives::new(&program);
+            let mut checked = run_groups(
+                &program,
+                &program.groups[delta.groups_start..],
+                &prim,
+                &self.naturals,
+                workers,
+            )?;
+            if program.first_decline.is_none() {
+                checked += run_compiler_partials(
+                    &program,
+                    &program.compiler_partials[delta.partials_start..],
+                    &prim,
+                    &self.naturals,
+                    workers,
+                )?;
+                checked +=
+                    run_theorems(&program, &overlay_theorems, &prim, &self.naturals, workers)?;
+            }
+            Ok(checked)
+        })();
+        self.stats.check_time += check_start.elapsed();
+
+        match checked_res {
+            Ok(checked) => {
+                self.stats.safe_checked += checked;
+                if let Some(decline_name) = self.owned.first_decline {
+                    self.failed = true;
+                    return KernelOutcome::Declined(format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(arena, decline_name)
+                    ));
+                }
+                self.verified_decl_len = arena.decls.len();
+                self.elided_proof_deps.record_theorem_vals(
+                    arena,
+                    &upgraded_base_indices,
+                    extra_theorems,
+                );
+                self.waves_verified += 1;
+                KernelOutcome::Accepted
+            }
+            Err(e) => {
+                self.failed = true;
+                e.into_outcome()
+            }
+        }
+    }
 }
 
 /// Convenience wrapper for verifying an NDJSON file directly with `kernel_v2`.
@@ -1980,6 +2801,7 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
         }
         Ok(mut arena) => {
             arena.finalize_readonly();
+            arena.drop_expr_intern_tables();
             check_arena_v2(&arena, config)
         }
         Err(e) if e.code == "UNIMPLEMENTED" => {

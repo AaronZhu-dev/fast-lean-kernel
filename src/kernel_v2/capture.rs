@@ -123,8 +123,15 @@ pub(crate) struct Captures {
 
 impl Captures {
     pub(crate) fn clear(&mut self) {
-        self.masks.clear();
+        if self.masks.capacity() > 4_096 {
+            self.masks = Map::default();
+        } else {
+            self.masks.clear();
+        }
         self.slots.clear();
+        if self.slots.capacity() > 4_096 {
+            self.slots.shrink_to(256);
+        }
     }
 
     fn resolve(&mut self, p: &ProgramView<'_>, root: E) {

@@ -3,7 +3,7 @@
 use fast_lean_kernel::arena::intern::{ExprInput, GlobalArena};
 use fast_lean_kernel::kernel::decl::{check_arena_chunk_parallel, CheckConfig};
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel_v2::check_arena_v2;
+use fast_lean_kernel::kernel_v2::{check_arena_v2, StreamingV2Session};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
     BinderInfo, Decl, DefinitionSafety, ExprId, KernelOutcome, LevelId, LevelNode, NameId,
@@ -243,4 +243,281 @@ fn decline_axiom_respects_earlier_rejection_precedence() {
         "expected Rejected before Declined, got {out:?}"
     );
     let _ = ExprId::INVALID;
+}
+
+#[test]
+fn compiler_partial_two_pass_and_isolation_matches_v1() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let p_name = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let hp_name = arena.intern_name_str(NameId::ANONYMOUS, "hp");
+    let foo_ns = arena.intern_name_str(NameId::ANONYMOUS, "foo");
+    let partial1 = arena.intern_name_str(foo_ns, "_unsafe_rec");
+    let partial2 = arena.intern_name_str(NameId::ANONYMOUS, "selfRec");
+    let later_logical = arena.intern_name_str(NameId::ANONYMOUS, "laterLogical");
+
+    let p_const = arena.intern_expr(ExprInput::Const {
+        name: p_name,
+        levels: &[],
+    });
+    let hp_const = arena.intern_expr(ExprInput::Const {
+        name: hp_name,
+        levels: &[],
+    });
+    let partial2_const = arena.intern_expr(ExprInput::Const {
+        name: partial2,
+        levels: &[],
+    });
+    let partial1_const = arena.intern_expr(ExprInput::Const {
+        name: partial1,
+        levels: &[],
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: p_name,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: hp_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        is_unsafe: false,
+    });
+    // Compiler partial 1 (`_unsafe_rec`) references compiler partial 2 declared later.
+    arena.push_decl(Decl::Definition {
+        name: partial1,
+        level_params: Box::new([]),
+        ty: p_const,
+        val: partial2_const,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: Box::new([partial1]),
+    });
+    // Compiler partial 2 (self-referential `Partial`) references itself and partial 1.
+    arena.push_decl(Decl::Definition {
+        name: partial2,
+        level_params: Box::new([]),
+        ty: p_const,
+        val: partial2_const,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: Box::new([partial2]),
+    });
+    // Logical declaration declared AFTER partials: does NOT reference them -> valid.
+    arena.push_decl(Decl::Definition {
+        name: later_logical,
+        level_params: Box::new([]),
+        ty: p_const,
+        val: hp_const,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([later_logical]),
+    });
+    arena.finalize_readonly();
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 0,
+    };
+    let (v1_out, v1_stats) = check_arena_chunk_parallel(&arena, cfg);
+    let (v2_out, v2_stats) = check_arena_v2(&arena, cfg);
+    assert!(matches!(v1_out, KernelOutcome::Accepted), "v1: {v1_out:?}");
+    assert!(matches!(v2_out, KernelOutcome::Accepted), "v2: {v2_out:?}");
+    assert_eq!(v1_stats.safe_checked, v2_stats.safe_checked);
+    assert_eq!(v2_stats.safe_checked, 5);
+
+    // Logical declaration referencing a compiler partial MUST be rejected.
+    let mut bad_logical = GlobalArena::new();
+    let prop2 = bad_logical.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let p2 = bad_logical.intern_name_str(NameId::ANONYMOUS, "P");
+    let foo2 = bad_logical.intern_name_str(NameId::ANONYMOUS, "foo");
+    let rec2 = bad_logical.intern_name_str(foo2, "_unsafe_rec");
+    let bad_def = bad_logical.intern_name_str(NameId::ANONYMOUS, "badLogical");
+    let p2_c = bad_logical.intern_expr(ExprInput::Const {
+        name: p2,
+        levels: &[],
+    });
+    let rec2_c = bad_logical.intern_expr(ExprInput::Const {
+        name: rec2,
+        levels: &[],
+    });
+    bad_logical.push_decl(Decl::Axiom {
+        name: p2,
+        level_params: Box::new([]),
+        ty: prop2,
+        is_unsafe: false,
+    });
+    bad_logical.push_decl(Decl::Definition {
+        name: rec2,
+        level_params: Box::new([]),
+        ty: p2_c,
+        val: rec2_c,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: Box::new([rec2]),
+    });
+    bad_logical.push_decl(Decl::Definition {
+        name: bad_def,
+        level_params: Box::new([]),
+        ty: p2_c,
+        val: rec2_c,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([bad_def]),
+    });
+    bad_logical.finalize_readonly();
+    let (bad_v1, _) = check_arena_chunk_parallel(&bad_logical, cfg);
+    let (bad_v2, _) = check_arena_v2(&bad_logical, cfg);
+    assert!(matches!(bad_v1, KernelOutcome::Rejected(_)));
+    assert!(matches!(bad_v2, KernelOutcome::Rejected(_)));
+
+    // Ill-typed compiler partial body MUST be rejected in Pass 2.
+    let mut bad_partial = GlobalArena::new();
+    let prop3 = bad_partial.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl3 = bad_partial.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type3 = bad_partial.intern_expr(ExprInput::Sort(lvl3));
+    let p3 = bad_partial.intern_name_str(NameId::ANONYMOUS, "P");
+    let foo3 = bad_partial.intern_name_str(NameId::ANONYMOUS, "foo");
+    let rec3 = bad_partial.intern_name_str(foo3, "_unsafe_rec");
+    let p3_c = bad_partial.intern_expr(ExprInput::Const {
+        name: p3,
+        levels: &[],
+    });
+    bad_partial.push_decl(Decl::Axiom {
+        name: p3,
+        level_params: Box::new([]),
+        ty: prop3,
+        is_unsafe: false,
+    });
+    bad_partial.push_decl(Decl::Definition {
+        name: rec3,
+        level_params: Box::new([]),
+        ty: p3_c,
+        val: type3,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Partial,
+        all: Box::new([rec3]),
+    });
+    bad_partial.finalize_readonly();
+    let (bp_v2, _) = check_arena_v2(&bad_partial, cfg);
+    assert!(
+        matches!(bp_v2, KernelOutcome::Rejected(_)),
+        "ill-typed compiler partial must be rejected: {bp_v2:?}"
+    );
+    let _ = (type0, partial1_const);
+}
+
+#[test]
+fn streaming_v2_session_multi_wave_theorems_and_rollback() {
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let p_name = arena.intern_name_str(NameId::ANONYMOUS, "P");
+    let hp_name = arena.intern_name_str(NameId::ANONYMOUS, "hp");
+    let thm1_name = arena.intern_name_str(NameId::ANONYMOUS, "thm1");
+    let thm2_name = arena.intern_name_str(NameId::ANONYMOUS, "thm2");
+
+    let p_const = arena.intern_expr(ExprInput::Const {
+        name: p_name,
+        levels: &[],
+    });
+    let hp_const = arena.intern_expr(ExprInput::Const {
+        name: hp_name,
+        levels: &[],
+    });
+
+    // Wave 1 durable: P : Prop, hp : P, thm1 stub (Axiom : P)
+    arena.push_decl(Decl::Axiom {
+        name: p_name,
+        level_params: Box::new([]),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: hp_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        is_unsafe: false,
+    });
+    let thm1_slot = arena.num_decls();
+    arena.push_decl(Decl::Axiom {
+        name: thm1_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        is_unsafe: false,
+    });
+
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::OleanLibrary,
+        cache_shard_limit: 0,
+    };
+    let mut session = StreamingV2Session::new(cfg);
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+
+    // Wave 1 Phase B/C/D: materialize thm1 above checkpoint, verify, demote & rollback.
+    let ckpt = arena.checkpoint();
+    let bvar0 = arena.intern_expr(ExprInput::BVar(0));
+    let ephemeral_val = arena.intern_expr(ExprInput::LetE {
+        binder_name: hp_name,
+        ty: p_const,
+        value: hp_const,
+        body: bvar0,
+        non_dep: false,
+    });
+    arena.decls[thm1_slot] = Decl::Theorem {
+        name: thm1_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        val: ephemeral_val,
+        all: Box::new([thm1_name]),
+    };
+    assert!(matches!(
+        session.verify_wave_theorems_with_extras(&arena, 0, &[thm1_slot], &[]),
+        KernelOutcome::Accepted
+    ));
+    arena.decls[thm1_slot] = Decl::Axiom {
+        name: thm1_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        is_unsafe: false,
+    };
+    arena.rollback(ckpt);
+
+    // Wave 2 durable + bad theorem body must reject cleanly.
+    let wave2_start = arena.num_decls();
+    let thm2_slot = arena.num_decls();
+    arena.push_decl(Decl::Axiom {
+        name: thm2_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        is_unsafe: false,
+    });
+    assert!(matches!(
+        session.verify_wave_durable(&arena, wave2_start),
+        KernelOutcome::Accepted
+    ));
+    let ckpt2 = arena.checkpoint();
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let bad_val = arena.intern_expr(ExprInput::Sort(lvl1));
+    arena.decls[thm2_slot] = Decl::Theorem {
+        name: thm2_name,
+        level_params: Box::new([]),
+        ty: p_const,
+        val: bad_val,
+        all: Box::new([thm2_name]),
+    };
+    let out = session.verify_wave_theorems_with_extras(&arena, wave2_start, &[thm2_slot], &[]);
+    assert!(
+        matches!(out, KernelOutcome::Rejected(_)),
+        "expected bad wave-2 theorem to reject, got {out:?}"
+    );
+    arena.rollback(ckpt2);
 }

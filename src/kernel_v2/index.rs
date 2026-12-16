@@ -68,8 +68,18 @@ impl Index {
         self.shift = shift;
     }
 
-    pub(crate) fn clear(&mut self) {
-        self.entries.fill(0);
+    pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
+        if self.entries.len() > max_len {
+            self.entries = Vec::new();
+            self.shift = 0;
+        } else {
+            self.entries.fill(0);
+        }
+    }
+
+    pub(crate) fn drop_storage(&mut self) {
+        self.entries = Vec::new();
+        self.shift = 0;
     }
 
     #[inline(always)]
@@ -104,16 +114,17 @@ impl Index {
 }
 
 /// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
-/// Bounded memory footprint (`2^18 * 12B ≈ 3 MiB` per worker), zero resize stalls.
+/// Packed `[a, b, v]` (`12 B`, align 4) avoids 4B/slot `(u64, u32)` tail padding AND keeps
+/// key + value in one cache line (`2^18 * 12 B = 3.0 MiB` per worker).
 pub(crate) struct ValueCache {
-    slots: Box<[(u64, V); 1 << Self::BITS]>,
+    slots: Box<[[u32; 3]; 1 << Self::BITS]>,
     writes: usize,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![(0u64, 0u32); 1 << Self::BITS]
+            slots: vec![[0u32; 3]; 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed ValueCache slot count"),
@@ -133,8 +144,8 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn get(&self, a: u32, b: u32) -> V {
-        let (k, v) = self.slots[Self::pos(a, b)];
-        if (((a as u64) << 32) | (b as u64)) == k {
+        let [ka, kb, v] = self.slots[Self::pos(a, b)];
+        if ka == a && kb == b {
             v
         } else {
             0
@@ -144,11 +155,11 @@ impl ValueCache {
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
         self.writes += 1;
-        self.slots[Self::pos(a, b)] = (((a as u64) << 32) | (b as u64), v);
+        self.slots[Self::pos(a, b)] = [a, b, v];
     }
 
     pub(crate) fn clear(&mut self) {
-        self.slots.fill((0, 0));
+        self.slots.fill([0, 0, 0]);
         self.writes = 0;
     }
 

@@ -8,6 +8,7 @@
 //!   diagnostics, LSP, and future elaborator integration.
 
 use std::borrow::Cow;
+use std::ops::Deref;
 
 use num_bigint::BigUint;
 use rustc_hash::FxHashSet;
@@ -26,6 +27,13 @@ use crate::types::{
 pub(crate) type E = u32;
 pub(crate) type Name = u32;
 pub(crate) type List = u32;
+
+/// High bit in `by_name` denoting a compiler-generated partial definition stored in
+/// `OwnedProgram::compiler_partials[raw & !PARTIAL_BIT]`.
+pub(crate) const PARTIAL_BIT: u32 = 1 << 31;
+/// Sentinel in `by_name` denoting a duplicate-checked unsafe declaration skipped under
+/// `CheckPolicy::OleanLibrary` (invisible to all verification passes).
+pub(crate) const SKIPPED_UNSAFE: u32 = u32::MAX - 1;
 
 pub(crate) const TAG_BVAR: u32 = 0;
 pub(crate) const TAG_SORT: u32 = 1;
@@ -79,6 +87,12 @@ impl SrcExpr {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct ListsCheckpoint {
+    items_len: usize,
+    spans_len: usize,
+}
+
 /// Deduplicated flat pool of `u32` slices (used for universe parameter/argument lists).
 /// List ID `0` is always the empty slice `&[]`.
 #[derive(Default)]
@@ -125,6 +139,50 @@ impl Lists {
         self.items.extend_from_slice(slice);
         self.spans.push((start, len));
         next_id as List
+    }
+
+    pub(crate) fn checkpoint(&self) -> ListsCheckpoint {
+        ListsCheckpoint {
+            items_len: self.items.len(),
+            spans_len: self.spans.len(),
+        }
+    }
+
+    pub(crate) fn rollback(&mut self, ckpt: ListsCheckpoint) {
+        if self.spans.len() <= ckpt.spans_len {
+            return;
+        }
+        self.items.truncate(ckpt.items_len);
+        self.spans.truncate(ckpt.spans_len);
+        if self.items.capacity() > self.items.len().saturating_mul(2).saturating_add(4_096) {
+            self.items.shrink_to(self.items.len() + 1_024);
+        }
+        if self.spans.capacity() > self.spans.len().saturating_mul(2).saturating_add(1_024) {
+            self.spans.shrink_to(self.spans.len() + 256);
+        }
+        self.index.drop_storage();
+        let items = &self.items;
+        let spans = &self.spans;
+        for id in 1..spans.len() {
+            let (st, ln) = spans[id];
+            let slice = &items[st as usize..][..ln as usize];
+            let mut h = slice.len() as u32;
+            for &x in slice {
+                h = fold(h, x);
+            }
+            let hash = mix(h, slice.len() as u32);
+            let _ = self.index.register(id, hash, |other| {
+                let (ost, oln) = spans[other];
+                &items[ost as usize..][..oln as usize] == slice
+            });
+        }
+    }
+
+    /// Release dedup index storage and excess tail slack once read-only.
+    pub(crate) fn freeze(&mut self) {
+        self.index.drop_storage();
+        self.items.shrink_to_fit();
+        self.spans.shrink_to_fit();
     }
 }
 
@@ -199,30 +257,76 @@ pub(crate) struct Group {
     pub(crate) end: u32,
 }
 
-pub(crate) struct ProgramView<'a> {
-    pub(crate) arena: &'a GlobalArena,
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OwnedCheckpoint {
+    pub(crate) exprs_len: usize,
+    lets_len: usize,
+    projs_len: usize,
+    nat64s_len: usize,
+    lists: ListsCheckpoint,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct SyncWaveDelta {
+    pub(crate) groups_start: usize,
+    pub(crate) partials_start: usize,
+    pub(crate) unsafe_skipped: usize,
+    pub(crate) trust_axioms: usize,
+    pub(crate) inductive_blocks: usize,
+}
+
+/// Owned, incrementally extendable hot source tables for `kernel_v2`.
+/// Shared by both one-shot `check_arena_v2` and multi-wave `StreamingV2Session`.
+pub(crate) struct OwnedProgram {
     pub(crate) exprs: Vec<SrcExpr>,
-    pub(crate) uses: Cow<'a, [u16]>,
     pub(crate) lets: Vec<(E, E)>,
     pub(crate) projs: Vec<(Name, u32)>,
     pub(crate) nat64s: Vec<u64>,
-    pub(crate) big: &'a [BigUint],
-    pub(crate) strings: &'a [Box<str>],
-    pub(crate) levels: &'a [LevelNode],
     pub(crate) lists: Lists,
     pub(crate) decls: Vec<DeclEntry>,
+    pub(crate) compiler_partials: Vec<DeclEntry>,
     pub(crate) inds: Vec<IndEntry>,
     pub(crate) ctors: Vec<CtorEntry>,
     pub(crate) recs: Vec<RecEntry>,
     pub(crate) groups: Vec<Group>,
+    /// 4-state dense lookup indexed by `NameId`:
+    /// - `u32::MAX`: unseen / unregistered
+    /// - `SKIPPED_UNSAFE`: duplicate-checked unsafe decl skipped under `OleanLibrary`
+    /// - `PARTIAL_BIT | pidx`: `compiler_partials[pidx]`
+    /// - `0..PARTIAL_BIT`: logical `decls[idx]`
     pub(crate) by_name: Vec<u32>,
     pub(crate) extra_theorems: Vec<DeclEntry>,
     pub(crate) first_decline: Option<NameId>,
     pub(crate) unsafe_skipped: usize,
     pub(crate) trust_axioms: usize,
     pub(crate) inductive_block_count: usize,
+    pub(crate) synced_exprs: usize,
+    pub(crate) synced_decls: usize,
+    pub(crate) synced_blocks: usize,
+}
+
+pub(crate) struct ProgramView<'a> {
+    pub(crate) owned: &'a OwnedProgram,
+    pub(crate) arena: &'a GlobalArena,
+    /// Direct slice caches eliminating double indirection through `owned` on the hottest reads.
+    pub(crate) exprs: &'a [SrcExpr],
+    pub(crate) decls: &'a [DeclEntry],
+    pub(crate) by_name: &'a [u32],
+    pub(crate) uses: Cow<'a, [u16]>,
+    pub(crate) big: &'a [BigUint],
+    pub(crate) strings: &'a [Box<str>],
+    pub(crate) levels: &'a [LevelNode],
     pub(crate) well_known: WellKnownNames,
     pub(crate) type_anns: [Option<Name>; 4],
+}
+
+impl Deref for ProgramView<'_> {
+    type Target = OwnedProgram;
+
+    #[inline(always)]
+    fn deref(&self) -> &Self::Target {
+        self.owned
+    }
 }
 
 #[inline]
@@ -493,8 +597,83 @@ fn compute_uses_fallback(exprs: &[SrcExpr], lets: &[(E, E)], levels: &[LevelNode
     uses
 }
 
-impl<'a> ProgramView<'a> {
-    pub(crate) fn from_arena(arena: &'a GlobalArena, policy: CheckPolicy) -> R<Self> {
+#[inline]
+fn intern_name_list(lists: &mut Lists, lvl_buf: &mut Vec<u32>, ns: &[NameId]) -> List {
+    lvl_buf.clear();
+    for &n in ns {
+        lvl_buf.push(n.0);
+    }
+    lists.intern(lvl_buf)
+}
+
+#[inline]
+fn register_name(
+    arena: &GlobalArena,
+    by_name: &mut Vec<u32>,
+    name: NameId,
+    encoded_id: u32,
+) -> R<()> {
+    let ni = name.0 as usize;
+    if ni >= by_name.len() {
+        by_name.resize(ni + 1, u32::MAX);
+    }
+    if by_name[ni] != u32::MAX {
+        return Err(V2Error::invalid(
+            "DUP_DECL",
+            format!("duplicate declaration: {}", format_name(arena, name)),
+        ));
+    }
+    by_name[ni] = encoded_id;
+    Ok(())
+}
+
+impl OwnedProgram {
+    pub(crate) fn new() -> Self {
+        Self {
+            exprs: Vec::new(),
+            lets: Vec::new(),
+            projs: Vec::new(),
+            nat64s: Vec::new(),
+            lists: Lists::new(),
+            decls: Vec::new(),
+            compiler_partials: Vec::new(),
+            inds: Vec::new(),
+            ctors: Vec::new(),
+            recs: Vec::new(),
+            groups: Vec::new(),
+            by_name: vec![u32::MAX],
+            extra_theorems: Vec::new(),
+            first_decline: None,
+            unsafe_skipped: 0,
+            trust_axioms: 0,
+            inductive_block_count: 0,
+            synced_exprs: 0,
+            synced_decls: 0,
+            synced_blocks: 0,
+        }
+    }
+
+    pub(crate) fn from_arena(arena: &GlobalArena, policy: CheckPolicy) -> R<Self> {
+        let mut owned = Self::new();
+        owned.exprs.reserve(arena.expr_hot.len());
+        owned.decls.reserve(arena.decls.len());
+        owned.groups.reserve(arena.decls.len());
+        owned.sync_exprs(arena)?;
+        let _ = owned.sync_decls(arena, 0, policy)?;
+        if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
+            owned.extra_theorems.reserve(arena.extra_theorems.len());
+            for td in &arena.extra_theorems {
+                if matches!(td, Decl::Theorem { .. }) {
+                    let entry = owned.translate_theorem_decl(arena, td)?;
+                    owned.extra_theorems.push(entry);
+                }
+            }
+        }
+        owned.freeze();
+        Ok(owned)
+    }
+
+    pub(crate) fn sync_exprs(&mut self, arena: &GlobalArena) -> R<()> {
         if arena.expr_hot.len() >= MAX_28BIT {
             return Err(V2Error::declined(format!(
                 "expression count {} exceeds 28-bit index limit",
@@ -507,32 +686,27 @@ impl<'a> ProgramView<'a> {
                 arena.names.len()
             )));
         }
-        if arena.decls.len() >= u32::MAX as usize {
+        let start = self.synced_exprs;
+        if start > arena.expr_hot.len() {
             return Err(V2Error::invalid(
-                "TOO_MANY_DECLS",
-                format!("declaration count {} exceeds u32 capacity", arena.decls.len()),
+                "INVALID_EXPR_SYNC",
+                format!(
+                    "synced_exprs {start} exceeds arena expr count {}",
+                    arena.expr_hot.len()
+                ),
             ));
         }
+        if start == arena.expr_hot.len() {
+            return Ok(());
+        }
 
-        let well_known = WellKnownNames::from_arena(arena);
-        let type_anns = [
-            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
-        ];
-
-        let mut lists = Lists::new();
-        let mut lets: Vec<(E, E)> = Vec::new();
-        let mut projs: Vec<(Name, u32)> = Vec::new();
-        let mut nat64s: Vec<u64> = Vec::new();
+        let new_len = arena.expr_hot.len() - start;
+        self.exprs.reserve(new_len);
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+        let mut mdata_indices: Vec<usize> = Vec::new();
 
-        // Translate `arena.expr_hot` -> compact 8B `SrcExpr` in one linear pass,
-        // transparently resolving any `MData` child references.
-        let mut exprs: Vec<SrcExpr> = Vec::with_capacity(arena.expr_hot.len());
-        let mut has_mdata = false;
-        for (idx, hot) in arena.expr_hot.iter().enumerate() {
+        for (offset, hot) in arena.expr_hot[start..].iter().enumerate() {
+            let idx = start + offset;
             let src = match hot.tag {
                 ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
                 ExprTag::Sort => {
@@ -548,9 +722,9 @@ impl<'a> ProgramView<'a> {
                     let list_id = if hot.c == 0 {
                         0
                     } else {
-                        let start = hot.b as usize;
-                        let end = start.saturating_add(hot.c as usize);
-                        let Some(slice) = arena.cold_levels.get(start..end) else {
+                        let ls = hot.b as usize;
+                        let le = ls.saturating_add(hot.c as usize);
+                        let Some(slice) = arena.cold_levels.get(ls..le) else {
                             return Err(V2Error::invalid(
                                 "INVALID_LEVEL_SLICE",
                                 format!("Const level slice out of bounds in expr {idx}"),
@@ -566,7 +740,7 @@ impl<'a> ProgramView<'a> {
                             }
                             lvl_buf.push(lid.0);
                         }
-                        lists.intern(&lvl_buf)
+                        self.lists.intern(&lvl_buf)
                     };
                     SrcExpr::new(TAG_CONST, hot.a, list_id)
                 }
@@ -589,11 +763,11 @@ impl<'a> ProgramView<'a> {
                     let ty = strip_mdata(arena, hot.a)?;
                     let val = strip_mdata(arena, hot.b)?;
                     let body = strip_mdata(arena, hot.c)?;
-                    let let_idx = lets.len();
+                    let let_idx = self.lets.len();
                     if let_idx >= MAX_28BIT {
                         return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
                     }
-                    lets.push((ty, val));
+                    self.lets.push((ty, val));
                     SrcExpr::new(TAG_LET, let_idx as u32, body)
                 }
                 ExprTag::LitNat => {
@@ -602,8 +776,9 @@ impl<'a> ProgramView<'a> {
                             SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
                         } else {
                             let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                            let idx64 = u32::try_from(nat64s.len()).expect("nat64 table overflow");
-                            nat64s.push(v);
+                            let idx64 =
+                                u32::try_from(self.nat64s.len()).expect("nat64 table overflow");
+                            self.nat64s.push(v);
                             SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
                         }
                     } else {
@@ -628,79 +803,81 @@ impl<'a> ProgramView<'a> {
                 }
                 ExprTag::Proj => {
                     let s = strip_mdata(arena, hot.c)?;
-                    let proj_idx = projs.len();
+                    let proj_idx = self.projs.len();
                     if proj_idx >= MAX_28BIT {
                         return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
                     }
-                    projs.push((hot.a, hot.b));
+                    self.projs.push((hot.a, hot.b));
                     SrcExpr::new(TAG_PROJ, proj_idx as u32, s)
                 }
                 ExprTag::MData => {
-                    has_mdata = true;
+                    mdata_indices.push(idx);
                     SrcExpr::new(TAG_INVALID, 0, 0)
                 }
                 ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
             };
-            exprs.push(src);
+            self.exprs.push(src);
         }
 
-        // Fill `MData` slots with their resolved inner `SrcExpr` so direct lookup is always valid.
-        if has_mdata {
-            for idx in 0..arena.expr_hot.len() {
-                if arena.expr_hot[idx].tag == ExprTag::MData {
-                    let inner = strip_mdata(arena, idx as u32)?;
-                    exprs[idx] = exprs[inner as usize];
-                }
-            }
+        // Fill `MData` slots with their resolved inner `SrcExpr` in O(|MData|).
+        for idx in mdata_indices {
+            let inner = strip_mdata(arena, idx as u32)?;
+            self.exprs[idx] = self.exprs[inner as usize];
         }
 
-        let uses: Cow<'a, [u16]> = if arena.expr_uses.len() == exprs.len() {
-            Cow::Borrowed(&arena.expr_uses)
-        } else {
-            Cow::Owned(compute_uses_fallback(&exprs, &lets, &arena.levels, &lists))
-        };
+        self.synced_exprs = arena.expr_hot.len();
+        Ok(())
+    }
 
-        let mut decls: Vec<DeclEntry> = Vec::with_capacity(arena.decls.len());
-        let mut inds: Vec<IndEntry> = Vec::new();
-        let mut ctors: Vec<CtorEntry> = Vec::new();
-        let mut recs: Vec<RecEntry> = Vec::new();
-        let mut groups: Vec<Group> = Vec::with_capacity(arena.decls.len());
-        let mut by_name: Vec<u32> = vec![u32::MAX; arena.names.len().max(1)];
-        let mut seen_names: Vec<bool> = vec![false; arena.names.len().max(1)];
-        let mut first_decline: Option<NameId> = None;
-        let mut unsafe_skipped = 0usize;
-        let mut trust_axioms = 0usize;
-        let mut inductive_block_count = 0usize;
+    pub(crate) fn sync_decls(
+        &mut self,
+        arena: &GlobalArena,
+        decl_start: usize,
+        policy: CheckPolicy,
+    ) -> R<SyncWaveDelta> {
+        if arena.decls.len() >= PARTIAL_BIT as usize {
+            return Err(V2Error::invalid(
+                "TOO_MANY_DECLS",
+                format!(
+                    "declaration count {} exceeds 31-bit capacity",
+                    arena.decls.len()
+                ),
+            ));
+        }
+        if decl_start != self.synced_decls || decl_start > arena.decls.len() {
+            return Err(V2Error::invalid(
+                "INVALID_WAVE_RANGE",
+                format!(
+                    "decl_start {decl_start} does not match synced_decls {} (arena has {} decls)",
+                    self.synced_decls,
+                    arena.decls.len()
+                ),
+            ));
+        }
 
-        let mut intern_name_list = |lists: &mut Lists, ns: &[NameId]| -> List {
-            lvl_buf.clear();
-            for &n in ns {
-                lvl_buf.push(n.0);
-            }
-            lists.intern(&lvl_buf)
-        };
+        let target_names = arena.names.len().max(1);
+        if self.by_name.len() < target_names {
+            self.by_name.resize(target_names, u32::MAX);
+        }
 
-        let register_name = |seen: &mut Vec<bool>, by_name: &mut Vec<u32>, name: NameId, decl_id: u32| -> R<()> {
-            let ni = name.0 as usize;
-            if ni >= seen.len() {
-                seen.resize(ni + 1, false);
-                by_name.resize(ni + 1, u32::MAX);
-            }
-            if seen[ni] {
-                return Err(V2Error::invalid(
-                    "DUP_DECL",
-                    format!("duplicate declaration: {}", format_name(arena, name)),
-                ));
-            }
-            seen[ni] = true;
-            by_name[ni] = decl_id;
-            Ok(())
-        };
+        let well_known = WellKnownNames::from_arena(arena);
+        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+        let groups_start = self.groups.len();
+        let partials_start = self.compiler_partials.len();
+        let mut wave_unsafe_skipped = 0usize;
+        let mut wave_trust_axioms = 0usize;
+        let mut wave_inductive_blocks = 0usize;
 
-        let mut block_idx = 0usize;
-        let mut decl_idx = 0usize;
+        let mut block_idx = self.synced_blocks;
+        let mut decl_idx = decl_start;
         while decl_idx < arena.decls.len() {
             if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
+                if (span.types_start as usize) < decl_start {
+                    return Err(V2Error::invalid(
+                        "INVALID_IND_BLOCK",
+                        "inductive block span starts before current wave",
+                    ));
+                }
                 if span.types_start as usize == decl_idx {
                     if span.types_start >= span.types_end
                         || span.types_end > span.ctors_start
@@ -714,7 +891,8 @@ impl<'a> ProgramView<'a> {
                             "malformed inductive block span",
                         ));
                     }
-                    let block_slice = &arena.decls[span.types_start as usize..span.recs_end as usize];
+                    let block_slice =
+                        &arena.decls[span.types_start as usize..span.recs_end as usize];
                     let any_unsafe = block_slice.iter().any(is_decl_unsafe);
                     if any_unsafe {
                         match policy {
@@ -730,7 +908,15 @@ impl<'a> ProgramView<'a> {
                                 ));
                             }
                             CheckPolicy::OleanLibrary => {
-                                unsafe_skipped += block_slice.len();
+                                for bd in block_slice {
+                                    register_name(
+                                        arena,
+                                        &mut self.by_name,
+                                        bd.name(),
+                                        SKIPPED_UNSAFE,
+                                    )?;
+                                }
+                                wave_unsafe_skipped += block_slice.len();
                                 decl_idx = span.recs_end as usize;
                                 block_idx += 1;
                                 continue;
@@ -738,20 +924,29 @@ impl<'a> ProgramView<'a> {
                         }
                     }
 
-                    let group_id = groups.len() as u32;
-                    let group_first = decls.len() as u32;
+                    let group_id = self.groups.len() as u32;
+                    let group_first = self.decls.len() as u32;
                     for raw_idx in span.types_start..span.recs_end {
                         let d = &arena.decls[raw_idx as usize];
                         let name = d.name();
-                        let new_id = decls.len() as u32;
-                        register_name(&mut seen_names, &mut by_name, name, new_id)?;
+                        let new_id = self.decls.len() as u32;
+                        register_name(arena, &mut self.by_name, name, new_id)?;
                         let entry = match d {
                             Decl::Inductive(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(arena, info.name, &info.level_params, info.ty)?;
-                                let params = intern_name_list(&mut lists, &info.level_params);
-                                let ind_id = inds.len() as u32;
-                                inds.push(IndEntry {
+                                let ty = check_decl_root_expr(
+                                    arena,
+                                    info.name,
+                                    &info.level_params,
+                                    info.ty,
+                                )?;
+                                let params = intern_name_list(
+                                    &mut self.lists,
+                                    &mut lvl_buf,
+                                    &info.level_params,
+                                );
+                                let ind_id = self.inds.len() as u32;
+                                self.inds.push(IndEntry {
                                     params: info.num_params,
                                     indices: info.num_indices,
                                     nested: info.num_nested,
@@ -770,10 +965,19 @@ impl<'a> ProgramView<'a> {
                             }
                             Decl::Constructor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(arena, info.name, &info.level_params, info.ty)?;
-                                let params = intern_name_list(&mut lists, &info.level_params);
-                                let ctor_id = ctors.len() as u32;
-                                ctors.push(CtorEntry {
+                                let ty = check_decl_root_expr(
+                                    arena,
+                                    info.name,
+                                    &info.level_params,
+                                    info.ty,
+                                )?;
+                                let params = intern_name_list(
+                                    &mut self.lists,
+                                    &mut lvl_buf,
+                                    &info.level_params,
+                                );
+                                let ctor_id = self.ctors.len() as u32;
+                                self.ctors.push(CtorEntry {
                                     induct: info.indep_ind.0,
                                     idx: info.cidx,
                                     params: info.num_params,
@@ -789,8 +993,17 @@ impl<'a> ProgramView<'a> {
                             }
                             Decl::Recursor(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
-                                let ty = check_decl_root_expr(arena, info.name, &info.level_params, info.ty)?;
-                                let params = intern_name_list(&mut lists, &info.level_params);
+                                let ty = check_decl_root_expr(
+                                    arena,
+                                    info.name,
+                                    &info.level_params,
+                                    info.ty,
+                                )?;
+                                let params = intern_name_list(
+                                    &mut self.lists,
+                                    &mut lvl_buf,
+                                    &info.level_params,
+                                );
                                 let mut rules = Vec::with_capacity(info.rules.len());
                                 for rule in info.rules.iter() {
                                     let rhs = check_decl_root_expr(
@@ -805,8 +1018,8 @@ impl<'a> ProgramView<'a> {
                                         rhs,
                                     });
                                 }
-                                let rec_id = recs.len() as u32;
-                                recs.push(RecEntry {
+                                let rec_id = self.recs.len() as u32;
+                                self.recs.push(RecEntry {
                                     params: info.num_params,
                                     indices: info.num_indices,
                                     motives: info.num_motives,
@@ -834,14 +1047,14 @@ impl<'a> ProgramView<'a> {
                                 ));
                             }
                         };
-                        decls.push(entry);
+                        self.decls.push(entry);
                     }
-                    let group_end = decls.len() as u32;
-                    groups.push(Group {
+                    let group_end = self.decls.len() as u32;
+                    self.groups.push(Group {
                         first: group_first,
                         end: group_end,
                     });
-                    inductive_block_count += 1;
+                    wave_inductive_blocks += 1;
                     decl_idx = span.recs_end as usize;
                     block_idx += 1;
                     continue;
@@ -859,11 +1072,11 @@ impl<'a> ProgramView<'a> {
                     if well_known.is_decline_axiom(*name) {
                         match policy {
                             CheckPolicy::StrictArena => {
-                                first_decline = Some(*name);
+                                self.first_decline = Some(*name);
                                 break;
                             }
                             CheckPolicy::OleanLibrary => {
-                                trust_axioms += 1;
+                                wave_trust_axioms += 1;
                             }
                         }
                     }
@@ -876,26 +1089,27 @@ impl<'a> ProgramView<'a> {
                                 ));
                             }
                             CheckPolicy::OleanLibrary => {
-                                unsafe_skipped += 1;
+                                register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                                wave_unsafe_skipped += 1;
                                 decl_idx += 1;
                                 continue;
                             }
                         }
                     }
-                    let new_id = decls.len() as u32;
-                    register_name(&mut seen_names, &mut by_name, *name, new_id)?;
+                    let new_id = self.decls.len() as u32;
+                    register_name(arena, &mut self.by_name, *name, new_id)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let params = intern_name_list(&mut lists, level_params);
-                    let group_id = groups.len() as u32;
-                    decls.push(DeclEntry {
+                    let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+                    let group_id = self.groups.len() as u32;
+                    self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
                         kind: DeclKind::Axiom,
                         group: group_id,
                     });
-                    groups.push(Group {
+                    self.groups.push(Group {
                         first: new_id,
                         end: new_id + 1,
                     });
@@ -924,24 +1138,52 @@ impl<'a> ProgramView<'a> {
                             ));
                         }
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Unsafe) => {
-                            unsafe_skipped += 1;
+                            register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                            wave_unsafe_skipped += 1;
                             decl_idx += 1;
                             continue;
                         }
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Partial) => {
                             if is_compiler_partial(arena, d) {
+                                let pidx = self.compiler_partials.len() as u32;
+                                if pidx >= PARTIAL_BIT {
+                                    return Err(V2Error::invalid(
+                                        "TOO_MANY_DECLS",
+                                        "compiler partial count exceeds 31-bit capacity",
+                                    ));
+                                }
+                                register_name(
+                                    arena,
+                                    &mut self.by_name,
+                                    *name,
+                                    PARTIAL_BIT | pidx,
+                                )?;
+                                check_dup_level_params(arena, *name, level_params)?;
+                                let ty_src =
+                                    check_decl_root_expr(arena, *name, level_params, *ty)?;
+                                let val_src =
+                                    check_decl_root_expr(arena, *name, level_params, *val)?;
+                                let params =
+                                    intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+                                self.compiler_partials.push(DeclEntry {
+                                    name: name.0,
+                                    params,
+                                    ty: ty_src,
+                                    kind: DeclKind::Opaque(val_src),
+                                    group: u32::MAX,
+                                });
                                 decl_idx += 1;
                                 continue;
                             }
                         }
                         (CheckPolicy::OleanLibrary, DefinitionSafety::Safe) => {}
                     }
-                    let new_id = decls.len() as u32;
-                    register_name(&mut seen_names, &mut by_name, *name, new_id)?;
+                    let new_id = self.decls.len() as u32;
+                    register_name(arena, &mut self.by_name, *name, new_id)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
-                    let params = intern_name_list(&mut lists, level_params);
+                    let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
                     let kind = if *safety == DefinitionSafety::Partial {
                         DeclKind::Opaque(val_src)
                     } else {
@@ -955,15 +1197,15 @@ impl<'a> ProgramView<'a> {
                             height,
                         }
                     };
-                    let group_id = groups.len() as u32;
-                    decls.push(DeclEntry {
+                    let group_id = self.groups.len() as u32;
+                    self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
                         kind,
                         group: group_id,
                     });
-                    groups.push(Group {
+                    self.groups.push(Group {
                         first: new_id,
                         end: new_id + 1,
                     });
@@ -975,21 +1217,21 @@ impl<'a> ProgramView<'a> {
                     val,
                     all: _,
                 } => {
-                    let new_id = decls.len() as u32;
-                    register_name(&mut seen_names, &mut by_name, *name, new_id)?;
+                    let new_id = self.decls.len() as u32;
+                    register_name(arena, &mut self.by_name, *name, new_id)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
-                    let params = intern_name_list(&mut lists, level_params);
-                    let group_id = groups.len() as u32;
-                    decls.push(DeclEntry {
+                    let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+                    let group_id = self.groups.len() as u32;
+                    self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
                         kind: DeclKind::Thm(val_src),
                         group: group_id,
                     });
-                    groups.push(Group {
+                    self.groups.push(Group {
                         first: new_id,
                         end: new_id + 1,
                     });
@@ -1011,27 +1253,28 @@ impl<'a> ProgramView<'a> {
                                 ));
                             }
                             CheckPolicy::OleanLibrary => {
-                                unsafe_skipped += 1;
+                                register_name(arena, &mut self.by_name, *name, SKIPPED_UNSAFE)?;
+                                wave_unsafe_skipped += 1;
                                 decl_idx += 1;
                                 continue;
                             }
                         }
                     }
-                    let new_id = decls.len() as u32;
-                    register_name(&mut seen_names, &mut by_name, *name, new_id)?;
+                    let new_id = self.decls.len() as u32;
+                    register_name(arena, &mut self.by_name, *name, new_id)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                     let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
-                    let params = intern_name_list(&mut lists, level_params);
-                    let group_id = groups.len() as u32;
-                    decls.push(DeclEntry {
+                    let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+                    let group_id = self.groups.len() as u32;
+                    self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
                         kind: DeclKind::Opaque(val_src),
                         group: group_id,
                     });
-                    groups.push(Group {
+                    self.groups.push(Group {
                         first: new_id,
                         end: new_id + 1,
                     });
@@ -1042,20 +1285,20 @@ impl<'a> ProgramView<'a> {
                     ty,
                     kind,
                 } => {
-                    let new_id = decls.len() as u32;
-                    register_name(&mut seen_names, &mut by_name, *name, new_id)?;
+                    let new_id = self.decls.len() as u32;
+                    register_name(arena, &mut self.by_name, *name, new_id)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let params = intern_name_list(&mut lists, level_params);
-                    let group_id = groups.len() as u32;
-                    decls.push(DeclEntry {
+                    let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+                    let group_id = self.groups.len() as u32;
+                    self.decls.push(DeclEntry {
                         name: name.0,
                         params,
                         ty: ty_src,
                         kind: DeclKind::Quot(*kind),
                         group: group_id,
                     });
-                    groups.push(Group {
+                    self.groups.push(Group {
                         first: new_id,
                         end: new_id + 1,
                     });
@@ -1070,66 +1313,133 @@ impl<'a> ProgramView<'a> {
             decl_idx += 1;
         }
 
-        if first_decline.is_none() && block_idx != arena.inductive_blocks.len() {
+        if self.first_decline.is_none() && block_idx != arena.inductive_blocks.len() {
             return Err(V2Error::invalid(
                 "UNCONSUMED_IND_BLOCK",
                 "inductive block span did not align with declaration stream",
             ));
         }
 
-        let mut extra_theorems = Vec::with_capacity(arena.extra_theorems.len());
-        if first_decline.is_none() {
-            for td in &arena.extra_theorems {
-                if let Decl::Theorem {
-                    name,
-                    level_params,
-                    ty,
-                    val,
-                    all: _,
-                } = td
-                {
-                    check_dup_level_params(arena, *name, level_params)?;
-                    let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
-                    let params = intern_name_list(&mut lists, level_params);
-                    extra_theorems.push(DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_src,
-                        kind: DeclKind::Thm(val_src),
-                        group: groups.len() as u32,
-                    });
-                }
-            }
-        }
+        self.unsafe_skipped += wave_unsafe_skipped;
+        self.trust_axioms += wave_trust_axioms;
+        self.inductive_block_count += wave_inductive_blocks;
+        self.synced_decls = arena.decls.len();
+        self.synced_blocks = block_idx;
 
-        Ok(Self {
-            arena,
-            exprs,
-            uses,
-            lets,
-            projs,
-            nat64s,
-            big: &arena.cold_bignats,
-            strings: &arena.cold_strings,
-            levels: &arena.levels,
-            lists,
-            decls,
-            inds,
-            ctors,
-            recs,
-            groups,
-            by_name,
-            extra_theorems,
-            first_decline,
-            unsafe_skipped,
-            trust_axioms,
-            inductive_block_count,
-            well_known,
-            type_anns,
+        Ok(SyncWaveDelta {
+            groups_start,
+            partials_start,
+            unsafe_skipped: wave_unsafe_skipped,
+            trust_axioms: wave_trust_axioms,
+            inductive_blocks: wave_inductive_blocks,
         })
     }
 
+    pub(crate) fn translate_theorem_decl(&mut self, arena: &GlobalArena, td: &Decl) -> R<DeclEntry> {
+        let Decl::Theorem {
+            name,
+            level_params,
+            ty,
+            val,
+            all: _,
+        } = td
+        else {
+            return Err(V2Error::invalid(
+                "INVALID_EXTRA_THEOREM",
+                format!(
+                    "expected Theorem declaration, got {}",
+                    format_name(arena, td.name())
+                ),
+            ));
+        };
+        check_dup_level_params(arena, *name, level_params)?;
+        let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
+        let val_src = check_decl_root_expr(arena, *name, level_params, *val)?;
+        let mut lvl_buf: Vec<u32> = Vec::with_capacity(level_params.len());
+        let params = intern_name_list(&mut self.lists, &mut lvl_buf, level_params);
+        Ok(DeclEntry {
+            name: name.0,
+            params,
+            ty: ty_src,
+            kind: DeclKind::Thm(val_src),
+            group: self.groups.len() as u32,
+        })
+    }
+
+    pub(crate) fn checkpoint(&self) -> OwnedCheckpoint {
+        OwnedCheckpoint {
+            exprs_len: self.exprs.len(),
+            lets_len: self.lets.len(),
+            projs_len: self.projs.len(),
+            nat64s_len: self.nat64s.len(),
+            lists: self.lists.checkpoint(),
+        }
+    }
+
+    pub(crate) fn rollback_ephemeral(&mut self, ckpt: OwnedCheckpoint) {
+        self.exprs.truncate(ckpt.exprs_len);
+        if self.exprs.capacity() > self.exprs.len().saturating_mul(2).saturating_add(262_144) {
+            self.exprs.shrink_to(self.exprs.len() + 65_536);
+        }
+        self.lets.truncate(ckpt.lets_len);
+        if self.lets.capacity() > self.lets.len().saturating_mul(2).saturating_add(16_384) {
+            self.lets.shrink_to(self.lets.len() + 4_096);
+        }
+        self.projs.truncate(ckpt.projs_len);
+        if self.projs.capacity() > self.projs.len().saturating_mul(2).saturating_add(16_384) {
+            self.projs.shrink_to(self.projs.len() + 4_096);
+        }
+        self.nat64s.truncate(ckpt.nat64s_len);
+        if self.nat64s.capacity() > self.nat64s.len().saturating_mul(2).saturating_add(4_096) {
+            self.nat64s.shrink_to(self.nat64s.len() + 1_024);
+        }
+        self.lists.rollback(ckpt.lists);
+        self.synced_exprs = ckpt.exprs_len;
+    }
+
+    pub(crate) fn freeze(&mut self) {
+        self.lists.freeze();
+        self.lets.shrink_to_fit();
+        self.projs.shrink_to_fit();
+        self.nat64s.shrink_to_fit();
+        self.groups.shrink_to_fit();
+    }
+
+    pub(crate) fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
+        let uses: Cow<'a, [u16]> = if arena.expr_uses.len() == self.exprs.len() {
+            Cow::Borrowed(&arena.expr_uses)
+        } else {
+            Cow::Owned(compute_uses_fallback(
+                &self.exprs,
+                &self.lets,
+                &arena.levels,
+                &self.lists,
+            ))
+        };
+        let well_known = WellKnownNames::from_arena(arena);
+        let type_anns = [
+            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
+        ];
+        ProgramView {
+            owned: self,
+            arena,
+            exprs: &self.exprs,
+            decls: &self.decls,
+            by_name: &self.by_name,
+            uses,
+            big: &arena.cold_bignats,
+            strings: &arena.cold_strings,
+            levels: &arena.levels,
+            well_known,
+            type_anns,
+        }
+    }
+}
+
+impl<'a> ProgramView<'a> {
     #[inline(always)]
     pub(crate) fn expr(&self, e: E) -> SrcExpr {
         self.exprs[e as usize]
@@ -1138,7 +1448,7 @@ impl<'a> ProgramView<'a> {
     #[inline(always)]
     pub(crate) fn get(&self, n: Name) -> Option<DeclEntry> {
         let idx = *self.by_name.get(n as usize)?;
-        if idx == u32::MAX {
+        if idx >= PARTIAL_BIT {
             None
         } else {
             Some(self.decls[idx as usize])

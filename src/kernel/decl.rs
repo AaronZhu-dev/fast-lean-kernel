@@ -2666,14 +2666,14 @@ struct ElidedDepChunk {
 /// an earlier `Decl::Axiom` to a `Decl::Theorem` (or adds a re-exported `extra_theorem` proof
 /// body) that transitively references an already-stripped earlier theorem (`A -> ... -> T -> A`).
 #[derive(Default)]
-struct ElidedProofDepGraph {
+pub(crate) struct ElidedProofDepGraph {
     heads: Vec<u32>,
     chunks: Vec<ElidedDepChunk>,
     pool: Vec<u32>,
 }
 
 impl ElidedProofDepGraph {
-    fn record_theorem_vals(
+    pub(crate) fn record_theorem_vals(
         &mut self,
         arena: &GlobalArena,
         slots: &[usize],
@@ -4045,7 +4045,7 @@ fn check_materialized_theorem<'a>(
     )
 }
 
-fn check_wave_theorem_cycles(
+pub(crate) fn check_wave_theorem_cycles(
     arena: &GlobalArena,
     wave_decl_start: usize,
     materialized_theorem_slots: &[usize],
@@ -4196,7 +4196,7 @@ fn run_wave_cycle_dfs(
 /// Matches `DeclDag` and `topo_sort_olean_arena`, which treat each `InductiveBlockSpan`
 /// as one indivisible node whose internal references (e.g. `Nat.rec` referencing `Nat.rec`
 /// or `Nat.succ` referencing `Nat`) are legal intra-block recursion, not theorem cycles.
-fn decl_unit_span(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
+pub(crate) fn decl_unit_span(arena: &GlobalArena, decl_idx: usize) -> (usize, usize, bool) {
     let pos = arena
         .inductive_blocks
         .partition_point(|s| (s.types_start as usize) <= decl_idx);
@@ -4785,7 +4785,7 @@ fn execute_dag_with_upgrades(
 /// base/delta units (treating each `InductiveBlockSpan` as one atomic unit, matching full
 /// `topo_sort_olean_arena` semantics so legal intra-block recursion like `Nat.rec` is allowed
 /// while inter-unit cycles through constructors/recursors or mutual re-exports are rejected).
-fn check_reexport_and_upgrade_cycles(
+pub(crate) fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
     upgraded_base_indices: &[usize],
     extra_theorems: &[Decl],
@@ -4893,7 +4893,7 @@ fn check_reexport_and_upgrade_cycles(
     Ok(())
 }
 
-fn validate_extra_theorems_against_arena(
+pub(crate) fn validate_extra_theorems_against_arena(
     arena: &GlobalArena,
     extra_theorems: &[Decl],
     max_slot: usize,
@@ -5045,7 +5045,7 @@ fn check_reexported_theorem<'a>(
 }
 
 #[inline]
-fn map_kernel_outcome(
+pub(crate) fn map_kernel_outcome(
     arena: &GlobalArena,
     name: NameId,
     res: Result<(), KernelError>,
@@ -5497,7 +5497,7 @@ fn check_inductive_span_parallel<'a>(
 }
 
 #[inline]
-fn prefix_decl_name(err: &mut KernelError, name: &str) {
+pub(crate) fn prefix_decl_name(err: &mut KernelError, name: &str) {
     let tag = format!("[decl={name}] ");
     if !err.detail.starts_with(&tag) {
         err.detail = format!("{tag}{}", err.detail);
@@ -5581,7 +5581,7 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
     false
 }
 
-fn check_header_without_dup(
+pub(crate) fn check_header_without_dup(
     arena: &GlobalArena,
     name: NameId,
     level_params: &[NameId],
