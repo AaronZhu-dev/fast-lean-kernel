@@ -6,7 +6,7 @@ use num_traits::ToPrimitive;
 use rustc_hash::FxHashMap;
 
 use crate::arena::intern::NativeNatBinOp;
-use crate::arena::scratch::{hash_key, GenMap, Prehashed, NbeArena, SMALL_NAT_COUNT};
+use crate::arena::scratch::{GenMap, Prehashed, NbeArena, SMALL_NAT_COUNT};
 use crate::kernel::expr_pool::{ExprPool, SCRATCH_EXPR_BIT};
 use crate::kernel::nat_fast::{
     big_rem_u64, big_shr_to_u128, big_shr_to_u64, big_to_u128, gcd_big_ref, gcd_u64,
@@ -698,6 +698,26 @@ impl InternMarks {
             self.blocks = Vec::new();
         }
     }
+}
+
+// The immutable indices need only a 16-bit filter. Mix full-width
+// handles directly, with no intermediate tuple hasher. Always compare
+// the arena node on a tag match, including at maximum table capacity.
+#[inline(always)]
+fn intern_tag(word: u64) -> u16 {
+    let mixed = (word ^ (word >> 32)).wrapping_mul(0xd6e8_feb8_6659_fd93);
+    (mixed >> 48) as u16
+}
+
+#[inline(always)]
+fn pair_tag(a: u32, b: u32) -> u16 {
+    intern_tag((u64::from(a) << 32) | u64::from(b))
+}
+
+#[inline(always)]
+fn triple_tag(a: u32, b: u32, c: u32) -> u16 {
+    let pair = (u64::from(a) << 32) | u64::from(b);
+    intern_tag(pair ^ u64::from(c).wrapping_mul(0x9e37_79b9_7f4a_7c15))
 }
 
 /// Index immutable NbE nodes by handle. The low 16 hash bits suffice to
@@ -1907,24 +1927,24 @@ fn alloc_val_mode<const INTERN: bool>(tc: &mut TcState<'_>, v: NbeVal) -> ValId 
 pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
     let tables = &mut tc.scratch.nbe_intern;
     let (table, hash) = match v {
-        NbeVal::Sort(lvl) => (&mut tables.sort_intern, hash_key(&lvl)),
+        NbeVal::Sort(lvl) => (&mut tables.sort_intern, intern_tag(u64::from(lvl.0))),
         NbeVal::LitNatSmall(n) => {
             if n < SMALL_NAT_COUNT as u64 {
                 return tc.nbe.alloc_small_nat(n);
             }
-            (&mut tables.nat_small_intern, hash_key(&n))
+            (&mut tables.nat_small_intern, intern_tag(n))
         }
         NbeVal::ConstLazy { name, levels, spine } => {
-            (&mut tables.const_intern, hash_key(&(name, levels, spine)))
+            (&mut tables.const_intern, triple_tag(name.0, levels.0, spine.0))
         }
         NbeVal::Lam { expr, env, lsubst } => {
-            (&mut tables.lam_intern, hash_key(&(expr, env, lsubst)))
+            (&mut tables.lam_intern, triple_tag(expr.0, env.0, lsubst.0))
         }
         NbeVal::Pi { expr, env, lsubst } => {
-            (&mut tables.pi_intern, hash_key(&(expr, env, lsubst)))
+            (&mut tables.pi_intern, triple_tag(expr.0, env.0, lsubst.0))
         }
-        NbeVal::NeutralFVar { fvar, spine } => (&mut tables.fvar_intern, hash_key(&(fvar, spine))),
-        NbeVal::NeutralBVar { idx, spine } => (&mut tables.bvar_intern, hash_key(&(idx, spine))),
+        NbeVal::NeutralFVar { fvar, spine } => (&mut tables.fvar_intern, pair_tag(fvar.0, spine.0)),
+        NbeVal::NeutralBVar { idx, spine } => (&mut tables.bvar_intern, pair_tag(idx, spine.0)),
         // Forcing can overwrite a thunk in place. Keep its original key.
         NbeVal::Thunk { expr, env, lsubst, alloc_delta } => {
             if alloc_delta != DeltaMode::Off {
@@ -1953,7 +1973,7 @@ pub(crate) fn intern_val(tc: &mut TcState<'_>, v: NbeVal) -> ValId {
     };
     let (id, fresh) = table.intern(
         &mut tc.nbe,
-        hash as u16,
+        hash,
         |arena, id| *arena.get_val(id) == v,
         |arena| arena.alloc_val(v),
     );
@@ -1976,7 +1996,7 @@ pub(crate) fn intern_env(tc: &mut TcState<'_>, val: ValId, prev: EnvId, len: u32
     let tables = &mut tc.scratch.nbe_intern;
     let (id, fresh) = tables.env_intern.intern(
         &mut tc.nbe,
-        hash_key(&(val, prev)) as u16,
+        pair_tag(val.0, prev.0),
         |arena, id| {
             let node = arena.get_env(id);
             node.val == val && node.prev == prev
@@ -2002,7 +2022,7 @@ pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> S
     let tables = &mut tc.scratch.nbe_intern;
     let (id, fresh) = tables.spine_intern.intern(
         &mut tc.nbe,
-        hash_key(&(arg, prev)) as u16,
+        pair_tag(arg.0, prev.0),
         |arena, id| {
             let node = arena.get_spine(id);
             node.arg == arg && node.prev == prev
