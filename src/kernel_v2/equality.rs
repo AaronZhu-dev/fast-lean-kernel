@@ -314,6 +314,7 @@ impl Check<'_> {
             }
             return self.eq_args(a, b).map(Some);
         }
+        let saved_steps = self.steps;
         let saved_depth = self.depth;
         self.budget = self.steps + 3072;
         let res = if congr {
@@ -326,7 +327,13 @@ impl Check<'_> {
         self.depth = saved_depth;
         match res {
             Ok(v) if !expired => Ok(Some(v)),
-            Ok(_) | Err(V2Error::BudgetExhausted) => Ok(None),
+            Ok(_) | Err(V2Error::BudgetExhausted) => {
+                // Abandoned speculation did not advance the outer comparison; charge a
+                // bounded slice so one failed trial cannot trip `steps >= 3072`, while
+                // repeated failed trials still escalate to `compute()` promptly.
+                self.steps = saved_steps.saturating_add(256);
+                Ok(None)
+            }
             Err(e) => Err(e),
         }
     }
@@ -358,6 +365,35 @@ impl Check<'_> {
         self.prop(ty)
     }
 
+    #[inline]
+    fn arg_pair_cost(&self, x: V, y: V) -> u8 {
+        if self.is_scalar(x) || self.is_scalar(y) {
+            return 0;
+        }
+        match (self.node(self.head(x)), self.node(self.head(y))) {
+            (Val::Const(nx, _), Val::Const(ny, _))
+                if nx != ny
+                    && self.p.ctor(nx).is_some()
+                    && self.p.ctor(ny).is_some() =>
+            {
+                return 0;
+            }
+            _ => {}
+        }
+        let px = self.is_pure_nat_val(x);
+        let py = self.is_pure_nat_val(y);
+        if px && py {
+            return 1;
+        }
+        if px || py {
+            return 2;
+        }
+        if self.delta_height(x).is_none() && self.delta_height(y).is_none() {
+            return 3;
+        }
+        4
+    }
+
     fn eq_args(&mut self, a: V, b: V) -> R<bool> {
         let f = self.head(a);
         let g = self.head(b);
@@ -374,14 +410,62 @@ impl Check<'_> {
                 _ => return Ok(false),
             }
         }
+        if n <= 1 {
+            if n == 1 {
+                let x = self.slice(a)[0];
+                let y = self.slice(b)[0];
+                if x != y && !self.proof_argument(x)? && !self.eq(x, y)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        }
+        // Collect differing non-proof argument pairs and check cheaper/refutable ones first.
+        let mut inline_pairs = [(0u8, 0u32, 0u32); 8];
+        let mut inline_len = 0usize;
+        let mut heap_pairs: Vec<(u8, V, V)> = Vec::new();
         for i in 0..n {
             let x = self.slice(a)[i];
             let y = self.slice(b)[i];
             if x == y || self.proof_argument(x)? {
                 continue;
             }
-            if !self.eq(x, y)? {
-                return Ok(false);
+            let cost = self.arg_pair_cost(x, y);
+            if heap_pairs.is_empty() && inline_len < inline_pairs.len() {
+                inline_pairs[inline_len] = (cost, x, y);
+                inline_len += 1;
+            } else {
+                if heap_pairs.is_empty() {
+                    heap_pairs.reserve(n);
+                    heap_pairs.extend_from_slice(&inline_pairs[..inline_len]);
+                }
+                heap_pairs.push((cost, x, y));
+            }
+        }
+        if heap_pairs.is_empty() {
+            if inline_len >= 2 {
+                // Insertion sort on tiny inline slice (<= 8 elements).
+                for i in 1..inline_len {
+                    let key = inline_pairs[i];
+                    let mut j = i;
+                    while j > 0 && inline_pairs[j - 1].0 > key.0 {
+                        inline_pairs[j] = inline_pairs[j - 1];
+                        j -= 1;
+                    }
+                    inline_pairs[j] = key;
+                }
+            }
+            for &(_, x, y) in &inline_pairs[..inline_len] {
+                if !self.eq(x, y)? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            heap_pairs.sort_by_key(|&(cost, _, _)| cost);
+            for (_, x, y) in heap_pairs {
+                if !self.eq(x, y)? {
+                    return Ok(false);
+                }
             }
         }
         Ok(true)
@@ -590,8 +674,7 @@ impl Check<'_> {
             let (ha, hb) = (self.delta_height(a), self.delta_height(b));
             let na = self.numeric(a);
             let nb = self.numeric(b);
-            if na
-                && nb
+            if (na || nb)
                 && !observed
                 && self.steps >= 3072
                 && self.budget == u64::MAX
@@ -622,7 +705,7 @@ impl Check<'_> {
             }
 
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-            if na && closed {
+            if na && closed && self.is_pure_nat_operands(a) {
                 if let Some(v) = self.reduce_nat(a)? {
                     if v != a {
                         a = v;
@@ -630,7 +713,7 @@ impl Check<'_> {
                     }
                 }
             }
-            if nb && closed {
+            if nb && closed && self.is_pure_nat_operands(b) {
                 if let Some(v) = self.reduce_nat(b)? {
                     if v != b {
                         b = v;
@@ -969,7 +1052,7 @@ impl Check<'_> {
                             continue 'compare;
                         }
                         let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-                        if na && closed {
+                        if na && closed && self.is_pure_nat_operands(a) {
                             if let Some(v) = self.reduce_nat(a)? {
                                 if v != a {
                                     a = v;
@@ -977,7 +1060,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        if nb && closed {
+                        if nb && closed && self.is_pure_nat_operands(b) {
                             if let Some(v) = self.reduce_nat(b)? {
                                 if v != b {
                                     b = v;

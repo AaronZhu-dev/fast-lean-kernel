@@ -502,6 +502,16 @@ impl Check<'_> {
                         return Ok(Some(res));
                     }
                 }
+                // `Nat.add a b` is structurally recursive on `b`: when `a` is not a pure
+                // literal/arithmetic term and `b` is a small pure literal (`<= 16`), prefer
+                // lazy delta unfolding so `whnf` never strictly forces an expensive `a`.
+                if op == NatOp::Add && !self.is_pure_nat_val(a) && self.is_pure_nat_val(b) {
+                    if let Some(y) = self.number(b)? {
+                        if matches!(self.node(y), Val::Small(k) if k <= 16) {
+                            return Ok(None);
+                        }
+                    }
+                }
                 let Some(x) = self.number(a)? else {
                     return Ok(None);
                 };
@@ -536,6 +546,232 @@ impl Check<'_> {
         }
         self.decl(name)?;
         Ok(self.v(Val::Const(name, us)))
+    }
+
+    /// Returns `true` if `v` is a closed numeric/struct literal or non-recursive arithmetic
+    /// expression containing no `DeclKind::Rec` (or free locals/lambdas). Used in `equality.rs`
+    /// to avoid eagerly forcing expensive recursive operands into `Nat` literals before
+    /// trying cheap delta unfolding (e.g., `Nat.add (slow + 1) (1 + 0)`).
+    pub(crate) fn is_pure_nat_val(&self, root: V) -> bool {
+        enum Work {
+            Val(V),
+            Src(super::source::E),
+        }
+
+        let mut cur = root;
+        while let Val::Let(_, _, b) = self.node(cur) {
+            cur = b;
+        }
+        match self.node(cur) {
+            Val::Small(_) | Val::Big(_) | Val::Sort(_) => return true,
+            Val::Local(..) | Val::Lam(..) | Val::Pi(..) | Val::Str(_) => return false,
+            Val::Const(n, _) => {
+                if n == self.prim.zero && n != 0 {
+                    return true;
+                }
+            }
+            Val::App(..) | Val::Proj(..) => {}
+            Val::Let(..) => unreachable!(),
+        }
+
+        let mut stack: [Work; 64] = [const { Work::Val(0) }; 64];
+        let mut sp = 1usize;
+        stack[0] = Work::Val(cur);
+        let mut visited_vals: [V; 32] = [0; 32];
+        let mut visited_vals_len = 0usize;
+        let mut visited_defs: [Name; 24] = [0; 24];
+        let mut visited_defs_len = 0usize;
+        let mut budget = 256usize;
+        let mut def_hops = 0usize;
+
+        while sp > 0 {
+            sp -= 1;
+            if budget == 0 {
+                return false;
+            }
+            budget -= 1;
+
+            match stack[sp] {
+                Work::Val(mut v) => {
+                    while let Val::Let(_, _, b) = self.node(v) {
+                        v = b;
+                    }
+                    if visited_vals[..visited_vals_len].contains(&v) {
+                        continue;
+                    }
+                    if visited_vals_len < visited_vals.len() {
+                        visited_vals[visited_vals_len] = v;
+                        visited_vals_len += 1;
+                    }
+                    match self.node(v) {
+                        Val::Small(_) | Val::Big(_) | Val::Sort(_) => {}
+                        Val::Local(..) | Val::Lam(..) | Val::Pi(..) | Val::Str(_) => return false,
+                        Val::Proj(_, _, x) => {
+                            if sp >= stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Val(x);
+                            sp += 1;
+                        }
+                        Val::Const(n, _) => {
+                            if n == self.prim.zero
+                                || n == self.prim.succ
+                                || self.prim.ops.contains_key(&n)
+                            {
+                                continue;
+                            }
+                            let Some(d) = self.p.get(n) else {
+                                return false;
+                            };
+                            match d.kind {
+                                super::source::DeclKind::Rec(_) => return false,
+                                super::source::DeclKind::Thm(_)
+                                | super::source::DeclKind::Ctor(_)
+                                | super::source::DeclKind::Ind(_)
+                                | super::source::DeclKind::Axiom
+                                | super::source::DeclKind::Opaque(_)
+                                | super::source::DeclKind::Quot(_) => {}
+                                super::source::DeclKind::Def { rhs, .. } => {
+                                    if visited_defs[..visited_defs_len].contains(&n) {
+                                        continue;
+                                    }
+                                    if def_hops >= 24 || sp >= stack.len() {
+                                        return false;
+                                    }
+                                    def_hops += 1;
+                                    if visited_defs_len < visited_defs.len() {
+                                        visited_defs[visited_defs_len] = n;
+                                        visited_defs_len += 1;
+                                    }
+                                    stack[sp] = Work::Src(rhs);
+                                    sp += 1;
+                                }
+                            }
+                        }
+                        Val::App(f, _, _) => {
+                            // Theorem applications are proof fields; skip their arguments.
+                            if let Val::Const(n, _) = self.node(f) {
+                                if matches!(
+                                    self.p.get(n).map(|d| d.kind),
+                                    Some(super::source::DeclKind::Thm(_))
+                                ) {
+                                    continue;
+                                }
+                            }
+                            let args = self.slice(v);
+                            if sp + 1 + args.len() > stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Val(f);
+                            sp += 1;
+                            for &a in args {
+                                stack[sp] = Work::Val(a);
+                                sp += 1;
+                            }
+                        }
+                        Val::Let(..) => unreachable!(),
+                    }
+                }
+                Work::Src(e) => {
+                    let node = self.p.expr(e);
+                    match node.tag() {
+                        super::source::TAG_BVAR
+                        | super::source::TAG_SORT
+                        | super::source::TAG_NAT => {}
+                        super::source::TAG_STR | super::source::TAG_FVAR => return false,
+                        super::source::TAG_PI => {}
+                        super::source::TAG_LAM => {
+                            if sp >= stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Src(node.b());
+                            sp += 1;
+                        }
+                        super::source::TAG_PROJ => {
+                            if sp >= stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Src(node.b());
+                            sp += 1;
+                        }
+                        super::source::TAG_APP => {
+                            if sp + 2 > stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Src(node.a());
+                            stack[sp + 1] = Work::Src(node.b());
+                            sp += 2;
+                        }
+                        super::source::TAG_LET => {
+                            let (_, val_e) = self.p.lets[node.a() as usize];
+                            if sp + 2 > stack.len() {
+                                return false;
+                            }
+                            stack[sp] = Work::Src(val_e);
+                            stack[sp + 1] = Work::Src(node.b());
+                            sp += 2;
+                        }
+                        super::source::TAG_CONST => {
+                            let n = node.a();
+                            if n == self.prim.zero
+                                || n == self.prim.succ
+                                || self.prim.ops.contains_key(&n)
+                            {
+                                continue;
+                            }
+                            let Some(d) = self.p.get(n) else {
+                                return false;
+                            };
+                            match d.kind {
+                                super::source::DeclKind::Rec(_) => return false,
+                                super::source::DeclKind::Thm(_)
+                                | super::source::DeclKind::Ctor(_)
+                                | super::source::DeclKind::Ind(_)
+                                | super::source::DeclKind::Axiom
+                                | super::source::DeclKind::Opaque(_)
+                                | super::source::DeclKind::Quot(_) => {}
+                                super::source::DeclKind::Def { rhs, .. } => {
+                                    if visited_defs[..visited_defs_len].contains(&n) {
+                                        continue;
+                                    }
+                                    if def_hops >= 24 || sp >= stack.len() {
+                                        return false;
+                                    }
+                                    def_hops += 1;
+                                    if visited_defs_len < visited_defs.len() {
+                                        visited_defs[visited_defs_len] = n;
+                                        visited_defs_len += 1;
+                                    }
+                                    stack[sp] = Work::Src(rhs);
+                                    sp += 1;
+                                }
+                            }
+                        }
+                        _ => return false,
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// True iff all operands of a `Nat.succ` or binary `NatOp` application are pure
+    /// non-recursive numeric expressions safe to evaluate before delta-unfolding.
+    #[inline]
+    pub(crate) fn is_pure_nat_operands(&self, v: V) -> bool {
+        let Val::App(f, _, len) = self.node(v) else {
+            return false;
+        };
+        match (self.node(f), len) {
+            (Val::Const(n, 0), 1) if n == self.prim.succ && n != 0 => {
+                self.is_pure_nat_val(self.slice(v)[0])
+            }
+            (Val::Const(n, 0), 2) if self.prim.ops.contains_key(&n) => {
+                let args = self.slice(v);
+                self.is_pure_nat_val(args[0]) && self.is_pure_nat_val(args[1])
+            }
+            _ => false,
+        }
     }
 
     pub(crate) fn expand_literal(&mut self, v: V) -> R<V> {

@@ -3,7 +3,7 @@
 //!
 //! Soundness invariants:
 //! - Only returns concrete `Val::Small` / `Val::Big` or `Bool.true` / `Bool.false`.
-//! - Any unfamiliar, open, stuck, or over-budget term cleanly returns `Ok(None)`,
+//! - Any unfamiliar, open, stuck, erased-proof, or over-budget term cleanly returns `Ok(None)`,
 //!   handing control back to the general checker with zero state pollution.
 //! - Uses `crate::kernel::nat_fast` for big-integer arithmetic and enforces the
 //!   same `MAX_BITS` / `shift_count` / `power_count` limits as `nat.rs`.
@@ -17,8 +17,9 @@ use rustc_hash::FxHashMap as Map;
 
 use super::nat::{power_count, shift_count, NatOp, Primitives, MAX_BITS};
 use super::source::{
-    DeclKind, Name, ProgramView, BVAR_MASK, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64,
-    TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT,
+    DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, NAT_COLD_BIG, NAT_INLINE_U32,
+    NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
+    TAG_PROJ, TAG_SORT,
 };
 use super::{Check, Val, R, V};
 use crate::kernel::nat_fast::{self, NatVal};
@@ -27,7 +28,19 @@ use crate::types::QuotKind;
 type T = u32;
 const KIND: u32 = 3 << 30;
 const ID_MASK: u32 = !KIND;
+/// Immediate unevaluated constant reference (`Name < 2^30`).
+const SYM_TAG: u32 = 1 << 30;
+/// Immediate small natural number (`0..2^30`).
 const NUM_TAG: u32 = 2 << 30;
+/// Immediate evaluated 0-field constructor (`Name < 2^30`, e.g., `Bool.true`, `Nat.zero`, `List.nil`).
+const DATA0_TAG: u32 = 3 << 30;
+/// Marker bit inside `Cell::Evacuated(_, _, id)` indicating the full slot chain was evacuated.
+const COPIED_ALL: u32 = 1 << 31;
+
+const INITIAL_CELL_THRESHOLD: usize = 1 << 20;
+const MAX_GC_GROWTH_STEP: usize = 4 << 20;
+const MAX_LIVE_CELLS: usize = 8_000_000;
+const MAX_CLOSED_CACHE: usize = 16_384;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
 #[derive(Default)]
@@ -86,11 +99,11 @@ impl Fields {
 enum Cell {
     Thunk(E, T),
     Lam(E, T),
-    Const(Name),
     App(T, T),
     Proj(u32, T),
     Data(Name, Fields),
     Slot(T, T),
+    Evacuated(T, T, T),
     Wide(u64),
     Big(u32),
     Saved(u32),
@@ -100,6 +113,8 @@ enum Cell {
     Empty,
 }
 
+const _: () = assert!(std::mem::size_of::<Cell>() == 16);
+
 #[derive(Clone, Copy, Debug)]
 enum Control {
     Atom(T),
@@ -108,7 +123,7 @@ enum Control {
 
 #[derive(Clone, Copy, Debug)]
 enum Need {
-    Memo(T, T),
+    Update,
     Observe(Name),
     Succ,
     Left(NatOp),
@@ -126,10 +141,323 @@ struct Frame {
     update: T,
 }
 
+enum RecFields {
+    Empty,
+    One(T),
+    Packed(Fields),
+}
+
+impl RecFields {
+    #[inline(always)]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Packed(f) => f.len as usize,
+        }
+    }
+}
+
 enum Scalar {
     Small(u64),
     Big(BigUint),
     Bool(bool),
+}
+
+/// Per-worker reusable buffers for `compute()` so repeated scalar observations
+/// (e.g., `grind-ring-5` with 400+ calls) avoid repeated heap alloc/free churn while
+/// releasing any large temporary spike immediately after the call returns.
+pub(crate) struct ComputeScratch {
+    cells: Vec<Cell>,
+    packed: Vec<T>,
+    bigs: Vec<Option<BigUint>>,
+    alt_cells: Vec<Cell>,
+    alt_packed: Vec<T>,
+    alt_bigs: Vec<Option<BigUint>>,
+    saved: Vec<Arc<BigUint>>,
+    args: Vec<T>,
+    frames: Vec<Frame>,
+    closed: Map<E, T>,
+    val_memo: Map<V, T>,
+    mask_cache: Map<E, u32>,
+    /// Direct-mapped L1 cache `(expr_id ^ 1, state)` for `is_erased_src_expr`:
+    /// `0` = empty, `1` = not erased, `2` = erased. Invalidated when `limit` changes.
+    erased_cache: Box<[(u32, u8); 4096]>,
+    erased_limit: u32,
+}
+
+impl Default for ComputeScratch {
+    fn default() -> Self {
+        Self {
+            cells: Vec::new(),
+            packed: Vec::new(),
+            bigs: Vec::new(),
+            alt_cells: Vec::new(),
+            alt_packed: Vec::new(),
+            alt_bigs: Vec::new(),
+            saved: Vec::new(),
+            args: Vec::new(),
+            frames: Vec::new(),
+            closed: Map::default(),
+            val_memo: Map::default(),
+            mask_cache: Map::default(),
+            erased_cache: vec![(0u32, 0u8); 4096]
+                .into_boxed_slice()
+                .try_into()
+                .expect("fixed erased_cache size"),
+            erased_limit: u32::MAX,
+        }
+    }
+}
+
+impl ComputeScratch {
+    fn prepare(&mut self, limit: u32) {
+        self.cells.clear();
+        self.cells.push(Cell::Empty);
+        self.packed.clear();
+        self.bigs.clear();
+        self.alt_cells.clear();
+        self.alt_packed.clear();
+        self.alt_bigs.clear();
+        self.saved.clear();
+        self.args.clear();
+        self.frames.clear();
+        self.closed.clear();
+        self.val_memo.clear();
+        if self.mask_cache.len() > 4_096 {
+            self.mask_cache.clear();
+        }
+        if self.erased_limit != limit {
+            self.erased_cache.fill((0, 0));
+            self.erased_limit = limit;
+        }
+    }
+
+    fn reset_and_shrink(&mut self) {
+        self.cells.clear();
+        if self.cells.capacity() > 65_536 {
+            self.cells = Vec::new();
+        }
+        self.packed.clear();
+        if self.packed.capacity() > 65_536 {
+            self.packed = Vec::new();
+        }
+        self.bigs.clear();
+        if self.bigs.capacity() > 1_024 {
+            self.bigs = Vec::new();
+        }
+        self.alt_cells.clear();
+        if self.alt_cells.capacity() > 65_536 {
+            self.alt_cells = Vec::new();
+        }
+        self.alt_packed.clear();
+        if self.alt_packed.capacity() > 65_536 {
+            self.alt_packed = Vec::new();
+        }
+        self.alt_bigs.clear();
+        if self.alt_bigs.capacity() > 1_024 {
+            self.alt_bigs = Vec::new();
+        }
+        self.saved.clear();
+        if self.saved.capacity() > 256 {
+            self.saved = Vec::new();
+        }
+        self.args.clear();
+        if self.args.capacity() > 4_096 {
+            self.args = Vec::new();
+        }
+        self.frames.clear();
+        if self.frames.capacity() > 4_096 {
+            self.frames = Vec::new();
+        }
+        if self.closed.capacity() > 4_096 {
+            self.closed = Map::default();
+        } else {
+            self.closed.clear();
+        }
+        if self.val_memo.capacity() > 4_096 {
+            self.val_memo = Map::default();
+        } else {
+            self.val_memo.clear();
+        }
+        if self.mask_cache.capacity() > 8_192 {
+            self.mask_cache = Map::default();
+        }
+    }
+}
+
+fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -> u32 {
+    let uses = p.uses[e as usize];
+    if (uses & HIGH_USE) == 0 {
+        return u32::from(uses & !HIGH_USE & !OPEN_LEVELS);
+    }
+    if depth == 0 {
+        return u32::MAX;
+    }
+    if let Some(&m) = cache.get(&e) {
+        return m;
+    }
+    let node = p.expr(e);
+    let bound = |m: u32| if m == u32::MAX { m } else { m >> 1 };
+    let r = match node.tag() {
+        TAG_BVAR => {
+            if node.b() < 31 {
+                1u32 << node.b()
+            } else {
+                u32::MAX
+            }
+        }
+        TAG_APP => {
+            refined_mask(p, cache, node.a(), depth - 1)
+                | refined_mask(p, cache, node.b(), depth - 1)
+        }
+        TAG_PROJ => refined_mask(p, cache, node.b(), depth - 1),
+        TAG_LAM | TAG_PI => {
+            refined_mask(p, cache, node.a(), depth - 1)
+                | bound(refined_mask(p, cache, node.b(), depth - 1))
+        }
+        TAG_LET => {
+            let (ty, val) = p.lets[node.a() as usize];
+            refined_mask(p, cache, ty, depth - 1)
+                | refined_mask(p, cache, val, depth - 1)
+                | bound(refined_mask(p, cache, node.b(), depth - 1))
+        }
+        _ => 0,
+    };
+    if cache.len() < 4_096 {
+        cache.insert(e, r);
+    }
+    r
+}
+
+struct GcState<'a> {
+    old_cells: &'a mut [Cell],
+    old_packed: &'a [T],
+    old_bigs: &'a mut [Option<BigUint>],
+    new_cells: Vec<Cell>,
+    new_packed: Vec<T>,
+    new_bigs: Vec<Option<BigUint>>,
+    new_big_bytes: usize,
+}
+
+impl GcState<'_> {
+    #[inline]
+    fn evacuate(&mut self, mut cur: T) -> T {
+        while (cur & KIND) == 0 && cur != 0 {
+            if let Cell::Alias(next) = self.old_cells[cur as usize] {
+                cur = next;
+            } else {
+                break;
+            }
+        }
+        if cur == 0 || (cur & KIND) != 0 {
+            return cur;
+        }
+        if let Cell::Moved(dst) = self.old_cells[cur as usize] {
+            return dst;
+        }
+        let dst = self.new_cells.len() as T;
+        let cell = self.old_cells[cur as usize];
+        let copied = match cell {
+            Cell::Data(name, fields) => {
+                let f = Fields::append(&mut self.new_packed, fields.slice(self.old_packed));
+                Cell::Data(name, f)
+            }
+            Cell::Big(i) => {
+                let b = self.old_bigs[i as usize].take();
+                if let Some(ref big) = b {
+                    self.new_big_bytes += (big.bits() as usize).div_ceil(8);
+                }
+                let ni = self.new_bigs.len() as u32;
+                self.new_bigs.push(b);
+                Cell::Big(ni)
+            }
+            Cell::Thunk(..)
+            | Cell::Lam(..)
+            | Cell::App(..)
+            | Cell::Proj(..)
+            | Cell::Slot(..)
+            | Cell::Evacuated(..)
+            | Cell::Wide(_)
+            | Cell::Saved(_)
+            | Cell::Alias(_)
+            | Cell::Moved(_)
+            | Cell::Busy
+            | Cell::Empty => cell,
+        };
+        self.old_cells[cur as usize] = Cell::Moved(dst);
+        self.new_cells.push(copied);
+        dst
+    }
+
+    /// Evacuate a `Cell::Slot` lexical environment chain, copying ONLY slots whose bits are
+    /// set in `mask` and truncating dead tails once `mask == 0`.
+    fn copy_env(&mut self, mut env: T, mut mask: u32) -> Option<T> {
+        let mut prev = 0u32;
+        let mut head = 0u32;
+        while mask != 0 && env != 0 {
+            if (env & KIND) != 0 {
+                return None;
+            }
+            let (x, p, id) = match self.old_cells[env as usize] {
+                Cell::Slot(x, p) => {
+                    let id = u32::try_from(self.new_cells.len()).ok()?;
+                    if id > ID_MASK {
+                        return None;
+                    }
+                    self.new_cells.push(Cell::Slot(0, 0));
+                    (x, p, id)
+                }
+                Cell::Evacuated(x, p, id) => (x, p, id),
+                Cell::Thunk(..)
+                | Cell::Lam(..)
+                | Cell::App(..)
+                | Cell::Proj(..)
+                | Cell::Data(..)
+                | Cell::Wide(_)
+                | Cell::Big(_)
+                | Cell::Saved(_)
+                | Cell::Alias(_)
+                | Cell::Moved(_)
+                | Cell::Busy
+                | Cell::Empty => return None,
+            };
+            let idx = id & !COPIED_ALL;
+            if prev == 0 {
+                head = idx;
+            } else {
+                let Cell::Slot(_, ref mut next_slot) = self.new_cells[prev as usize] else {
+                    return None;
+                };
+                *next_slot = idx;
+            }
+            if (id & COPIED_ALL) != 0 {
+                break;
+            }
+            self.old_cells[env as usize] = Cell::Evacuated(
+                x,
+                p,
+                if mask == u32::MAX {
+                    id | COPIED_ALL
+                } else {
+                    id
+                },
+            );
+            if (mask & 1) != 0 {
+                let nx = self.evacuate(x);
+                let Cell::Slot(ref mut v, _) = self.new_cells[idx as usize] else {
+                    return None;
+                };
+                *v = nx;
+            }
+            if mask != u32::MAX {
+                mask >>= 1;
+            }
+            prev = idx;
+            env = p;
+        }
+        Some(head)
+    }
 }
 
 struct Machine<'a> {
@@ -137,59 +465,49 @@ struct Machine<'a> {
     prim: &'a Primitives,
     naturals: &'a SharedNaturals,
     limit: u32,
-    cells: Vec<Cell>,
-    packed: Vec<T>,
-    bigs: Vec<Option<BigUint>>,
-    saved: Vec<Arc<BigUint>>,
+    s: &'a mut ComputeScratch,
     big_bytes: usize,
     byte_target: usize,
     threshold: usize,
-    args: Vec<T>,
-    arg_fns: Vec<T>,
-    frames: Vec<Frame>,
     base: usize,
     update: T,
     fuel: u64,
-    gc_count: u32,
-    closed: Map<E, T>,
-    applications: Map<(T, T), T>,
     short_probe: bool,
 }
 
 impl<'a> Machine<'a> {
-    fn new(c: &'a Check<'_>, short_probe: bool) -> Self {
+    fn new(
+        p: &'a ProgramView<'a>,
+        prim: &'a Primitives,
+        naturals: &'a SharedNaturals,
+        limit: u32,
+        s: &'a mut ComputeScratch,
+        short_probe: bool,
+    ) -> Self {
+        s.prepare(limit);
         Self {
-            p: c.p,
-            prim: &c.prim,
-            naturals: c.naturals,
-            limit: c.limit,
-            cells: vec![Cell::Empty],
-            packed: Vec::new(),
-            bigs: Vec::new(),
-            saved: Vec::new(),
+            p,
+            prim,
+            naturals,
+            limit,
+            s,
             big_bytes: 0,
             byte_target: 64 << 20,
-            threshold: 1 << 20,
-            args: Vec::with_capacity(64),
-            arg_fns: Vec::new(),
-            frames: Vec::with_capacity(64),
+            threshold: INITIAL_CELL_THRESHOLD,
             base: 0,
             update: 0,
-            fuel: if short_probe { 4096 } else { 200_000_000 },
-            gc_count: 0,
-            closed: Map::default(),
-            applications: Map::default(),
+            fuel: if short_probe { 4096 } else { 2_000_000_000 },
             short_probe,
         }
     }
 
     #[inline(always)]
     fn alloc(&mut self, cell: Cell) -> Option<T> {
-        if self.cells.len() >= (ID_MASK as usize - 16) {
+        if self.s.cells.len() >= (ID_MASK as usize - 16) {
             return None;
         }
-        let id = self.cells.len() as T;
-        self.cells.push(cell);
+        let id = self.s.cells.len() as T;
+        self.s.cells.push(cell);
         Some(id)
     }
 
@@ -211,8 +529,8 @@ impl<'a> Machine<'a> {
         }
         let bytes = (n.bits() as usize).div_ceil(8);
         self.big_bytes += bytes;
-        let idx = u32::try_from(self.bigs.len()).ok()?;
-        self.bigs.push(Some(n));
+        let idx = u32::try_from(self.s.bigs.len()).ok()?;
+        self.s.bigs.push(Some(n));
         self.alloc(Cell::Big(idx))
     }
 
@@ -225,8 +543,8 @@ impl<'a> Machine<'a> {
 
     #[inline(always)]
     fn deref(&self, mut t: T) -> T {
-        while (t & KIND) == 0 {
-            if let Cell::Alias(next) = self.cells[t as usize] {
+        while (t & KIND) == 0 && t != 0 {
+            if let Cell::Alias(next) = self.s.cells[t as usize] {
                 t = next;
             } else {
                 break;
@@ -235,24 +553,66 @@ impl<'a> Machine<'a> {
         t
     }
 
+    #[inline(always)]
+    fn is_erased_const(&self, name: Name) -> bool {
+        let Some(&ix) = self.p.by_name.get(name as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        matches!(
+            self.p.decls[ix as usize].kind,
+            DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
+        )
+    }
+
+    #[inline(always)]
+    fn is_erased_src_expr(&mut self, e: E) -> bool {
+        let slot = (e.wrapping_mul(0x9e37_79b1) >> 20) as usize;
+        let (k, state) = self.s.erased_cache[slot];
+        if state != 0 && k == e {
+            return state == 2;
+        }
+        let mut cur = e;
+        let mut erased = false;
+        for _ in 0..16 {
+            let node = self.p.expr(cur);
+            match node.tag() {
+                TAG_APP => cur = node.a(),
+                TAG_CONST => {
+                    erased = self.is_erased_const(node.a());
+                    break;
+                }
+                _ => break,
+            }
+        }
+        self.s.erased_cache[slot] = (e, if erased { 2 } else { 1 });
+        erased
+    }
+
     fn as_u64(&self, t: T) -> Option<u64> {
         let t = self.deref(t);
-        if (t & KIND) == NUM_TAG {
+        let kind = t & KIND;
+        if kind == NUM_TAG {
             return Some(u64::from(t & ID_MASK));
         }
-        if (t & KIND) != 0 {
+        if kind == DATA0_TAG {
+            let name = t & ID_MASK;
+            return (name == self.prim.zero && name != 0).then_some(0);
+        }
+        if kind != 0 || t == 0 {
             return None;
         }
-        match self.cells[t as usize] {
+        match self.s.cells[t as usize] {
             Cell::Wide(k) => Some(k),
-            Cell::Data(n, f) if n == self.prim.zero && n != 0 && f.len == 0 => Some(0),
             Cell::Thunk(..)
             | Cell::Lam(..)
-            | Cell::Const(_)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
             | Cell::Slot(..)
+            | Cell::Evacuated(..)
             | Cell::Big(_)
             | Cell::Saved(_)
             | Cell::Alias(_)
@@ -264,26 +624,28 @@ impl<'a> Machine<'a> {
 
     fn as_nat_val(&self, t: T) -> Option<NatVal> {
         let t = self.deref(t);
-        if (t & KIND) == NUM_TAG {
+        let kind = t & KIND;
+        if kind == NUM_TAG {
             return Some(NatVal::Small(u64::from(t & ID_MASK)));
         }
-        if (t & KIND) != 0 {
+        if kind == DATA0_TAG {
+            let name = t & ID_MASK;
+            return (name == self.prim.zero && name != 0).then_some(NatVal::Small(0));
+        }
+        if kind != 0 || t == 0 {
             return None;
         }
-        match self.cells[t as usize] {
+        match self.s.cells[t as usize] {
             Cell::Wide(k) => Some(NatVal::Small(k)),
-            Cell::Big(i) => self.bigs[i as usize].clone().map(NatVal::Big),
-            Cell::Saved(i) => Some(NatVal::Big((*self.saved[i as usize]).clone())),
-            Cell::Data(n, f) if n == self.prim.zero && n != 0 && f.len == 0 => {
-                Some(NatVal::Small(0))
-            }
+            Cell::Big(i) => self.s.bigs[i as usize].clone().map(NatVal::Big),
+            Cell::Saved(i) => Some(NatVal::Big((*self.s.saved[i as usize]).clone())),
             Cell::Thunk(..)
             | Cell::Lam(..)
-            | Cell::Const(_)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
             | Cell::Slot(..)
+            | Cell::Evacuated(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -291,23 +653,24 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn boolean(&mut self, b: bool) -> Option<T> {
+    #[inline(always)]
+    fn boolean(&self, b: bool) -> Option<T> {
         let n = if b { self.prim.yes } else { self.prim.no };
-        if n == 0 {
+        if n == 0 || n > ID_MASK {
             return None;
         }
         let ix = *self.p.by_name.get(n as usize)?;
         if ix >= self.limit {
             return None;
         }
-        self.alloc(Cell::Data(n, Fields::default()))
+        Some(DATA0_TAG | n)
     }
 
-    fn translate_val(&mut self, c: &Check<'_>, root: V, memo: &mut Map<V, T>) -> Option<T> {
-        if let Some(&t) = memo.get(&root) {
+    fn translate_val(&mut self, c: &Check<'_>, root: V) -> Option<T> {
+        if let Some(&t) = self.s.val_memo.get(&root) {
             return Some(t);
         }
-        if memo.len() > 250_000 {
+        if self.s.val_memo.len() > 250_000 {
             return None;
         }
         let t = match c.node(root) {
@@ -316,7 +679,7 @@ impl<'a> Machine<'a> {
             Val::Sort(_) | Val::Pi(..) => self.num(0)?,
             Val::Local(..) => {
                 if self.short_probe {
-                    self.alloc(Cell::Empty)?
+                    0
                 } else {
                     return None;
                 }
@@ -324,38 +687,51 @@ impl<'a> Machine<'a> {
             Val::Str(_) => return None,
             Val::Const(n, _) => {
                 let ix = *self.p.by_name.get(n as usize)?;
-                if ix >= self.limit {
+                if ix >= self.limit || n > ID_MASK {
                     return None;
                 }
-                self.alloc(Cell::Const(n))?
+                if matches!(
+                    self.p.decls[ix as usize].kind,
+                    DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
+                ) {
+                    0
+                } else {
+                    SYM_TAG | n
+                }
             }
-            Val::Let(_, _, body) => self.translate_val(c, body, memo)?,
+            Val::Let(_, _, body) => self.translate_val(c, body)?,
             Val::Proj(_, idx, x) => {
-                let inner = self.translate_val(c, x, memo)?;
+                let inner = self.translate_val(c, x)?;
                 self.alloc(Cell::Proj(idx, inner))?
             }
             Val::Lam(_, scope) => {
                 if (scope.0 & super::ABS) != 0 {
                     return None;
                 }
-                let env_t = self.translate_env(c, scope.1, memo)?;
+                let env_t = self.translate_env(c, scope.1)?;
                 self.alloc(Cell::Lam(scope.0, env_t))?
             }
             Val::App(head, _, _) => {
+                if let Val::Const(n, _) = c.node(head) {
+                    if self.is_erased_const(n) {
+                        self.s.val_memo.insert(root, 0);
+                        return Some(0);
+                    }
+                }
                 let args = c.slice(root);
-                let mut acc = self.translate_val(c, head, memo)?;
+                let mut acc = self.translate_val(c, head)?;
                 for &a in args {
-                    let at = self.translate_val(c, a, memo)?;
+                    let at = self.translate_val(c, a)?;
                     acc = self.alloc(Cell::App(acc, at))?;
                 }
                 acc
             }
         };
-        memo.insert(root, t);
+        self.s.val_memo.insert(root, t);
         Some(t)
     }
 
-    fn translate_env(&mut self, c: &Check<'_>, env: super::Env, memo: &mut Map<V, T>) -> Option<T> {
+    fn translate_env(&mut self, c: &Check<'_>, env: super::Env) -> Option<T> {
         let mut slots = Vec::new();
         let mut cur = env;
         while c.h.env[cur as usize].slot != 0 {
@@ -368,7 +744,7 @@ impl<'a> Machine<'a> {
             let v = if slot == 1 {
                 self.num(0)?
             } else {
-                self.translate_val(c, slot, memo)?
+                self.translate_val(c, slot)?
             };
             t_env = self.alloc(Cell::Slot(v, t_env))?;
         }
@@ -377,71 +753,24 @@ impl<'a> Machine<'a> {
 
     #[inline(always)]
     fn push_frame(&mut self, need: Need) {
-        self.frames.push(Frame {
+        self.s.frames.push(Frame {
             need,
             base: self.base,
             update: self.update,
         });
-        self.base = self.args.len();
+        self.base = self.s.args.len();
         self.update = 0;
     }
 
     #[inline(always)]
-    fn push_arg(&mut self, t: T) {
-        self.args.push(t);
-    }
-
-    #[inline(always)]
-    fn pop_arg(&mut self) -> Option<T> {
-        let t = self.args.pop()?;
-        if self.arg_fns.len() > self.args.len() {
-            self.arg_fns.truncate(self.args.len());
-        }
-        Some(t)
-    }
-
-    #[inline(always)]
-    fn truncate_args(&mut self, len: usize) {
-        self.args.truncate(len);
-        if self.arg_fns.len() > len {
-            self.arg_fns.truncate(len);
-        }
-    }
-
-    #[inline(always)]
-    fn mark_fn(&mut self, cell_id: T) {
-        let n = self.args.len();
-        if n > self.base {
-            if self.arg_fns.len() < n {
-                self.arg_fns.resize(n, 0);
-            }
-            self.arg_fns[n - 1] = cell_id;
-        }
-    }
-
-    #[inline(always)]
-    fn bind_lam_arg(&mut self, body: E, env: T) -> Option<T> {
-        let n = self.args.len();
-        if self.arg_fns.len() == n {
-            if let Some(fn_cell) = self.arg_fns.pop() {
-                if fn_cell != 0 {
-                    self.cells[fn_cell as usize] = Cell::Lam(body, env);
-                }
-            }
-        }
-        self.args.pop()
-    }
-
-    #[inline(always)]
     fn begin_value_update(&mut self, cell_id: T) {
-        if self.args.len() != self.base {
-            self.mark_fn(cell_id);
+        if self.s.args.len() != self.base {
             return;
         }
         if self.update != 0 {
-            self.push_frame(Need::Memo(0, 0));
+            self.push_frame(Need::Update);
         }
-        self.cells[cell_id as usize] = Cell::Busy;
+        self.s.cells[cell_id as usize] = Cell::Busy;
         self.update = cell_id;
     }
 
@@ -450,24 +779,19 @@ impl<'a> Machine<'a> {
         if self.update != 0 {
             let u = self.update;
             self.update = 0;
-            self.cells[u as usize] = Cell::Alias(val);
+            self.s.cells[u as usize] = Cell::Alias(val);
         }
-        let Some(frame) = self.frames.pop() else {
+        let Some(frame) = self.s.frames.pop() else {
             return Some(Control::Atom(val));
         };
         self.base = frame.base;
         self.update = frame.update;
         match frame.need {
-            Need::Memo(f, x) => {
-                if f != 0 && self.applications.len() < 131_072 {
-                    self.applications.insert((f, x), val);
-                }
-                Some(Control::Atom(val))
-            }
+            Need::Update => Some(Control::Atom(val)),
             Need::Observe(name) => {
-                if (val & KIND) == 0 {
-                    if let Cell::Big(i) = self.cells[val as usize] {
-                        if let Some(b) = &self.bigs[i as usize] {
+                if (val & KIND) == 0 && val != 0 {
+                    if let Cell::Big(i) = self.s.cells[val as usize] {
+                        if let Some(b) = &self.s.bigs[i as usize] {
                             self.naturals.save(name, b);
                         }
                     }
@@ -488,7 +812,7 @@ impl<'a> Machine<'a> {
                 Some(Control::Atom(res))
             }
             Need::Left(op) => {
-                let rhs = self.pop_arg()?;
+                let rhs = self.s.args.pop()?;
                 self.push_frame(Need::Right(op, val));
                 Some(Control::Atom(rhs))
             }
@@ -498,47 +822,54 @@ impl<'a> Machine<'a> {
             }
             Need::Project(idx) => {
                 let v = self.deref(val);
-                if (v & KIND) != 0 {
+                if (v & KIND) != 0 || v == 0 {
                     return None;
                 }
-                let Cell::Data(_, fields) = self.cells[v as usize] else {
+                let Cell::Data(_, fields) = self.s.cells[v as usize] else {
                     return None;
                 };
                 // Fields are stored in reverse order (last field at offset 0).
                 let fidx = (fields.len as usize).checked_sub(1 + idx as usize)?;
-                let field_val = fields.slice(&self.packed)[fidx];
+                let field_val = fields.slice(&self.s.packed)[fidx];
                 Some(Control::Atom(field_val))
             }
             Need::Rec(rec_idx) => {
                 let rec = &self.p.recs[rec_idx as usize];
                 let v = self.deref(val);
-                let (ctor_name, field_vals): (Name, Vec<T>) = if (v & KIND) == NUM_TAG {
+                let kind = v & KIND;
+                let (ctor_name, field_vals): (Name, RecFields) = if kind == NUM_TAG {
                     let k = u64::from(v & ID_MASK);
                     if k == 0 {
-                        (self.prim.zero, Vec::new())
+                        (self.prim.zero, RecFields::Empty)
                     } else {
-                        (self.prim.succ, vec![self.num(k - 1)?])
+                        (self.prim.succ, RecFields::One(self.num(k - 1)?))
                     }
+                } else if kind == DATA0_TAG {
+                    (v & ID_MASK, RecFields::Empty)
+                } else if kind != 0 || v == 0 {
+                    return None;
                 } else {
-                    match self.cells[v as usize] {
-                        Cell::Wide(k) => (self.prim.succ, vec![self.num(k - 1)?]),
+                    match self.s.cells[v as usize] {
+                        Cell::Wide(k) => (self.prim.succ, RecFields::One(self.num(k - 1)?)),
                         Cell::Big(i) => {
-                            let b = self.bigs[i as usize].as_ref()?;
+                            let b = self.s.bigs[i as usize].as_ref()?;
                             let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(b, 1))?;
-                            (self.prim.succ, vec![pred])
+                            (self.prim.succ, RecFields::One(pred))
                         }
                         Cell::Saved(i) => {
-                            let pred =
-                                self.nat_val_to_t(nat_fast::sub_big_small_ref(&self.saved[i as usize], 1))?;
-                            (self.prim.succ, vec![pred])
+                            let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(
+                                &self.s.saved[i as usize],
+                                1,
+                            ))?;
+                            (self.prim.succ, RecFields::One(pred))
                         }
-                        Cell::Data(name, fields) => (name, fields.slice(&self.packed).to_vec()),
+                        Cell::Data(name, fields) => (name, RecFields::Packed(fields)),
                         Cell::Thunk(..)
                         | Cell::Lam(..)
-                        | Cell::Const(_)
                         | Cell::App(..)
                         | Cell::Proj(..)
                         | Cell::Slot(..)
+                        | Cell::Evacuated(..)
                         | Cell::Alias(_)
                         | Cell::Moved(_)
                         | Cell::Busy
@@ -549,30 +880,72 @@ impl<'a> Machine<'a> {
                 if field_vals.len() != rule.fields as usize {
                     return None;
                 }
-                // Prefix args (params + motives + minors) are on `self.args`; drop `indices`.
+                // `self.s.args` holds `[..., major, idx_{k-1}, ..., idx_0, minor_m, ..., param_0]`.
                 let keep = (rec.params + rec.motives + rec.minors) as usize;
-                let total_before_major = keep + rec.indices as usize;
-                if self.args.len() < self.base + total_before_major {
+                let drop_after_keep = rec.indices as usize + 1; // indices + major
+                if self.s.args.len() < self.base + keep + drop_after_keep {
                     return None;
                 }
-                let start = self.args.len() - total_before_major;
-                // Args were pushed last-first so top of stack has arg 0 (param 0).
-                // Wait: our `args` stack stores args in reverse order (top = next arg to consume).
-                // Let's keep `prefix` at the top `keep` slots and drop the `indices` below them.
-                let prefix: Vec<T> = self.args.drain(self.args.len() - keep..).collect();
-                let drop_start = self.args.len() - rec.indices as usize;
-                self.truncate_args(drop_start);
-                let _ = start;
-                self.args.extend_from_slice(&field_vals);
-                self.args.extend_from_slice(&prefix);
-                Some(Control::Code(rule.rhs, 0))
+                // Peel the `keep` prefix lambdas of `rule.rhs` directly into `env` (zero Vec allocs).
+                let mut rhs = rule.rhs;
+                let mut env = 0u32;
+                let mut rem = keep;
+                while rem > 0 {
+                    let node = self.p.expr(rhs);
+                    if node.tag() != TAG_LAM {
+                        break;
+                    }
+                    let arg = self.s.args.pop()?;
+                    let body = node.b();
+                    let mask = self.p.uses[body as usize] & BVAR_MASK;
+                    env = if mask == 0 {
+                        0
+                    } else if (mask & 1) == 0 {
+                        self.alloc(Cell::Slot(0, env))?
+                    } else {
+                        self.alloc(Cell::Slot(arg, env))?
+                    };
+                    rhs = body;
+                    rem -= 1;
+                }
+                if rem == 0 {
+                    let new_len = self.s.args.len() - drop_after_keep;
+                    self.s.args.truncate(new_len);
+                    match field_vals {
+                        RecFields::Empty => {}
+                        RecFields::One(pred) => self.s.args.push(pred),
+                        RecFields::Packed(f) => {
+                            let st = f.start as usize;
+                            let en = st + f.len as usize;
+                            self.s.args.extend_from_slice(&self.s.packed[st..en]);
+                        }
+                    }
+                } else {
+                    // Rare eta-contracted recursor rule fallback.
+                    let prefix_start = self.s.args.len() - rem;
+                    let mut saved_prefix = super::SmallArgs::from_slice(&self.s.args[prefix_start..]);
+                    let new_len = prefix_start - drop_after_keep;
+                    self.s.args.truncate(new_len);
+                    match field_vals {
+                        RecFields::Empty => {}
+                        RecFields::One(pred) => self.s.args.push(pred),
+                        RecFields::Packed(f) => {
+                            let st = f.start as usize;
+                            let en = st + f.len as usize;
+                            self.s.args.extend_from_slice(&self.s.packed[st..en]);
+                        }
+                    }
+                    self.s.args.extend_from_slice(&saved_prefix);
+                    let _ = &mut saved_prefix;
+                }
+                Some(Control::Code(rhs, env))
             }
             Need::Quot => {
                 let v = self.deref(val);
-                if (v & KIND) != 0 {
+                if (v & KIND) != 0 || v == 0 {
                     return None;
                 }
-                let Cell::Data(name, fields) = self.cells[v as usize] else {
+                let Cell::Data(name, fields) = self.s.cells[v as usize] else {
                     return None;
                 };
                 let ix = *self.p.by_name.get(name as usize)?;
@@ -581,13 +954,13 @@ impl<'a> Machine<'a> {
                 {
                     return None;
                 }
-                let &inner = fields.slice(&self.packed).first()?;
-                let f = self.pop_arg()?;
-                self.push_arg(inner);
+                let &inner = fields.slice(&self.s.packed).first()?;
+                let f = self.s.args.pop()?;
+                self.s.args.push(inner);
                 Some(Control::Atom(f))
             }
             Need::KLeft => {
-                let rhs = self.pop_arg()?;
+                let rhs = self.s.args.pop()?;
                 self.push_frame(Need::KRight(val));
                 Some(Control::Atom(rhs))
             }
@@ -595,7 +968,7 @@ impl<'a> Machine<'a> {
                 if !self.same_endpoint(lhs, val) {
                     return None;
                 }
-                let minor = self.pop_arg()?;
+                let minor = self.s.args.pop()?;
                 Some(Control::Atom(minor))
             }
         }
@@ -604,6 +977,10 @@ impl<'a> Machine<'a> {
     fn same_endpoint(&self, a: T, b: T) -> bool {
         let a = self.deref(a);
         let b = self.deref(b);
+        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
+        if a == 0 || b == 0 {
+            return false;
+        }
         if a == b {
             return true;
         }
@@ -615,13 +992,13 @@ impl<'a> Machine<'a> {
         }
         if (a & KIND) == 0 && (b & KIND) == 0 {
             if let (Cell::Data(na, fa), Cell::Data(nb, fb)) =
-                (self.cells[a as usize], self.cells[b as usize])
+                (self.s.cells[a as usize], self.s.cells[b as usize])
             {
                 if na == nb && fa.len == fb.len {
                     if let Some(c) = self.p.ctor(na) {
                         if c.params == 0 {
-                            let sa = fa.slice(&self.packed);
-                            let sb = fb.slice(&self.packed);
+                            let sa = fa.slice(&self.s.packed);
+                            let sb = fb.slice(&self.s.packed);
                             return sa.iter().zip(sb).all(|(&x, &y)| self.same_endpoint(x, y));
                         }
                     }
@@ -723,8 +1100,8 @@ impl<'a> Machine<'a> {
             }
             self.fuel -= 1;
 
-            if self.cells.len() >= self.threshold
-                || self.packed.len() >= self.threshold
+            if self.s.cells.len() >= self.threshold
+                || self.s.packed.len() >= self.threshold
                 || self.big_bytes >= self.byte_target
             {
                 ctrl = self.gc(ctrl)?;
@@ -733,25 +1110,30 @@ impl<'a> Machine<'a> {
             match ctrl {
                 Control::Atom(t) => {
                     let t = self.deref(t);
-                    if (t & KIND) == NUM_TAG {
-                        if self.args.len() != self.base {
+                    let kind = t & KIND;
+                    if kind == NUM_TAG || kind == DATA0_TAG {
+                        if self.s.args.len() != self.base {
                             return None;
                         }
-                        if self.frames.is_empty() && self.update == 0 {
+                        if self.s.frames.is_empty() && self.update == 0 {
                             return Some(t);
                         }
                         ctrl = self.finish_value(t)?;
                         continue;
                     }
-                    if (t & KIND) != 0 {
+                    if kind == SYM_TAG {
+                        ctrl = self.dispatch_const(t & ID_MASK)?;
+                        continue;
+                    }
+                    if t == 0 {
                         return None;
                     }
-                    match self.cells[t as usize] {
+                    match self.s.cells[t as usize] {
                         Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_) | Cell::Data(..) => {
-                            if self.args.len() != self.base {
+                            if self.s.args.len() != self.base {
                                 return None;
                             }
-                            if self.frames.is_empty() && self.update == 0 {
+                            if self.s.frames.is_empty() && self.update == 0 {
                                 return Some(t);
                             }
                             ctrl = self.finish_value(t)?;
@@ -760,13 +1142,9 @@ impl<'a> Machine<'a> {
                             self.begin_value_update(t);
                             ctrl = Control::Code(e, env);
                         }
-                        Cell::Const(name) => {
-                            self.begin_value_update(t);
-                            ctrl = self.dispatch_const(name)?;
-                        }
                         Cell::App(f, x) => {
                             self.begin_value_update(t);
-                            self.push_arg(x);
+                            self.s.args.push(x);
                             ctrl = Control::Atom(f);
                         }
                         Cell::Proj(idx, x) => {
@@ -775,40 +1153,34 @@ impl<'a> Machine<'a> {
                             ctrl = Control::Atom(x);
                         }
                         Cell::Lam(body, env) => {
-                            if self.args.len() > self.base {
-                                let arg = self.bind_lam_arg(body, env)?;
-                                if let Some(&cached) = self.applications.get(&(t, arg)) {
-                                    ctrl = Control::Atom(cached);
+                            if self.s.args.len() > self.base {
+                                let arg = self.s.args.pop()?;
+                                let mask = self.p.uses[body as usize] & BVAR_MASK;
+                                let next_env = if mask == 0 {
+                                    0
+                                } else if (mask & 1) == 0 {
+                                    self.alloc(Cell::Slot(0, env))?
                                 } else {
-                                    let mask = self.p.uses[body as usize] & BVAR_MASK;
-                                    let next_env = if mask == 0 {
-                                        0
-                                    } else if (mask & 1) == 0 {
-                                        self.alloc(Cell::Slot(0, env))?
-                                    } else {
-                                        self.alloc(Cell::Slot(arg, env))?
-                                    };
-                                    if self.args.len() == self.base
-                                        && !self.short_probe
-                                        && self.applications.len() < 131_072
-                                    {
-                                        self.push_frame(Need::Memo(t, arg));
-                                    }
-                                    ctrl = Control::Code(body, next_env);
-                                }
+                                    self.alloc(Cell::Slot(arg, env))?
+                                };
+                                ctrl = Control::Code(body, next_env);
                             } else {
-                                if self.frames.is_empty() && self.update == 0 {
+                                if self.s.frames.is_empty() && self.update == 0 {
                                     return Some(t);
                                 }
                                 ctrl = self.finish_value(t)?;
                             }
                         }
                         Cell::Alias(next) => ctrl = Control::Atom(next),
-                        Cell::Busy | Cell::Empty | Cell::Slot(..) | Cell::Moved(_) => return None,
+                        Cell::Busy
+                        | Cell::Empty
+                        | Cell::Slot(..)
+                        | Cell::Evacuated(..)
+                        | Cell::Moved(_) => return None,
                     }
                 }
-                Control::Code(e, env) => {
-                    let node = self.p.expr(e);
+                Control::Code(mut e, mut env) => {
+                    let mut node = self.p.expr(e);
                     match node.tag() {
                         TAG_BVAR => {
                             let mut idx = node.b();
@@ -817,7 +1189,7 @@ impl<'a> Machine<'a> {
                                 if cur == 0 || (cur & KIND) != 0 {
                                     return None;
                                 }
-                                let Cell::Slot(_, prev) = self.cells[cur as usize] else {
+                                let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
                                     return None;
                                 };
                                 cur = prev;
@@ -826,28 +1198,43 @@ impl<'a> Machine<'a> {
                             if cur == 0 || (cur & KIND) != 0 {
                                 return None;
                             }
-                            let Cell::Slot(val, _) = self.cells[cur as usize] else {
+                            let Cell::Slot(val, _) = self.s.cells[cur as usize] else {
                                 return None;
                             };
                             ctrl = Control::Atom(val);
                         }
                         TAG_APP => {
-                            let arg = self.make_thunk(node.b(), env)?;
-                            self.push_arg(arg);
-                            ctrl = Control::Code(node.a(), env);
+                            for _ in 0..8 {
+                                let arg = self.make_thunk(node.b(), env)?;
+                                self.s.args.push(arg);
+                                e = node.a();
+                                node = self.p.expr(e);
+                                if node.tag() != TAG_APP {
+                                    break;
+                                }
+                            }
+                            ctrl = Control::Code(e, env);
                         }
                         TAG_LAM => {
-                            if self.args.len() > self.base {
-                                let arg = self.bind_lam_arg(node.b(), env)?;
-                                let mask = self.p.uses[node.b() as usize] & BVAR_MASK;
-                                let next_env = if mask == 0 {
-                                    0
-                                } else if (mask & 1) == 0 {
-                                    self.alloc(Cell::Slot(0, env))?
-                                } else {
-                                    self.alloc(Cell::Slot(arg, env))?
-                                };
-                                ctrl = Control::Code(node.b(), next_env);
+                            if self.s.args.len() > self.base {
+                                for _ in 0..8 {
+                                    let arg = self.s.args.pop()?;
+                                    let body = node.b();
+                                    let mask = self.p.uses[body as usize] & BVAR_MASK;
+                                    env = if mask == 0 {
+                                        0
+                                    } else if (mask & 1) == 0 {
+                                        self.alloc(Cell::Slot(0, env))?
+                                    } else {
+                                        self.alloc(Cell::Slot(arg, env))?
+                                    };
+                                    e = body;
+                                    node = self.p.expr(e);
+                                    if node.tag() != TAG_LAM || self.s.args.len() <= self.base {
+                                        break;
+                                    }
+                                }
+                                ctrl = Control::Code(e, env);
                             } else {
                                 let lam_env =
                                     if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
@@ -906,26 +1293,20 @@ impl<'a> Machine<'a> {
             return None;
         }
         let d = self.p.decls[ix as usize];
-        if name == self.prim.succ && name != 0 && self.args.len() > self.base {
-            let a = self.pop_arg()?;
-            self.push_frame(Need::Succ);
-            return Some(Control::Atom(a));
-        }
-        if let Some(&op) = self.prim.ops.get(&name) {
-            if self.args.len() >= self.base + 2 {
-                let a = self.pop_arg()?;
-                let b = self.pop_arg()?;
-                self.push_arg(b);
-                self.push_frame(Need::Left(op));
-                return Some(Control::Atom(a));
-            }
-        }
         match d.kind {
             DeclKind::Def { rhs, .. } => {
-                if self.args.len() == self.base {
+                if self.s.args.len() >= self.base + 2 {
+                    if let Some(&op) = self.prim.ops.get(&name) {
+                        let a = self.s.args.pop()?;
+                        let b = self.s.args.pop()?;
+                        self.s.args.push(b);
+                        self.push_frame(Need::Left(op));
+                        return Some(Control::Atom(a));
+                    }
+                } else if self.s.args.len() == self.base {
                     if let Some(arc) = self.naturals.get(name) {
-                        let idx = u32::try_from(self.saved.len()).ok()?;
-                        self.saved.push(arc);
+                        let idx = u32::try_from(self.s.saved.len()).ok()?;
+                        self.s.saved.push(arc);
                         let c = self.alloc(Cell::Saved(idx))?;
                         return Some(Control::Atom(c));
                     }
@@ -936,26 +1317,37 @@ impl<'a> Machine<'a> {
                 Some(Control::Code(rhs, 0))
             }
             DeclKind::Ctor(ci) => {
+                if name == self.prim.succ && name != 0 && self.s.args.len() > self.base {
+                    let a = self.s.args.pop()?;
+                    self.push_frame(Need::Succ);
+                    return Some(Control::Atom(a));
+                }
                 let ctor = self.p.ctors[ci as usize];
                 let arity = (ctor.params + ctor.fields) as usize;
-                if self.args.len() < self.base + arity {
+                if self.s.args.len() < self.base + arity {
                     return None;
                 }
-                let drop_top = self.args.len() - ctor.params as usize;
-                self.truncate_args(drop_top);
-                let field_start = self.args.len() - ctor.fields as usize;
-                let fields = Fields::append(&mut self.packed, &self.args[field_start..]);
-                self.truncate_args(field_start);
+                let drop_top = self.s.args.len() - ctor.params as usize;
+                self.s.args.truncate(drop_top);
+                if ctor.fields == 0 {
+                    if name > ID_MASK {
+                        return None;
+                    }
+                    return Some(Control::Atom(DATA0_TAG | name));
+                }
+                let field_start = self.s.args.len() - ctor.fields as usize;
+                let fields = Fields::append(&mut self.s.packed, &self.s.args[field_start..]);
+                self.s.args.truncate(field_start);
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
             }
             DeclKind::Rec(ri) => {
                 let rec = &self.p.recs[ri as usize];
                 let pos = rec.major();
-                if self.args.len() <= self.base + pos {
+                if self.s.args.len() <= self.base + pos {
                     return None;
                 }
-                let major_idx = self.args.len() - 1 - pos;
+                let major_idx = self.s.args.len() - 1 - pos;
                 if rec.k
                     && rec.rules.len() == 1
                     && rec.rules[0].ctor == self.prim.eq_refl
@@ -965,49 +1357,47 @@ impl<'a> Machine<'a> {
                     && rec.minors == 1
                     && rec.indices == 1
                 {
-                    let top = self.args.len();
-                    let a = self.args[top - 2];
-                    let minor = self.args[top - 4];
-                    let b = self.args[top - 5];
-                    self.truncate_args(top - 6);
-                    self.push_arg(minor);
-                    self.push_arg(b);
+                    let top = self.s.args.len();
+                    let a = self.s.args[top - 2];
+                    let minor = self.s.args[top - 4];
+                    let b = self.s.args[top - 5];
+                    self.s.args.truncate(top - 6);
+                    self.s.args.push(minor);
+                    self.s.args.push(b);
                     self.push_frame(Need::KLeft);
                     return Some(Control::Atom(a));
                 }
-                let major = self.args.remove(major_idx);
-                if self.arg_fns.len() > major_idx {
-                    self.arg_fns.remove(major_idx);
-                }
+                // Leave `major` in place on `self.s.args`; `Need::Rec` truncates it in O(1).
+                let major = self.s.args[major_idx];
                 self.push_frame(Need::Rec(ri));
                 Some(Control::Atom(major))
             }
             DeclKind::Quot(QuotKind::Ctor) => {
-                if self.args.len() < self.base + 3 {
+                if self.s.args.len() < self.base + 3 {
                     return None;
                 }
-                let top = self.args.len();
-                let val = self.args[top - 3];
-                self.truncate_args(top - 3);
-                let fields = Fields::append(&mut self.packed, &[val]);
+                let top = self.s.args.len();
+                let val = self.s.args[top - 3];
+                self.s.args.truncate(top - 3);
+                let fields = Fields::append(&mut self.s.packed, &[val]);
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
             }
             DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
-                if self.args.len() <= self.base + pos {
+                if self.s.args.len() <= self.base + pos {
                     return None;
                 }
-                let top = self.args.len();
-                let f = self.args[top - 4];
-                let q = self.args[top - 1 - pos];
-                self.truncate_args(top - 1 - pos);
-                self.push_arg(f);
+                let top = self.s.args.len();
+                let f = self.s.args[top - 4];
+                let q = self.s.args[top - 1 - pos];
+                self.s.args.truncate(top - 1 - pos);
+                self.s.args.push(f);
                 self.push_frame(Need::Quot);
                 Some(Control::Atom(q))
             }
             DeclKind::Ind(_) => {
-                if self.args.len() != self.base {
+                if self.s.args.len() != self.base {
                     return None;
                 }
                 let z = self.num(0)?;
@@ -1020,7 +1410,7 @@ impl<'a> Machine<'a> {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn make_thunk(&mut self, e: E, env: T) -> Option<T> {
         let node = self.p.expr(e);
         match node.tag() {
@@ -1037,7 +1427,7 @@ impl<'a> Machine<'a> {
                     if cur == 0 || (cur & KIND) != 0 {
                         return None;
                     }
-                    let Cell::Slot(_, prev) = self.cells[cur as usize] else {
+                    let Cell::Slot(_, prev) = self.s.cells[cur as usize] else {
                         return None;
                     };
                     cur = prev;
@@ -1046,22 +1436,34 @@ impl<'a> Machine<'a> {
                 if cur == 0 || (cur & KIND) != 0 {
                     return None;
                 }
-                let Cell::Slot(val, _) = self.cells[cur as usize] else {
+                let Cell::Slot(val, _) = self.s.cells[cur as usize] else {
                     return None;
                 };
                 Some(val)
             }
             TAG_SORT | TAG_PI => self.num(0),
-            TAG_CONST => self.alloc(Cell::Const(node.a())),
+            TAG_CONST => {
+                let name = node.a();
+                if self.is_erased_const(name) {
+                    return Some(0);
+                }
+                if name > ID_MASK {
+                    return None;
+                }
+                Some(SYM_TAG | name)
+            }
             _ => {
+                if node.tag() == TAG_APP && self.is_erased_src_expr(e) {
+                    return Some(0);
+                }
                 let uses = self.p.uses[e as usize] & BVAR_MASK;
                 if uses == 0 {
-                    if let Some(&cached) = self.closed.get(&e) {
+                    if let Some(&cached) = self.s.closed.get(&e) {
                         return Some(cached);
                     }
                     let t = self.alloc(Cell::Thunk(e, 0))?;
-                    if self.closed.len() < 65_536 {
-                        self.closed.insert(e, t);
+                    if self.s.closed.len() < MAX_CLOSED_CACHE {
+                        self.s.closed.insert(e, t);
                     }
                     return Some(t);
                 }
@@ -1070,114 +1472,61 @@ impl<'a> Machine<'a> {
         }
     }
 
-    /// Copying garbage collector: evacuates only live cells reachable from `ctrl`,
-    /// `self.args`, `self.frames`, and `self.update`, dropping dead closures & huge bigints.
+    /// Copying garbage collector with uses-mask lexical environment trimming:
+    /// evacuates only live cells reachable from `ctrl`, `args`, `frames`, `update`, and
+    /// (on non-bigint GC) `closed`, dropping dead closures, unused bindings, and dead bigints.
     #[cold]
     fn gc(&mut self, ctrl: Control) -> Option<Control> {
-        self.gc_count += 1;
-        if self.gc_count > 64 {
-            return None;
+        let big_gc = self.big_bytes >= self.byte_target;
+        let mut old_cells = std::mem::take(&mut self.s.cells);
+        let old_packed = std::mem::take(&mut self.s.packed);
+        let mut old_bigs = std::mem::take(&mut self.s.bigs);
+
+        // Reuse ping-pong `alt_*` buffers pre-sized to `self.threshold` to avoid
+        // repeated `memmove` Vec doublings and page-fault churn across GCs.
+        let mut new_cells = std::mem::take(&mut self.s.alt_cells);
+        new_cells.clear();
+        if new_cells.capacity() < self.threshold {
+            new_cells.reserve(self.threshold);
         }
-        let mut new_cells: Vec<Cell> = Vec::with_capacity(self.cells.len() / 2 + 1024);
         new_cells.push(Cell::Empty);
-        let mut new_packed: Vec<T> = Vec::with_capacity(self.packed.len() / 2 + 256);
-        let mut new_bigs: Vec<Option<BigUint>> = Vec::new();
-        let mut new_big_bytes = 0usize;
-
-        let mut old_cells = std::mem::take(&mut self.cells);
-        let old_packed = std::mem::take(&mut self.packed);
-        let mut old_bigs = std::mem::take(&mut self.bigs);
-
-        let evacuate = |t: T,
-                        old_cells: &mut [Cell],
-                        old_packed: &[T],
-                        old_bigs: &mut [Option<BigUint>],
-                        new_cells: &mut Vec<Cell>,
-                        new_packed: &mut Vec<T>,
-                        new_bigs: &mut Vec<Option<BigUint>>,
-                        new_big_bytes: &mut usize|
-         -> T {
-            let mut cur = t;
-            while (cur & KIND) == 0 && cur != 0 {
-                if let Cell::Alias(next) = old_cells[cur as usize] {
-                    cur = next;
-                } else {
-                    break;
-                }
-            }
-            if cur == 0 || (cur & KIND) != 0 {
-                return cur;
-            }
-            if let Cell::Moved(dst) = old_cells[cur as usize] {
-                return dst;
-            }
-            let dst = new_cells.len() as T;
-            let cell = old_cells[cur as usize];
-            let copied = match cell {
-                Cell::Data(name, fields) => {
-                    let f = Fields::append(new_packed, fields.slice(old_packed));
-                    Cell::Data(name, f)
-                }
-                Cell::Big(i) => {
-                    let b = old_bigs[i as usize].take();
-                    if let Some(ref big) = b {
-                        *new_big_bytes += (big.bits() as usize).div_ceil(8);
-                    }
-                    let ni = new_bigs.len() as u32;
-                    new_bigs.push(b);
-                    Cell::Big(ni)
-                }
-                Cell::Thunk(..)
-                | Cell::Lam(..)
-                | Cell::Const(_)
-                | Cell::App(..)
-                | Cell::Proj(..)
-                | Cell::Slot(..)
-                | Cell::Wide(_)
-                | Cell::Saved(_)
-                | Cell::Alias(_)
-                | Cell::Moved(_)
-                | Cell::Busy
-                | Cell::Empty => cell,
-            };
-            old_cells[cur as usize] = Cell::Moved(dst);
-            new_cells.push(copied);
-            dst
-        };
-
-        macro_rules! ev {
-            ($x:expr) => {
-                evacuate(
-                    $x,
-                    &mut old_cells,
-                    &old_packed,
-                    &mut old_bigs,
-                    &mut new_cells,
-                    &mut new_packed,
-                    &mut new_bigs,
-                    &mut new_big_bytes,
-                )
-            };
+        let mut new_packed = std::mem::take(&mut self.s.alt_packed);
+        new_packed.clear();
+        if new_packed.capacity() < (old_packed.len().max(1024)) {
+            new_packed.reserve(old_packed.len().max(1024));
         }
+        let mut new_bigs = std::mem::take(&mut self.s.alt_bigs);
+        new_bigs.clear();
+
+        let mut gc = GcState {
+            old_cells: &mut old_cells,
+            old_packed: &old_packed,
+            old_bigs: &mut old_bigs,
+            new_cells,
+            new_packed,
+            new_bigs,
+            new_big_bytes: 0,
+        };
 
         let new_ctrl = match ctrl {
-            Control::Atom(t) => Control::Atom(ev!(t)),
-            Control::Code(e, env) => Control::Code(e, ev!(env)),
+            Control::Atom(t) => Control::Atom(gc.evacuate(t)),
+            Control::Code(e, env) => {
+                let mask = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
+                let nenv = gc.copy_env(env, mask)?;
+                Control::Code(e, nenv)
+            }
         };
-        for a in &mut self.args {
-            *a = ev!(*a);
+        for a in &mut self.s.args {
+            *a = gc.evacuate(*a);
         }
-        self.update = ev!(self.update);
-        for f in &mut self.frames {
-            f.update = ev!(f.update);
+        self.update = gc.evacuate(self.update);
+        for f in &mut self.s.frames {
+            f.update = gc.evacuate(f.update);
             match &mut f.need {
-                Need::Right(_, lhs) => *lhs = ev!(*lhs),
-                Need::KRight(lhs) => *lhs = ev!(*lhs),
-                Need::Memo(fun, arg) => {
-                    *fun = 0;
-                    *arg = 0;
-                }
-                Need::Observe(_)
+                Need::Right(_, lhs) => *lhs = gc.evacuate(*lhs),
+                Need::KRight(lhs) => *lhs = gc.evacuate(*lhs),
+                Need::Update
+                | Need::Observe(_)
                 | Need::Succ
                 | Need::Left(_)
                 | Need::Project(_)
@@ -1186,42 +1535,49 @@ impl<'a> Machine<'a> {
                 | Need::KLeft => {}
             }
         }
+        if big_gc {
+            self.s.closed.clear();
+        } else {
+            for t in self.s.closed.values_mut() {
+                *t = gc.evacuate(*t);
+            }
+        }
 
-        // Cheney scan over newly copied cells.
+        // Cheney scan over newly copied cells, trimming closure environments by free-bvar masks.
         let mut scan = 1usize;
-        while scan < new_cells.len() {
-            match new_cells[scan] {
+        while scan < gc.new_cells.len() {
+            match gc.new_cells[scan] {
                 Cell::Thunk(e, env) => {
-                    let nenv = ev!(env);
-                    new_cells[scan] = Cell::Thunk(e, nenv);
+                    let mask = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
+                    let nenv = gc.copy_env(env, mask)?;
+                    gc.new_cells[scan] = Cell::Thunk(e, nenv);
                 }
                 Cell::Lam(e, env) => {
-                    let nenv = ev!(env);
-                    new_cells[scan] = Cell::Lam(e, nenv);
+                    let m = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
+                    let lm = if m == u32::MAX { u32::MAX } else { m >> 1 };
+                    let nenv = gc.copy_env(env, lm)?;
+                    gc.new_cells[scan] = Cell::Lam(e, nenv);
                 }
                 Cell::App(f, x) => {
-                    let nf = ev!(f);
-                    let nx = ev!(x);
-                    new_cells[scan] = Cell::App(nf, nx);
+                    let nf = gc.evacuate(f);
+                    let nx = gc.evacuate(x);
+                    gc.new_cells[scan] = Cell::App(nf, nx);
                 }
                 Cell::Proj(idx, x) => {
-                    let nx = ev!(x);
-                    new_cells[scan] = Cell::Proj(idx, nx);
-                }
-                Cell::Slot(v, prev) => {
-                    let nv = ev!(v);
-                    let nprev = ev!(prev);
-                    new_cells[scan] = Cell::Slot(nv, nprev);
+                    let nx = gc.evacuate(x);
+                    gc.new_cells[scan] = Cell::Proj(idx, nx);
                 }
                 Cell::Data(_, fields) => {
                     let start = fields.start as usize;
                     let end = start + fields.len as usize;
                     for slot_idx in start..end {
-                        let old_v = new_packed[slot_idx];
-                        new_packed[slot_idx] = ev!(old_v);
+                        let old_v = gc.new_packed[slot_idx];
+                        gc.new_packed[slot_idx] = gc.evacuate(old_v);
                     }
                 }
-                Cell::Const(_)
+                // `Cell::Slot` entries are evacuated directly by `gc.copy_env`.
+                Cell::Slot(..)
+                | Cell::Evacuated(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Saved(_)
@@ -1233,48 +1589,78 @@ impl<'a> Machine<'a> {
             scan += 1;
         }
 
-        self.cells = new_cells;
-        self.packed = new_packed;
-        self.bigs = new_bigs;
-        self.big_bytes = new_big_bytes;
-        self.arg_fns.clear();
-        self.closed.clear();
-        self.applications.clear();
-        self.threshold = (self.cells.len().max(self.packed.len()) * 2).max(1 << 20);
+        let live_cells = gc.new_cells.len();
+        self.s.cells = gc.new_cells;
+        self.s.packed = gc.new_packed;
+        self.s.bigs = gc.new_bigs;
+        self.big_bytes = gc.new_big_bytes;
+
+        // Return old buffers to ping-pong slots (dropping if oversized from a temporary spike).
+        old_cells.clear();
+        self.s.alt_cells = if old_cells.capacity() <= (self.threshold * 2).max(2 << 20) {
+            old_cells
+        } else {
+            Vec::new()
+        };
+        let mut old_packed = old_packed;
+        old_packed.clear();
+        self.s.alt_packed = if old_packed.capacity() <= (self.threshold * 2).max(2 << 20) {
+            old_packed
+        } else {
+            Vec::new()
+        };
+        old_bigs.clear();
+        self.s.alt_bigs = if old_bigs.capacity() <= 4_096 {
+            old_bigs
+        } else {
+            Vec::new()
+        };
+
+        if live_cells > MAX_LIVE_CELLS {
+            return None;
+        }
+        let used = live_cells.max(self.s.packed.len());
+        self.threshold = (used + used.min(MAX_GC_GROWTH_STEP)).max(INITIAL_CELL_THRESHOLD);
         self.byte_target = (self.big_bytes * 2).max(64 << 20);
         Some(new_ctrl)
     }
 
     fn extract_scalar(&self, t: T) -> Option<Scalar> {
         let t = self.deref(t);
-        if (t & KIND) == NUM_TAG {
+        let kind = t & KIND;
+        if kind == NUM_TAG {
             return Some(Scalar::Small(u64::from(t & ID_MASK)));
         }
-        if (t & KIND) != 0 {
+        if kind == DATA0_TAG {
+            let n = t & ID_MASK;
+            if n == 0 {
+                return None;
+            }
+            if n == self.prim.zero {
+                return Some(Scalar::Small(0));
+            }
+            if n == self.prim.yes {
+                return Some(Scalar::Bool(true));
+            }
+            if n == self.prim.no {
+                return Some(Scalar::Bool(false));
+            }
             return None;
         }
-        match self.cells[t as usize] {
+        if kind != 0 || t == 0 {
+            return None;
+        }
+        match self.s.cells[t as usize] {
             Cell::Wide(k) => Some(Scalar::Small(k)),
-            Cell::Big(i) => self.bigs[i as usize].clone().map(Scalar::Big),
-            Cell::Saved(i) => Some(Scalar::Big((*self.saved[i as usize]).clone())),
-            Cell::Data(n, f) if f.len == 0 && n != 0 => {
-                if n == self.prim.zero {
-                    Some(Scalar::Small(0))
-                } else if n == self.prim.yes {
-                    Some(Scalar::Bool(true))
-                } else if n == self.prim.no {
-                    Some(Scalar::Bool(false))
-                } else {
-                    None
-                }
-            }
+            Cell::Big(i) => self.s.bigs[i as usize].clone().map(Scalar::Big),
+            Cell::Saved(i) => Some(Scalar::Big((*self.s.saved[i as usize]).clone())),
             Cell::Thunk(..)
             | Cell::Lam(..)
-            | Cell::Const(_)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
             | Cell::Slot(..)
+            | Cell::Evacuated(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -1288,15 +1674,25 @@ impl Check<'_> {
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
         let short_probe = self.top(root) != 0;
-        let mut machine = Machine::new(self, short_probe);
-        let mut memo = Map::default();
-        let Some(entry) = machine.translate_val(self, root, &mut memo) else {
-            return Ok(None);
+        let mut scratch = std::mem::take(&mut self.compute);
+        let scalar_opt = {
+            let mut machine = Machine::new(
+                self.p,
+                &self.prim,
+                self.naturals,
+                self.limit,
+                &mut scratch,
+                short_probe,
+            );
+            machine
+                .translate_val(self, root)
+                .and_then(|entry| machine.drive(Control::Atom(entry)))
+                .and_then(|final_t| machine.extract_scalar(final_t))
         };
-        let Some(final_t) = machine.drive(Control::Atom(entry)) else {
-            return Ok(None);
-        };
-        let Some(scalar) = machine.extract_scalar(final_t) else {
+        scratch.reset_and_shrink();
+        self.compute = scratch;
+
+        let Some(scalar) = scalar_opt else {
             return Ok(None);
         };
         let v = match scalar {
@@ -1325,15 +1721,21 @@ impl Check<'_> {
         if nfields == 0 || nfields > 16 {
             return false;
         }
+        let mut scratch = std::mem::take(&mut self.compute);
+        let mut diff = false;
         for i in 0..nfields {
             let pa = self.v(Val::Proj(ind, i, a));
             let pb = self.v(Val::Proj(ind, i, b));
-            let mut m = Machine::new(self, true);
-            let mut memo = Map::default();
-            let (Some(ta), Some(tb)) = (
-                m.translate_val(self, pa, &mut memo),
-                m.translate_val(self, pb, &mut memo),
-            ) else {
+            let mut m = Machine::new(
+                self.p,
+                &self.prim,
+                self.naturals,
+                self.limit,
+                &mut scratch,
+                true,
+            );
+            let (Some(ta), Some(tb)) = (m.translate_val(self, pa), m.translate_val(self, pb))
+            else {
                 continue;
             };
             let Some(ra) = m.drive(Control::Atom(ta)) else {
@@ -1356,9 +1758,12 @@ impl Check<'_> {
                 _ => continue,
             };
             if !same {
-                return true;
+                diff = true;
+                break;
             }
         }
-        false
+        scratch.reset_and_shrink();
+        self.compute = scratch;
+        diff
     }
 }

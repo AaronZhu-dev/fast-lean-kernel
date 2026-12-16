@@ -48,7 +48,7 @@ use crate::kernel::CheckPolicy;
 use crate::types::{Decl, KernelError, KernelOutcome};
 
 use self::capture::Captures;
-use self::compute::SharedNaturals;
+use self::compute::{ComputeScratch, SharedNaturals};
 use self::index::{fold, mix, Index, ValueCache};
 use self::level::{Levels, U};
 use self::locals::{absent, mark, merge};
@@ -411,6 +411,7 @@ impl Heap {
 pub(crate) struct Check<'a> {
     pub(crate) p: &'a ProgramView<'a>,
     pub(crate) h: Heap,
+    pub(crate) compute: ComputeScratch,
     pub(crate) limit: u32,
     pub(crate) allow_partials: bool,
     pub(crate) prim: Primitives,
@@ -425,6 +426,7 @@ impl<'a> Check<'a> {
         Self {
             p,
             h: Heap::new(),
+            compute: ComputeScratch::default(),
             limit: 0,
             allow_partials: false,
             prim,
