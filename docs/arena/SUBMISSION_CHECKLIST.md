@@ -14,7 +14,7 @@
 | 2 | Correctness 全覆盖与退出码契约 | `scripts/arena_manifest.py`, `scripts/check_arena_266_parity.py`, `tests/cli_e2e.rs`, Arena `lka` | `140/140 good` + 全量 266 `.ndjson` 冻结清单 + `trustCompiler` 严格退出码 `2` |
 | 3 | Schema 静态校验 | `scripts/verify_arena_yaml.py`, `schemas/checker.json` | `additionalProperties: false`、`oneOf` 命中 Git 检查器、40 位 `rev`、`threads == -j`、含 `"$IN"` |
 | 4 | 干净环境可复现构建 | `Cargo.toml`, `Cargo.lock`, `cargo build --release --locked` | `Cargo.lock` 同步、`0` 外部非 Cargo 依赖、`clippy -D warnings` 与 `fmt --check` 全绿 |
-| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈、`src/kernel/nat_fast.rs`, `src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
+| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈（`force-iter` 门禁）、`crates/flk-ir/src/nat_fast.rs`, `crates/flk-frontend/src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
 | 6 | 性能基线与 Top-K 回归 | `scripts/flywheel_run.py`, `scripts/bench_diff.py`, `scripts/compare_arena_leaderboard.py` | 零退化（`bench_diff` exit `0`）、无超时/崩溃、预算达标、全 10 家 Heavy/Tiny 披露 |
 | 7 | `.olean` / `--lazy-proofs` 一致性 | `scripts/bench_leck_baseline.py`, `scripts/bench_olean_suite.py`, `scripts/render_olean_vs_leck.py`, `scripts/render_lazy_rss_report.py` | 与官方 `leanchecker --fresh` 同线程口径一致，真证明 `--lazy-proofs` 全绿 |
 | 8 | PGO / LTO 构建与容器兼容性 | `Cargo.toml` (`lto = "fat"`), `scripts/pgo.sh`, Arena `flake.nix` | Arena `build` 不依赖 `rustup`/`llvm-profdata`/外网下载 |

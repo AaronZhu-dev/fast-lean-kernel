@@ -17,16 +17,19 @@ description: |
   - **Unified single-value-domain `Val` engine**: bidirectional type checking
     (`check`/`infer`), weak-head reduction (`core`/`whnf`/`iota`/`Quot`),
     definitional equality (`eq`/`compute`), and inductive/quotient verification
-    all execute directly in one hash-consed `Val` space with flat 24-byte
-    zero-hash `Memo[v]` slots and hybrid inline/heap-backed stack execution.
+    all execute directly in one hash-consed `Val` space with 16-byte cache-line-aligned
+    zero-hash `Memo[v]` slots, zero-copy `Heap::args`, and hybrid inline/heap-backed
+    stack execution (verified under a `NATIVE_DEPTH_LIMIT=0` `force-iter` gate).
   - **Hot/cold structural arena**: cache-aligned 16-byte `ExprHot` terms, universe
     levels, and hierarchical names interned in a shared `GlobalArena`, projected
     into a compact 8-byte hot `SrcExpr` view with transparent `MData` stripping
     and dense `by_name` lookup.
-  - **Lock-free group-parallel scheduler**: parallel verification across worker
-    threads (`-j 4`) over immutable `ProgramView` with exact declaration-order
-    prefix visibility and zero upfront DAG bottleneck, plus transactional
-    `V2Session` rollback for streaming `.olean` and `.kproof` workloads.
+  - **Lock-free group-parallel scheduler & production tooling**: dual-queue LPT
+    parallel verification across worker threads (`-j 4` / `-j 16`) over immutable
+    `ProgramView` with exact declaration-order prefix visibility, consuming
+    `.olean`/NDJSON execution, true-streaming `FLKSNAP\x01` snapshots, persistent
+    `V2Transaction` local queries, and Linux Landlock v1–v6 / seccomp `TSYNC`
+    containment.
 
   It parses raw `lean4export` v3.1.0 NDJSON directly via a bounded streaming
   regular-file reader (zero `mmap`, recursive duplicate-key rejection, no `serde`,

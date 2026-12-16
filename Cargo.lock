@@ -61,6 +61,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "flk-ffi"
+version = "0.1.0"
+dependencies = [
+ "flk-builtins-audit",
+ "flk-frontend",
+ "flk-ir",
+ "flk-kernel",
+]
+
+[[package]]
 name = "flk-frontend"
 version = "0.1.0"
 dependencies = [
@@ -89,6 +99,16 @@ dependencies = [
  "num-bigint",
  "num-traits",
  "rustc-hash",
+]
+
+[[package]]
+name = "flk-wasm"
+version = "0.1.0"
+dependencies = [
+ "flk-builtins-audit",
+ "flk-frontend",
+ "flk-ir",
+ "flk-kernel",
 ]
 
 [[package]]

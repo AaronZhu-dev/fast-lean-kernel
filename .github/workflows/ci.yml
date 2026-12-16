@@ -58,13 +58,12 @@ jobs:
             python3 scripts/audit_repo_hygiene.py --self-test
           fi
 
-      # Note: full-repo `cargo fmt --all -- --check` is deferred to a standalone
-      # `[Style]` formatting PR once currently open PRs converge (41 pre-existing
-      # `.rs` files predate rustfmt enforcement).
       - name: Pure-core zero-I/O gate (wasm32-unknown-unknown, --no-default-features)
         run: |
           RUSTFLAGS="-D warnings" cargo check -p flk-ir --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check -p flk-kernel --no-default-features --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="-D warnings" cargo check -p flk-builtins-audit --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="-D warnings" cargo check -p flk-wasm --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check --lib --no-default-features --target wasm32-unknown-unknown --locked
           cargo clippy --lib --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
 
@@ -73,6 +72,15 @@ jobs:
 
       - name: Cargo test (workspace release, locked)
         run: cargo test --workspace --release --locked
+
+      - name: Differential recursive vs iterative gate (NATIVE_DEPTH_LIMIT=0)
+        run: |
+          cargo test --release --locked --features force-iter -p flk-kernel --lib
+          cargo test --release --locked --features force-iter \
+            --test unit_kernel_v2 \
+            --test redteam_soundness_m4 \
+            --test unit_quot_inductive \
+            --test unit_session_incremental
 
       - name: Build release binary & CLI smoke gate
         run: |

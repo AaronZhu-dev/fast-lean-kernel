@@ -1,7 +1,8 @@
 # 续跑留档与下次唤醒 Roadmap (`HANDOFF_ROADMAP.md`)
 
 > **用途**：本文件是 `fast-lean-kernel` 项目的**唯一进度事实源（SSOT）与跨会话唤醒记忆**。  
-> **对齐基线**：`origin/main @ 174fbb2`（2026-12-09，全仓工程主线闭环：已完成 Wave-A 全量健全性、`#289` NbE GC 性能修复、`#216` Goldbach 接入文档、`#287` KProof DAG 缩减器、`#249` 输入抗歧义与 44 原语锁固、`#248` 最小 2 层 TCB 与 `wasm32` 零 I/O 门禁、`#250` 多内核差分仲裁与 Linux Landlock/seccomp 自沙箱、`#171` 值域 `is_def_eq_val` + 24B `NbeVal`，并在 32C AMD EPYC 9754 上完成三方同机实测与 Arena **10/10 GO** 锁定）。  
+> **最新里程碑（2026-12-16 · v2 统一值域内核 + 方向 B Goldbach/ProofMesh 生产底座）**：已完成 `#319` 健全性移植（`583bdca`）、Wave 1 `#323/#324/#325` 内核热路径优化（`883217f`）、`#310/#326` 消费式 `.olean` + 单池并行 `--lazy-proofs` + 精确上闭区间环检测 + 真流式 `FLKSNAP\x01`（`a9f1b30`）、`#327/#318` 16B `Memo` + 零拷贝 `Heap::args` + `simple_minor` 递归方程直降 + `compute` 引擎升级（`c0d8b88`）、`#328` 抽离 `flk-builtins-audit` + `force-iter` 差分门禁 + 持久化 `V2Transaction` 增量查询与 `TransparencyMode`/`step_budget`（`3a77b05`）、以及 `#329` Linux 沙箱加固（单线程校验 + `seccomp(TSYNC)` + 去 `canonicalize` TOCTOU + Landlock ABI v5/v6 + 禁 `PROT_EXEC`）、`LICENSE`、工作区治理、`flk-wasm`/`flk-ffi` 外部绑定与全仓 `rustfmt` 门禁。48C 实测 `Mathlib` eager `11.94s / 5.01 GiB`、`Goldbach Main` eager `21.12s / 6.86 GiB`、`Goldbach Main --lazy-proofs` `61.43s / 3.43 GiB`、Guard-Mutation `63/63 KILLED`、Arena-238 `238/238 PASS`。  
+> **历史 v1 对齐基线**：`174fbb2`（2026-12-09，以下第一、二节保留为 v1→v2 演进对照历史档案）。  
 > **反形式主义红线**：全体角色（0/1/2/3/4/5/J 号）必须严格遵守 [`docs/agents/ROLE_0_LEAD.md`](./agents/ROLE_0_LEAD.md) 第 3 节与 [`docs/agents/TEAM_CHARTER.md`](./agents/TEAM_CHARTER.md) 铁律 4——**禁止空钩子假验证、禁止跨机混比与隐藏更强对手、禁止累加串行 RSS、禁止刷碎片脚本与零实测合入、负面结果（超时/OOM/回退）必须如实落盘**。
 
 ---

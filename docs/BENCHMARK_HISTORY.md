@@ -3,6 +3,23 @@
 > Canonical data source: `bench_data/history.jsonl`. Every entry is measured on real hardware with `bad.UNSOUND_FALSE_ACCEPT == 0`.
 > Cross-machine rows (e.g., `48c-linux-x86_64` / `48c-xeon-5118-linux-x86_64` vs `32c-sa5-8xlarge64-linux-x86_64`) reflect different single-core IPC and clock rates and must **never** be compared directly as code deltas; use the same-machine A/B section below for true code comparisons.
 
+## v2 Unified-Val Production Base Ledger (`48c-goldbach-ci-xupt`, Lean 4.36.0, 2026-12-16)
+
+Same-machine progression on `goldbach-ci-xupt` (48C / 251 GiB Linux x86_64, `rustc 1.100.1`, Lean 4.36.0 `.olean` corpus, all `ACCEPTED`, Guard-Mutation `63/63 KILLED`, Arena-238 `238/238 PASS`):
+
+| Workload | B0 (`583bdca`) | B1 (`883217f`) | B2.1 (`a9f1b30`) | B3.1 (`c0d8b88`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `Init` eager `-j 4` | `2.14s / 685 MiB` | `1.95s` | `2.00s / 582 MiB` | **`1.87s / 552 MiB`** |
+| `Init` eager `-j 16` | `0.99s / 1,421 MiB` | `0.91s` | `0.87s / 1,443 MiB` | **`0.86s / 1,391 MiB`** |
+| `Batteries` eager `-j 16` (`#310`) | `1.44s / 1,653 MiB` | — | `1.37s / 1,603 MiB` | **`1.37s / 1,523 MiB`** |
+| `Mathlib` eager `-j 16` (11,125 mods) | `14.04s / 6,284 MiB` | `13.25s / 6,239 MiB` | `11.76s / 5,153 MiB` | **`11.94s / 5,135 MiB`** (`user 141.0s`) |
+| `Mathlib --lazy-proofs -j 16` | `88.47s / 3,242 MiB` | — | `40.22s / 3,368 MiB` | **`41.93s / 3,143 MiB`** (`2.1×` vs B0) |
+| `Goldbach Main` eager `-j 16` (11,928 mods) | `23.98s / 10,277 MiB` | `22.65s / 10,166 MiB` | `20.73s / 7,016 MiB` | **`21.12s / 7,021 MiB`** (`-3.26 GiB`) |
+| `Goldbach Main --lazy-proofs -j 16` | `107.4s` (B2) | — | `59.83s / 3,502 MiB` | **`61.43s / 3,514 MiB`** (`3.0×` lower RSS) |
+| `Mathlib .flksnap` (922 MB) SAVE / LOAD / VERIFY | ~6–9 GiB OOM | — | **`45.1s / 3,167 MiB`** / **`4.91s / 1,693 MiB`** / **`7.61s / 1,707 MiB`** | — |
+
+---
+
 ## Arena 238 & `.olean.private` Milestone Ledger
 
 | Timestamp (UTC) | Label | Commit | Host | Arena 238 (`bad`/`unsound`/`good`) | Arena Wall | `p50` / `p90` | `Init.Prelude` (8T vs `leck --fresh`) | `Init.Core` (8T vs `leck --fresh`) |

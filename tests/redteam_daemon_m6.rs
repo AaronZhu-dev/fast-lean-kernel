@@ -6115,6 +6115,24 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
     assert_eq!(combo_lines.len(), 3);
     assert_accepted(&combo_lines[0], "combined --sandbox-dir + --kproof-root");
     assert_error(&combo_lines[1], "combined --sandbox-dir + --kproof-root outside denial");
+
+    // Issue #329: symlinked `--sandbox-dir` MUST be rejected atomically (zero canonicalize TOCTOU).
+    let symlink_sb = dir.path().join("symlink_sandbox");
+    symlink(&sandbox_dir, &symlink_sb).expect("create symlink to sandbox dir");
+    let sym_out = run_bin(
+        &["--serve-kproof", "--sandbox-dir", symlink_sb.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(
+        sym_out.status.code(),
+        Some(2),
+        "symlinked --sandbox-dir must be rejected with exit code 2"
+    );
+    let sym_stderr = String::from_utf8_lossy(&sym_out.stderr);
+    assert!(
+        sym_stderr.contains("symlink"),
+        "expected symlink rejection message, got: {sym_stderr}"
+    );
 }
 
 #[cfg(unix)]

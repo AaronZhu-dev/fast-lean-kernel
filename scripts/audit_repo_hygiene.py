@@ -227,7 +227,12 @@ SANDBOX_SYSCALL = re.compile(
 )
 
 
-SANDBOX_FILES = frozenset({"src/sandbox_linux.rs", "crates/flk-cli/src/sandbox_linux.rs"})
+SANDBOX_FILES = frozenset({"crates/flk-cli/src/sandbox_linux.rs"})
+FFI_FILES = frozenset({"crates/flk-ffi/src/lib.rs"})
+FFI_BOUNDARY = re.compile(
+    r'\s+(?:extern\s+"C"\s+fn\s+flk_[a-z0-9_]+\s*\('
+    r'|\{\s*(?:std::slice::from_raw_parts(?:_mut)?|CStr::from_ptr|flk_verify_[a-z0-9_]+)\s*\([^}]*\}\s*;?)'
+)
 
 
 def rust_findings(source, path):
@@ -244,8 +249,11 @@ def rust_findings(source, path):
             else:
                 break
         elif match[0] == "unsafe":
-            if path not in SANDBOX_FILES or not SANDBOX_SYSCALL.match(source, pos):
-                yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
+            if path in SANDBOX_FILES and SANDBOX_SYSCALL.match(source, pos):
+                continue
+            if path in FFI_FILES and FFI_BOUNDARY.match(source, pos):
+                continue
+            yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
 
 
 def python_findings(source):
@@ -430,9 +438,11 @@ def self_test():
             ("build.rs", "fn main() {}\n", 1),
             ("src/kernel/decl.rs", "let m = unsafe { Mmap::map(&file) };\n", 1),
             ("src/lib.rs", "unsafe fn example() {}\n", 1),
-            ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
-            ("src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\n", 1),
             ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
+            ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("crates/flk-ffi/src/lib.rs", 'pub unsafe extern "C" fn flk_verify_ndjson(p: *const u8, n: usize) -> i32 { let _ = unsafe { std::slice::from_raw_parts(p, n) }; 0 }\n', 0),
+            ("crates/flk-ffi/src/lib.rs", "unsafe fn arbitrary_evil() {}\n", 1),
             ("crates/flk-kernel/src/bad.rs", "unsafe fn forbidden_in_workspace_crate() {}\n", 1),
             ("crates/flk-ir/build.rs", "fn main() {}\n", 1),
             ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----\n", 1),

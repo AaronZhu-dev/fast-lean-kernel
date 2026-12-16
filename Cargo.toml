@@ -5,13 +5,35 @@ members = [
     "crates/flk-builtins-audit",
     "crates/flk-frontend",
     "crates/flk-cli",
+    "crates/flk-wasm",
+    "crates/flk-ffi",
 ]
 resolver = "2"
 
-[package]
-name = "fast-lean-kernel"
+[workspace.package]
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.88"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+flk-ir = { path = "crates/flk-ir" }
+flk-kernel = { path = "crates/flk-kernel", default-features = false }
+flk-builtins-audit = { path = "crates/flk-builtins-audit" }
+flk-frontend = { path = "crates/flk-frontend", default-features = false }
+flk-cli = { path = "crates/flk-cli" }
+memchr = "2.7"
+rustc-hash = "2.0"
+num-bigint = "0.4"
+num-traits = "0.2"
+mimalloc = { version = "0.1", default-features = false }
+
+[package]
+name = "fast-lean-kernel"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "High-performance parallel Lean 4 independent proof checker in Rust (Unified Val Kernel + Dual Frontend)"
 
 [features]
@@ -26,16 +48,18 @@ path = "src/main.rs"
 required-features = ["native-io"]
 
 [dependencies]
-flk-ir = { path = "crates/flk-ir" }
-flk-kernel = { path = "crates/flk-kernel", default-features = false }
-flk-builtins-audit = { path = "crates/flk-builtins-audit" }
-flk-frontend = { path = "crates/flk-frontend", default-features = false }
-flk-cli = { path = "crates/flk-cli", optional = true }
-memchr = "2.7"
-rustc-hash = "2.0"
-num-bigint = "0.4"
-num-traits = "0.2"
-mimalloc = { version = "0.1", default-features = false, optional = true }
+flk-ir = { workspace = true }
+flk-kernel = { workspace = true }
+flk-builtins-audit = { workspace = true }
+flk-frontend = { workspace = true }
+flk-cli = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
+
+[dev-dependencies]
+memchr = { workspace = true }
+rustc-hash = { workspace = true }
+num-bigint = { workspace = true }
+num-traits = { workspace = true }
 
 [profile.release]
 opt-level = 3

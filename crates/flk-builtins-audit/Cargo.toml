@@ -1,10 +1,12 @@
 [package]
 name = "flk-builtins-audit"
-version = "0.1.0"
-edition = "2021"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
 description = "Non-TCB canonical Lean 4 built-in primitive symbolic auditor (--verify-builtins) for fast-lean-kernel"
 
 [dependencies]
-flk-ir = { path = "../flk-ir" }
-flk-kernel = { path = "../flk-kernel", default-features = false }
-rustc-hash = "2.0"
+flk-ir = { workspace = true }
+flk-kernel = { workspace = true }
+rustc-hash = { workspace = true }

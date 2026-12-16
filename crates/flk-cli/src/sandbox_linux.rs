@@ -1,14 +1,17 @@
 //! Linux PureKernel containment for `--serve-kproof --sandbox-dir <DIR>`.
 //!
 //! Enforces defense-in-depth after base `.olean` preloading and before entering `serve_stdio`:
-//! 1. `RLIMIT_CORE = 0` (disable core dumps).
-//! 2. `PR_SET_NO_NEW_PRIVS = 1`.
-//! 3. Landlock LSM read-only directory confinement to the canonical `--sandbox-dir`.
-//! 4. seccomp-BPF syscall filter denying process execution, `fork`/`vfork`, networking,
-//!    filesystem/metadata mutation (`pwrite64`, `unlink*`, `rename*`, `chmod*`, `chown*`,
-//!    `mkdir*`, `rmdir`, `symlink*`, `link*`, `truncate*`, writable `open`/`openat`), and
-//!    non-thread `clone`, while permitting read-only file opens, `mmap`/`mprotect`/`brk`/
-//!    `madvise`, `futex`/`clone(CLONE_THREAD)` for multi-threaded `std::thread::scope` checking,
+//! 1. Single-threaded process assertion (`/proc/self/status` `Threads: 1`) so no pre-existing
+//!    background thread can escape Landlock confinement.
+//! 2. `RLIMIT_CORE = 0` (disable core dumps).
+//! 3. `PR_SET_NO_NEW_PRIVS = 1`.
+//! 4. Landlock LSM read-only directory confinement (ABI v1–v6, including `IOCTL_DEV` on v5+
+//!    and abstract UNIX socket / signal scoping on v6+) to the inode-pinned `--sandbox-dir`.
+//! 5. seccomp-BPF syscall filter installed atomically via `seccomp(SECCOMP_SET_MODE_FILTER,
+//!    SECCOMP_FILTER_FLAG_TSYNC, ...)` denying process execution, `fork`/`vfork`, networking,
+//!    filesystem/metadata mutation, non-thread `clone`, and `PROT_EXEC` on `mmap`/`mprotect`,
+//!    while permitting read-only file opens, non-exec `mmap`/`mprotect`, `brk`/`madvise`,
+//!    `futex`/`clone(CLONE_THREAD)` for multi-threaded `std::thread::scope` checking,
 //!    stdio/pipe `read`/`write`, `fstat`/`newfstatat`/`statx`/`close`, `clock_gettime`/
 //!    `getrandom`, and `exit`/`exit_group`/`rt_sigreturn`.
 
@@ -84,15 +87,16 @@ mod linux_impl {
     use std::path::Path;
 
     // Linux UAPI constants (<linux/prctl.h>, <linux/seccomp.h>, <linux/landlock.h>, <linux/filter.h>)
-    const PR_SET_SECCOMP: usize = 22;
     const PR_SET_NO_NEW_PRIVS: usize = 38;
-    const SECCOMP_MODE_FILTER: usize = 2;
+    const SECCOMP_SET_MODE_FILTER: usize = 1;
+    const SECCOMP_FILTER_FLAG_TSYNC: usize = 1;
 
     const RLIMIT_CORE: usize = 4;
 
     const O_PATH: i32 = 0o10000000;
     const OPEN_WRITE_MASK: u32 = 0o3 | 0o100 | 0o1000 | 0o2000; // WRONLY|RDWR|ACCMODE|CREAT|TRUNC|APPEND
     const CLONE_THREAD: u32 = 0x0001_0000;
+    const PROT_EXEC: u32 = 0x4;
 
     const LANDLOCK_CREATE_RULESET_VERSION: usize = 1 << 0;
     const LANDLOCK_RULE_PATH_BENEATH: usize = 1;
@@ -101,8 +105,11 @@ mod linux_impl {
     const LANDLOCK_ACCESS_FS_ABI1_MASK: u64 = (1 << 13) - 1;
     const LANDLOCK_ACCESS_FS_REFER: u64 = 1 << 13;
     const LANDLOCK_ACCESS_FS_TRUNCATE: u64 = 1 << 14;
+    const LANDLOCK_ACCESS_FS_IOCTL_DEV: u64 = 1 << 15;
     const LANDLOCK_ACCESS_NET_BIND_TCP: u64 = 1 << 0;
     const LANDLOCK_ACCESS_NET_CONNECT_TCP: u64 = 1 << 1;
+    const LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET: u64 = 1 << 0;
+    const LANDLOCK_SCOPE_SIGNAL: u64 = 1 << 1;
 
     const SYS_LANDLOCK_CREATE_RULESET: usize = 444;
     const SYS_LANDLOCK_ADD_RULE: usize = 445;
@@ -111,6 +118,7 @@ mod linux_impl {
     const EPERM: u32 = 1;
     const ENOTDIR: i32 = 20;
     const ENOSYS: u32 = 38;
+    const ELOOP: i32 = 40;
     const MAX_KERNEL_ERRNO: isize = 4095;
 
     // Classic BPF instructions
@@ -140,9 +148,12 @@ mod linux_impl {
         pub const SYS_PRCTL: usize = 157;
         pub const SYS_SETRLIMIT: usize = 160;
         pub const SYS_PRLIMIT64: usize = 302;
+        pub const SYS_SECCOMP: usize = 317;
 
         pub const SYS_OPEN: Option<u32> = Some(2);
         pub const SYS_OPENAT: u32 = 257;
+        pub const SYS_MMAP: u32 = 9;
+        pub const SYS_MPROTECT: u32 = 10;
         pub const SYS_CLONE: u32 = 56;
         pub const SYS_CLONE3: u32 = 435;
 
@@ -154,8 +165,6 @@ mod linux_impl {
             5,   // fstat
             6,   // lstat
             8,   // lseek
-            9,   // mmap
-            10,  // mprotect
             11,  // munmap
             12,  // brk
             13,  // rt_sigaction
@@ -219,9 +228,12 @@ mod linux_impl {
         pub const SYS_PRCTL: usize = 167;
         pub const SYS_SETRLIMIT: usize = 164;
         pub const SYS_PRLIMIT64: usize = 261;
+        pub const SYS_SECCOMP: usize = 277;
 
         pub const SYS_OPEN: Option<u32> = None;
         pub const SYS_OPENAT: u32 = 56;
+        pub const SYS_MMAP: u32 = 222;
+        pub const SYS_MPROTECT: u32 = 226;
         pub const SYS_CLONE: u32 = 220;
         pub const SYS_CLONE3: u32 = 435;
 
@@ -271,8 +283,6 @@ mod linux_impl {
             214, // brk
             215, // munmap
             216, // mremap
-            222, // mmap
-            226, // mprotect
             233, // madvise
             261, // prlimit64
             278, // getrandom
@@ -294,6 +304,7 @@ mod linux_impl {
     struct LandlockRulesetAttr {
         handled_access_fs: u64,
         handled_access_net: u64,
+        scoped: u64,
     }
 
     #[repr(C, packed)]
@@ -420,23 +431,57 @@ mod linux_impl {
             .map_err(|e| format!("failed to enable PR_SET_NO_NEW_PRIVS: {e}"))
     }
 
+    fn parse_proc_status_threads(status: &str) -> Result<u32, String> {
+        for line in status.lines() {
+            if let Some(rest) = line.strip_prefix("Threads:") {
+                let count: u32 = rest
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("unparseable /proc/self/status Threads line: {line:?}"))?;
+                return Ok(count);
+            }
+        }
+        Err("missing `Threads:` field in /proc/self/status".to_string())
+    }
+
+    fn verify_single_threaded() -> Result<(), String> {
+        let status = std::fs::read_to_string("/proc/self/status")
+            .map_err(|e| format!("failed to read /proc/self/status for single-thread check: {e}"))?;
+        let threads = parse_proc_status_threads(&status)?;
+        if threads != 1 {
+            return Err(format!(
+                "refusing to apply sandbox while process has {threads} active threads (must be single-threaded)"
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn pin_sandbox_dir_inner(raw: &str) -> Result<File, String> {
-        let canon = std::fs::canonicalize(Path::new(raw))
-            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
+        // Open directly with `O_PATH | O_NOFOLLOW | O_DIRECTORY` without a prior `canonicalize()`
+        // so symlinked sandbox directories are rejected atomically with zero TOCTOU window.
         let dir_file = OpenOptions::new()
             .read(true)
             .custom_flags(O_PATH | arch::O_NOFOLLOW | arch::O_DIRECTORY)
-            .open(&canon)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(ENOTDIR) {
-                    format!("--sandbox-dir is not a directory: {raw:?}")
-                } else {
-                    format!("invalid --sandbox-dir {raw:?}: {e}")
+            .open(Path::new(raw))
+            .map_err(|e| match e.raw_os_error() {
+                Some(ELOOP) => format!("--sandbox-dir cannot be a symlink: {raw:?}"),
+                Some(ENOTDIR) => {
+                    if std::fs::symlink_metadata(Path::new(raw))
+                        .is_ok_and(|m| m.file_type().is_symlink())
+                    {
+                        format!("--sandbox-dir cannot be a symlink: {raw:?}")
+                    } else {
+                        format!("--sandbox-dir is not a directory: {raw:?}")
+                    }
                 }
+                _ => format!("invalid --sandbox-dir {raw:?}: {e}"),
             })?;
         let meta = dir_file
             .metadata()
             .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("--sandbox-dir cannot be a symlink: {raw:?}"));
+        }
         if !meta.is_dir() {
             return Err(format!("--sandbox-dir is not a directory: {raw:?}"));
         }
@@ -461,19 +506,30 @@ mod linux_impl {
         if abi >= 3 {
             handled_fs |= LANDLOCK_ACCESS_FS_TRUNCATE;
         }
+        if abi >= 5 {
+            handled_fs |= LANDLOCK_ACCESS_FS_IOCTL_DEV;
+        }
         let handled_net = if abi >= 4 {
             LANDLOCK_ACCESS_NET_BIND_TCP | LANDLOCK_ACCESS_NET_CONNECT_TCP
         } else {
             0
         };
-        let attr_size = if abi >= 4 {
+        let scoped = if abi >= 6 {
+            LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET | LANDLOCK_SCOPE_SIGNAL
+        } else {
+            0
+        };
+        let attr_size = if abi >= 6 {
             std::mem::size_of::<LandlockRulesetAttr>()
+        } else if abi >= 4 {
+            2 * std::mem::size_of::<u64>()
         } else {
             std::mem::size_of::<u64>()
         };
         let attr = LandlockRulesetAttr {
             handled_access_fs: handled_fs,
             handled_access_net: handled_net,
+            scoped,
         };
         let ruleset_fd = syscall(
             SYS_LANDLOCK_CREATE_RULESET,
@@ -553,6 +609,10 @@ mod linux_impl {
             insns.push(bpf_stmt(BPF_JMP_JA, 0));
             idx
         });
+        let mmap_idx = insns.len();
+        insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder mmap -> check_prot_exec
+        let mprotect_idx = insns.len();
+        insns.push(bpf_stmt(BPF_JMP_JA, 0)); // placeholder mprotect -> check_prot_exec
 
         let mut allow_patch_indices = Vec::with_capacity(arch::ALLOWED_SYSCALLS.len());
         for &nr in arch::ALLOWED_SYSCALLS {
@@ -585,6 +645,12 @@ mod linux_impl {
         };
         #[cfg(not(target_arch = "x86_64"))]
         let check_open_pair: Option<(usize, usize)> = None;
+
+        // Both `mmap` and `mprotect` pass protection flags in arg2; forbid `PROT_EXEC`.
+        let check_prot_exec_idx = insns.len();
+        insns.push(bpf_stmt(BPF_LD_W_ABS, SECCOMP_DATA_ARG2_LO_OFFSET));
+        let prot_exec_jset_idx = insns.len();
+        insns.push(bpf_jump(BPF_JMP_JSET_K, PROT_EXEC, 0, 0));
 
         // Shared return tails
         let ret_allow_idx = insns.len();
@@ -624,6 +690,18 @@ mod linux_impl {
                 rel_jump(open_jset, ret_allow_idx)?,
             );
         }
+        insns[mmap_idx] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            arch::SYS_MMAP,
+            rel_jump(mmap_idx, check_prot_exec_idx)?,
+            0,
+        );
+        insns[mprotect_idx] = bpf_jump(
+            BPF_JMP_JEQ_K,
+            arch::SYS_MPROTECT,
+            rel_jump(mprotect_idx, check_prot_exec_idx)?,
+            0,
+        );
 
         for idx in allow_patch_indices {
             insns[idx].jt = rel_jump(idx, ret_allow_idx)?;
@@ -641,6 +719,12 @@ mod linux_impl {
             rel_jump(openat_jset_idx, ret_eperm_idx)?,
             rel_jump(openat_jset_idx, ret_allow_idx)?,
         );
+        insns[prot_exec_jset_idx] = bpf_jump(
+            BPF_JMP_JSET_K,
+            PROT_EXEC,
+            rel_jump(prot_exec_jset_idx, ret_eperm_idx)?,
+            rel_jump(prot_exec_jset_idx, ret_allow_idx)?,
+        );
 
         Ok(insns)
     }
@@ -654,10 +738,10 @@ mod linux_impl {
             filter: filter.as_ptr(),
         };
         syscall(
-            arch::SYS_PRCTL,
+            arch::SYS_SECCOMP,
             [
-                PR_SET_SECCOMP,
-                SECCOMP_MODE_FILTER,
+                SECCOMP_SET_MODE_FILTER,
+                SECCOMP_FILTER_FLAG_TSYNC,
                 (&prog as *const SockFprog) as usize,
                 0,
                 0,
@@ -665,10 +749,11 @@ mod linux_impl {
             ],
         )
         .map(|_| ())
-        .map_err(|e| format!("prctl(PR_SET_SECCOMP) failed: {e}"))
+        .map_err(|e| format!("seccomp(SECCOMP_SET_MODE_FILTER, TSYNC) failed: {e}"))
     }
 
     pub(super) fn apply_sandbox_inner(dir_file: File) -> Result<(), String> {
+        verify_single_threaded()?;
         set_core_dump_limit_zero()?;
         set_no_new_privs()?;
         apply_landlock(dir_file)?;
@@ -840,6 +925,24 @@ mod linux_impl {
                 276, // renameat2
                 281, // execveat
             ];
+            // mmap / mprotect allow non-exec RW and deny PROT_EXEC
+            for nr in [arch::SYS_MMAP, arch::SYS_MPROTECT] {
+                for ok_prot in [0u64, 0x1, 0x2, 0x3] {
+                    assert_eq!(
+                        eval_seccomp_bpf(&prog, arch::AUDIT_ARCH, nr, [0, 4096, ok_prot, 0, 0, 0]),
+                        SECCOMP_RET_ALLOW,
+                        "non-exec prot {ok_prot:#x} on syscall {nr} must be allowed"
+                    );
+                }
+                for bad_prot in [0x4u64, 0x5, 0x6, 0x7] {
+                    assert_eq!(
+                        eval_seccomp_bpf(&prog, arch::AUDIT_ARCH, nr, [0, 4096, bad_prot, 0, 0, 0]),
+                        eperm,
+                        "PROT_EXEC ({bad_prot:#x}) on syscall {nr} must be denied with EPERM"
+                    );
+                }
+            }
+
             for &nr in denied {
                 assert_eq!(
                     eval_seccomp_bpf(&prog, arch::AUDIT_ARCH, nr, [0; 6]),
@@ -847,6 +950,69 @@ mod linux_impl {
                     "dangerous syscall {nr} must be denied with EPERM"
                 );
             }
+        }
+
+        #[test]
+        fn parse_proc_status_threads_enforces_exact_single_thread() {
+            assert_eq!(
+                parse_proc_status_threads("Name:\tfast-lean-kernel\nThreads:\t1\n").unwrap(),
+                1
+            );
+            assert_eq!(
+                parse_proc_status_threads("Name:\tfast-lean-kernel\nThreads:\t4\n").unwrap(),
+                4
+            );
+            assert!(parse_proc_status_threads("Name:\tfast-lean-kernel\n").is_err());
+        }
+
+        #[test]
+        fn apply_sandbox_fails_closed_when_multithreaded_and_pin_rejects_symlink() {
+            use std::os::unix::fs::symlink;
+            use std::sync::{Arc, Barrier};
+
+            let base = std::env::temp_dir().join(format!(
+                "flk-sandbox-unit-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let real_dir = base.join("real");
+            let link_dir = base.join("link");
+            std::fs::create_dir_all(&real_dir).unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+
+            // Symlinked --sandbox-dir must be rejected atomically without canonicalize().
+            let sym_err = pin_sandbox_dir_inner(link_dir.to_str().unwrap())
+                .expect_err("symlinked sandbox dir must be rejected");
+            assert!(
+                sym_err.contains("symlink"),
+                "expected symlink error, got: {sym_err}"
+            );
+
+            // Multi-threaded process must fail closed before touching Landlock/seccomp.
+            let pinned = pin_sandbox_dir_inner(real_dir.to_str().unwrap())
+                .expect("real sandbox dir must pin cleanly");
+            let b1 = Arc::new(Barrier::new(2));
+            let b2 = Arc::new(Barrier::new(2));
+            let t_b1 = Arc::clone(&b1);
+            let t_b2 = Arc::clone(&b2);
+            let handle = std::thread::spawn(move || {
+                t_b1.wait();
+                t_b2.wait();
+            });
+            b1.wait();
+            let mt_err = apply_sandbox_inner(pinned)
+                .expect_err("apply_sandbox must refuse when >1 thread is active");
+            assert!(
+                mt_err.contains("single-threaded") || mt_err.contains("active threads"),
+                "unexpected multithreaded error: {mt_err}"
+            );
+            b2.wait();
+            handle.join().unwrap();
+
+            let _ = std::fs::remove_dir_all(&base);
         }
     }
 }

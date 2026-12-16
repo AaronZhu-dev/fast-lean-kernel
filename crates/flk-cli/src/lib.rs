@@ -1,4 +1,5 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
 use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
 use flk_frontend::daemon::{
