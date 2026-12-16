@@ -327,19 +327,11 @@ impl Levels {
     }
 
     pub fn is_eq(&mut self, a: U, b: U) -> Result<bool, KernelError> {
-        self.eq(a, b).map_err(|e| match e {
-            V2Error::Invalid(err) => err,
-            V2Error::Declined(msg) => KernelError::new("DECLINED", msg),
-            V2Error::BudgetExhausted => KernelError::new("BUDGET", "budget exhausted"),
-        })
+        self.eq(a, b).map_err(V2Error::into_kernel_error)
     }
 
     pub fn is_leq(&mut self, a: U, b: U) -> Result<bool, KernelError> {
-        self.leq(a, b).map_err(|e| match e {
-            V2Error::Invalid(err) => err,
-            V2Error::Declined(msg) => KernelError::new("DECLINED", msg),
-            V2Error::BudgetExhausted => KernelError::new("BUDGET", "budget exhausted"),
-        })
+        self.leq(a, b).map_err(V2Error::into_kernel_error)
     }
 
     pub(crate) fn eq(&mut self, a: U, b: U) -> R<bool> {

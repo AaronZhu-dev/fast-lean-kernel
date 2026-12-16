@@ -21,6 +21,7 @@ pub(crate) use flk_ir::arena;
 pub(crate) use flk_ir::types;
 pub use flk_ir::nat_fast;
 
+pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
 pub mod builtins_pin;
 mod capture;
 mod compute;
@@ -220,44 +221,93 @@ impl DerefMut for SmallArgs {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) enum V2Error {
-    Invalid(KernelError),
+pub(crate) struct V2Diagnostic {
+    pub(crate) code: &'static str,
+    pub(crate) detail: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum V2ErrorKind {
+    Invalid(V2Diagnostic),
     Declined(String),
+}
+
+/// Thin 1-word cold error type (`BudgetExhausted` uses the `Box` null-pointer niche)
+/// so `R<V> = Result<V, V2Error>` fits in 2 registers (`<= 16` bytes on 64-bit).
+#[derive(Clone, Debug)]
+pub(crate) enum V2Error {
+    Boxed(Box<V2ErrorKind>),
     BudgetExhausted,
 }
 
 impl V2Error {
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn invalid(code: &'static str, detail: impl Into<String>) -> Self {
-        Self::Invalid(KernelError::new(code, detail))
+        Self::Boxed(Box::new(V2ErrorKind::Invalid(V2Diagnostic {
+            code,
+            detail: detail.into(),
+        })))
     }
 
-    #[inline]
+    #[cold]
+    #[inline(never)]
     pub(crate) fn declined(detail: impl Into<String>) -> Self {
-        Self::Declined(detail.into())
+        Self::Boxed(Box::new(V2ErrorKind::Declined(detail.into())))
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn at(self, decl_name: &str) -> Self {
         match self {
-            Self::Invalid(mut e) => {
-                prefix_decl_name(&mut e, decl_name);
-                Self::Invalid(e)
+            Self::Boxed(mut kind) => {
+                match &mut *kind {
+                    V2ErrorKind::Invalid(d) => {
+                        let mut err = KernelError::new(d.code, std::mem::take(&mut d.detail));
+                        prefix_decl_name(&mut err, decl_name);
+                        d.detail = err.detail;
+                    }
+                    V2ErrorKind::Declined(msg) => {
+                        *msg = format!("[decl={decl_name}] {msg}");
+                    }
+                }
+                Self::Boxed(kind)
             }
-            Self::Declined(msg) => Self::Declined(format!("[decl={decl_name}] {msg}")),
             Self::BudgetExhausted => Self::BudgetExhausted,
         }
     }
 
+    #[cold]
+    #[inline(never)]
     pub(crate) fn into_outcome(self) -> KernelOutcome {
         match self {
-            Self::Invalid(e) => KernelOutcome::Rejected(e),
-            Self::Declined(s) => KernelOutcome::Declined(s),
+            Self::Boxed(kind) => match *kind {
+                V2ErrorKind::Invalid(d) => {
+                    KernelOutcome::Rejected(KernelError::new(d.code, d.detail))
+                }
+                V2ErrorKind::Declined(s) => KernelOutcome::Declined(s),
+            },
             Self::BudgetExhausted => KernelOutcome::Declined("speculation budget exhausted".into()),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn into_kernel_error(self) -> KernelError {
+        match self {
+            Self::Boxed(kind) => match *kind {
+                V2ErrorKind::Invalid(d) => KernelError::new(d.code, d.detail),
+                V2ErrorKind::Declined(msg) => KernelError::new("DECLINED", msg),
+            },
+            Self::BudgetExhausted => KernelError::new("BUDGET", "budget exhausted"),
         }
     }
 }
 
 pub(crate) type R<T> = Result<T, V2Error>;
+
+const _: () = assert!(std::mem::size_of::<V2Error>() == std::mem::size_of::<usize>());
+const _: () = assert!(std::mem::size_of::<R<V>>() <= 16);
 
 /// Either a delayed source closure `Scope(body_src_e, env)` (`0 & ABS == 0`),
 /// or a checked value abstracted over a local `Scope(ABS | local_v, body_v)`.
@@ -291,17 +341,34 @@ pub(crate) struct Binding {
     pub(crate) top: u32,
 }
 
-/// 20-byte zero-hash flat per-value memoization slot indexed directly by `V`.
-#[derive(Clone, Copy, Debug, Default)]
+/// 24-byte zero-hash flat per-value memoization slot indexed directly by `V`.
+/// `src` records the first-seen enclosing `Lam`/`Pi` `ExprId` (`u32::MAX` if none)
+/// for cold-path binder diagnostics without breaking `Val` alpha-equivalence hash-consing.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
     pub(crate) core: V,
     pub(crate) wh: V,
     pub(crate) delta: V,
     pub(crate) top: u32,
+    pub(crate) src: E,
 }
 
-const _: () = assert!(std::mem::size_of::<Memo>() == 20);
+impl Default for Memo {
+    #[inline(always)]
+    fn default() -> Self {
+        Self {
+            ty: 0,
+            core: 0,
+            wh: 0,
+            delta: 0,
+            top: 0,
+            src: u32::MAX,
+        }
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Memo>() == 24);
 
 pub(crate) struct Heap {
     pub(crate) val: Vec<Val>,
@@ -976,6 +1043,9 @@ impl<'a> Check<'a> {
         };
         self.depth -= 1;
         let v = self.v(val);
+        if matches!(node.tag(), TAG_LAM | TAG_PI) && self.h.memo[v as usize].src == u32::MAX {
+            self.h.memo[v as usize].src = e;
+        }
         self.h.eval.put(e, key, v);
         Ok(v)
     }
@@ -1246,12 +1316,18 @@ impl<'a> Check<'a> {
                     Frame::Lam { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Lam(result, scope));
+                        if self.h.memo[v as usize].src == u32::MAX {
+                            self.h.memo[v as usize].src = e;
+                        }
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
                     Frame::Pi { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Pi(result, scope));
+                        if self.h.memo[v as usize].src == u32::MAX {
+                            self.h.memo[v as usize].src = e;
+                        }
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
