@@ -84,6 +84,10 @@ pub(crate) struct DefEqValScratch {
     pub(crate) lam_nat_memo: GenMap<(ValId, u64), ValId>,
     /// Monotonic counter bumped on Cheney GC so stale `CacheResult` frames skip insertion.
     pub(crate) gc_epoch: u32,
+    /// Session-local closed scalar evaluator memo (`ValId -> Some(scalar_val) | None`).
+    scalar_cache: GenMap<ValId, Option<ValId>>,
+    /// Lazy-delta step counter within this `is_def_eq` call (gates compound-vs-compound scalar eval).
+    eval_steps: u32,
     // Weak indexes, one for each side of a binder comparison.
     domains: [DomainPath; 2],
 }
@@ -121,6 +125,8 @@ impl DefEqValScratch {
             rec_ih_memo: whnf::AppMemo::new(1 << 5, 1 << 14),
             lam_nat_memo: GenMap::with_growable_pow2(1 << 6, 1 << 13),
             gc_epoch: 0,
+            scalar_cache: GenMap::with_growable_pow2(1 << 5, 1 << 14),
+            eval_steps: 0,
             domains: Default::default(),
         }
     }
@@ -143,6 +149,8 @@ impl DefEqValScratch {
         self.rec_ih_memo.clear_o1();
         self.lam_nat_memo.clear_o1();
         self.gc_epoch = 0;
+        self.scalar_cache.clear_o1();
+        self.eval_steps = 0;
     }
 
     #[inline]
@@ -161,6 +169,7 @@ impl DefEqValScratch {
         self.rec_ih_memo.clear_o1();
         self.lam_nat_memo.clear_o1();
         self.gc_epoch = self.gc_epoch.wrapping_add(1);
+        self.scalar_cache.clear_o1();
     }
 
     pub(crate) fn for_each_stack_root(&self, mut visit: impl FnMut(whnf::NbeGcRoot)) {
@@ -226,6 +235,7 @@ impl DefEqValScratch {
         self.val_app_memo.shrink_to_if_gt(1 << 12, 1 << 6);
         self.rec_ih_memo.shrink_to_if_gt(1 << 12, 1 << 5);
         self.lam_nat_memo.shrink_to_if_gt(1 << 12, 1 << 6);
+        self.scalar_cache.shrink_to_if_gt(1 << 11, 1 << 5);
     }
 }
 
@@ -353,6 +363,50 @@ pub fn is_def_eq<'a>(
     let t2 = tc.pool.strip_mdata(t2);
     if t1 == t2 || expr_quick_struct_eq(&tc.pool, t1, t2) {
         return Ok(true);
+    }
+    // Pre-NbE O(1) positive fast paths for level-equivalent `Sort` and `Const` pairs.
+    if let (Some(h1), Some(h2)) = (tc.pool.get_expr(t1), tc.pool.get_expr(t2)) {
+        if h1.tag == h2.tag {
+            match h1.tag {
+                ExprTag::Sort => {
+                    if tc.pool.levels.is_equiv(LevelId(h1.a), LevelId(h2.a)) {
+                        return Ok(true);
+                    }
+                }
+                ExprTag::Const if h1.a == h2.a && h1.c == h2.c && h1.c > 0 && h1.c <= 8 => {
+                    let len = h1.c as usize;
+                    let mut l1 = [LevelId::ZERO; 8];
+                    let mut l2 = [LevelId::ZERO; 8];
+                    if let (Some(s1), Some(s2)) =
+                        (tc.pool.get_const_levels(t1), tc.pool.get_const_levels(t2))
+                    {
+                        l1[..len].copy_from_slice(s1);
+                        l2[..len].copy_from_slice(s2);
+                        let mut all_eq = true;
+                        for i in 0..len {
+                            if !tc.pool.levels.is_equiv(l1[i], l2[i]) {
+                                all_eq = false;
+                                break;
+                            }
+                        }
+                        if all_eq {
+                            return Ok(true);
+                        }
+                    }
+                }
+                ExprTag::BVar
+                | ExprTag::Const
+                | ExprTag::App
+                | ExprTag::Lam
+                | ExprTag::ForallE
+                | ExprTag::LetE
+                | ExprTag::LitNat
+                | ExprTag::LitStr
+                | ExprTag::Proj
+                | ExprTag::MData
+                | ExprTag::FVar => {}
+            }
+        }
     }
     let cache_key = if t1.0 <= t2.0 {
         (t1.0, t2.0)
@@ -887,6 +941,22 @@ impl DefEqValScratch {
     }
 }
 
+#[inline]
+fn try_scalar_eval_cached<'a>(
+    env: &KernelEnv<'a>,
+    tc: &mut TcState<'a>,
+    val: ValId,
+    ds: &mut DefEqValScratch,
+) -> Option<ValId> {
+    if let Some(&cached) = ds.scalar_cache.get(&val) {
+        return cached;
+    }
+    let res = crate::kernel::scalar_eval::eval_val_to_scalar(env, tc, val)
+        .and_then(|s| crate::kernel::scalar_eval::scalar_to_nbe_val(env, tc, s));
+    ds.scalar_cache.insert(val, res);
+    res
+}
+
 fn is_def_eq_val_loop<'a>(
     env: &KernelEnv<'a>,
     tc: &mut TcState<'a>,
@@ -1053,7 +1123,44 @@ fn is_def_eq_val_loop<'a>(
                 state = DefEqValState::CheckPairWhnfCore { v1, v2 };
             }
 
-            DefEqValState::CheckPairWhnfCore { v1, v2 } => {
+            DefEqValState::CheckPairWhnfCore { mut v1, mut v2 } => {
+                // P4 scalar observation shortcut BEFORE `whnf_core`: when one side is already a
+                // concrete scalar (`Nat` literal or `Bool` ctor) and the other is a closed
+                // reducible expression, evaluate via the call-by-need scalar machine.
+                let mut failed_scalar_1 = false;
+                let mut failed_scalar_2 = false;
+                if ds.trial.is_none() {
+                    if crate::kernel::scalar_eval::is_scalar_val(env, tc, v1)
+                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, v2)
+                    {
+                        if let Some(s2) = try_scalar_eval_cached(env, tc, v2, ds) {
+                            if let Some(next_state) =
+                                try_structural_fast_paths_val(env, tc, v1, s2, ds)?
+                            {
+                                state = next_state;
+                                continue;
+                            }
+                            v2 = s2;
+                        } else {
+                            failed_scalar_2 = true;
+                        }
+                    } else if crate::kernel::scalar_eval::is_scalar_val(env, tc, v2)
+                        && crate::kernel::scalar_eval::is_reducible_closed_candidate(env, tc, v1)
+                    {
+                        if let Some(s1) = try_scalar_eval_cached(env, tc, v1, ds) {
+                            if let Some(next_state) =
+                                try_structural_fast_paths_val(env, tc, s1, v2, ds)?
+                            {
+                                state = next_state;
+                                continue;
+                            }
+                            v1 = s1;
+                        } else {
+                            failed_scalar_1 = true;
+                        }
+                    }
+                }
+
                 let orig_e1 = match *tc.nbe.get_val(v1) {
                     NbeVal::Thunk {
                         expr,
@@ -1088,6 +1195,12 @@ fn is_def_eq_val_loop<'a>(
                 // Step 3: Value-level `whnf_core` (`DeltaMode::Off`) on both sides.
                 let w1 = whnf_core_val_cached(env, tc, v1, v2, collector, ds)?;
                 let w2 = whnf_core_val_cached(env, tc, v2, w1, collector, ds)?;
+                if failed_scalar_1 && w1 != v1 {
+                    ds.scalar_cache.insert(w1, None);
+                }
+                if failed_scalar_2 && w2 != v2 {
+                    ds.scalar_cache.insert(w2, None);
+                }
 
                 // Step 4: Safe structural fast-paths (before `infer_type`).
                 if let Some(next_state) = try_structural_fast_paths_val(env, tc, w1, w2, ds)? {
@@ -1422,10 +1535,16 @@ fn is_def_eq_val_loop<'a>(
                     _ => {}
                 }
 
+                if try_literal_eta_val(env, tc, cur1, cur2)? {
+                    state = DefEqValState::Return(true);
+                    continue;
+                }
+
                 state = DefEqValState::ContinueLazyDelta { cur1, cur2 };
             }
 
             DefEqValState::ContinueLazyDelta { mut cur1, mut cur2 } => {
+                ds.eval_steps = ds.eval_steps.saturating_add(1);
                 let p1 = delta_priority_val(env, tc, cur1);
                 let p2 = delta_priority_val(env, tc, cur2);
                 match (p1, p2) {
@@ -1461,6 +1580,21 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (Some(_), None) => {
+                        if ds.trial.is_none()
+                            && crate::kernel::scalar_eval::is_scalar_val(env, tc, cur2)
+                            && crate::kernel::scalar_eval::is_reducible_closed_candidate(
+                                env, tc, cur1,
+                            )
+                        {
+                            if let Some(s1) = try_scalar_eval_cached(env, tc, cur1, ds) {
+                                state = DefEqValState::Step6Loop {
+                                    cur1: s1,
+                                    cur2,
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
+                        }
                         if is_val_ground_value(env, tc, cur2) {
                             let w1 = eval_val_with_roots(
                                 env,
@@ -1517,6 +1651,21 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (None, Some(_)) => {
+                        if ds.trial.is_none()
+                            && crate::kernel::scalar_eval::is_scalar_val(env, tc, cur1)
+                            && crate::kernel::scalar_eval::is_reducible_closed_candidate(
+                                env, tc, cur2,
+                            )
+                        {
+                            if let Some(s2) = try_scalar_eval_cached(env, tc, cur2, ds) {
+                                state = DefEqValState::Step6Loop {
+                                    cur1,
+                                    cur2: s2,
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
+                        }
                         if is_val_ground_value(env, tc, cur1) {
                             let w2 = eval_val_with_roots(
                                 env,
@@ -1573,6 +1722,26 @@ fn is_def_eq_val_loop<'a>(
                         }
                     }
                     (Some(prio1), Some(prio2)) => {
+                        if ds.trial.is_none()
+                            && ds.eval_steps >= 64
+                            && crate::kernel::scalar_eval::is_reducible_closed_candidate(
+                                env, tc, cur1,
+                            )
+                            && crate::kernel::scalar_eval::is_reducible_closed_candidate(
+                                env, tc, cur2,
+                            )
+                        {
+                            if let Some(s1) = try_scalar_eval_cached(env, tc, cur1, ds) {
+                                let next2 = try_scalar_eval_cached(env, tc, cur2, ds)
+                                    .unwrap_or(cur2);
+                                state = DefEqValState::Step6Loop {
+                                    cur1: s1,
+                                    cur2: next2,
+                                    first_iter: false,
+                                };
+                                continue;
+                            }
+                        }
                         let order = delta_order_val(env, tc, cur1, cur2, prio1, prio2);
                         if order.is_gt() {
                             let Some(next1) =

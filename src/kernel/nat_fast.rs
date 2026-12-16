@@ -186,7 +186,7 @@ pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
 
 /// Return (a >> shift) & mask without constructing the unmasked quotient.
 /// Only read the source limbs that can affect a short mask.
-pub(super) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
+pub(crate) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
     let n = mask.iter_u64_digits().len();
     if n > 128 || a.bits().saturating_sub(shift) <= 2 * mask.bits() {
         return None;
@@ -207,6 +207,64 @@ pub(super) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigU
         }
     }
     Some(limbs_to_biguint_small::<256>(&out[..n]))
+}
+
+/// Return `(a >> shift) & mask` for arbitrary-width masks without allocating the
+/// unmasked shifted quotient, skipping zero limbs of `mask`.
+pub(crate) fn shifted_land_big(a: &BigUint, shift: u64, mask: &BigUint) -> BigUint {
+    let a_bits = a.bits();
+    if shift >= a_bits || mask.is_zero() {
+        return BigUint::ZERO;
+    }
+    let rem_limbs = ((a_bits - shift) as usize).div_ceil(64);
+    let n = mask.iter_u64_digits().len().min(rem_limbs);
+    if n == 0 {
+        return BigUint::ZERO;
+    }
+    let word = (shift / 64) as usize;
+    let bit = (shift % 64) as u32;
+    with_mul_scratch(|sc| {
+        sc.u32_pack.clear();
+        sc.u32_pack.resize(2 * n, 0);
+        let (out, _) = sc.u32_pack.as_chunks_mut::<2>();
+        let mut src = a.iter_u64_digits();
+        if word >= src.len() {
+            return BigUint::ZERO;
+        }
+        let mut cur_idx = word;
+        let mut lo = src.nth(word).unwrap_or(0);
+        let mut last_nz = 0usize;
+        for (j, (dst, m)) in out.iter_mut().zip(mask.iter_u64_digits()).enumerate() {
+            if m == 0 {
+                continue;
+            }
+            let target = word + j;
+            if target > cur_idx {
+                let skip = target - cur_idx - 1;
+                lo = src.nth(skip).unwrap_or(0);
+                cur_idx = target;
+            }
+            let v = if bit == 0 {
+                lo
+            } else {
+                let hi = src.next().unwrap_or(0);
+                cur_idx += 1;
+                let combined = (lo >> bit) | (hi << (64 - bit));
+                lo = hi;
+                combined
+            };
+            let masked = v & m;
+            if masked != 0 {
+                *dst = [masked as u32, (masked >> 32) as u32];
+                last_nz = j + 1;
+            }
+        }
+        if last_nz == 0 {
+            BigUint::ZERO
+        } else {
+            BigUint::from_slice(&sc.u32_pack[..2 * last_nz])
+        }
+    })
 }
 
 /// Extract `(a >> s) as u128` with zero heap allocation.
@@ -1603,7 +1661,7 @@ pub fn sqr_big_ref(a: &BigUint) -> BigUint {
 /// integer only until the next collection. Drop all keys before recycling
 /// handles, including when an evaluation returns to its caller.
 #[derive(Default)]
-pub(super) struct SparseFactors(Option<Box<SparseRows>>);
+pub(crate) struct SparseFactors(Option<Box<SparseRows>>);
 
 #[derive(Default)]
 struct SparseRows {
@@ -1615,7 +1673,7 @@ struct SparseRows {
 
 impl SparseFactors {
     #[inline]
-    pub(super) fn invalidate(&mut self) {
+    pub(crate) fn invalidate(&mut self) {
         if let Some(cache) = self.0.as_mut() {
             for (key, _) in &mut cache.rows {
                 *key = None;
@@ -1625,6 +1683,11 @@ impl SparseFactors {
 
     pub(super) fn mul(&mut self, values: &[BigUint], i: u32, j: u32) -> BigUint {
         mul_big_inner(&values[i as usize], &values[j as usize], Some((self, i, j)))
+    }
+
+    #[inline]
+    pub(crate) fn mul_refs(&mut self, a: &BigUint, b: &BigUint, i: u32, j: u32) -> BigUint {
+        mul_big_inner(a, b, Some((self, i, j)))
     }
 }
 
@@ -3470,9 +3533,19 @@ mod tests {
             assert_eq!(big_shr_to_u64(&a, s), full.iter_u64_digits().next().unwrap());
             for n in [1, 2, 3, 7, 63, 127, 128] {
                 let mask = BigUint::from_slice(&words[1..=2 * n]);
-                assert_eq!(masked_shr(&a, s, &mask), Some(&full & mask));
+                assert_eq!(masked_shr(&a, s, &mask), Some(&full & &mask));
+                assert_eq!(shifted_land_big(&a, s, &mask), &full & &mask);
             }
+            // Sparse wide mask (> 128 limbs) with isolated & consecutive nonzero limbs.
+            let mut sparse_w = vec![0u32; 600];
+            for idx in [0, 1, 2, 17, 18, 130, 299] {
+                sparse_w[2 * idx] = 0xDEAD_BEEF;
+                sparse_w[2 * idx + 1] = 0x1234_5678;
+            }
+            let sparse_mask = BigUint::from_slice(&sparse_w);
+            assert_eq!(shifted_land_big(&a, s, &sparse_mask), &full & &sparse_mask);
         }
+        assert_eq!(shifted_land_big(&a, a.bits() + 5, &a), BigUint::ZERO);
         assert_eq!(masked_shr(&a, 7, &a), None);
         assert_eq!(masked_shr(&a, 7, &(BigUint::from(1u64) << 8192usize)), None);
         assert_eq!(masked_shr(&a, u64::MAX, &BigUint::from(1u64)), None);

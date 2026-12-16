@@ -2,6 +2,7 @@ pub mod builtins_pin;
 pub mod expr_pool;
 pub mod level;
 pub mod nat_fast;
+pub mod scalar_eval;
 pub mod whnf;
 pub mod defeq;
 pub mod infer;
@@ -1464,6 +1465,10 @@ pub struct TcState<'a> {
     pub(crate) nat_lit_ok: bool,
     /// Cached `validate_str_lit_prereq` proof for the current monotonic prefix (`temp_inds.is_empty()`).
     pub(crate) str_lit_ok: bool,
+    /// Machine-checked prelude shortcuts & symbolic binary op cache for `scalar_eval`.
+    pub(crate) scalar_prims: scalar_eval::ScalarPrimsCache,
+    /// Reusable heap/stack buffers for `scalar_eval` (zero per-call allocations).
+    pub(crate) scalar_scratch: scalar_eval::ScalarEvalScratch,
 }
 
 impl<'a> TcState<'a> {
@@ -1490,6 +1495,8 @@ impl<'a> TcState<'a> {
             persist_ready: false,
             nat_lit_ok: false,
             str_lit_ok: false,
+            scalar_prims: scalar_eval::ScalarPrimsCache::default(),
+            scalar_scratch: scalar_eval::ScalarEvalScratch::default(),
         };
         state.nbe.init_small_nat_prefix();
         state
@@ -1532,6 +1539,8 @@ impl<'a> TcState<'a> {
         self.persist_ready = false;
         self.nat_lit_ok = false;
         self.str_lit_ok = false;
+        self.scalar_scratch.shrink_if_bloated();
+        self.scalar_prims.shrink_if_bloated();
     }
 
     /// Prepare `TcState` for the next declaration in a strictly monotonic sequence, retaining
