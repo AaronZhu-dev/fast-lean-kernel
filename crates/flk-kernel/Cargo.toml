@@ -1,0 +1,15 @@
+[package]
+name = "flk-kernel"
+version = "0.1.0"
+edition = "2021"
+description = "Unified single-domain Lean 4 type checker kernel (zero-I/O, WASM32 clean)"
+
+[features]
+default = ["native-io"]
+native-io = []
+
+[dependencies]
+flk-ir = { path = "../flk-ir" }
+rustc-hash = "2.0"
+num-bigint = "0.4"
+num-traits = "0.2"

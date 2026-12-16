@@ -10,7 +10,7 @@
 [[guards]]
 id = "level_nonzero_param_false"
 category = "level"
-file = "src/kernel/level.rs"
+file = "crates/flk-kernel/src/level.rs"
 description = "Universe level parameter u must NOT be marked nonzero (could instantiate to 0)"
 anchor = '''    pub fn param(&mut self, n: u32) -> U {
         self.intern(KLevel::Param(n), false)
@@ -25,7 +25,7 @@ negative_test = "level_imax_zero_and_succ_identities"
 [[guards]]
 id = "level_imax_split"
 category = "level"
-file = "src/kernel/level.rs"
+file = "crates/flk-kernel/src/level.rs"
 description = "Levels::decide must perform case-splitting on undecided IMax guard variables"
 anchor = '''        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
         if let Some(var) = need {'''
@@ -39,7 +39,7 @@ negative_test = "level_is_leq_with_imax_parameter_case_splitting"
 [[guards]]
 id = "level_leq_b_zero_rejects_nonzero"
 category = "level"
-file = "src/kernel/level.rs"
+file = "crates/flk-kernel/src/level.rs"
 description = "Levels::leq must reject a <= 0 when a != 0"
 anchor = '''            if a == b || a == 0 {
                 return Ok(true);
@@ -60,7 +60,7 @@ negative_test = "level_zero_nonzero_and_succ_monotonicity"
 [[guards]]
 id = "level_eq_antisymmetry"
 category = "level"
-file = "src/kernel/level.rs"
+file = "crates/flk-kernel/src/level.rs"
 description = "Level equivalence requires mutual <= (not one-sided <=)"
 anchor = "        Ok(self.leq(a, b)? && self.leq(b, a)?)"
 replacement = "        Ok(self.leq(a, b)? || self.leq(b, a)?)"
@@ -71,26 +71,26 @@ negative_test = "level_is_leq_with_imax_parameter_case_splitting"
 [[guards]]
 id = "nat_div_by_zero_total"
 category = "nat_fast"
-file = "src/kernel/nat_fast.rs"
+file = "crates/flk-ir/src/nat_fast.rs"
 description = "Lean total semantics: Nat.div n 0 must evaluate to 0"
 anchor = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ZERO,"
 replacement = "            (Self::Small(_), Self::Small(0)) | (Self::Big(_), Self::Small(0)) => Self::ONE,"
 target = "lib"
-positive_test = "kernel::nat_fast::tests::test_08_div_and_mod_euclidean_identity"
-negative_test = "kernel::nat_fast::tests::test_06_div_by_zero_returns_zero"
+positive_test = "nat_fast::tests::test_08_div_and_mod_euclidean_identity"
+negative_test = "nat_fast::tests::test_06_div_by_zero_returns_zero"
 
 [[guards]]
 id = "nat_mod_by_zero_total"
 category = "nat_fast"
-file = "src/kernel/nat_fast.rs"
+file = "crates/flk-ir/src/nat_fast.rs"
 description = "Lean total semantics: Nat.mod n 0 must return n"
 anchor = '''            (Self::Small(a), Self::Small(0)) => Self::Small(*a),
             (Self::Big(a), Self::Small(0)) => Self::Big(a.clone()),'''
 replacement = '''            (Self::Small(_), Self::Small(0)) => Self::ZERO,
             (Self::Big(_), Self::Small(0)) => Self::ZERO,'''
 target = "lib"
-positive_test = "kernel::nat_fast::tests::test_10_gcd_small_mixed_and_big"
-negative_test = "kernel::nat_fast::tests::test_07_mod_by_zero_returns_dividend"
+positive_test = "nat_fast::tests::test_10_gcd_small_mixed_and_big"
+negative_test = "nat_fast::tests::test_07_mod_by_zero_returns_dividend"
 
 # ============================================================================
 # 2. Prefix Visibility, Declaration Policies & Headers (mod.rs, source.rs)
@@ -99,7 +99,7 @@ negative_test = "kernel::nat_fast::tests::test_07_mod_by_zero_returns_dividend"
 [[guards]]
 id = "mod_decl_prefix_cutoff"
 category = "decl"
-file = "src/kernel/mod.rs"
+file = "crates/flk-kernel/src/lib.rs"
 description = "Check::decl prefix visibility must reject declarations at or after self.limit"
 anchor = '''        if ix >= self.limit {
             return Err(V2Error::invalid(
@@ -114,7 +114,7 @@ negative_test = "adversarial_forward_reference_rejected_under_concurrent_race"
 [[guards]]
 id = "source_dup_decl_reject"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "Declaration environment must reject duplicate constant names"
 anchor = '''    let prev = by_name[ni];
     if prev != u32::MAX {
@@ -131,7 +131,7 @@ negative_test = "adversarial_duplicate_name_and_decline_precedence"
 [[guards]]
 id = "source_dup_level_param_reject"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "Declaration header must reject duplicate universe level parameter names"
 anchor = '''    if params.len() <= 16 {
         for (i, &lp) in params.iter().enumerate() {
@@ -146,7 +146,7 @@ negative_test = "m4_header_duplicate_level_params_rejected"
 [[guards]]
 id = "source_strict_arena_unsafe_partial_def"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "StrictArena must reject Unsafe and Partial definitions"
 anchor = '''                        (
                             CheckPolicy::StrictArena,
@@ -171,7 +171,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_unsafe_axiom"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "StrictArena must reject unsafe axioms"
 anchor = '''                        match policy {
                             CheckPolicy::StrictArena => {
@@ -189,7 +189,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_unsafe_inductive"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "StrictArena must reject unsafe inductive blocks"
 anchor = '''                        match policy {
                             CheckPolicy::StrictArena => {
@@ -212,7 +212,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "source_strict_arena_decline_axiom"
 category = "decl"
-file = "src/kernel/source.rs"
+file = "crates/flk-kernel/src/source.rs"
 description = "StrictArena must decline Lean.trustCompiler/ofReduceBool/ofReduceNat compiler axioms"
 anchor = '''                    if well_known.is_decline_axiom(*name) {
                         match policy {
@@ -234,7 +234,7 @@ negative_test = "adversarial_unsafe_partial_and_trust_axioms_strict_arena"
 [[guards]]
 id = "infer_theorem_require_prop"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Theorem type must live in Prop (Sort 0), forbidding non-Prop theorems"
 anchor = '''            DeclKind::Thm(e) => {
                 if level != 0 {
@@ -251,7 +251,7 @@ negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
 [[guards]]
 id = "infer_sort_reject_non_sort"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Check::sort must reject stuck or non-Sort types instead of forging Prop"
 anchor = '''            | Val::Str(_) => Err(V2Error::invalid(
                 "NOT_A_SORT",
@@ -269,7 +269,7 @@ negative_test = "m4_is_prop_and_ensure_sort_reject_stuck_sort_14807"
 [[guards]]
 id = "infer_function_expected"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Applying an argument to a non-Pi head must fail with FUNCTION_EXPECTED"
 anchor = '''            | Val::Str(_) => Err(V2Error::invalid(
                 "FUNCTION_EXPECTED",
@@ -283,7 +283,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "infer_check_type_mismatch"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Bidirectional check must reject terms whose inferred type is not defeq to expected type"
 anchor = '''            let ty = self.infer(v)?;
             if !self.eq(ty, t)? {
@@ -300,7 +300,7 @@ negative_test = "adversarial_ill_typed_and_non_prop_theorems_rejected_parallel"
 [[guards]]
 id = "infer_lam_dom_mismatch"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Lambda domain type must be definitionally equal to expected Pi domain"
 anchor = '''                        if d != e {
                             self.sort(d)?;
@@ -319,7 +319,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "infer_proj_no_indices"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Projection is forbidden on indexed inductive families"
 anchor = '''        if info.indices != 0 {
             return Err(V2Error::invalid(
@@ -334,7 +334,7 @@ negative_test = "m4_proj_indexed_mutual_and_recursive_rejected"
 [[guards]]
 id = "infer_proj_single_ctor"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Projection requires an inductive type with exactly one constructor"
 anchor = '''        if info.ctors.len() != 1 {
             return Err(V2Error::invalid(
@@ -349,7 +349,7 @@ negative_test = "m4_proj_non_single_ctor_and_multi_ctor_rejected"
 [[guards]]
 id = "infer_proj_prop_target_field"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Projection from a Prop structure must have a Prop-typed target field"
 anchor = '''            if j == idx {
                 if proof && !self.prop(field)? {
@@ -366,7 +366,7 @@ negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
 [[guards]]
 id = "infer_proj_prop_dep_prior_field"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "Prop-structure projection must reject dependence on any prior non-Prop field"
 anchor = '''            let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
@@ -385,7 +385,7 @@ negative_test = "m4_proj_matrix_090_092_093_094_invalid_prop_projs_rejected"
 [[guards]]
 id = "equality_sort_levels_equiv"
 category = "equality"
-file = "src/kernel/equality.rs"
+file = "crates/flk-kernel/src/equality.rs"
 description = "Definitional equality on Sort l =?= Sort r must require level equivalence"
 anchor = "                (Val::Sort(l), Val::Sort(r)) => return self.h.levels.eq(l, r),"
 replacement = "                (Val::Sort(l), Val::Sort(r)) => { let _ = self.h.levels.eq(l, r)?; return Ok(true); }"
@@ -396,7 +396,7 @@ negative_test = "m4_defeq_closure_level_subst_distinction"
 [[guards]]
 id = "equality_proof_irrel_prop_check"
 category = "equality"
-file = "src/kernel/equality.rs"
+file = "crates/flk-kernel/src/equality.rs"
 description = "Proof irrelevance must ONLY collapse equal-typed terms when their type is Prop (Sort 0)"
 anchor = '''                proof_tested = true;
                 let t = self.known_type(a)?;
@@ -411,7 +411,7 @@ negative_test = "m4_defeq_proof_irrelevance_prop_accepted_type0_rejected"
 [[guards]]
 id = "equality_same_syntax_sort_levels"
 category = "equality"
-file = "src/kernel/equality.rs"
+file = "crates/flk-kernel/src/equality.rs"
 description = "Structural alpha equality on Sort l vs Sort r must require level equivalence"
 anchor = '''                            (Val::Sort(l), Val::Sort(r)) => {
                                 if !self.h.levels.eq(l, r)? {
@@ -436,7 +436,7 @@ negative_test = "quot_signatures_and_environment_gates"
 [[guards]]
 id = "reduce_k_like_index_defeq"
 category = "reduce"
-file = "src/kernel/reduce.rs"
+file = "crates/flk-kernel/src/reduce.rs"
 description = "K-like reduction must verify major premise type is defeq to constructor type (indices match)"
 anchor = '''                        if r.k {
                             let ct = self.known_type(c)?;
@@ -455,7 +455,7 @@ negative_test = "m4_k_like_index_strictness_and_non_k_guards"
 [[guards]]
 id = "reduce_quot_ctor_gate"
 category = "reduce"
-file = "src/kernel/reduce.rs"
+file = "crates/flk-kernel/src/reduce.rs"
 description = "Quot.lift / Quot.ind reduction must reduce on registered Quot.mk constructor head"
 anchor = "                            if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {"
 replacement = "                            if false && matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {"
@@ -466,7 +466,7 @@ negative_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
 [[guards]]
 id = "nat_validate_nat_inductive_gate"
 category = "nat"
-file = "src/kernel/nat.rs"
+file = "crates/flk-kernel/src/nat.rs"
 description = "LitNat validation must reject forged non-inductive Nat declarations"
 anchor = '''        let Some(info) = self.p.ind(d.name) else {
             return Err(V2Error::invalid(
@@ -484,7 +484,7 @@ negative_test = "m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected"
 [[guards]]
 id = "nat_validate_string_inductive_gate"
 category = "nat"
-file = "src/kernel/nat.rs"
+file = "crates/flk-kernel/src/nat.rs"
 description = "LitStr validation must reject forged non-canonical String declarations"
 anchor = '''        let Some(info) = self.p.ind(d.name) else {
             return Err(V2Error::invalid("INVALID_STRING", "bad String type"));
@@ -503,7 +503,7 @@ negative_test = "m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_strin
 [[guards]]
 id = "inductive_block_all_bijection"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Inductive block must reject forged or split `all` lists"
 anchor = '''            if ind.all.as_ref() != block_names.as_slice() {
                 return Err(V2Error::invalid(
@@ -518,7 +518,7 @@ negative_test = "m4_inductive_orphan_ctor_rec_and_forged_split_all"
 [[guards]]
 id = "inductive_positivity_dom_occ_check"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Strict positivity must reject negative occurrences inside arrow domains"
 anchor = '''        for &y in binders.iter() {
             if self.occurs(b, self.local_type(y), false)? {
@@ -535,7 +535,7 @@ negative_test = "m4_positivity_negative_occurrence_hidden_behind_reducible_def"
 [[guards]]
 id = "inductive_field_universe_constraint"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Non-Prop inductive constructor fields must fit within the inductive result universe"
 anchor = '''                if b.level != 0 && !self.h.levels.leq(l, b.level)? {
                     return Err(V2Error::invalid(
@@ -550,7 +550,7 @@ negative_test = "inductive_block_positivity_and_mdata_boundaries"
 [[guards]]
 id = "inductive_can_elim_to_type_ctor_check"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Singleton elimination out of Prop must forbid data-field constructors"
 anchor = '''        for &x in c.fields.iter() {
             if !c.result.contains(&x) && !self.prop(self.local_type(x))? {
@@ -569,7 +569,7 @@ negative_test = "inductive_block_positivity_and_mdata_boundaries"
 [[guards]]
 id = "inductive_can_elim_to_type_multi_ctor"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Singleton elimination out of Prop must forbid multi-constructor inductives"
 anchor = '''        if ctors.len() != 1 {
             return Ok(false);
@@ -584,7 +584,7 @@ negative_test = "m4_inductive_forged_large_elim_rejected"
 [[guards]]
 id = "inductive_compute_is_k_zero_level"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Only Sort 0 (Prop) single-ctor 0-field inductives may set is_k = true"
 anchor = '''        let k = b.level == 0
             && b.families.len() == 1'''
@@ -597,7 +597,7 @@ negative_test = "m4_inductive_forged_is_k_rejected"
 [[guards]]
 id = "inductive_validate_rec_k_flag"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Recursor r.k flag must match computed k"
 anchor = '''            if d.params != ds[0].params
                 || r.k != k'''
@@ -610,7 +610,7 @@ negative_test = "m4_inductive_forged_is_k_rejected"
 [[guards]]
 id = "inductive_validate_rec_rule_nfields"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Recursor rule.fields must match constructor field count"
 anchor = '''                if rule.ctor != c.name || rule.fields as usize != c.fields.len() {
                     return Err(V2Error::invalid(
@@ -625,7 +625,7 @@ negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_re
 [[guards]]
 id = "inductive_strict_alpha_eq_rule_rhs"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Recursor rule RHS must pass strict syntactic alpha-eq (no proof-irrel poisoning)"
 anchor = '''                let rhs = self.eval(rule.rhs, env)?;
                 if !self.same_syntax(expected, rhs)? {
@@ -642,7 +642,7 @@ negative_test = "m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_re
 [[guards]]
 id = "inductive_type_ann_identity_check"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Type annotations (outParam/optParam/autoParam) must only strip when defeq to inner type"
 anchor = '''            if !self.eq(ty, inner)? {
                 break;
@@ -663,7 +663,7 @@ negative_test = "m4_poisoned_out_param_rejected"
 [[guards]]
 id = "quot_require_eq_prereq"
 category = "quot"
-file = "src/kernel/quot.rs"
+file = "crates/flk-kernel/src/quot.rs"
 description = "Quot type declaration requires Eq to already be registered"
 anchor = '''            QuotKind::Type => {
                 self.quotient_eq()?;
@@ -679,7 +679,7 @@ negative_test = "adversarial_quot_before_eq_rejected_even_when_eq_follows_later"
 [[guards]]
 id = "quot_validate_eq_ctor_shape"
 category = "quot"
-file = "src/kernel/quot.rs"
+file = "crates/flk-kernel/src/quot.rs"
 description = "Eq prerequisite for Quot must validate canonical Eq.refl constructor shape"
 anchor = '''        if !self.same_syntax(expected_refl, refl)? {
             return Err(V2Error::invalid("BAD_EQ", "wrong Eq constructor"));
@@ -694,7 +694,7 @@ negative_test = "m4_issue266_forged_eq_bad_ctor_rejected_before_quot"
 [[guards]]
 id = "quot_validate_type_syntax"
 category = "quot"
-file = "src/kernel/quot.rs"
+file = "crates/flk-kernel/src/quot.rs"
 description = "Quot primitive signatures must match canonical structural syntax"
 anchor = '''        if !self.same_syntax(expected, ty)? {
             return Err(V2Error::invalid(
@@ -713,7 +713,7 @@ negative_test = "quot_signatures_and_environment_gates"
 [[guards]]
 id = "main_allowed_axioms_whitelist"
 category = "cli"
-file = "src/main.rs"
+file = "crates/flk-cli/src/lib.rs"
 description = "--allowed-axioms whitelist must reject sorryAx and unlisted axioms"
 anchor = '''            if !disallowed.is_empty() {
                 *outcome = disallowed_axioms_error(disallowed);'''
@@ -727,7 +727,7 @@ negative_test = "disallowed_axiom_sorry_or_evil_is_rejected_with_diagnostic_and_
 [[guards]]
 id = "main_check_axioms_missing_root"
 category = "cli"
-file = "src/main.rs"
+file = "crates/flk-cli/src/lib.rs"
 description = "--check-axioms-of must reject missing declaration roots cleanly instead of passing"
 anchor = '''        if !missing_roots.is_empty() {
             *outcome = unknown_decl_roots_error(&missing_roots);'''
@@ -741,7 +741,7 @@ negative_test = "check_axioms_of_missing_decl_returns_clean_reject_exit_one"
 [[guards]]
 id = "main_transitive_axiom_closure_let"
 category = "cli"
-file = "src/main.rs"
+file = "crates/flk-cli/src/lib.rs"
 description = "Transitive axiom closure must traverse ExprTag::LetE value/type/body so axioms cannot hide in let bindings"
 anchor = '''            ExprTag::LetE => {
                 push(ExprId(hot.a), expr_stack);
@@ -751,14 +751,14 @@ anchor = '''            ExprTag::LetE => {
 replacement = '''            ExprTag::LetE => {
                 let _ = hot;
             }'''
-target = "bin"
+target = "lib"
 positive_test = "tests::format_json_report_includes_policy_modules_and_safe_floats"
 negative_test = "tests::transitive_axiom_closure_handles_cycles_proj_let_mdata_and_recursor_rules"
 
 [[guards]]
 id = "olean_header_flags"
 category = "parse"
-file = "src/parse/olean.rs"
+file = "crates/flk-frontend/src/parse/olean.rs"
 description = ".olean v2 parser must validate header flags (b[6] & !1 == 0)"
 anchor = "            Some(2) if b.len() >= 88 && b[6] & !1 == 0 => ("
 replacement = "            Some(2) if b.len() >= 88 => ("
@@ -769,7 +769,7 @@ negative_test = "invalid_addresses_cycles_and_lengths"
 [[guards]]
 id = "kproof_magic_check"
 category = "parse"
-file = "src/parse/kproof.rs"
+file = "crates/flk-frontend/src/parse/kproof.rs"
 description = "KProof wire parser must reject bad KPRF\\x01 magic headers"
 anchor = '''    if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
         return Err(KernelError::new('''
@@ -782,7 +782,7 @@ negative_test = "parse::kproof::tests::rejects_bad_magic_and_truncated_streams"
 [[guards]]
 id = "kproof_reject_fvar_mvar_expr_tags"
 category = "parse"
-file = "src/parse/kproof.rs"
+file = "crates/flk-frontend/src/parse/kproof.rs"
 description = "KProof parser must reject open FVar/MVar expression node tags"
 anchor = '''            _ => {
                 return Err(cursor.err(
@@ -805,7 +805,7 @@ negative_test = "parse::kproof::tests::rejects_quot_info_fvar_mvar_trailing_byte
 [[guards]]
 id = "v2_level_instantiate_undeclared_param"
 category = "level"
-file = "src/kernel/level.rs"
+file = "crates/flk-kernel/src/level.rs"
 description = "Levels::instantiate_inner must reject undeclared universe parameters in polymorphic declarations"
 anchor = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
                     return Err(V2Error::invalid(
@@ -823,7 +823,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_app_verify_arg_type"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "infer_app::<true> must verify argument type against parameter domain"
 anchor = '''            let (domain, scope) = self.pi(ty)?;
             if VERIFY {
@@ -840,7 +840,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_infer_known_type_abs_tag"
 category = "infer"
-file = "src/kernel/infer.rs"
+file = "crates/flk-kernel/src/infer.rs"
 description = "infer() must never treat ABS-tagged conversion-only known_type memo entries as verified"
 anchor = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
         let m = self.h.memo[root as usize].ty;
@@ -853,13 +853,13 @@ replacement = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
             return Ok(m & !ABS);
         }'''
 target = "lib"
-positive_test = "kernel::infer::tests::valid_app_infers_and_caches"
-negative_test = "kernel::infer::tests::known_type_abs_tag_cannot_bypass_infer"
+positive_test = "infer::tests::valid_app_infers_and_caches"
+negative_test = "infer::tests::known_type_abs_tag_cannot_bypass_infer"
 
 [[guards]]
 id = "v2_eq_same_syntax_const_levels"
 category = "equality"
-file = "src/kernel/equality.rs"
+file = "crates/flk-kernel/src/equality.rs"
 description = "Structural alpha equality on Val::Const must compare universe level argument lists"
 anchor = '''                            (Val::Const(l, u), Val::Const(r, v)) => {
                                 if l != r || !self.h.levels.same_args(u, v)? {
@@ -875,13 +875,13 @@ replacement = '''                            (Val::Const(l, u), Val::Const(r, v)
                                 break;
                             }'''
 target = "lib"
-positive_test = "kernel::equality::tests::same_syntax_accepts_equal_const_levels"
-negative_test = "kernel::equality::tests::same_syntax_rejects_mismatched_const_levels"
+positive_test = "equality::tests::same_syntax_accepts_equal_const_levels"
+negative_test = "equality::tests::same_syntax_rejects_mismatched_const_levels"
 
 [[guards]]
 id = "v2_eq_struct_eta_type_check"
 category = "equality"
-file = "src/kernel/equality.rs"
+file = "crates/flk-kernel/src/equality.rs"
 description = "Structure eta expansion must require both terms to have definitionally equal types"
 anchor = '''        let t = self.known_type(v)?;
         let s = self.known_type(x)?;
@@ -894,13 +894,13 @@ replacement = '''        let t = self.known_type(v)?;
             return Ok(false);
         }'''
 target = "lib"
-positive_test = "kernel::equality::tests::struct_eta_accepts_same_type"
-negative_test = "kernel::equality::tests::struct_eta_rejects_mismatched_types"
+positive_test = "equality::tests::struct_eta_accepts_same_type"
+negative_test = "equality::tests::struct_eta_rejects_mismatched_types"
 
 [[guards]]
 id = "v2_reduce_structure_eta_gates"
 category = "reduce"
-file = "src/kernel/reduce.rs"
+file = "crates/flk-kernel/src/reduce.rs"
 description = "structure() eligibility must forbid recursive and indexed inductive families"
 anchor = '''        if info.all.len() != 1
             || info.nested != 0
@@ -917,7 +917,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_reduce_iota_struct_eta_non_prop"
 category = "reduce"
-file = "src/kernel/reduce.rs"
+file = "crates/flk-kernel/src/reduce.rs"
 description = "iota() structure-eta major expansion must reject Prop structures (Sort 0)"
 anchor = '''                        } else if !self.prop(ty)? {
                             for i in 0..info.fields {
@@ -932,7 +932,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_nat_eq_refl_shape_gate"
 category = "nat"
-file = "src/kernel/nat.rs"
+file = "crates/flk-kernel/src/nat.rs"
 description = "Primitives::new must verify canonical Eq.refl constructor shape before enabling shortcut"
 anchor = '''            if ctor.induct != eq || ctor.params != 2 || ctor.fields != 0 {
                 return None;
@@ -941,24 +941,24 @@ replacement = '''            if false && (ctor.induct != eq || ctor.params != 2 
                 return None;
             }'''
 target = "lib"
-positive_test = "kernel::nat::tests::eq_refl_accepts_canonical_shape"
-negative_test = "kernel::nat::tests::eq_refl_rejects_forged_shape"
+positive_test = "nat::tests::eq_refl_accepts_canonical_shape"
+negative_test = "nat::tests::eq_refl_rejects_forged_shape"
 
 [[guards]]
 id = "v2_compute_nat_div_by_zero_total"
 category = "compute"
-file = "src/kernel/compute.rs"
+file = "crates/flk-kernel/src/compute.rs"
 description = "Scalar compute machine must enforce total Nat.div n 0 = 0 semantics"
 anchor = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(0)),"
 replacement = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(1)),"
 target = "lib"
-positive_test = "kernel::compute::tests::eval_nat_div_nonzero"
-negative_test = "kernel::compute::tests::eval_nat_div_by_zero_is_zero"
+positive_test = "compute::tests::eval_nat_div_nonzero"
+negative_test = "compute::tests::eval_nat_div_by_zero_is_zero"
 
 [[guards]]
 id = "v2_ind_nested_by_reduction"
 category = "inductive"
-file = "src/kernel/inductive.rs"
+file = "crates/flk-kernel/src/inductive.rs"
 description = "Inductive validation must reject nested inductive occurrences introduced only via delta reduction"
 anchor = '''            if self.head(reduced) != marker {
                 return Err(V2Error::invalid(
@@ -979,7 +979,7 @@ negative_test = "v2_guard_struct_eta_and_nested_reduction"
 [[guards]]
 id = "v2_quot_level_param_arity"
 category = "quot"
-file = "src/kernel/quot.rs"
+file = "crates/flk-kernel/src/quot.rs"
 description = "Quotient primitive validation must enforce exact universe parameter arity"
 anchor = '''        let expected_params = if kind == QuotKind::Lift { 2 } else { 1 };
         if ps.len() != expected_params {'''
@@ -992,7 +992,7 @@ negative_test = "v2_guard_level_app_and_quot_arity"
 [[guards]]
 id = "v2_mod_replace_capture_avoidance"
 category = "mod"
-file = "src/kernel/mod.rs"
+file = "crates/flk-kernel/src/lib.rs"
 description = "Check::replace_scope must alpha-rename binders to prevent variable capture"
 anchor = '''            if !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
@@ -1001,13 +1001,13 @@ replacement = '''            if true || !self.captures(a, y) {
                 return Ok(Scope(s.0, self.replace(s.1, x, a)?));
             }'''
 target = "lib"
-positive_test = "kernel::tests::replace_scope_non_capturing_substitutes"
-negative_test = "kernel::tests::replace_scope_avoids_variable_capture"
+positive_test = "tests::replace_scope_non_capturing_substitutes"
+negative_test = "tests::replace_scope_avoids_variable_capture"
 
 [[guards]]
 id = "v2_compute_shared_naturals_rollback"
 category = "compute"
-file = "src/kernel/compute.rs"
+file = "crates/flk-kernel/src/compute.rs"
 description = "SharedNaturals::retain_names_below must evict ephemeral NameIds >= cutoff on rollback"
 anchor = '''        guard.1.retain(|&name, val| {
             if name < cutoff {
@@ -1022,13 +1022,13 @@ replacement = '''        guard.1.retain(|&name, val| {
             true
         });'''
 target = "lib"
-positive_test = "kernel::compute::tests::shared_naturals_retains_base_entries"
-negative_test = "kernel::compute::tests::shared_naturals_retain_names_below_evicts_ephemeral"
+positive_test = "compute::tests::shared_naturals_retains_base_entries"
+negative_test = "compute::tests::shared_naturals_retain_names_below_evicts_ephemeral"
 
 [[guards]]
 id = "v2_compute_same_endpoint_zero_sentinel"
 category = "compute"
-file = "src/kernel/compute.rs"
+file = "crates/flk-kernel/src/compute.rs"
 description = "Machine::same_endpoint must never equate erased proof / empty sentinel 0 with 0"
 anchor = '''        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
         if a == 0 || b == 0 {
@@ -1039,13 +1039,13 @@ replacement = '''        // Soundness guard: erased proof / empty sentinel `0` M
             return false;
         }'''
 target = "lib"
-positive_test = "kernel::compute::tests::same_endpoint_accepts_equal_small"
-negative_test = "kernel::compute::tests::same_endpoint_rejects_zero_sentinel"
+positive_test = "compute::tests::same_endpoint_accepts_equal_small"
+negative_test = "compute::tests::same_endpoint_rejects_zero_sentinel"
 
 [[guards]]
 id = "v2_builtins_pin_def_eq_gate"
 category = "builtins_pin"
-file = "src/kernel/builtins_pin.rs"
+file = "crates/flk-kernel/src/builtins_pin.rs"
 description = "PinTc::def_eq_ok must verify actual symbolic definitional equality to reject forged builtins"
 anchor = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
         self.c.steps = 0;

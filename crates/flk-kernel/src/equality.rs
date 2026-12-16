@@ -1473,10 +1473,10 @@ enum EqFrame {
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
-    use crate::kernel::compute::SharedNaturals;
-    use crate::kernel::nat::Primitives;
-    use crate::kernel::source::OwnedProgram;
-    use crate::kernel::CheckPolicy;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::CheckPolicy;
     use crate::types::{
         BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
         RecursorRule,

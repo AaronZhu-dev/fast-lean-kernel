@@ -5,7 +5,7 @@
 //! - Only returns concrete `Val::Small` / `Val::Big` or `Bool.true` / `Bool.false`.
 //! - Any unfamiliar, open, stuck, erased-proof, or over-budget term cleanly returns `Ok(None)`,
 //!   handing control back to the general checker with zero state pollution.
-//! - Uses `crate::kernel::nat_fast` for big-integer arithmetic and enforces the
+//! - Uses `crate::nat_fast` for big-integer arithmetic and enforces the
 //!   same `MAX_BITS` / `shift_count` / `power_count` limits as `nat.rs`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,7 +22,7 @@ use super::source::{
     TAG_PROJ, TAG_SORT,
 };
 use super::{Check, Val, R, V};
-use crate::kernel::nat_fast::{self, NatVal};
+use crate::nat_fast::{self, NatVal};
 use crate::types::QuotKind;
 
 type T = u32;
@@ -1817,9 +1817,9 @@ impl Check<'_> {
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
-    use crate::kernel::nat::Primitives;
-    use crate::kernel::source::OwnedProgram;
-    use crate::kernel::CheckPolicy;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::CheckPolicy;
 
     #[test]
     fn shared_naturals_retains_base_entries() {

@@ -28,6 +28,10 @@ TIER_S_FORBIDDEN = {
 TIER_S_FORBIDDEN_PREFIXES = (
     "src/kernel/",
     "src/parse/",
+    "crates/flk-ir/",
+    "crates/flk-kernel/",
+    "crates/flk-frontend/",
+    "crates/flk-cli/",
     ".github/workflows/",
 )
 PATH_TOKEN = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)`")
@@ -165,6 +169,10 @@ def self_test():
             "src/daemon.rs",
             "src/kernel/reduce.rs",
             "src/parse/ndjson.rs",
+            "crates/flk-kernel/src/reduce.rs",
+            "crates/flk-ir/src/types.rs",
+            "crates/flk-frontend/src/parse/ndjson.rs",
+            "crates/flk-cli/src/lib.rs",
             ".github/workflows/ci.yml",
             "scripts/check_tier_b_pr.py",
         ):

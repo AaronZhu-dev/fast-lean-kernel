@@ -1,0 +1,17 @@
+[package]
+name = "flk-frontend"
+version = "0.1.0"
+edition = "2021"
+description = "NDJSON, .olean, .kproof frontends, receipts, and stdio daemon for fast-lean-kernel"
+
+[features]
+default = ["native-io"]
+native-io = ["flk-kernel/native-io"]
+
+[dependencies]
+flk-ir = { path = "../flk-ir" }
+flk-kernel = { path = "../flk-kernel", default-features = false }
+memchr = "2.7"
+rustc-hash = "2.0"
+num-bigint = "0.4"
+num-traits = "0.2"

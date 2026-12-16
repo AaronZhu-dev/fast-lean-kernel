@@ -1,0 +1,11 @@
+[package]
+name = "flk-cli"
+version = "0.1.0"
+edition = "2021"
+description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-kernel"
+
+[dependencies]
+flk-ir = { path = "../flk-ir" }
+flk-kernel = { path = "../flk-kernel" }
+flk-frontend = { path = "../flk-frontend" }
+rustc-hash = "2.0"

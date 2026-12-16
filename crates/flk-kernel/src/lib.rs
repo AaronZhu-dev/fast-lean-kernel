@@ -14,6 +14,13 @@
 //! - **Parallel inductive & declaration verification**: Lock-free group chunk
 //!   scheduler over immutable `ProgramView<'a>` with zero serial Stage 1 bottleneck.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
+
+pub(crate) use flk_ir::arena;
+pub(crate) use flk_ir::types;
+pub use flk_ir::nat_fast;
+
 pub mod builtins_pin;
 mod capture;
 mod compute;
@@ -25,7 +32,6 @@ mod infer;
 pub mod level;
 mod locals;
 mod nat;
-pub mod nat_fast;
 mod quot;
 mod readback;
 mod reduce;

@@ -1,0 +1,10 @@
+[package]
+name = "flk-ir"
+version = "0.1.0"
+edition = "2021"
+description = "Core immutable IR, 16-byte hash-consed arena, and fast Nat arithmetic for fast-lean-kernel"
+
+[dependencies]
+rustc-hash = "2.0"
+num-bigint = "0.4"
+num-traits = "0.2"

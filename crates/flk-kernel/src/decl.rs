@@ -1,9 +1,9 @@
 //! Top-level Declaration Checker Entry Points, Topological Ordering & Cycle Guards.
 
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
-use crate::kernel::readback::format_name;
-use crate::kernel::source::is_compiler_partial;
-use crate::kernel::{check_arena_v2, CheckPolicy, V2Session};
+use crate::readback::format_name;
+use crate::source::is_compiler_partial;
+use crate::{check_arena_v2, CheckPolicy, V2Session};
 use crate::types::{
     expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome,
     NameId, QuotKind,

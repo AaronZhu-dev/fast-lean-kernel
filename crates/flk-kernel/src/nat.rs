@@ -3,7 +3,7 @@
 //! Strictly implements Lean 4's exact 14 native binary `Nat` operations plus
 //! `Nat.succ` (never accelerating `Nat.log2` or `Nat.pred` on the regular
 //! conversion path). Delegates heavy big-integer arithmetic directly to
-//! `crate::kernel::nat_fast` (64-bit Karatsuba/NTT/GCD/div/rem, zero extra crates).
+//! `crate::nat_fast` (64-bit Karatsuba/NTT/GCD/div/rem, zero extra crates).
 
 use num_bigint::BigUint;
 use num_traits::ToPrimitive;
@@ -13,7 +13,7 @@ use super::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
 use super::{Check, V2Error, Val, R, V};
-use crate::kernel::nat_fast::{self, NatVal};
+use crate::nat_fast::{self, NatVal};
 
 /// Matches Lean 4's `LEAN_NAT_MAX_SIZE` (128 MiB = 2^30 bits).
 pub(crate) const MAX_BYTES: u64 = 128 << 20;
@@ -1134,8 +1134,8 @@ impl Check<'_> {
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
-    use crate::kernel::source::OwnedProgram;
-    use crate::kernel::CheckPolicy;
+    use crate::source::OwnedProgram;
+    use crate::CheckPolicy;
     use crate::types::{
         BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
         RecursorRule,

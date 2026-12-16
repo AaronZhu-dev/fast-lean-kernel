@@ -452,17 +452,24 @@ FAIL_CLOSED_FILES = {
     "scripts/check_guard_mutation.py",
     "tests/guard_mutation/guards.toml",
     "src/lib.rs",
-    "src/types.rs",
-    "src/kernel/mod.rs",
-    "src/arena/intern.rs",
-    "src/kernel/builtins_pin.rs",
-    "src/kernel/capture.rs",
-    "src/kernel/compute.rs",
-    "src/kernel/decl.rs",
-    "src/kernel/index.rs",
-    "src/kernel/locals.rs",
-    "src/kernel/nat.rs",
-    "src/kernel/readback.rs",
+    "src/main.rs",
+    "crates/flk-ir/Cargo.toml",
+    "crates/flk-ir/src/lib.rs",
+    "crates/flk-ir/src/types.rs",
+    "crates/flk-ir/src/arena/intern.rs",
+    "crates/flk-ir/src/nat_fast.rs",
+    "crates/flk-kernel/Cargo.toml",
+    "crates/flk-kernel/src/lib.rs",
+    "crates/flk-kernel/src/builtins_pin.rs",
+    "crates/flk-kernel/src/capture.rs",
+    "crates/flk-kernel/src/compute.rs",
+    "crates/flk-kernel/src/decl.rs",
+    "crates/flk-kernel/src/index.rs",
+    "crates/flk-kernel/src/locals.rs",
+    "crates/flk-kernel/src/nat.rs",
+    "crates/flk-kernel/src/readback.rs",
+    "crates/flk-frontend/Cargo.toml",
+    "crates/flk-cli/Cargo.toml",
 }
 
 TEST_PASS_RE = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed;")
@@ -487,6 +494,19 @@ class GuardSpec:
 
 
 @dataclass
+class CrateInfo:
+    pkg_name: str
+    crate_name: str
+    rel_dir: str
+    edition: str
+    pkg_version: str
+    lib_src_rel: str | None
+    direct_deps: dict[str, str]
+    features: set[str]
+    prebuilt_lib_rlib: str | None = None
+
+
+@dataclass
 class BuildContext:
     root: Path
     pkg_name: str
@@ -498,6 +518,10 @@ class BuildContext:
     prebuilt_bin_exe: str | None
     target_srcs: dict[tuple[str, str], Path]
     mod_tests_line: dict[str, int | None]
+    dep_dirs: list[str] = None  # type: ignore[assignment]
+    ext_rlibs: dict[str, str] = None  # type: ignore[assignment]
+    crates: dict[str, CrateInfo] = None  # type: ignore[assignment]
+    workspace_topo: list[str] = None  # type: ignore[assignment]
 
 
 _CFG_TEST_MOD_TESTS_RE = re.compile(
@@ -584,7 +608,46 @@ def load_guards(guards_path: Path) -> list[GuardSpec]:
     return guards
 
 
+def _parse_direct_deps(manifest: dict) -> dict[str, str]:
+    deps: dict[str, str] = {}
+    for section in ("dependencies", "dev-dependencies"):
+        tbl = manifest.get(section, {})
+        if not isinstance(tbl, dict):
+            continue
+        for dep_key, spec in tbl.items():
+            alias = dep_key.replace("-", "_")
+            real_pkg = (
+                spec.get("package", dep_key) if isinstance(spec, dict) else dep_key
+            ).replace("-", "_")
+            deps[real_pkg] = alias
+    return deps
+
+
+def _topo_sort_crates(crates: dict[str, CrateInfo]) -> list[str]:
+    in_deg: dict[str, int] = {k: 0 for k in crates}
+    rev: dict[str, list[str]] = {k: [] for k in crates}
+    for cname, cinfo in crates.items():
+        for dep in cinfo.direct_deps:
+            if dep in crates and dep != cname:
+                in_deg[cname] += 1
+                rev[dep].append(cname)
+    queue = sorted(k for k, d in in_deg.items() if d == 0)
+    order: list[str] = []
+    while queue:
+        cur = queue.pop(0)
+        order.append(cur)
+        for nxt in sorted(rev[cur]):
+            in_deg[nxt] -= 1
+            if in_deg[nxt] == 0:
+                queue.append(nxt)
+    for k in sorted(crates):
+        if k not in order:
+            order.append(k)
+    return order
+
+
 def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
+    root_res = root.resolve()
     manifest = parse_toml((root / "Cargo.toml").read_text(encoding="utf-8"))
     pkg = manifest["package"]
     pkg_name = pkg["name"]
@@ -592,16 +655,51 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
     edition = str(pkg.get("edition", "2021"))
     pkg_version = str(pkg.get("version", "0.1.0"))
 
-    direct_deps: dict[str, str] = {}
-    for section in ("dependencies", "dev-dependencies"):
-        for dep_key, spec in manifest.get(section, {}).items():
-            alias = dep_key.replace("-", "_")
-            real_pkg = (
-                spec.get("package", dep_key) if isinstance(spec, dict) else dep_key
-            ).replace("-", "_")
-            direct_deps[real_pkg] = alias
+    ws_members_raw = manifest.get("workspace", {}).get("members", [])
+    ws_members = [m for m in ws_members_raw if isinstance(m, str)] if isinstance(ws_members_raw, list) else []
+
+    crates: dict[str, CrateInfo] = {}
+    manifest_to_crate: dict[Path, str] = {}
+    root_lib_rel = "src/lib.rs" if (root / "src" / "lib.rs").is_file() else None
+    crates[crate_name] = CrateInfo(
+        pkg_name=pkg_name,
+        crate_name=crate_name,
+        rel_dir="",
+        edition=edition,
+        pkg_version=pkg_version,
+        lib_src_rel=root_lib_rel,
+        direct_deps=_parse_direct_deps(manifest),
+        features=set(),
+    )
+    manifest_to_crate[(root_res / "Cargo.toml").resolve()] = crate_name
+
+    for rel in ws_members:
+        rel_norm = rel.replace("\\", "/").strip("/")
+        m_toml = root_res / rel_norm / "Cargo.toml"
+        if not m_toml.is_file():
+            continue
+        m_doc = parse_toml(m_toml.read_text(encoding="utf-8"))
+        m_pkg = m_doc.get("package", {})
+        if not isinstance(m_pkg, dict) or "name" not in m_pkg:
+            continue
+        m_pkg_name = str(m_pkg["name"])
+        m_crate_name = m_pkg_name.replace("-", "_")
+        m_lib = f"{rel_norm}/src/lib.rs" if (root_res / rel_norm / "src" / "lib.rs").is_file() else None
+        crates[m_crate_name] = CrateInfo(
+            pkg_name=m_pkg_name,
+            crate_name=m_crate_name,
+            rel_dir=rel_norm,
+            edition=str(m_pkg.get("edition", edition)),
+            pkg_version=str(m_pkg.get("version", pkg_version)),
+            lib_src_rel=m_lib,
+            direct_deps=_parse_direct_deps(m_doc),
+            features=set(),
+        )
+        manifest_to_crate[m_toml.resolve()] = m_crate_name
 
     cmd = ["cargo", "test", "--no-run", "--message-format=json"]
+    if ws_members:
+        cmd.insert(2, "--workspace")
     if locked:
         cmd.append("--locked")
     proc = subprocess.run(
@@ -617,10 +715,8 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
             f"cargo test --no-run failed (exit={proc.returncode}):\n{proc.stderr}"
         )
 
-    local_prefix = f"path+file://{root.resolve()}"
     dep_dirs: set[str] = set()
     ext_rlibs: dict[str, str] = {}
-    local_features: set[str] = set()
     prebuilt_lib_rlib: str | None = None
     prebuilt_bin_exe: str | None = None
     target_srcs: dict[tuple[str, str], Path] = {}
@@ -631,7 +727,9 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
         msg = json.loads(line)
         if msg.get("reason") != "compiler-artifact":
             continue
-        pkg_id = msg.get("package_id", "")
+        manifest_raw = msg.get("manifest_path", "")
+        manifest_p = Path(manifest_raw).resolve() if manifest_raw else None
+        owner = manifest_to_crate.get(manifest_p) if manifest_p is not None else None
         target = msg.get("target", {})
         kinds = target.get("kind", [])
         t_name = target.get("name", "")
@@ -640,46 +738,58 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
         filenames = msg.get("filenames", [])
         exe = msg.get("executable")
 
-        if pkg_id.startswith(local_prefix):
+        if any(k in ("lib", "rlib", "proc-macro") for k in kinds) and not is_test:
+            for fn in filenames:
+                if fn.endswith((".rlib", ".so", ".dylib")):
+                    dep_dirs.add(str(Path(fn).parent))
+                    if fn.endswith(".rlib"):
+                        ext_rlibs[t_norm] = fn
+
+        if owner is not None:
+            cinfo = crates[owner]
             for feat in msg.get("features", []):
                 if isinstance(feat, str) and feat:
-                    local_features.add(feat)
+                    cinfo.features.add(feat)
             src_path = Path(target["src_path"])
             if "lib" in kinds:
-                target_srcs[("lib", crate_name)] = src_path
-                if exe is None:
+                if exe is None and not is_test:
                     for fn in filenames:
                         if fn.endswith(".rlib"):
-                            prebuilt_lib_rlib = fn
-            elif "bin" in kinds:
+                            cinfo.prebuilt_lib_rlib = fn
+                            if owner == crate_name:
+                                prebuilt_lib_rlib = fn
+                if owner == crate_name:
+                    target_srcs[("lib", crate_name)] = src_path
+            elif "bin" in kinds and owner == crate_name:
                 target_srcs[("bin", t_name)] = src_path
                 if not is_test and exe:
                     prebuilt_bin_exe = exe
-            elif "test" in kinds:
+            elif "test" in kinds and owner == crate_name:
                 target_srcs[("test", t_name)] = src_path
-        else:
-            if any(k in ("lib", "rlib", "proc-macro") for k in kinds):
-                for fn in filenames:
-                    if fn.endswith((".rlib", ".so", ".dylib")):
-                        dep_dirs.add(str(Path(fn).parent))
-                        if fn.endswith(".rlib"):
-                            ext_rlibs[t_norm] = fn
 
     if prebuilt_lib_rlib is None:
         raise RuntimeError("could not locate prebuilt library .rlib from cargo output")
 
+    root_info = crates[crate_name]
     dep_args: list[str] = []
-    for feat in sorted(local_features):
+    for feat in sorted(root_info.features):
         dep_args.extend(["--cfg", f'feature="{feat}"'])
     for d in sorted(dep_dirs):
         dep_args.extend(["-L", f"dependency={d}"])
-    for real_pkg, alias in sorted(direct_deps.items()):
+    for real_pkg, alias in sorted(root_info.direct_deps.items()):
         if real_pkg in ext_rlibs:
             dep_args.extend(["--extern", f"{alias}={ext_rlibs[real_pkg]}"])
 
     mod_tests_line: dict[str, int | None] = {}
-    src_root = root / "src"
-    if src_root.is_dir():
+    scan_dirs: list[Path] = []
+    if (root / "src").is_dir():
+        scan_dirs.append(root / "src")
+    for cinfo in crates.values():
+        if cinfo.rel_dir:
+            msrc = root / cinfo.rel_dir / "src"
+            if msrc.is_dir():
+                scan_dirs.append(msrc)
+    for src_root in scan_dirs:
         for rs in src_root.rglob("*.rs"):
             rel = rs.relative_to(root).as_posix()
             mod_tests_line[rel] = find_test_module_start_line(root, rs)
@@ -695,6 +805,10 @@ def discover_cargo_context(root: Path, locked: bool) -> BuildContext:
         prebuilt_bin_exe=prebuilt_bin_exe,
         target_srcs=target_srcs,
         mod_tests_line=mod_tests_line,
+        dep_dirs=sorted(dep_dirs),
+        ext_rlibs=ext_rlibs,
+        crates=crates,
+        workspace_topo=_topo_sort_crates(crates),
     )
 
 
@@ -772,7 +886,7 @@ def detect_crash_or_production_panic(
         if rel is not None and ".." not in Path(rel).parts:
             if rel.startswith("tests/"):
                 continue
-            if rel.startswith("src/"):
+            if rel.startswith("src/") or (rel.startswith("crates/") and "/src/" in rel):
                 mod_start = effective_mod_tests.get(rel)
                 if mod_start is not None and lineno >= mod_start:
                     continue
@@ -805,13 +919,64 @@ def compile_rustc(
     return True, ""
 
 
+def _owning_crate_for_file(ctx: BuildContext, rel_file: str) -> CrateInfo:
+    if ctx.crates:
+        best: CrateInfo | None = None
+        best_len = -1
+        for cinfo in ctx.crates.values():
+            if cinfo.rel_dir:
+                prefix = cinfo.rel_dir + "/"
+                if rel_file.startswith(prefix) and len(prefix) > best_len:
+                    best = cinfo
+                    best_len = len(prefix)
+        if best is not None:
+            return best
+        if ctx.crate_name in ctx.crates:
+            return ctx.crates[ctx.crate_name]
+    return CrateInfo(
+        pkg_name=ctx.pkg_name,
+        crate_name=ctx.crate_name,
+        rel_dir="",
+        edition=ctx.edition,
+        pkg_version=ctx.pkg_version,
+        lib_src_rel="src/lib.rs",
+        direct_deps={},
+        features=set(),
+        prebuilt_lib_rlib=ctx.prebuilt_lib_rlib,
+    )
+
+
+def _crate_rustc_dep_args(
+    ctx: BuildContext,
+    cinfo: CrateInfo,
+    out_dir: Path,
+    rlib_overrides: dict[str, str],
+) -> list[str]:
+    if not ctx.crates:
+        return list(ctx.dep_args)
+    args: list[str] = []
+    for feat in sorted(cinfo.features):
+        args.extend(["--cfg", f'feature="{feat}"'])
+    args.extend(["-L", f"dependency={out_dir}"])
+    for d in ctx.dep_dirs or []:
+        args.extend(["-L", f"dependency={d}"])
+    for real_pkg, alias in sorted(cinfo.direct_deps.items()):
+        rlib = rlib_overrides.get(real_pkg) or (ctx.ext_rlibs or {}).get(real_pkg)
+        if rlib:
+            args.extend(["--extern", f"{alias}={rlib}"])
+    return args
+
+
 def build_mutant_targets(
     ctx: BuildContext,
     guard: GuardSpec,
     work_dir: Path,
     compile_timeout: float,
 ) -> tuple[dict[str, Path] | None, str | None]:
-    shutil.copytree(ctx.root / "src", work_dir / "src")
+    if (ctx.root / "src").is_dir():
+        shutil.copytree(ctx.root / "src", work_dir / "src")
+    if (ctx.root / "crates").is_dir():
+        shutil.copytree(ctx.root / "crates", work_dir / "crates")
     mutated_file = work_dir / guard.file
     orig_text = mutated_file.read_text(encoding="utf-8")
     if orig_text.count(guard.anchor) != 1:
@@ -825,6 +990,9 @@ def build_mutant_targets(
     needed = {guard.positive_target, guard.negative_target}
     built_bins: dict[str, Path] = {}
 
+    owner = _owning_crate_for_file(ctx, guard.file)
+    root_info = (ctx.crates or {}).get(ctx.crate_name, owner)
+
     base_env = os.environ.copy()
     base_env["CARGO_MANIFEST_DIR"] = str(ctx.root)
     base_env["CARGO_PKG_NAME"] = ctx.pkg_name
@@ -833,29 +1001,50 @@ def build_mutant_targets(
     mutated_main_only = guard.file == "src/main.rs"
     need_non_test_lib = any(t != "lib" for t in needed)
 
-    lib_rlib_path = ctx.prebuilt_lib_rlib
+    rlib_overrides: dict[str, str] = {}
     if need_non_test_lib and not mutated_main_only:
-        lib_cmd = [
-            "rustc",
-            "--crate-name",
-            ctx.crate_name,
-            "--edition",
-            ctx.edition,
-            str(work_dir / "src" / "lib.rs"),
-            "--crate-type",
-            "lib",
-            "-C",
-            "debuginfo=0",
-            "--cap-lints",
-            "allow",
-            "--out-dir",
-            str(out_dir),
-            *ctx.dep_args,
-        ]
-        ok, err = compile_rustc(lib_cmd, ctx.root, base_env, compile_timeout)
-        if not ok:
-            return None, f"compile error (lib): {err}"
-        lib_rlib_path = str(out_dir / f"lib{ctx.crate_name}.rlib")
+        affected: set[str] = {owner.crate_name}
+        topo = ctx.workspace_topo or [ctx.crate_name]
+        for cname in topo:
+            cinfo = (ctx.crates or {}).get(cname)
+            if cinfo is None:
+                continue
+            if any(dep in affected for dep in cinfo.direct_deps):
+                affected.add(cname)
+        for cname in topo:
+            if cname not in affected:
+                continue
+            cinfo = (ctx.crates or {}).get(cname)
+            if cinfo is None or not cinfo.lib_src_rel:
+                continue
+            c_env = dict(base_env)
+            c_env["CARGO_MANIFEST_DIR"] = str((ctx.root / cinfo.rel_dir) if cinfo.rel_dir else ctx.root)
+            c_env["CARGO_PKG_NAME"] = cinfo.pkg_name
+            c_env["CARGO_PKG_VERSION"] = cinfo.pkg_version
+            c_deps = _crate_rustc_dep_args(ctx, cinfo, out_dir, rlib_overrides)
+            lib_cmd = [
+                "rustc",
+                "--crate-name",
+                cinfo.crate_name,
+                "--edition",
+                cinfo.edition,
+                str(work_dir / cinfo.lib_src_rel),
+                "--crate-type",
+                "lib",
+                "-C",
+                "debuginfo=0",
+                "--cap-lints",
+                "allow",
+                "--out-dir",
+                str(out_dir),
+                *c_deps,
+            ]
+            ok, err = compile_rustc(lib_cmd, ctx.root, c_env, compile_timeout)
+            if not ok:
+                return None, f"compile error (lib {cinfo.crate_name}): {err}"
+            rlib_overrides[cinfo.crate_name] = str(out_dir / f"lib{cinfo.crate_name}.rlib")
+
+    lib_rlib_path = rlib_overrides.get(ctx.crate_name, ctx.prebuilt_lib_rlib)
 
     def need_bin_exe_for_test(src_file: Path) -> bool:
         if not src_file.is_file():
@@ -876,6 +1065,7 @@ def build_mutant_targets(
         bin_src = work_dir / "src" / "main.rs"
         if bin_src.is_file():
             mutant_bin = out_dir / ctx.pkg_name
+            root_dep_args = _crate_rustc_dep_args(ctx, root_info, out_dir, rlib_overrides)
             bin_cmd = [
                 "rustc",
                 "--crate-name",
@@ -891,7 +1081,7 @@ def build_mutant_targets(
                 "allow",
                 "-o",
                 str(mutant_bin),
-                *ctx.dep_args,
+                *root_dep_args,
                 "--extern",
                 f"{ctx.crate_name}={lib_rlib_path}",
             ]
@@ -902,14 +1092,21 @@ def build_mutant_targets(
 
     for t in sorted(needed):
         if t == "lib":
-            out_bin = out_dir / f"{ctx.crate_name}_lib_test"
+            if not owner.lib_src_rel:
+                return None, f"no lib target for crate {owner.crate_name}"
+            out_bin = out_dir / f"{owner.crate_name}_lib_test"
+            o_env = dict(base_env)
+            o_env["CARGO_MANIFEST_DIR"] = str((ctx.root / owner.rel_dir) if owner.rel_dir else ctx.root)
+            o_env["CARGO_PKG_NAME"] = owner.pkg_name
+            o_env["CARGO_PKG_VERSION"] = owner.pkg_version
+            o_deps = _crate_rustc_dep_args(ctx, owner, out_dir, rlib_overrides)
             cmd = [
                 "rustc",
                 "--crate-name",
-                ctx.crate_name,
+                owner.crate_name,
                 "--edition",
-                ctx.edition,
-                str(work_dir / "src" / "lib.rs"),
+                owner.edition,
+                str(work_dir / owner.lib_src_rel),
                 "--test",
                 "-C",
                 "debuginfo=0",
@@ -917,14 +1114,15 @@ def build_mutant_targets(
                 "allow",
                 "-o",
                 str(out_bin),
-                *ctx.dep_args,
+                *o_deps,
             ]
-            ok, err = compile_rustc(cmd, ctx.root, base_env, compile_timeout)
+            ok, err = compile_rustc(cmd, ctx.root, o_env, compile_timeout)
             if not ok:
-                return None, f"compile error (lib --test): {err}"
+                return None, f"compile error (lib --test {owner.crate_name}): {err}"
             built_bins[t] = out_bin
         elif t == "bin":
             out_bin = out_dir / f"{ctx.crate_name}_bin_test"
+            root_dep_args = _crate_rustc_dep_args(ctx, root_info, out_dir, rlib_overrides)
             cmd = [
                 "rustc",
                 "--crate-name",
@@ -939,7 +1137,7 @@ def build_mutant_targets(
                 "allow",
                 "-o",
                 str(out_bin),
-                *ctx.dep_args,
+                *root_dep_args,
                 "--extern",
                 f"{ctx.crate_name}={lib_rlib_path}",
             ]
@@ -955,6 +1153,7 @@ def build_mutant_targets(
             test_env = dict(base_env)
             if bin_exe_path is not None:
                 test_env[f"CARGO_BIN_EXE_{ctx.pkg_name}"] = bin_exe_path
+            root_dep_args = _crate_rustc_dep_args(ctx, root_info, out_dir, rlib_overrides)
             cmd = [
                 "rustc",
                 "--crate-name",
@@ -969,7 +1168,7 @@ def build_mutant_targets(
                 "allow",
                 "-o",
                 str(out_bin),
-                *ctx.dep_args,
+                *root_dep_args,
                 "--extern",
                 f"{ctx.crate_name}={lib_rlib_path}",
             ]
@@ -1729,13 +1928,13 @@ line2\'\'\'
             "production submodule file must not be treated as tests.rs",
         )
 
-        # 14. Newly added unguarded core kernel/scheduler files are fail-closed
+        # 14. Newly added unguarded core workspace kernel files are fail-closed
         for fc_file in (
-            "src/arena/intern.rs",
-            "src/kernel/builtins_pin.rs",
-            "src/kernel/compute.rs",
-            "src/kernel/decl.rs",
-            "src/kernel/nat.rs",
+            "crates/flk-ir/src/arena/intern.rs",
+            "crates/flk-kernel/src/builtins_pin.rs",
+            "crates/flk-kernel/src/compute.rs",
+            "crates/flk-kernel/src/decl.rs",
+            "crates/flk-kernel/src/nat.rs",
         ):
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
 

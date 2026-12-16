@@ -1369,10 +1369,10 @@ enum IterGoal {
 mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
-    use crate::kernel::compute::SharedNaturals;
-    use crate::kernel::nat::Primitives;
-    use crate::kernel::source::OwnedProgram;
-    use crate::kernel::CheckPolicy;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::CheckPolicy;
     use crate::types::{BinderInfo, Decl, LevelId, NameId};
 
     fn mk_pqf_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId) {

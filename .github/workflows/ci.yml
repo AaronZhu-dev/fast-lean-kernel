@@ -63,14 +63,16 @@ jobs:
       # `.rs` files predate rustfmt enforcement).
       - name: Pure-core zero-I/O gate (wasm32-unknown-unknown, --no-default-features)
         run: |
+          RUSTFLAGS="-D warnings" cargo check -p flk-ir --target wasm32-unknown-unknown --locked
+          RUSTFLAGS="-D warnings" cargo check -p flk-kernel --no-default-features --target wasm32-unknown-unknown --locked
           RUSTFLAGS="-D warnings" cargo check --lib --no-default-features --target wasm32-unknown-unknown --locked
           cargo clippy --lib --no-default-features --target wasm32-unknown-unknown --locked -- -D warnings
 
-      - name: Cargo clippy (all targets, warnings denied)
-        run: cargo clippy --all-targets --locked -- -D warnings
+      - name: Cargo clippy (workspace all targets, warnings denied)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
-      - name: Cargo test (release, locked)
-        run: cargo test --release --locked
+      - name: Cargo test (workspace release, locked)
+        run: cargo test --workspace --release --locked
 
       - name: Build release binary & CLI smoke gate
         run: |
@@ -168,7 +170,7 @@ jobs:
             echo "run=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if grep -Eq '^(src/|tests/|Cargo\.|\.cargo/|scripts/check_guard_mutation\.py$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
+          if grep -Eq '^(src/|crates/|tests/|Cargo\.|\.cargo/|scripts/check_guard_mutation\.py$|\.github/workflows/ci\.yml$)' <<< "$changed"; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"

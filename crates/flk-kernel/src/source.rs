@@ -19,8 +19,8 @@ use super::index::{fold, mix, Index};
 use super::readback::format_name;
 use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
-use crate::kernel::decl::expr_has_loose_bvar_exact;
-use crate::kernel::CheckPolicy;
+use crate::decl::expr_has_loose_bvar_exact;
+use crate::CheckPolicy;
 use crate::types::{
     expr_flags, Decl, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, NameNode, QuotKind,
     ReducibilityHints,

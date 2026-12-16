@@ -736,7 +736,8 @@ impl WellKnownNames {
 /// These constructors are identified by their tag and two ordered child
 /// IDs. Binder annotations are retained only on the first insertion.
 #[derive(Clone, Copy)]
-pub(crate) enum BinaryExpr {
+#[doc(hidden)]
+pub enum BinaryExpr {
     App,
     Lam(ColdBinder),
     Forall(ColdBinder),
@@ -744,7 +745,8 @@ pub(crate) enum BinaryExpr {
 
 impl BinaryExpr {
     #[inline]
-    pub(crate) fn tag(self) -> ExprTag {
+    #[doc(hidden)]
+    pub fn tag(self) -> ExprTag {
         match self {
             Self::App => ExprTag::App,
             Self::Lam(_) => ExprTag::Lam,
@@ -753,7 +755,8 @@ impl BinaryExpr {
     }
 
     #[inline]
-    pub(crate) fn record(
+    #[doc(hidden)]
+    pub fn record(
         self,
         left: ExprId,
         right: ExprId,
@@ -943,7 +946,8 @@ impl GlobalArena {
 
     /// Preserve the logical arena identity when replacing an empty staged arena in place.
     #[inline]
-    pub(crate) fn copy_arena_id_from(&mut self, other: &GlobalArena) {
+    #[doc(hidden)]
+    pub fn copy_arena_id_from(&mut self, other: &GlobalArena) {
         self.arena_id = other.arena_id;
         self.mutation_epoch = other.mutation_epoch.wrapping_add(1);
     }
@@ -2322,7 +2326,8 @@ impl GlobalArena {
     }
 
     #[inline]
-    pub(crate) fn lookup_pair(&self, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
+    #[doc(hidden)]
+    pub fn lookup_pair(&self, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
         let child = left.0.max(right.0) as usize;
         if child >= self.expr_hot.len().saturating_sub(1) {
             return None;
