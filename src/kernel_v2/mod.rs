@@ -343,6 +343,7 @@ pub(crate) struct Heap {
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
     pub(crate) eids: Index,
+    indexed_envs: usize,
     pub(crate) eval: ValueCache,
     pub(crate) replaced: Map<(V, V, V), V>,
     pub(crate) big: Vec<BigUint>,
@@ -360,17 +361,25 @@ impl Default for Heap {
 }
 
 impl Heap {
+    // Clears occur between groups, after the value count crosses the
+    // threshold. Leave one sixteenth of a batch for that final group so
+    // the value and memo arrays rarely double immediately before reset.
+    const BATCH: usize = 1 << 18;
+    const VALUE_CAP: usize = Self::BATCH + Self::BATCH / 16;
+    const ARG_CAP: usize = Self::BATCH * 5 / 2;
+
     pub(crate) fn new() -> Self {
         let mut s = Self {
             deep_eval: EvalScratch::default(),
-            val: Vec::with_capacity(4096),
-            args: Vec::with_capacity(8192),
-            memo: Vec::with_capacity(4096),
+            val: Vec::with_capacity(Self::VALUE_CAP / 64),
+            args: Vec::with_capacity(Self::ARG_CAP / 64),
+            memo: Vec::with_capacity(Self::VALUE_CAP / 64),
             ids: Index::default(),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
             eids: Index::default(),
+            indexed_envs: 0,
             eval: ValueCache::default(),
             replaced: Map::default(),
             big: Vec::new(),
@@ -408,24 +417,27 @@ impl Heap {
             *self = Self::new();
             return;
         }
+        // Keep at most one typical batch of backing storage per worker.
+        // Oversized groups still take the shrink or full reset path.
         self.env.clear();
-        if self.env.capacity() > 131_072 {
+        if self.env.capacity() > Self::BATCH {
             self.env.shrink_to(16_384);
         }
         self.val.clear();
-        if self.val.capacity() > 262_144 {
-            self.val.shrink_to(32_768);
+        if self.val.capacity() > Self::VALUE_CAP {
+            self.val.shrink_to(Self::VALUE_CAP / 8);
         }
         self.memo.clear();
-        if self.memo.capacity() > 262_144 {
-            self.memo.shrink_to(32_768);
+        if self.memo.capacity() > Self::VALUE_CAP {
+            self.memo.shrink_to(Self::VALUE_CAP / 8);
         }
         self.args.clear();
-        if self.args.capacity() > 262_144 {
-            self.args.shrink_to(32_768);
+        if self.args.capacity() > Self::ARG_CAP {
+            self.args.shrink_to(Self::ARG_CAP / 8);
         }
-        self.ids.clear_and_shrink(262_144);
-        self.eids.clear_and_shrink(262_144);
+        self.ids.clear_and_shrink(Self::BATCH * 2);
+        self.eids.clear_and_shrink(Self::BATCH * 2);
+        self.indexed_envs = 0;
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -459,8 +471,8 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > 262_144
-            || self.env.len() > 262_144
+        if self.val.len() > Self::BATCH
+            || self.env.len() > Self::BATCH
             || self.eval.len() > 650_000
             || self.big_bytes > (16 << 20)
         {
@@ -717,11 +729,13 @@ impl<'a> Check<'a> {
             let key = u64::from(x) | (u64::from(env) << 32);
             let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
             let nodes = &self.h.env;
-            if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+            let used = self.h.indexed_envs;
+            if let Some(id) = self.h.eids.register_at(nodes.len(), used, hash, |i| {
                 nodes[i].jump[1] == env && nodes[i].slot == x
             }) {
                 return id;
             }
+            self.h.indexed_envs += 1;
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
@@ -3222,6 +3236,35 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
 mod eval_workspace_tests {
     use super::*;
     use crate::arena::intern::ExprInput;
+
+    #[test]
+    fn environment_index_counts_only_interned_bindings() {
+        let arena = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut env = 0;
+        for _ in 0..13_000 {
+            env = c.push(env, 1);
+        }
+        assert_eq!(c.h.indexed_envs, 0);
+        let x = c.v(Val::Small(17));
+        let first = c.push(env, x);
+        assert_eq!(c.push(env, x), first);
+        assert_eq!(c.h.indexed_envs, 1);
+        let mut next = first;
+        for _ in 0..13_000 {
+            next = c.push(next, x);
+        }
+        assert_eq!(c.h.indexed_envs, 13_001);
+        assert_eq!(c.push(env, x), first);
+        c.h.clear();
+        assert_eq!(c.h.indexed_envs, 0);
+        assert_eq!(c.h.env.len(), 1);
+        let x = c.v(Val::Small(17));
+        assert_eq!(c.push(0, x), 1);
+    }
 
     #[test]
     fn compact_capture_trims_all_low_masks_and_preserves_shared_suffixes() {
