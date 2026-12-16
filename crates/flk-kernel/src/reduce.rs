@@ -3,7 +3,9 @@
 //! All reduction results are memoized directly into the flat parallel `Heap::memo[v]`
 //! array (`core`, `wh`, `delta`) with zero hash lookups.
 
-use super::source::{DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_LAM};
+use super::source::{
+    DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM,
+};
 use super::{Check, Env, SmallArgs, V2Error, Val, ABS, R, V};
 use crate::types::QuotKind;
 
@@ -30,6 +32,100 @@ impl Check<'_> {
         Ok(self.apps(body, &args[i..]))
     }
 
+    /// A common recursor equation after stripping the binders is
+    /// `minor fields...` or `minor fields... (rec prefix... lastField)`.
+    /// Check every source argument, including its de Bruijn index, before
+    /// using the caller's slices in place of a fresh environment chain.
+    fn direct_rule(
+        &mut self,
+        mut rhs: E,
+        root: Env,
+        prefix: &[V],
+        fields: &[V],
+        tail: &[V],
+    ) -> R<Option<V>> {
+        let arity = prefix.len() + fields.len();
+        for _ in 0..arity {
+            let node = self.p.expr(rhs);
+            if node.tag() != TAG_LAM {
+                return Ok(None);
+            }
+            rhs = node.b();
+        }
+
+        let mut call = self.p.expr(rhs);
+        let mut recursive = None;
+        if call.tag() == TAG_APP && !fields.is_empty() {
+            let inner = self.p.expr(call.b());
+            if inner.tag() == TAG_APP {
+                let last = self.p.expr(inner.b());
+                if last.tag() != TAG_BVAR || last.b() != 0 {
+                    return Ok(None);
+                }
+                let mut f = inner.a();
+                for i in fields.len()..arity {
+                    let app = self.p.expr(f);
+                    if app.tag() != TAG_APP {
+                        return Ok(None);
+                    }
+                    let arg = self.p.expr(app.b());
+                    if arg.tag() != TAG_BVAR || arg.b() as usize != i {
+                        return Ok(None);
+                    }
+                    f = app.a();
+                }
+                if self.p.expr(f).tag() != TAG_CONST {
+                    return Ok(None);
+                }
+                recursive = Some(f);
+                call = self.p.expr(call.a());
+            }
+        }
+        for i in 0..fields.len() {
+            if call.tag() != TAG_APP {
+                return Ok(None);
+            }
+            let arg = self.p.expr(call.b());
+            if arg.tag() != TAG_BVAR || arg.b() as usize != i {
+                return Ok(None);
+            }
+            call = self.p.expr(call.a());
+        }
+        if call.tag() != TAG_BVAR {
+            return Ok(None);
+        }
+        let Some(idx) = arity
+            .checked_sub(call.b() as usize)
+            .and_then(|n| n.checked_sub(1))
+        else {
+            return Ok(None);
+        };
+        let Some(&minor) = prefix.get(idx) else {
+            return Ok(None);
+        };
+
+        let mut args = SmallArgs::from_slice(fields);
+        if let Some(f) = recursive {
+            // Evaluate the actual constant in the rule's universe context.
+            let head = self.eval(f, root)?;
+            let mut xs = SmallArgs::from_slice(prefix);
+            xs.push(fields[fields.len() - 1]);
+            args.push(self.apps(head, &xs));
+        }
+        args.extend_from_slice(tail);
+        // core would immediately consume an applied source lambda. Avoid
+        // interning this one-use application, preserving abstract scopes.
+        if let Some((&x, rest)) = args.split_first() {
+            if let Val::Lam(_, s) = self.node(minor) {
+                if s.0 & ABS == 0 {
+                    let env = self.extend(s.1, x, s.0);
+                    return self.apply_source(s.0, env, rest).map(Some);
+                }
+            }
+        }
+        Ok(Some(self.apps(minor, &args)))
+    }
+
     fn apply_rule(
         &mut self,
         rule: RecRuleEntry,
@@ -40,6 +136,11 @@ impl Check<'_> {
         tail: &[V],
     ) -> R<CoreStep> {
         let mut env = self.root(d.params, us);
+        if self.budget == u64::MAX {
+            if let Some(v) = self.direct_rule(rule.rhs, env, prefix, fields, tail)? {
+                return Ok(CoreStep::Continue(v));
+            }
+        }
         let mut rhs = rule.rhs;
         for &arg in prefix.iter().chain(fields) {
             let raw = self.p.expr(rhs);
@@ -432,5 +533,75 @@ impl Check<'_> {
         self.depth -= 1;
         self.h.memo[t as usize].wh = v;
         Ok(v)
+    }
+}
+
+#[cfg(test)]
+mod rule_tests {
+    use super::*;
+    use crate::arena::intern::{ExprInput, GlobalArena};
+    use crate::CheckPolicy;
+    use crate::{OwnedProgram, Primitives, SharedNaturals};
+    use crate::types::{BinderInfo, Decl, ExprId, LevelId, NameId};
+
+    #[test]
+    fn direct_rule_preserves_spines_and_declines_permuted_variables() {
+        let mut arena = GlobalArena::new();
+        let ty = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let name = arena.intern_name_str(NameId::ANONYMOUS, "f");
+        arena.push_decl(Decl::Axiom {
+            name,
+            level_params: Box::new([]),
+            ty,
+            is_unsafe: false,
+        });
+        let f = arena.intern_expr(ExprInput::Const { name, levels: &[] });
+        let [a, b, c, d] = [0, 1, 2, 3].map(|i| arena.intern_expr(ExprInput::BVar(i)));
+        let mut app = |mut fn_id: ExprId, args: &[ExprId]| {
+            for &arg_id in args {
+                fn_id = arena.intern_expr(ExprInput::App { fn_id, arg_id });
+            }
+            fn_id
+        };
+        let rec = app(f, &[d, c, a]);
+        let swapped = app(f, &[c, d, a]);
+        let good = app(c, &[b, a, rec]);
+        let bad_fields = app(c, &[a, b, rec]);
+        let bad_prefix = app(c, &[b, a, swapped]);
+        let mut bind = |mut body: ExprId, n| {
+            for _ in 0..n {
+                body = arena.intern_expr(ExprInput::Lam {
+                    binder_name: name,
+                    domain_ty: ty,
+                    body,
+                    binder_info: BinderInfo::Default,
+                });
+            }
+            body.0
+        };
+        let good = bind(good, 4);
+        let bad = [bind(bad_fields, 4), bind(bad_prefix, 4), bind(a, 3)];
+        let callback = bind(b, 3);
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut checker = Check::new(&p, Primitives::new(&p), &ns);
+        checker.limit = p.decls.len() as u32;
+        let [u, x, y, z] = [7, 11, 13, 17].map(|i| checker.v(Val::Small(i)));
+        let fun = checker.eval(callback, 0).unwrap();
+        for minor in [u, fun] {
+            let direct = checker
+                .direct_rule(good, 0, &[u, minor], &[x, y], &[z])
+                .unwrap()
+                .unwrap();
+            let normal = checker.apply_source(good, 0, &[u, minor, x, y, z]).unwrap();
+            assert_eq!(checker.core(direct).unwrap(), checker.core(normal).unwrap());
+        }
+        for rhs in bad {
+            assert!(checker
+                .direct_rule(rhs, 0, &[u, fun], &[x, y], &[])
+                .unwrap()
+                .is_none());
+        }
     }
 }
