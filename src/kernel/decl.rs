@@ -337,8 +337,15 @@ fn check_single_decl_sequential<'a>(
                 *name,
                 check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty]),
             )?;
-            tc.reset_for_decl(env, level_params);
+            if env.session_cache.is_some() {
+                tc.reset_for_decl(env, level_params);
+            } else {
+                tc.prepare_for_monotonic_decl(env, level_params);
+            }
             map_kernel_outcome(arena, *name, infer_and_ensure_sort(env, tc, *ty))?;
+            if env.session_cache.is_none() {
+                tc.mark_decl_succeeded();
+            }
             env.registered.insert(*name, decl_id);
             Ok(())
         }
@@ -365,12 +372,19 @@ fn check_single_decl_sequential<'a>(
                 *name,
                 check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
             )?;
-            tc.reset_for_decl(env, level_params);
+            if env.session_cache.is_some() {
+                tc.reset_for_decl(env, level_params);
+            } else {
+                tc.prepare_for_monotonic_decl(env, level_params);
+            }
             map_kernel_outcome(
                 arena,
                 *name,
                 check_typed_value(env, tc, *name, *ty, *val, false),
             )?;
+            if env.session_cache.is_none() {
+                tc.mark_decl_succeeded();
+            }
             env.registered.insert(*name, decl_id);
             Ok(())
         }
@@ -393,12 +407,19 @@ fn check_single_decl_sequential<'a>(
                 *name,
                 check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
             )?;
-            tc.reset_for_decl(env, level_params);
+            if env.session_cache.is_some() {
+                tc.reset_for_decl(env, level_params);
+            } else {
+                tc.prepare_for_monotonic_decl(env, level_params);
+            }
             map_kernel_outcome(
                 arena,
                 *name,
                 check_typed_value(env, tc, *name, *ty, *val, false),
             )?;
+            if env.session_cache.is_none() {
+                tc.mark_decl_succeeded();
+            }
             env.registered.insert(*name, decl_id);
             Ok(())
         }
@@ -414,12 +435,19 @@ fn check_single_decl_sequential<'a>(
                 *name,
                 check_common_header(arena, env, tc.decl_cutoff, *name, level_params, &[*ty, *val]),
             )?;
-            tc.reset_for_decl(env, level_params);
+            if env.session_cache.is_some() {
+                tc.reset_for_decl(env, level_params);
+            } else {
+                tc.prepare_for_monotonic_decl(env, level_params);
+            }
             map_kernel_outcome(
                 arena,
                 *name,
                 check_typed_value(env, tc, *name, *ty, *val, true),
             )?;
+            if env.session_cache.is_none() {
+                tc.mark_decl_succeeded();
+            }
             env.registered.insert(*name, decl_id);
             Ok(())
         }
@@ -1798,7 +1826,7 @@ pub fn check_arena_chunk_parallel_with_profile(
 ) -> (KernelOutcome, CheckStats, Vec<SlowDeclSample>) {
     let effective_threads = resolve_effective_threads(config.num_threads);
     if effective_threads <= 1 && config.policy == CheckPolicy::StrictArena {
-        return check_arena_sequential(arena, config.cache_shard_limit, top_k);
+        return check_arena_sequential(arena, 0, top_k);
     }
 
     let setup_start = ElapsedTimer::now();
@@ -2056,7 +2084,7 @@ pub fn check_arena_chunk_parallel_with_profile(
                     let base_chunk = if total < 4_096 {
                         1
                     } else if total < 80_000 {
-                        16
+                        32
                     } else {
                         (total / (workers * 32)).clamp(128, 1024)
                     };
@@ -5129,8 +5157,9 @@ fn check_single_decl_parallel<'a>(
                 check_common_header(arena, env, cutoff, *name, level_params, &[*ty]),
                 *name,
             )?;
-            tc.reset_for_decl(env, level_params);
+            tc.prepare_for_monotonic_decl(env, level_params);
             map_err(infer_and_ensure_sort(env, tc, *ty), *name)?;
+            tc.mark_decl_succeeded();
             if policy == CheckPolicy::OleanLibrary && env.well_known.is_decline_axiom(*name) {
                 trust_axioms.fetch_add(1, Ordering::Relaxed);
             }
@@ -5164,8 +5193,9 @@ fn check_single_decl_parallel<'a>(
                     check_common_header(arena, env, cutoff, *name, level_params, &[*ty, *val]),
                     *name,
                 )?;
-                tc.reset_for_decl(env, level_params);
+                tc.prepare_for_monotonic_decl(env, level_params);
                 map_err(check_typed_value(env, tc, *name, *ty, *val, false), *name)?;
+                tc.mark_decl_succeeded();
                 safe_checked.fetch_add(1, Ordering::Relaxed);
                 Ok(())
             }
@@ -5192,8 +5222,9 @@ fn check_single_decl_parallel<'a>(
                 check_common_header(arena, env, cutoff, *name, level_params, &[*ty, *val]),
                 *name,
             )?;
-            tc.reset_for_decl(env, level_params);
+            tc.prepare_for_monotonic_decl(env, level_params);
             map_err(check_typed_value(env, tc, *name, *ty, *val, false), *name)?;
+            tc.mark_decl_succeeded();
             safe_checked.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }
@@ -5208,8 +5239,9 @@ fn check_single_decl_parallel<'a>(
                 check_common_header(arena, env, cutoff, *name, level_params, &[*ty, *val]),
                 *name,
             )?;
-            tc.reset_for_decl(env, level_params);
+            tc.prepare_for_monotonic_decl(env, level_params);
             map_err(check_typed_value(env, tc, *name, *ty, *val, true), *name)?;
+            tc.mark_decl_succeeded();
             safe_checked.fetch_add(1, Ordering::Relaxed);
             Ok(())
         }

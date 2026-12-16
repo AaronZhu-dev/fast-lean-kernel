@@ -1369,8 +1369,8 @@ pub(super) fn check_val_is_prop<'a>(
         }
         NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralBVar { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {}
     }
-    let ty = if let Some(oe) = orig_expr.and_then(|e| tc.scratch.infer_cache.get(&e.0).copied()) {
-        ExprId(oe)
+    let ty = if let Some(oe) = orig_expr.and_then(|e| tc.lookup_infer_cache(e)) {
+        oe
     } else {
         match *tc.nbe.get_val(val) {
             NbeVal::NeutralFVar {
@@ -1390,16 +1390,16 @@ pub(super) fn check_val_is_prop<'a>(
                 lsubst: EMPTY_LEVEL_SUBST,
                 ..
             } => {
-                if let Some(&c) = tc.scratch.infer_cache.get(&expr.0) {
-                    ExprId(c)
+                if let Some(c) = tc.lookup_infer_cache(expr) {
+                    c
                 } else {
                     infer::infer_type_only(env, tc, expr)?
                 }
             }
             NbeVal::Sort(_) | NbeVal::Lam { .. } | NbeVal::Pi { .. } | NbeVal::ConstLazy { .. } | NbeVal::MemoConst { .. } | NbeVal::NeutralFVar { .. } | NbeVal::NeutralBVar { .. } | NbeVal::NeutralProj { .. } | NbeVal::LitNatSmall(_) | NbeVal::LitNatBig(_) | NbeVal::LitStr(_) | NbeVal::Thunk { .. } => {
                 let expr = whnf::readback_val_public(env, tc, val)?;
-                if let Some(&c) = tc.scratch.infer_cache.get(&expr.0) {
-                    ExprId(c)
+                if let Some(c) = tc.lookup_infer_cache(expr) {
+                    c
                 } else {
                     infer::infer_type_only(env, tc, expr)?
                 }
@@ -1428,7 +1428,7 @@ pub(super) fn is_prop_cached<'a>(
         if hot.tag == ExprTag::Sort {
             return Ok(false);
         }
-        if (hot.flags & expr_flags::HAS_FVAR) == 0 {
+        if (hot.flags & (expr_flags::HAS_FVAR | expr_flags::HAS_LEVEL_PARAM)) == 0 {
             if let Some(&cached) = tc.scratch.prop_cache.get(&ty.0).or_else(|| {
                 (clean != ty)
                     .then(|| tc.scratch.prop_cache.get(&clean.0))

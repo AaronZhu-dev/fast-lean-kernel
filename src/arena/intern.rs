@@ -794,9 +794,17 @@ pub struct GlobalArena {
     level_table: InternTable,
     expr_table: InternTable,
     // Binary expressions immediately following their newest child have a unique
-    // implicit slot. Only trust positions assigned by intern_pair, never a
-    // raw record appended to the public expr_hot vector.
+    // implicit slot. Only trust positions assigned by intern_pair or push_uninterned_*,
+    // never a raw record appended to the public expr_hot vector.
     adjacent_pairs: Vec<u64>,
+    /// O(1) direct index from `NameId` to the first zero-universe-arg `ExprTag::Const(name, [])`
+    /// in `expr_hot` (`u32::MAX` = absent). Keeps `lookup_const(name, &[])` O(1) even in
+    /// uninterned NDJSON mode without an `expr_table`.
+    const0_expr: Vec<u32>,
+    /// O(1) direct index for `Sort(LevelId(0..8))` (`u32::MAX` = absent).
+    sort_expr: [u32; 8],
+    /// O(1) direct index for `BVar(0..32)` (`u32::MAX` = absent).
+    bvar_expr: [u32; 32],
     /// Monotonically assigned, non-reusable identity for cross-arena cache isolation.
     arena_id: u64,
     /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
@@ -875,7 +883,10 @@ impl GlobalArena {
             } else {
                 InternTable::default()
             },
-            adjacent_pairs: Vec::new(),
+            adjacent_pairs: Vec::with_capacity(exprs_cap / 64 + 1),
+            const0_expr: Vec::new(),
+            sort_expr: [u32::MAX; 8],
+            bvar_expr: [u32::MAX; 32],
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
         }
@@ -1202,9 +1213,33 @@ impl GlobalArena {
     // -------------------------------------------------------------------------
 
     #[inline]
+    fn record_const0(&mut self, name: NameId, id: ExprId) {
+        let nidx = name.0 as usize;
+        if nidx >= self.const0_expr.len() {
+            self.const0_expr.resize(nidx + 1, u32::MAX);
+        }
+        if self.const0_expr[nidx] == u32::MAX {
+            self.const0_expr[nidx] = id.0;
+        }
+    }
+
+    #[inline]
+    fn mark_adjacent_if_next(&mut self, left: ExprId, right: ExprId, id: ExprId) {
+        let next = left.0.max(right.0) as usize + 1;
+        let idx = id.0 as usize;
+        if next == idx {
+            let word = idx / 64;
+            if word >= self.adjacent_pairs.len() {
+                self.adjacent_pairs.resize(word + 1, 0);
+            }
+            self.adjacent_pairs[word] |= 1u64 << (idx % 64);
+        }
+    }
+
+    #[inline]
     pub fn push_uninterned_bvar(&mut self, idx: u32) -> ExprId {
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::BVar,
                 flags: 0,
@@ -1214,7 +1249,11 @@ impl GlobalArena {
                 c: 0,
             },
             expr_uses::bvar(idx),
-        )
+        );
+        if (idx as usize) < self.bvar_expr.len() && self.bvar_expr[idx as usize] == u32::MAX {
+            self.bvar_expr[idx as usize] = id.0;
+        }
+        id
     }
 
     #[inline]
@@ -1223,7 +1262,7 @@ impl GlobalArena {
         let has_param = self.level_has_param[level.0 as usize];
         let flags = if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Sort,
                 flags,
@@ -1233,7 +1272,13 @@ impl GlobalArena {
                 c: 0,
             },
             uses,
-        )
+        );
+        if (level.0 as usize) < self.sort_expr.len()
+            && self.sort_expr[level.0 as usize] == u32::MAX
+        {
+            self.sort_expr[level.0 as usize] = id.0;
+        }
+        id
     }
 
     #[inline]
@@ -1263,7 +1308,7 @@ impl GlobalArena {
             self.cold_levels.extend_from_slice(levels);
             (start, len)
         };
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Const,
                 flags: if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
@@ -1273,7 +1318,11 @@ impl GlobalArena {
                 c: len,
             },
             if has_param { expr_uses::OPEN_LEVELS } else { 0 },
-        )
+        );
+        if levels.is_empty() {
+            self.record_const0(name, id);
+        }
+        id
     }
 
     #[inline(always)]
@@ -1294,7 +1343,7 @@ impl GlobalArena {
                 .loose_bvar_range
                 .max(self.expr_hot[arg_id.0 as usize].loose_bvar_range)
         };
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::App,
                 flags,
@@ -1304,7 +1353,9 @@ impl GlobalArena {
                 c: 0,
             },
             uses,
-        )
+        );
+        self.mark_adjacent_if_next(fn_id, arg_id, id);
+        id
     }
 
     #[inline]
@@ -1334,7 +1385,7 @@ impl GlobalArena {
             name: binder_name,
             info: binder_info,
         });
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Lam,
                 flags,
@@ -1344,7 +1395,9 @@ impl GlobalArena {
                 c: idx,
             },
             uses,
-        )
+        );
+        self.mark_adjacent_if_next(domain_ty, body, id);
+        id
     }
 
     #[inline]
@@ -1374,7 +1427,7 @@ impl GlobalArena {
             name: binder_name,
             info: binder_info,
         });
-        self.push_raw_expr(
+        let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::ForallE,
                 flags,
@@ -1384,7 +1437,9 @@ impl GlobalArena {
                 c: idx,
             },
             uses,
-        )
+        );
+        self.mark_adjacent_if_next(domain_ty, body, id);
+        id
     }
 
     #[inline]
@@ -1587,7 +1642,7 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
-        self.push_new_expr_at(
+        let id = self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -1599,7 +1654,11 @@ impl GlobalArena {
                 c: 0,
             },
             expr_uses::bvar(idx),
-        )
+        );
+        if (idx as usize) < self.bvar_expr.len() && self.bvar_expr[idx as usize] == u32::MAX {
+            self.bvar_expr[idx as usize] = id.0;
+        }
+        id
     }
 
     pub fn intern_sort(&mut self, level: LevelId) -> ExprId {
@@ -1620,7 +1679,7 @@ impl GlobalArena {
             0
         };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
-        self.push_new_expr_at(
+        let id = self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -1632,7 +1691,13 @@ impl GlobalArena {
                 c: 0,
             },
             uses,
-        )
+        );
+        if (level.0 as usize) < self.sort_expr.len()
+            && self.sort_expr[level.0 as usize] == u32::MAX
+        {
+            self.sort_expr[level.0 as usize] = id.0;
+        }
+        id
     }
 
     pub fn intern_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
@@ -1672,7 +1737,7 @@ impl GlobalArena {
         let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
         let uses = if flags != 0 { expr_uses::OPEN_LEVELS } else { 0 };
-        self.push_new_expr_at(
+        let id = self.push_new_expr_at(
             empty_idx,
             h,
             ExprHot {
@@ -1684,7 +1749,11 @@ impl GlobalArena {
                 c: len,
             },
             uses,
-        )
+        );
+        if levels.is_empty() {
+            self.record_const0(name, id);
+        }
+        id
     }
 
     #[inline]
@@ -2008,6 +2077,14 @@ impl GlobalArena {
 
     #[inline]
     pub fn lookup_bvar(&self, idx: u32) -> Option<ExprId> {
+        if let Some(&slot) = self.bvar_expr.get(idx as usize) {
+            if slot != u32::MAX {
+                return Some(ExprId(slot));
+            }
+        }
+        if self.expr_table.len == 0 {
+            return None;
+        }
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
         let expr_hot = &self.expr_hot;
         self.expr_table
@@ -2021,6 +2098,14 @@ impl GlobalArena {
     #[inline]
     pub fn lookup_sort(&self, level: LevelId) -> Option<ExprId> {
         if (level.0 as usize) >= self.levels.len() {
+            return None;
+        }
+        if let Some(&slot) = self.sort_expr.get(level.0 as usize) {
+            if slot != u32::MAX {
+                return Some(ExprId(slot));
+            }
+        }
+        if self.expr_table.len == 0 {
             return None;
         }
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
@@ -2038,6 +2123,16 @@ impl GlobalArena {
         if (name.0 as usize) >= self.names.len()
             || levels.iter().any(|l| (l.0 as usize) >= self.levels.len())
         {
+            return None;
+        }
+        if levels.is_empty() {
+            if let Some(&slot) = self.const0_expr.get(name.0 as usize) {
+                if slot != u32::MAX {
+                    return Some(ExprId(slot));
+                }
+            }
+        }
+        if self.expr_table.len == 0 {
             return None;
         }
         let h = hash_expr_const(name, levels);
@@ -2063,6 +2158,9 @@ impl GlobalArena {
         }
         if let Some(id) = self.adjacent_pair(child + 1, tag, left, right) {
             return Some(id);
+        }
+        if self.expr_table.len == 0 {
+            return None;
         }
         let h = hash_expr_u32_2(tag, left.0, right.0);
         self.expr_table
@@ -2649,6 +2747,25 @@ impl GlobalArena {
         adjacent.truncate(ckpt.exprs_len.div_ceil(64));
         if let Some(word) = adjacent.get_mut(ckpt.exprs_len / 64) {
             *word &= (1 << (ckpt.exprs_len % 64)) - 1;
+        }
+        let cutoff_expr = ckpt.exprs_len as u32;
+        for slot in &mut self.bvar_expr {
+            if *slot != u32::MAX && *slot >= cutoff_expr {
+                *slot = u32::MAX;
+            }
+        }
+        for slot in &mut self.sort_expr {
+            if *slot != u32::MAX && *slot >= cutoff_expr {
+                *slot = u32::MAX;
+            }
+        }
+        if self.const0_expr.len() > ckpt.names_len {
+            self.const0_expr.truncate(ckpt.names_len);
+        }
+        for slot in &mut self.const0_expr {
+            if *slot != u32::MAX && *slot >= cutoff_expr {
+                *slot = u32::MAX;
+            }
         }
 
         let old_decls_len = self.decls.len();

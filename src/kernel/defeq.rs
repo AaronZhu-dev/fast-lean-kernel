@@ -251,6 +251,96 @@ fn closed_no_level_param(
     }
 }
 
+/// Bounded exact structural alpha-equality fast path before `NbeVal` allocation.
+/// Strictly returns `true` only when `t1` and `t2` have identical syntax (modulo `MData`
+/// and binder metadata) and identical `LevelId`s within 16 node comparisons.
+#[inline]
+fn expr_quick_struct_eq(pool: &crate::kernel::expr_pool::ExprPool<'_>, t1: ExprId, t2: ExprId) -> bool {
+    let mut stack = [(ExprId::INVALID, ExprId::INVALID); 16];
+    stack[0] = (t1, t2);
+    let mut sp = 1usize;
+    let mut steps = 0usize;
+    while sp > 0 {
+        sp -= 1;
+        let (mut a, mut b) = stack[sp];
+        a = pool.strip_mdata(a);
+        b = pool.strip_mdata(b);
+        if a == b {
+            continue;
+        }
+        steps += 1;
+        if steps > 16 {
+            return false;
+        }
+        let (Some(ha), Some(hb)) = (pool.get_expr(a), pool.get_expr(b)) else {
+            return false;
+        };
+        if ha.tag != hb.tag {
+            return false;
+        }
+        match ha.tag {
+            ExprTag::BVar | ExprTag::FVar | ExprTag::Sort => {
+                if ha.a != hb.a {
+                    return false;
+                }
+            }
+            ExprTag::Const => {
+                if ha.a != hb.a || ha.c != hb.c {
+                    return false;
+                }
+                if ha.c != 0 {
+                    let (Some(la), Some(lb)) = (pool.get_const_levels(a), pool.get_const_levels(b))
+                    else {
+                        return false;
+                    };
+                    if la != lb {
+                        return false;
+                    }
+                }
+            }
+            ExprTag::LitNat => {
+                if ha.c != 0 || hb.c != 0 || ha.a != hb.a || ha.b != hb.b {
+                    return false;
+                }
+            }
+            ExprTag::LitStr => {
+                let (Some(sa), Some(sb)) = (pool.get_str(a), pool.get_str(b)) else {
+                    return false;
+                };
+                if sa != sb {
+                    return false;
+                }
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                if sp + 2 > stack.len() {
+                    return false;
+                }
+                stack[sp] = (ExprId(ha.b), ExprId(hb.b));
+                stack[sp + 1] = (ExprId(ha.a), ExprId(hb.a));
+                sp += 2;
+            }
+            ExprTag::LetE => {
+                if sp + 3 > stack.len() {
+                    return false;
+                }
+                stack[sp] = (ExprId(ha.c), ExprId(hb.c));
+                stack[sp + 1] = (ExprId(ha.b), ExprId(hb.b));
+                stack[sp + 2] = (ExprId(ha.a), ExprId(hb.a));
+                sp += 3;
+            }
+            ExprTag::Proj => {
+                if ha.a != hb.a || ha.b != hb.b || sp + 1 > stack.len() {
+                    return false;
+                }
+                stack[sp] = (ExprId(ha.c), ExprId(hb.c));
+                sp += 1;
+            }
+            ExprTag::MData => return false,
+        }
+    }
+    true
+}
+
 /// 8. Store final `bool` in `tc.scratch.defeq_cache` (+ `SessionCache` when closed & true)
 pub fn is_def_eq<'a>(
     env: &KernelEnv<'a>,
@@ -261,7 +351,7 @@ pub fn is_def_eq<'a>(
     let mut tc = ReentryGuard::enter(tc, "is_def_eq")?;
     let t1 = tc.pool.strip_mdata(t1);
     let t2 = tc.pool.strip_mdata(t2);
-    if t1 == t2 {
+    if t1 == t2 || expr_quick_struct_eq(&tc.pool, t1, t2) {
         return Ok(true);
     }
     let cache_key = if t1.0 <= t2.0 {
@@ -269,7 +359,8 @@ pub fn is_def_eq<'a>(
     } else {
         (t2.0, t1.0)
     };
-    if let Some(&cached) = tc.scratch.defeq_cache.get(&cache_key) {
+    let pair_has_fvar = tc.pair_has_fvar(t1, t2);
+    if let Some(cached) = tc.lookup_defeq_cache(cache_key, pair_has_fvar) {
         return Ok(cached);
     }
     if tc.temp_inds.is_empty() {
@@ -331,7 +422,7 @@ pub fn is_def_eq<'a>(
     tc.scratch.nbe_intern.enabled = prev_intern_enabled;
 
     if let Ok(eq) = res {
-        tc.scratch.defeq_cache.insert(cache_key, eq);
+        tc.insert_defeq_cache(cache_key, pair_has_fvar, eq);
         if eq && tc.temp_inds.is_empty() {
             if let Some(sc) = env.session_cache {
                 if let (Some(c1), Some(c2)) = (
@@ -867,7 +958,8 @@ fn is_def_eq_val_loop<'a>(
                     } else {
                         (e2.0, e1.0)
                     };
-                    if let Some(&cached) = tc.scratch.defeq_cache.get(&ekey) {
+                    let e_has_fvar = tc.pair_has_fvar(e1, e2);
+                    if let Some(cached) = tc.lookup_defeq_cache(ekey, e_has_fvar) {
                         ds.val_defeq_cache.insert(cache_key, cached);
                         state = DefEqValState::Return(cached);
                         continue;
@@ -924,7 +1016,10 @@ fn is_def_eq_val_loop<'a>(
                                 } else {
                                     (e2.0, e1.0)
                                 };
-                                if e1 == e2 || tc.scratch.defeq_cache.get(&key) == Some(&true) {
+                                let key_has_fvar = tc.pair_has_fvar(e1, e2);
+                                if e1 == e2
+                                    || tc.lookup_defeq_cache(key, key_has_fvar) == Some(true)
+                                {
                                     ds.val_defeq_cache.insert(cache_key, true);
                                     state = DefEqValState::Return(true);
                                     continue;
@@ -1963,7 +2058,8 @@ fn is_def_eq_val_loop<'a>(
                             ds.val_defeq_cache.insert(cache_key, res);
                         }
                         if let Some(ekey) = expr_key {
-                            tc.scratch.defeq_cache.insert(ekey, res);
+                            let e_has_fvar = tc.pair_has_fvar(ExprId(ekey.0), ExprId(ekey.1));
+                            tc.insert_defeq_cache(ekey, e_has_fvar, res);
                             if res && tc.temp_inds.is_empty() {
                                 if let Some(sc) = env.session_cache {
                                     if let (Some(c1), Some(c2)) = (

@@ -7833,3 +7833,91 @@ fn chunk_parallel_matches_sequential_on_rich_arena_and_adversarial_cases() {
         }
     }
 }
+
+#[test]
+fn p2_monotonic_worker_cache_soundness_and_level_param_isolation() {
+    use fast_lean_kernel::kernel::decl::check_arena_chunk_parallel;
+    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
+    use fast_lean_kernel::types::{DeclId, LevelNode};
+
+    // 1. Direct `TcState` defense-in-depth test (without `check_common_header`):
+    //    `Sort(u)` cached under `[u]` MUST NOT leak when `allowed_level_params` changes to `[]`,
+    //    while closed `Sort(0)` DOES persist across the `allowed_level_params` change.
+    {
+        let mut b = Builder::new();
+        let u_name = b.name(&["u"]);
+        let l_u = b.arena.intern_level(LevelNode::Param(u_name));
+        let sort_0 = b.prop();
+        let sort_u = b.arena.intern_sort(l_u);
+        let arena = b.finish();
+        let env = KernelEnv::new(&arena);
+        let mut tc = TcState::new(&arena);
+
+        tc.set_decl_context(10, DeclId(10));
+        tc.prepare_for_monotonic_decl(&env, &[u_name]);
+        assert!(infer::infer_type(&env, &mut tc, sort_0).is_ok());
+        assert!(infer::infer_type(&env, &mut tc, sort_u).is_ok());
+        tc.mark_decl_succeeded();
+
+        // Advance monotonically and drop `u` from `allowed_level_params`.
+        tc.set_decl_context(11, DeclId(11));
+        tc.prepare_for_monotonic_decl(&env, &[]);
+        // Closed zero-level-param `sort_0` stays cached in `infer_cache`!
+        assert!(
+            tc.scratch.infer_cache.get(&sort_0.0).is_some(),
+            "closed Sort(0) must persist in infer_cache across monotonic decls"
+        );
+        // Polymorphic `sort_u` MUST be rejected with UNDECLARED_LEVEL_PARAM!
+        let err = infer::infer_type(&env, &mut tc, sort_u)
+            .expect_err("Sort(u) must not leak across allowed_level_params change");
+        assert_eq!(err.code, "UNDECLARED_LEVEL_PARAM", "err={err:?}");
+
+        // After an error (without `mark_decl_succeeded`), next monotonic prepare must full-reset.
+        tc.set_decl_context(12, DeclId(12));
+        tc.prepare_for_monotonic_decl(&env, &[]);
+        assert!(
+            tc.scratch.infer_cache.is_empty(),
+            "unmarked failed decl must force full reset_for_decl"
+        );
+    }
+
+    // 2. End-to-end arena test: Decl 0 valid with `[u]`, Decl 1 uses same `Sort(u)` with `[]`.
+    {
+        let mut b = Builder::new();
+        let u_name = b.name(&["u"]);
+        let l_u = b.arena.intern_level(LevelNode::Param(u_name));
+        let sort_u = b.arena.intern_sort(l_u);
+        let d0 = b.name(&["GoodPoly"]);
+        let d1 = b.name(&["BadMono"]);
+        b.arena.push_decl(Decl::Axiom {
+            name: d0,
+            level_params: Box::new([u_name]),
+            ty: sort_u,
+            is_unsafe: false,
+        });
+        b.arena.push_decl(Decl::Axiom {
+            name: d1,
+            level_params: Box::new([]),
+            ty: sort_u,
+            is_unsafe: false,
+        });
+        let arena = b.finish();
+        for threads in [1usize, 4] {
+            let (out, _) = check_arena_chunk_parallel(
+                &arena,
+                CheckConfig {
+                    num_threads: threads,
+                    ..CheckConfig::default()
+                },
+            );
+            assert!(
+                matches!(
+                    out,
+                    KernelOutcome::Rejected(ref e)
+                        if e.code == "UNDECLARED_LEVEL_PARAM" || e.code == "IND_BAD_LEVEL_PARAM"
+                ),
+                "BadMono must be Rejected on {threads}T, got {out:?}"
+            );
+        }
+    }
+}

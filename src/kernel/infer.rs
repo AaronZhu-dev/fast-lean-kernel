@@ -58,13 +58,11 @@ pub fn is_prop<'a>(
             return Ok(false);
         }
     }
-    if let Some(&cached) = tc
-        .scratch
-        .infer_cache
-        .get(&ty.0)
-        .or_else(|| (fast_clean != ty).then(|| tc.scratch.infer_cache.get(&fast_clean.0)).flatten())
+    if let Some(cached) = tc
+        .lookup_infer_cache(ty)
+        .or_else(|| (fast_clean != ty).then(|| tc.lookup_infer_cache(fast_clean)).flatten())
     {
-        let lvl = ensure_sort(env, tc, ExprId(cached))?;
+        let lvl = ensure_sort(env, tc, cached)?;
         return Ok(tc.pool.levels.is_zero(lvl));
     }
     let sort_ty = infer_type(env, tc, ty)?;
@@ -86,13 +84,11 @@ pub(crate) fn is_prop_only<'a>(
             return Ok(false);
         }
     }
-    if let Some(&cached) = tc
-        .scratch
-        .infer_cache
-        .get(&ty.0)
-        .or_else(|| (fast_clean != ty).then(|| tc.scratch.infer_cache.get(&fast_clean.0)).flatten())
+    if let Some(cached) = tc
+        .lookup_infer_cache(ty)
+        .or_else(|| (fast_clean != ty).then(|| tc.lookup_infer_cache(fast_clean)).flatten())
     {
-        let lvl = ensure_sort(env, tc, ExprId(cached))?;
+        let lvl = ensure_sort(env, tc, cached)?;
         return Ok(tc.pool.levels.is_zero(lvl));
     }
     let sort_ty = infer_type_only(env, tc, ty)?;
@@ -701,11 +697,15 @@ fn cache_inferred<const INFER_ONLY: bool>(
     e: ExprId,
     ty: ExprId,
 ) {
-    if tc.pool.get_expr(e).is_some_and(|h| h.loose_bvar_range == 0) {
-        if !INFER_ONLY {
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+    if let Some(h) = tc.pool.get_expr(e) {
+        if h.loose_bvar_range == 0 {
+            if !INFER_ONLY {
+                tc.insert_infer_cache_with_flags(e, h.flags, ty);
+            }
+            return;
         }
-    } else if let Some(&top_fv) = bvar_env.last() {
+    }
+    if let Some(&top_fv) = bvar_env.last() {
         open_cache.insert((e.0, top_fv.0), ty);
     }
 }
@@ -1443,7 +1443,7 @@ fn infer_leaf_closed<'a>(
                 KernelError::new("UNKNOWN_FVAR", format!("unknown local FVar({})", fv.0))
             })?;
             let ty = decl.ty;
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+            tc.insert_infer_cache_with_flags(e, chot.flags, ty);
             Ok(Some(ty))
         }
         ExprTag::Sort => {
@@ -1451,7 +1451,7 @@ fn infer_leaf_closed<'a>(
             check_level_allowed(&tc.pool.levels, lvl, &tc.allowed_level_params)?;
             let succ_l = tc.pool.levels.mk_succ(lvl);
             let ty = tc.pool.mk_sort(succ_l);
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+            tc.insert_infer_cache_with_flags(e, chot.flags, ty);
             Ok(Some(ty))
         }
         ExprTag::LitNat => {
@@ -1461,9 +1461,14 @@ fn infer_leaf_closed<'a>(
                     "Nat must be declared before Nat literals",
                 ));
             };
-            validate_nat_lit_prereq(env, tc, nat_name)?;
+            if !tc.nat_lit_ok || !tc.temp_inds.is_empty() {
+                validate_nat_lit_prereq(env, tc, nat_name)?;
+                if tc.temp_inds.is_empty() {
+                    tc.nat_lit_ok = true;
+                }
+            }
             let ty = tc.pool.mk_const(nat_name, &[]);
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+            tc.insert_infer_cache_with_flags(e, chot.flags, ty);
             Ok(Some(ty))
         }
         ExprTag::LitStr => {
@@ -1473,9 +1478,14 @@ fn infer_leaf_closed<'a>(
                     "String must be declared before String literals",
                 ));
             };
-            validate_str_lit_prereq(env, tc, str_name)?;
+            if !tc.str_lit_ok || !tc.temp_inds.is_empty() {
+                validate_str_lit_prereq(env, tc, str_name)?;
+                if tc.temp_inds.is_empty() {
+                    tc.str_lit_ok = true;
+                }
+            }
             let ty = tc.pool.mk_const(str_name, &[]);
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+            tc.insert_infer_cache_with_flags(e, chot.flags, ty);
             Ok(Some(ty))
         }
         ExprTag::Const => {
@@ -1564,7 +1574,7 @@ fn infer_leaf_closed<'a>(
                     tc.pool.subst_levels(raw_ty, lps, &ls_vec)
                 }
             };
-            tc.scratch.infer_cache.insert(e.0, ty.0);
+            tc.insert_infer_cache_with_flags(e, chot.flags, ty);
             Ok(Some(ty))
         }
         ExprTag::BVar | ExprTag::App | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::Proj | ExprTag::MData => Ok(None),
@@ -1586,8 +1596,8 @@ fn infer_type_iter<'a, const INFER_ONLY: bool>(
         ));
     }
     if hot.loose_bvar_range == 0 {
-        if let Some(&cached) = tc.scratch.infer_cache.get(&root_e.0) {
-            return Ok(ExprId(cached));
+        if let Some(cached) = tc.lookup_infer_cache_with_flags(root_e, hot.flags) {
+            return Ok(cached);
         }
         if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
             if (hot.flags & expr_flags::HAS_LEVEL_PARAM) == 0 {
@@ -1603,9 +1613,9 @@ fn infer_type_iter<'a, const INFER_ONLY: bool>(
     }
     let clean = tc.pool.strip_mdata(root_e);
     if clean != root_e && hot.loose_bvar_range == 0 {
-        if let Some(&cached) = tc.scratch.infer_cache.get(&clean.0) {
-            tc.scratch.infer_cache.insert(root_e.0, cached);
-            return Ok(ExprId(cached));
+        if let Some(cached) = tc.lookup_infer_cache_with_flags(clean, hot.flags) {
+            tc.insert_infer_cache_with_flags(root_e, hot.flags, cached);
+            return Ok(cached);
         }
     }
     let chot = tc.pool.get_expr(clean).ok_or_else(|| {
@@ -1658,8 +1668,8 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                     ));
                 }
                 if hot.loose_bvar_range == 0 {
-                    if let Some(&cached) = tc.scratch.infer_cache.get(&e.0) {
-                        state = InferState::Return(ExprId(cached));
+                    if let Some(cached) = tc.lookup_infer_cache_with_flags(e, hot.flags) {
+                        state = InferState::Return(cached);
                         continue;
                     }
                     if let Some(sc) = env.session_cache.filter(|_| tc.temp_inds.is_empty()) {
@@ -1684,9 +1694,9 @@ fn infer_type_iter_inner<'a, const INFER_ONLY: bool>(
                 let (clean, chot) = if hot.tag == ExprTag::MData {
                     let clean = tc.pool.strip_mdata(ExprId(hot.a));
                     if hot.loose_bvar_range == 0 {
-                        if let Some(&cached) = tc.scratch.infer_cache.get(&clean.0) {
-                            tc.scratch.infer_cache.insert(e.0, cached);
-                            state = InferState::Return(ExprId(cached));
+                        if let Some(cached) = tc.lookup_infer_cache_with_flags(clean, hot.flags) {
+                            tc.insert_infer_cache_with_flags(e, hot.flags, cached);
+                            state = InferState::Return(cached);
                             continue;
                         }
                     } else if let Some(&top_fv) = bvar_env.last() {
