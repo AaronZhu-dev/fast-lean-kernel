@@ -1425,6 +1425,58 @@ fn finalize_arena(mut arena: GlobalArena, decls: Vec<Decl>) -> GlobalArena {
     arena
 }
 
+#[test]
+fn projected_constructor_selects_only_the_demanded_field() {
+    let mut a = GlobalArena::new();
+    let s = a.intern_name_str(NameId::ANONYMOUS, "Pair");
+    let mk = a.intern_name_str(s, "mk");
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let ty = a.intern_sort(LevelId::ZERO);
+    let ctor = a.intern_const(mk, &[LevelId::ZERO]);
+    let bad_ctor = a.intern_const(mk, &[]);
+    let x = a.intern_bvar(0);
+    let id = a.intern_lam(s, ty, x, BinderInfo::Default);
+    let n = a.intern_nat_u64(27);
+    let other = a.intern_nat_u64(45);
+    let pair = mk_arena_apps(&mut a, ctor, &[ty, n, id]);
+    let partial = mk_arena_apps(&mut a, ctor, &[ty, n]);
+    let extra = a.intern_app(pair, other);
+    let bad_levels = mk_arena_apps(&mut a, bad_ctor, &[ty, n, id]);
+    let fst = a.intern_proj(s, 0, pair);
+    let snd = a.intern_proj(s, 1, pair);
+    let applied = a.intern_app(snd, other);
+    a.push_decl(Decl::Constructor(crate::types::ConstructorInfo {
+        name: mk,
+        level_params: Box::new([u]),
+        ty,
+        indep_ind: s,
+        cidx: 0,
+        num_params: 1,
+        num_fields: 2,
+        is_unsafe: false,
+    }));
+    let (env, mut tc) = setup_env(&a);
+    let empty = KernelEnv::new(&a);
+    let field = |env, e, name, idx| {
+        projected_field_expr(env, &tc, tc.pool.get_expr(e).unwrap(), name, idx)
+    };
+    assert_eq!(field(&env, pair, s, 0), Some(n));
+    assert_eq!(field(&env, pair, s, 1), Some(id));
+    assert_eq!(field(&env, pair, s, 2), None);
+    assert_eq!(field(&env, pair, mk, 0), None);
+    assert_eq!(field(&env, partial, s, 0), None);
+    assert_eq!(field(&env, extra, s, 0), None);
+    assert_eq!(field(&env, bad_levels, s, 0), None);
+    assert_eq!(field(&empty, pair, s, 0), None);
+
+    let before = tc.nbe.spines.len();
+    let first = eval_to_val(&env, &mut tc, DeltaMode::Off, fst, true).unwrap();
+    assert_eq!(*tc.nbe.get_val(first), NbeVal::LitNatSmall(27));
+    assert_eq!(tc.nbe.spines.len(), before);
+    let result = eval_to_val(&env, &mut tc, DeltaMode::Full, applied, false).unwrap();
+    assert_eq!(*tc.nbe.get_val(result), NbeVal::LitNatSmall(45));
+}
+
 fn setup_env<'a>(arena: &'a GlobalArena) -> (KernelEnv<'a>, TcState<'a>) {
     let mut env = KernelEnv::new(arena);
     for (i, d) in arena.decls.iter().enumerate() {

@@ -549,6 +549,47 @@ fn blocked_major_chain(env: &KernelEnv<'_>, tc: &mut TcState<'_>, mut val: ValId
     blocked
 }
 
+/// A pending projection only consumes the selected constructor field.
+/// Keep the full path for non-constructors, partial or extra arguments,
+/// non-matching structures and large spines.
+pub(super) fn projected_field_expr(
+    env: &KernelEnv<'_>,
+    tc: &TcState<'_>,
+    mut h: crate::types::ExprHot,
+    struct_name: NameId,
+    field_idx: u32,
+) -> Option<ExprId> {
+    let mut fields = [ExprId(0); 32];
+    let mut n = 0;
+    let mut head = ExprId(0);
+    while h.tag == ExprTag::App {
+        *fields.get_mut(n)? = ExprId(h.b);
+        n += 1;
+        head = ExprId(h.a);
+        h = tc.pool.get_expr(head)?;
+    }
+    if h.tag != ExprTag::Const {
+        return None;
+    }
+    let name = NameId(h.a);
+    let did = env.get_registered(tc.decl_cutoff, name)?;
+    let Decl::Constructor(ctor) = env.arena.get_decl(did) else {
+        return None;
+    };
+    if ctor.indep_ind != struct_name
+        || ctor.is_unsafe
+        || field_idx >= ctor.num_fields
+        || ctor.num_params.checked_add(ctor.num_fields)? as usize != n
+        || ctor.level_params.len() != h.c as usize
+        || (h.c != 0 && tc.pool.get_const_levels(head)?.len() != h.c as usize)
+        || Some(name) == env.well_known.nat_succ
+        || env.well_known.nat_bin_op(name).is_some()
+    {
+        return None;
+    }
+    Some(fields[(ctor.num_fields - 1 - field_idx) as usize])
+}
+
 /// Fetch the unwrapped node in the same pass that resolves its ID.
 /// Keep the final ID even on a miss for the bounds diagnostic.
 #[inline]
@@ -725,6 +766,39 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
             } = state {
                 let mut hot;
                 (expr, hot) = load_expr(&tc.pool, expr)?;
+
+                if hot.tag == ExprTag::App && spine_len == 0 {
+                    if let Some(&WhnfFrame::ReduceProj {
+                        struct_name,
+                        field_idx,
+                        spine: rest,
+                        spine_len: rest_len,
+                        prev_delta,
+                    }) = stack.last()
+                    {
+                        if let Some(field) =
+                            projected_field_expr(env, tc, hot, struct_name, field_idx)
+                        {
+                            // Allocate under the constructor's mode, then resume with the
+                            // projection's mode and pending arguments, just as ReduceProj does.
+                            let val = alloc_arg_with::<INTERN>(
+                                env, tc, field, env_id, env_len, lsubst, delta,
+                                |tc, root, index| args.lookup(tc, root, index),
+                            )?;
+                            stack.pop();
+                            if stack.is_empty() {
+                                *root_proj_extracted = true;
+                            }
+                            delta = prev_delta;
+                            state = EvalState::ApplySpine {
+                                val,
+                                spine: rest,
+                                spine_len: rest_len,
+                            };
+                            continue 'eval;
+                        }
+                    }
+                }
 
                 if delta == DeltaMode::Full
                     && spine_len == 0
