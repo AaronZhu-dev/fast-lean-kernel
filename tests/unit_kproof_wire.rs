@@ -2670,3 +2670,70 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
 
     let _ = std::fs::remove_file(&tmp_path);
 }
+
+#[test]
+fn issue322_kproof_preserves_uninterned_arena_across_load_check_and_rollback() {
+    // 1. Fresh uninterned arena stays uninterned after loading a `.kproof`.
+    let mut b1 = KProofEncoder::new();
+    let n_mod1 = b1.name_str(0, "BaseMod");
+    let n_p = b1.name_str(0, "BaseP");
+    let n_h = b1.name_str(0, "BaseH");
+    let n_x = b1.name_str(0, "x");
+    let e_prop = b1.expr_sort(0);
+    let e_p = b1.expr_const(n_p, &[]);
+    let e_h = b1.expr_const(n_h, &[]);
+    let e_b0 = b1.expr_bvar(0);
+    let e_pi = b1.expr_forall(n_x, e_p, e_p, 0);
+    let e_lam = b1.expr_lam(n_x, e_p, e_b0, 0);
+    let e_app = b1.expr_app(e_lam, e_h);
+    let e_let = b1.expr_let(n_x, e_p, e_h, e_b0, false);
+    let _ = (e_pi, e_app, e_let);
+    b1.decl_axiom(n_p, &[], e_prop, false);
+    b1.decl_axiom(n_h, &[], e_p, false);
+    let bytes1 = b1.finish(n_mod1, &[n_p, n_h]);
+
+    let mut arena = GlobalArena::new_uninterned();
+    assert!(arena.is_uninterned_exprs());
+    load_kproof_bytes(&bytes1, &mut arena).expect("fresh uninterned kproof load");
+    assert!(
+        arena.is_uninterned_exprs(),
+        "loading .kproof into fresh uninterned arena must not trigger ensure_expr_table_indexed"
+    );
+    let ckpt = arena.checkpoint();
+    let base_exprs = arena.num_exprs();
+    let base_decls = arena.num_decls();
+
+    // 2. Loading a second `.kproof` overlay onto a non-empty uninterned base must also keep
+    // `is_uninterned_exprs() == true` (O(1) rollback, zero full-base rehash).
+    let mut b2 = KProofEncoder::new();
+    let n_mod2 = b2.name_str(0, "OverlayMod");
+    let n_p2 = b2.name_str(0, "BaseP");
+    let n_h2 = b2.name_str(0, "BaseH");
+    let n_thm = b2.name_str(0, "proveBaseP");
+    let n_v = b2.name_str(0, "v");
+    let e2_p = b2.expr_const(n_p2, &[]);
+    let e2_h = b2.expr_const(n_h2, &[]);
+    let e2_b0 = b2.expr_bvar(0);
+    let e2_lam = b2.expr_lam(n_v, e2_p, e2_b0, 0);
+    let e2_let = b2.expr_let(n_v, e2_p, e2_h, e2_b0, false);
+    let e2_app = b2.expr_app(e2_lam, e2_let);
+    b2.decl_thm(n_thm, &[], e2_p, e2_app, &[n_thm]);
+    let bytes2 = b2.finish(n_mod2, &[n_thm]);
+
+    load_kproof_bytes(&bytes2, &mut arena).expect("overlay uninterned kproof load");
+    assert!(
+        arena.is_uninterned_exprs(),
+        "overlay .kproof on uninterned base must stay uninterned (no ensure_expr_table_indexed)"
+    );
+    let (outcome, stats) = check_arena_with_config(&arena, CheckConfig::default());
+    assert!(matches!(outcome, KernelOutcome::Accepted), "{outcome:?}");
+    assert_eq!(stats.safe_checked, 3);
+
+    arena.rollback(ckpt);
+    assert!(
+        arena.is_uninterned_exprs(),
+        "O(1) rollback must preserve uninterned mode"
+    );
+    assert_eq!(arena.num_exprs(), base_exprs);
+    assert_eq!(arena.num_decls(), base_decls);
+}
