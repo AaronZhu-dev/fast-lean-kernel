@@ -96,11 +96,8 @@ enum Cell {
     Busy,
     Alias(T),
     Moved(T),
-    /// Collector forwarding address for a possibly shared `Slot` environment chain.
-    Evacuated(T, T, T),
     Thunk(ExprId, T),
     Lam(ExprId, T),
-    Slot(T, T),
     App(T, T),
     Proj(u32, T),
     Data(NameId, Fields),
@@ -284,10 +281,19 @@ impl WeakThunks {
     }
 }
 
+/// One-based environment handles are independent of value handles. A zero
+/// parent ends the chain. Only the collector tags parent links.
+#[derive(Clone, Copy, Debug)]
+struct Binding {
+    value: T,
+    parent: T,
+}
+
 /// Reusable heap & stack buffers for `ScalarMachine`, avoiding per-call allocations.
 #[derive(Debug, Default)]
 pub(crate) struct ScalarEvalScratch {
     cells: Vec<Cell>,
+    bindings: Vec<Binding>,
     packed: Vec<T>,
     bigs: Vec<Option<BigUint>>,
     args: Vec<T>,
@@ -305,6 +311,7 @@ impl ScalarEvalScratch {
     #[inline]
     fn reset_for_run(&mut self) {
         self.cells.clear();
+        self.bindings.clear();
         self.cells.push(Cell::Empty);
         self.packed.clear();
         self.bigs.clear();
@@ -322,6 +329,9 @@ impl ScalarEvalScratch {
     pub(crate) fn shrink_if_bloated(&mut self) {
         if self.cells.capacity() > 65_536 {
             self.cells = Vec::new();
+        }
+        if self.bindings.capacity() > 65_536 {
+            self.bindings = Vec::new();
         }
         if self.packed.capacity() > 65_536 {
             self.packed = Vec::new();
@@ -898,10 +908,8 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             | Cell::Busy
             | Cell::Alias(_)
             | Cell::Moved(_)
-            | Cell::Evacuated(..)
             | Cell::Thunk(..)
             | Cell::Lam(..)
-            | Cell::Slot(..)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
@@ -973,10 +981,8 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             | Cell::Busy
             | Cell::Alias(_)
             | Cell::Moved(_)
-            | Cell::Evacuated(..)
             | Cell::Thunk(..)
             | Cell::Lam(..)
-            | Cell::Slot(..)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
@@ -1030,6 +1036,15 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     }
 
     #[inline(always)]
+    fn bind(&mut self, value: T, parent: T) -> Option<T> {
+        if self.s.bindings.len() >= ID as usize {
+            return None;
+        }
+        self.s.bindings.push(Binding { value, parent });
+        Some(self.s.bindings.len() as T)
+    }
+
+    #[inline(always)]
     fn slot(&self, env: T, i: u32) -> Option<T> {
         self.slot_tail(env, i).map(|(x, _)| x)
     }
@@ -1037,17 +1052,13 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     #[inline(always)]
     fn slot_tail(&self, mut env: T, mut i: u32) -> Option<(T, T)> {
         loop {
-            if env == 0 || (env & KIND) != 0 {
-                return None;
-            }
-            let Cell::Slot(x, p) = self.s.cells[env as usize] else {
-                return None;
-            };
+            let &Binding { value, parent } =
+                self.s.bindings.get(env.wrapping_sub(1) as usize)?;
             if i == 0 {
-                return Some((x, p));
+                return Some((value, parent));
             }
             i -= 1;
-            env = p;
+            env = parent;
         }
     }
 
@@ -1395,7 +1406,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         for &e in pending.iter().rev() {
             let v = self.tc.nbe.get_env(e).val;
             let cell = self.translate_val(v, depth + 1)?;
-            top = self.alloc(Cell::Slot(cell, top))?;
+            top = self.bind(cell, top)?;
             self.s.env_map.insert(e, top);
         }
         Some(top)
@@ -1902,7 +1913,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         let prefix = (rec.num_params + rec.num_motives + rec.num_minors) as usize;
         for _ in 0..prefix {
             let slot_val = self.s.args.pop()?;
-            env = self.alloc(Cell::Slot(slot_val, env))?;
+            env = self.bind(slot_val, env)?;
             let hot = self.tc.pool.get_expr(e)?;
             if hot.tag != ExprTag::Lam {
                 return None;
@@ -2131,7 +2142,12 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
 
         let mut from = std::mem::take(&mut self.s.cells);
         let old = from.as_mut_slice();
-        let mut live = Vec::with_capacity((self.threshold / 2).max(1024));
+        let mut old_bindings = std::mem::take(&mut self.s.bindings);
+        let mut bindings = BindingGc {
+            from: &mut old_bindings,
+            to: Vec::new(),
+        };
+        let mut live = Vec::with_capacity(1024);
         live.push(Cell::Empty);
         let mut new_packed: Vec<T> = Vec::new();
         let mut new_bigs: Vec<Option<BigUint>> = Vec::new();
@@ -2141,7 +2157,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             Atom(t) => gc_forward(old, &mut live, t),
             Code(e, env_t) => {
                 let m = self.refined_mask(*e, 64);
-                *env_t = gc_copy_env(old, &mut live, *env_t, m)?;
+                *env_t = bindings.copy_env(old, &mut live, *env_t, m)?;
             }
         }
         for t in &mut self.s.args {
@@ -2192,19 +2208,18 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         while i < live.len() {
             let mut node = live[i];
             match &mut node {
-                Cell::Slot(..) => {}
                 Cell::App(x, y) => {
                     gc_link(old, &mut live, x);
                     gc_link(old, &mut live, y);
                 }
                 Cell::Thunk(e, env_t) => {
                     let m = self.refined_mask(*e, 64);
-                    *env_t = gc_copy_env(old, &mut live, *env_t, m)?;
+                    *env_t = bindings.copy_env(old, &mut live, *env_t, m)?;
                 }
                 Cell::Lam(e, env_t) => {
                     let m = self.refined_mask(*e, 64);
                     let shifted = if m == u32::MAX { m } else { m >> 1 };
-                    *env_t = gc_copy_env(old, &mut live, *env_t, shifted)?;
+                    *env_t = bindings.copy_env(old, &mut live, *env_t, shifted)?;
                 }
                 Cell::Proj(_, x)
                 | Cell::Family(_, x)
@@ -2230,18 +2245,33 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                     new_bigs.push(Some(b));
                 }
                 Cell::Wide(_) | Cell::Busy | Cell::Power(_) | Cell::Ones(_) => {}
-                Cell::Empty | Cell::Moved(_) | Cell::Evacuated(..) => return None,
+                Cell::Empty | Cell::Moved(_) => return None,
             }
             live[i] = node;
             i += 1;
         }
 
-        if live.len() > MAX_LIVE_CELLS || bytes > MAX_BYTE_TARGET {
+        let live_count = live.len() + bindings.to.len();
+        if live_count > MAX_LIVE_CELLS || bytes > MAX_BYTE_TARGET {
             return None;
         }
-        let used = live.len() + new_packed.len().div_ceil(4);
+        // Short-lived reductions often leave only a tiny root set. Reuse
+        // the already committed pages for the next allocation cycle, but
+        // avoid a second large copy or pinning unusually large buffers.
+        fn recycle<T: Copy>(mut from: Vec<T>, live: Vec<T>) -> Vec<T> {
+            if from.capacity() <= INITIAL_CELL_THRESHOLD && live.len() <= from.len() / 8 {
+                from.clear();
+                from.extend_from_slice(&live);
+                from
+            } else {
+                live
+            }
+        }
+        let compact = bindings.finish()?;
+        self.s.bindings = recycle(old_bindings, compact);
+        let used = live_count + new_packed.len().div_ceil(4);
         self.threshold = (used + used.min(4 << 20)).max(INITIAL_CELL_THRESHOLD);
-        self.s.cells = live;
+        self.s.cells = recycle(from, live);
         self.s.packed = new_packed;
         self.s.bigs = new_bigs;
         self.big_bytes = bytes;
@@ -2290,13 +2320,16 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             if self.fuel > self.fuel_limit {
                 return None;
             }
-            if SYMBOLIC && (self.s.cells.len() > 2048 || self.big_bytes > 0) {
+            if SYMBOLIC
+                && (self.s.cells.len() + self.s.bindings.len() > 2048 || self.big_bytes > 0)
+            {
                 return None;
             }
             self.last = next;
 
             if !SYMBOLIC
-                && (self.s.cells.len() + self.s.packed.len().div_ceil(4) > self.threshold
+                && (self.s.cells.len() + self.s.bindings.len() + self.s.packed.len().div_ceil(4)
+                    > self.threshold
                     || self.big_bytes > self.byte_target)
             {
                 self.collect(&mut next)?;
@@ -2416,7 +2449,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                                 {
                                     0
                                 } else {
-                                    self.alloc(Cell::Slot(arg, scope))?
+                                    self.bind(arg, scope)?
                                 };
                                 count += 1;
                                 if !batch || count == RUN || self.s.args.len() == self.base {
@@ -2435,7 +2468,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                         }
                         ExprTag::LetE => {
                             let v = self.suspend(ExprId(hot.b), env)?;
-                            let next_env = self.alloc(Cell::Slot(v, env))?;
+                            let next_env = self.bind(v, env)?;
                             Code(ExprId(hot.c), next_env)
                         }
                         ExprTag::LitNat => {
@@ -2712,7 +2745,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                             return None;
                         }
                         let x = self.s.args.pop()?;
-                        let next_env = self.alloc(Cell::Slot(x, env))?;
+                        let next_env = self.bind(x, env)?;
                         next = Code(e, next_env);
                         continue;
                     }
@@ -2728,8 +2761,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                     | Cell::Power(_)
                     | Cell::Ones(_)
                     | Cell::Inverted(..) => t,
-                    Cell::Empty | Cell::Busy | Cell::Moved(_) | Cell::Evacuated(..)
-                    | Cell::Slot(..) => return None,
+                    Cell::Empty | Cell::Busy | Cell::Moved(_) => return None,
                 },
             };
 
@@ -2951,75 +2983,78 @@ fn gc_forward(src: &mut [Cell], dest: &mut Vec<Cell>, t: &mut T) {
     dest.push(std::mem::replace(&mut src[old], Cell::Moved(new_id)));
 }
 
-fn gc_copy_env(old: &mut [Cell], dest: &mut Vec<Cell>, mut env: T, mut mask: u32) -> Option<T> {
-    let mut prev = 0u32;
-    let mut head = 0u32;
-    while mask != 0 && env != 0 {
-        if (env & KIND) != 0 {
-            return None;
-        }
-        let (mut x, p, id) = match old[env as usize] {
-            Cell::Slot(x, p) => {
-                let id = u32::try_from(dest.len()).ok()?;
-                if id > ID {
+/// During tracing each visited source link points to its copy. The copy
+/// keeps the original parent until all closures have contributed their masks.
+/// This lets two closures demand disjoint variables from the same chain.
+struct BindingGc<'a> {
+    from: &'a mut [Binding],
+    to: Vec<Binding>,
+}
+
+impl BindingGc<'_> {
+    const FORWARDED: T = 1 << 30;
+    const FOLLOW: T = 1 << 31;
+
+    fn copy_env(
+        &mut self,
+        old: &mut [Cell],
+        dest: &mut Vec<Cell>,
+        mut env: T,
+        mut mask: u32,
+    ) -> Option<T> {
+        let mut head = 0;
+        while mask != 0 && env != 0 {
+            let src = self.from.get_mut((env - 1) as usize)?;
+            if src.parent & Self::FORWARDED == 0 {
+                if self.to.len() >= ID as usize {
                     return None;
                 }
-                dest.push(Cell::Slot(0, 0));
-                (x, p, id)
+                self.to.push(Binding {
+                    value: 0,
+                    parent: src.parent,
+                });
+                src.parent = Self::FORWARDED | self.to.len() as T;
             }
-            Cell::Evacuated(x, p, id) => (x, p, id),
-            Cell::Empty
-            | Cell::Busy
-            | Cell::Alias(_)
-            | Cell::Moved(_)
-            | Cell::Thunk(..)
-            | Cell::Lam(..)
-            | Cell::App(..)
-            | Cell::Proj(..)
-            | Cell::Data(..)
-            | Cell::Family(..)
-            | Cell::Wide(_)
-            | Cell::Big(_)
-            | Cell::Shifted(..)
-            | Cell::Power(_)
-            | Cell::Ones(_)
-            | Cell::Inverted(..) => return None,
-        };
-        let idx = id & !COPIED_ALL;
-        if prev == 0 {
-            head = idx;
-        } else {
-            let Cell::Slot(_, ref mut slot) = dest[prev as usize] else {
-                return None;
-            };
-            *slot = idx;
-        }
-        if (id & COPIED_ALL) != 0 {
-            break;
-        }
-        old[env as usize] = Cell::Evacuated(
-            x,
-            p,
+            let id = src.parent & ID;
+            if head == 0 {
+                head = id;
+            }
+            if src.parent & COPIED_ALL != 0 {
+                break;
+            }
+            let dst = &mut self.to[(id - 1) as usize];
+            if mask & 1 != 0 {
+                dst.value = src.value;
+                gc_link(old, dest, &mut dst.value);
+            }
             if mask == u32::MAX {
-                id | COPIED_ALL
+                src.parent |= COPIED_ALL;
             } else {
-                id
-            },
-        );
-        if (mask & 1) != 0 {
-            gc_link(old, dest, &mut x);
-            let Cell::Slot(ref mut v, _) = dest[idx as usize] else {
-                return None;
-            };
-            *v = x;
+                mask >>= 1;
+            }
+            env = dst.parent & ID;
+            if mask != 0 {
+                dst.parent |= Self::FOLLOW;
+            }
         }
-        if mask != u32::MAX {
-            mask >>= 1;
-        }
-        prev = idx;
-        env = p;
+        Some(head)
     }
-    Some(head)
+
+    fn finish(mut self) -> Option<Vec<Binding>> {
+        for dst in &mut self.to {
+            let parent = dst.parent & ID;
+            dst.parent = if dst.parent & Self::FOLLOW != 0 && parent != 0 {
+                let link = self.from.get((parent - 1) as usize)?.parent;
+                if link & Self::FORWARDED == 0 {
+                    return None;
+                }
+                link & ID
+            } else {
+                0
+            };
+        }
+        Some(self.to)
+    }
 }
 
 // ============================================================================
@@ -3533,7 +3568,7 @@ fn ensure_verified_list_brec_on(
             // Build env `[F=1, t=4, m=2, alpha=3]` (BVar 0 = F, BVar 1 = t, BVar 2 = m, BVar 3 = alpha).
             let mut env_c = 0u32;
             for v in [3u32, 2, 4, 1] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             m.need(Need::Project(0));
             m.s.args.extend([7, 6, 5]);
@@ -3666,8 +3701,8 @@ fn ensure_verified_list_length(
             m.s.cells.push(Cell::Empty); // 1=alpha
             m.s.cells.push(Cell::Empty); // 2=dummy_xs
             let mut env_c = 0u32;
-            env_c = m.alloc(Cell::Slot(1, env_c))?; // #1 = alpha
-            env_c = m.alloc(Cell::Slot(2, env_c))?; // #0 = dummy
+            env_c = m.bind(1, env_c)?; // #1 = alpha
+            env_c = m.bind(2, env_c)?; // #0 = dummy
             let nil_val = m.data(nil_n, &[])?;
             let unit_val = m.data(punit_u_n, &[])?;
             m.s.args.extend([unit_val, nil_val]);
@@ -3689,8 +3724,8 @@ fn ensure_verified_list_length(
                 m.s.cells.push(Cell::Empty);
             }
             let mut env_c = 0u32;
-            env_c = m.alloc(Cell::Slot(1, env_c))?;
-            env_c = m.alloc(Cell::Slot(2, env_c))?;
+            env_c = m.bind(1, env_c)?;
+            env_c = m.bind(2, env_c)?;
             let cons_val = m.data(cons_n, &[4, 3])?;
             let below_val = m.data(pprod_mk_n, &[6, 5])?;
             m.s.args.extend([below_val, cons_val]);
@@ -3840,7 +3875,7 @@ fn ensure_verified_list_get(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[5, 4])?;
             let below_val = m.data(pprod_mk_n, &[7, 6])?;
@@ -3864,7 +3899,7 @@ fn ensure_verified_list_get(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[5, 4])?;
             let below_val = m.data(pprod_mk_n, &[7, 6])?;
@@ -3998,7 +4033,7 @@ fn ensure_verified_list_get_opt(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let nil_val = m.data(nil_n, &[])?;
             let unit_val = m.data(punit_u_n, &[])?;
@@ -4029,7 +4064,7 @@ fn ensure_verified_list_get_opt(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[5, 4])?;
             let below_val = m.data(pprod_mk_n, &[7, 6])?;
@@ -4056,7 +4091,7 @@ fn ensure_verified_list_get_opt(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[5, 4])?;
             let below_val = m.data(pprod_mk_n, &[7, 6])?;
@@ -4171,7 +4206,7 @@ fn ensure_verified_list_get_bang(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let nil_val = m.data(nil_n, &[])?;
             let unit_val = m.data(punit_u_n, &[])?;
@@ -4203,7 +4238,7 @@ fn ensure_verified_list_get_bang(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[6, 5])?;
             let below_val = m.data(pprod_mk_n, &[8, 7])?;
@@ -4226,7 +4261,7 @@ fn ensure_verified_list_get_bang(
             }
             let mut env_c = 0u32;
             for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
+                env_c = m.bind(v, env_c)?;
             }
             let cons_val = m.data(cons_n, &[6, 5])?;
             let below_val = m.data(pprod_mk_n, &[8, 7])?;
@@ -4788,6 +4823,69 @@ mod tests {
     }
 
     #[test]
+    fn binding_gc_merges_masks_and_trims_unrequested_tails() {
+        assert_eq!(std::mem::size_of::<Binding>(), 8);
+        let a = &mut GlobalArena::new();
+        let b0 = a.intern_bvar(0);
+        let b2 = a.intern_bvar(2);
+        let env = KernelEnv::new(a);
+        let tc = TcState::new(a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
+        for (first, second) in [(b0, b2), (b2, b0)] {
+            // The first collection can recycle both allocations. The
+            // second follows the compact-buffer path.
+            for _ in 0..64 {
+                m.alloc(Cell::Wide(1 << 36)).unwrap();
+                m.bind(NUM, 0).unwrap();
+            }
+            let dead = m.alloc(Cell::Wide(u64::MAX)).unwrap();
+            let value = m.alloc(Cell::Wide(1 << 40)).unwrap();
+            let alias = m.alloc(Cell::Alias(value)).unwrap();
+            let mut root = 0;
+            for v in [dead, alias, dead, NUM | 7] {
+                root = m.bind(v, root).unwrap();
+            }
+            let t = m.alloc(Cell::Thunk(second, root)).unwrap();
+            m.s.args.push(t);
+            let mut control = Code(first, root);
+            for _ in 0..2 {
+                m.collect(&mut control).unwrap();
+                let Code(_, head) = control else { panic!() };
+                assert_eq!(m.s.bindings.len(), 3);
+                assert_eq!(m.s.cells.len(), 3);
+                assert_eq!(m.slot(head, 0), Some(NUM | 7));
+                assert_eq!(m.slot(head, 1), Some(0));
+                assert_eq!(m.small(m.slot(head, 2).unwrap()), Some(1 << 40));
+                assert_eq!(m.slot(head, 3), None);
+                let t = m.s.args[0];
+                assert!(matches!(m.s.cells[t as usize], Cell::Thunk(_, h) if h == head));
+            }
+            m.s.args.clear();
+        }
+    }
+
+    #[test]
+    fn binding_gc_can_extend_a_partial_copy_to_the_entire_chain() {
+        let mut from = (0..64)
+            .map(|parent| Binding { value: NUM | parent, parent })
+            .collect::<Vec<_>>();
+        let mut gc = BindingGc { from: &mut from, to: Vec::new() };
+        let mut live = vec![Cell::Empty];
+        assert_eq!(gc.copy_env(&mut [], &mut live, 64, 0), Some(0));
+        for mask in [1, 4, u32::MAX, 8, u32::MAX] {
+            assert_eq!(gc.copy_env(&mut [], &mut live, 64, mask), Some(1));
+        }
+        let copied = gc.finish().unwrap();
+        assert_eq!(copied.len(), 64);
+        for (i, b) in copied.iter().enumerate() {
+            assert_eq!(b.value, NUM | (63 - i as T));
+            assert_eq!(b.parent, if i == 63 { 0 } else { i as T + 2 });
+        }
+    }
+
+    #[test]
     fn weak_thunks_keep_full_keys_across_collisions_growth_and_saturation() {
         let mut table = WeakThunks::default();
         let key = |i: u32| [i.rotate_left(16), NUM | i, SYM | (i ^ 127), i + 1];
@@ -4836,7 +4934,7 @@ mod tests {
         let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
         let mut tail = 0;
         for i in (0..14).rev() {
-            tail = m.alloc(Cell::Slot(NUM | i, tail)).unwrap();
+            tail = m.bind(NUM | i, tail).unwrap();
         }
         let t = m.suspend(expr, tail).unwrap();
         let key = [expr.0, NUM, NUM | 3, NUM | 13];
@@ -4846,7 +4944,7 @@ mod tests {
         assert_eq!(m.suspend(expr, tail), Some(t));
         assert_eq!(m.s.cells.len(), length);
         assert_eq!(m.suspend(expr, 0), None);
-        let different = m.alloc(Cell::Slot(NUM | 99, tail)).unwrap();
+        let different = m.bind(NUM | 99, tail).unwrap();
         assert_ne!(m.suspend(expr, different), Some(t));
 
         // The weak table must neither root the closure nor reuse a
@@ -4857,7 +4955,7 @@ mod tests {
         assert!(m.s.weak.entries.is_empty());
         let mut fresh = 0;
         for i in (0..14).rev() {
-            fresh = m.alloc(Cell::Slot(NUM | i, fresh)).unwrap();
+            fresh = m.bind(NUM | i, fresh).unwrap();
         }
         let v = m.suspend(expr, fresh).unwrap();
         assert!(matches!(m.s.cells[v as usize], Cell::Thunk(e, root) if e == expr && root == fresh));
