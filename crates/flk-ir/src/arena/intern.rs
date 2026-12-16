@@ -1077,7 +1077,9 @@ impl GlobalArena {
             }
         }
 
-        // Validate expr_hot child/table indices.
+        // Validate expr_hot child/table indices AND bottom-up recompute/verify
+        // `flags`, `loose_bvar_range`, and `expr_uses` so tampered semantic cache
+        // bits can never violate downstream kernel invariants.
         let n_names = parts.names.len();
         let n_levels = parts.levels.len();
         let n_binders = parts.cold_binders.len();
@@ -1085,59 +1087,132 @@ impl GlobalArena {
         let n_bignats = parts.cold_bignats.len();
         let n_strings = parts.cold_strings.len();
         for (i, &e) in parts.expr_hot.iter().enumerate() {
-            match e.tag {
-                ExprTag::BVar | ExprTag::FVar => {}
+            let (expected_flags, expected_loose, expected_uses) = match e.tag {
+                ExprTag::BVar => (
+                    0u8,
+                    e.a.saturating_add(1).min(u16::MAX as u32) as u16,
+                    expr_uses::bvar(e.a),
+                ),
+                ExprTag::FVar => (expr_flags::HAS_FVAR, 0u16, 0u16),
                 ExprTag::Sort => {
                     if (e.a as usize) >= n_levels {
                         return Err(bad("invalid Sort level index in snapshot"));
                     }
+                    let has_param = level_has_param[e.a as usize];
+                    (
+                        if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                        0u16,
+                        if has_param { expr_uses::OPEN_LEVELS } else { 0 },
+                    )
                 }
                 ExprTag::Const => {
                     if (e.a as usize) >= n_names {
                         return Err(bad("invalid Const name index in snapshot"));
                     }
-                    let end = (e.b as usize)
+                    let start = e.b as usize;
+                    let end = start
                         .checked_add(e.c as usize)
                         .ok_or_else(|| bad("Const cold_levels span overflow in snapshot"))?;
                     if end > n_clevels {
                         return Err(bad("invalid Const cold_levels span in snapshot"));
                     }
+                    let has_param = parts.cold_levels[start..end]
+                        .iter()
+                        .any(|lv| level_has_param[lv.0 as usize]);
+                    (
+                        if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                        0u16,
+                        if has_param { expr_uses::OPEN_LEVELS } else { 0 },
+                    )
                 }
                 ExprTag::App => {
                     if (e.a as usize) >= i || (e.b as usize) >= i {
                         return Err(bad("invalid App child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    (
+                        (fa.flags | fb.flags) & PROP_FLAGS,
+                        fa.loose_bvar_range.max(fb.loose_bvar_range),
+                        parts.expr_uses[e.a as usize] | parts.expr_uses[e.b as usize],
+                    )
                 }
                 ExprTag::Lam | ExprTag::ForallE => {
                     if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= n_binders {
                         return Err(bad("invalid Lam/ForallE index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    (
+                        (fa.flags | fb.flags) & PROP_FLAGS,
+                        fa.loose_bvar_range.max(dec_loose(fb.loose_bvar_range)),
+                        parts.expr_uses[e.a as usize]
+                            | expr_uses::under_binder(parts.expr_uses[e.b as usize]),
+                    )
                 }
                 ExprTag::LetE => {
                     if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= i {
                         return Err(bad("invalid LetE child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    let fc = parts.expr_hot[e.c as usize];
+                    (
+                        ((fa.flags | fb.flags | fc.flags) & PROP_FLAGS)
+                            | (e.flags & expr_flags::NON_DEP_LET),
+                        fa.loose_bvar_range
+                            .max(fb.loose_bvar_range)
+                            .max(dec_loose(fc.loose_bvar_range)),
+                        parts.expr_uses[e.a as usize]
+                            | parts.expr_uses[e.b as usize]
+                            | expr_uses::under_binder(parts.expr_uses[e.c as usize]),
+                    )
                 }
                 ExprTag::LitNat => {
                     if e.c > 0 && ((e.c - 1) as usize) >= n_bignats {
                         return Err(bad("invalid LitNat bignat index in snapshot"));
                     }
+                    (0u8, 0u16, 0u16)
                 }
                 ExprTag::LitStr => {
                     if (e.a as usize) >= n_strings {
                         return Err(bad("invalid LitStr string index in snapshot"));
                     }
+                    (0u8, 0u16, 0u16)
                 }
                 ExprTag::MData => {
                     if (e.a as usize) >= i {
                         return Err(bad("invalid MData child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    (
+                        fa.flags & PROP_FLAGS,
+                        fa.loose_bvar_range,
+                        parts.expr_uses[e.a as usize],
+                    )
                 }
                 ExprTag::Proj => {
                     if (e.a as usize) >= n_names || (e.c as usize) >= i {
                         return Err(bad("invalid Proj index in snapshot"));
                     }
+                    let fc = parts.expr_hot[e.c as usize];
+                    (
+                        fc.flags & PROP_FLAGS,
+                        fc.loose_bvar_range,
+                        parts.expr_uses[e.c as usize],
+                    )
                 }
+            };
+            if e.flags != expected_flags {
+                return Err(bad("snapshot expr_hot flags mismatch recomputed value"));
+            }
+            if e.loose_bvar_range != expected_loose {
+                return Err(bad(
+                    "snapshot expr_hot loose_bvar_range mismatch recomputed value",
+                ));
+            }
+            if parts.expr_uses[i] != expected_uses {
+                return Err(bad("snapshot expr_uses mismatch recomputed value"));
             }
         }
 
@@ -1256,13 +1331,33 @@ impl GlobalArena {
             if (parts.decl_meta[i].body_head.0 as usize) >= n_names {
                 return Err(bad("invalid decl_meta body_head index in snapshot"));
             }
-            decl_by_name.entry(d.name()).or_insert(DeclId(i as u32));
+            let expected_meta = match d {
+                Decl::Definition { val, .. } => {
+                    Self::compute_decl_meta_from_exprs(&parts.expr_hot, *val)
+                }
+                Decl::Axiom { .. }
+                | Decl::Theorem { .. }
+                | Decl::Opaque { .. }
+                | Decl::Quot { .. }
+                | Decl::Inductive(_)
+                | Decl::Constructor(_)
+                | Decl::Recursor(_) => DeclMeta::default(),
+            };
+            if parts.decl_meta[i] != expected_meta {
+                return Err(bad("snapshot decl_meta mismatch recomputed value"));
+            }
+            if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
+                return Err(bad("duplicate declaration name in snapshot"));
+            }
         }
         for d in &parts.extra_theorems {
+            if !matches!(d, Decl::Theorem { .. }) {
+                return Err(bad("non-theorem entry in snapshot extra_theorems"));
+            }
             validate_decl(d)?;
         }
 
-        // Validate monotonic inductive blocks.
+        // Validate monotonic inductive blocks and exact declaration variant spans.
         let mut prev_end = 0u32;
         let n_decls_u32 = parts.decls.len() as u32;
         for span in &parts.inductive_blocks {
@@ -1275,6 +1370,27 @@ impl GlobalArena {
                 || span.recs_end > n_decls_u32
             {
                 return Err(bad("invalid or non-monotonic inductive_blocks span in snapshot"));
+            }
+            for idx in span.types_start..span.types_end {
+                if !matches!(parts.decls[idx as usize], Decl::Inductive(_)) {
+                    return Err(bad(
+                        "non-Inductive decl inside snapshot inductive_blocks types span",
+                    ));
+                }
+            }
+            for idx in span.ctors_start..span.ctors_end {
+                if !matches!(parts.decls[idx as usize], Decl::Constructor(_)) {
+                    return Err(bad(
+                        "non-Constructor decl inside snapshot inductive_blocks ctors span",
+                    ));
+                }
+            }
+            for idx in span.recs_start..span.recs_end {
+                if !matches!(parts.decls[idx as usize], Decl::Recursor(_)) {
+                    return Err(bad(
+                        "non-Recursor decl inside snapshot inductive_blocks recs span",
+                    ));
+                }
             }
             prev_end = span.recs_end;
         }
@@ -3220,16 +3336,20 @@ impl GlobalArena {
     }
 
     /// Compute leading lambda arity, `body_head`, and conservative `used_args` bitmask (iterative, DAG-safe).
-    fn compute_decl_meta(&self, mut expr: ExprId) -> DeclMeta {
+    fn compute_decl_meta(&self, expr: ExprId) -> DeclMeta {
+        Self::compute_decl_meta_from_exprs(&self.expr_hot, expr)
+    }
+
+    fn compute_decl_meta_from_exprs(expr_hot: &[ExprHot], mut expr: ExprId) -> DeclMeta {
         let mut arity: u16 = 0;
         let mut body_after_64 = expr;
         let mut peel_steps: usize = 0;
-        let max_peel_steps = self.expr_hot.len().saturating_add(1);
+        let max_peel_steps = expr_hot.len().saturating_add(1);
         loop {
             if peel_steps >= max_peel_steps {
                 break;
             }
-            let Some(&hot) = self.expr_hot.get(expr.0 as usize) else {
+            let Some(&hot) = expr_hot.get(expr.0 as usize) else {
                 break;
             };
             peel_steps += 1;
@@ -3259,7 +3379,7 @@ impl GlobalArena {
         let mut body_head = NameId::ANONYMOUS;
         let mut head_steps: usize = 0;
         while head_steps < max_peel_steps {
-            let Some(&hot) = self.expr_hot.get(head_expr.0 as usize) else {
+            let Some(&hot) = expr_hot.get(head_expr.0 as usize) else {
                 break;
             };
             head_steps += 1;
@@ -3300,7 +3420,7 @@ impl GlobalArena {
         let mut steps: usize = 0;
 
         while let Some((cur, depth)) = stack.pop() {
-            let Some(&hot) = self.expr_hot.get(cur.0 as usize) else {
+            let Some(&hot) = expr_hot.get(cur.0 as usize) else {
                 continue;
             };
             // O(1) subtree pruning via precomputed `loose_bvar_range`!
