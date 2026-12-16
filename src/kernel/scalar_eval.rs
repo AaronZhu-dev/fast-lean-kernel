@@ -739,11 +739,16 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
 
     #[inline(always)]
     fn alloc(&mut self, cell: Cell) -> Option<T> {
-        let idx = self.s.cells.len();
+        Self::push_cell(&mut self.s.cells, cell)
+    }
+
+    #[inline(always)]
+    fn push_cell(cells: &mut Vec<Cell>, cell: Cell) -> Option<T> {
+        let idx = cells.len();
         if idx > ID as usize {
             return None;
         }
-        self.s.cells.push(cell);
+        cells.push(cell);
         Some(idx as T)
     }
 
@@ -936,7 +941,12 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
     }
 
     #[inline(always)]
-    fn slot(&self, mut env: T, mut i: u32) -> Option<T> {
+    fn slot(&self, env: T, i: u32) -> Option<T> {
+        self.slot_tail(env, i).map(|(x, _)| x)
+    }
+
+    #[inline(always)]
+    fn slot_tail(&self, mut env: T, mut i: u32) -> Option<(T, T)> {
         loop {
             if env == 0 || (env & KIND) != 0 {
                 return None;
@@ -945,7 +955,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                 return None;
             };
             if i == 0 {
-                return Some(x);
+                return Some((x, p));
             }
             i -= 1;
             env = p;
@@ -1068,14 +1078,20 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                     let mut key = [e.0, 0, 0, 0];
                     let mut mask = uses & expr_uses::LOW_MASK;
                     let mut k = 1usize;
+                    // Resolve captures in increasing index order. The tail
+                    // already points past the previous capture, so walk only
+                    // the gap. Preserve the original environment for misses.
+                    let mut tail = env;
                     while mask != 0 {
-                        let v = self.slot(env, mask.trailing_zeros())?;
+                        let skip = mask.trailing_zeros();
+                        let (v, rest) = self.slot_tail(tail, skip)?;
+                        tail = rest;
                         if !self.same_atom(v, v) {
                             return self.alloc(Cell::Thunk(e, env));
                         }
                         key[k] = v;
                         k += 1;
-                        mask &= mask - 1;
+                        mask = ((mask as u32) >> (skip + 1)) as u16;
                     }
                     if k == 2 {
                         if let Some(&t) = self.s.captured.get(&(e, key[1])) {
@@ -1087,12 +1103,15 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                             return Some(t);
                         }
                     }
-                    if let Some(&t) = self.s.weak.get(&key) {
-                        return Some(t);
-                    }
-                    let t = self.alloc(Cell::Thunk(e, env))?;
-                    if self.s.weak.len() < 65_536 {
-                        self.s.weak.insert(key, t);
+                    use std::collections::hash_map::Entry;
+                    let cache = self.s.weak.len() < 65_536;
+                    let vacant = match self.s.weak.entry(key) {
+                        Entry::Occupied(hit) => return Some(*hit.get()),
+                        Entry::Vacant(slot) => slot,
+                    };
+                    let t = Self::push_cell(&mut self.s.cells, Cell::Thunk(e, env))?;
+                    if cache {
+                        vacant.insert(t);
                     }
                     return Some(t);
                 }
@@ -4685,6 +4704,35 @@ mod tests {
         });
 
         a
+    }
+
+    #[test]
+    fn sparse_capture_walk_uses_gaps_and_keeps_original_environment() {
+        let mut a = GlobalArena::new();
+        let b0 = a.intern_bvar(0);
+        let b3 = a.intern_bvar(3);
+        let b13 = a.intern_bvar(13);
+        let pair = a.intern_app(b3, b0);
+        let expr = a.intern_app(pair, b13);
+        let env = KernelEnv::new(&a);
+        let tc = TcState::new(&a);
+        let mut s = ScalarEvalScratch::default();
+        s.reset_for_run();
+        let mut prims = ScalarPrimsCache::default();
+        let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
+        let mut tail = 0;
+        for i in (0..14).rev() {
+            tail = m.alloc(Cell::Slot(NUM | i, tail)).unwrap();
+        }
+        let t = m.suspend(expr, tail).unwrap();
+        assert_eq!(m.s.weak.get(&[expr.0, NUM, NUM | 3, NUM | 13]), Some(&t));
+        assert!(matches!(m.s.cells[t as usize], Cell::Thunk(e, root) if e == expr && root == tail));
+        let length = m.s.cells.len();
+        assert_eq!(m.suspend(expr, tail), Some(t));
+        assert_eq!(m.s.cells.len(), length);
+        assert_eq!(m.suspend(expr, 0), None);
+        let different = m.alloc(Cell::Slot(NUM | 99, tail)).unwrap();
+        assert_ne!(m.suspend(expr, different), Some(t));
     }
 
     #[test]
