@@ -1,4 +1,5 @@
 use super::*;
+use crate::kernel::infer::abstract_fvar_telescope;
 
 #[inline]
 pub(super) fn level_allowed_no_alloc(
@@ -1172,10 +1173,10 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
         let mut cur_env = lam_env;
         let mut cur_env_len = whnf::compute_env_len(tc, lam_env);
         let mut cur_lsubst = lsubst;
-        let mut inline_binders =
-            [(NameId::ANONYMOUS, BinderInfo::Default, ExprId(0), FVarId(0)); 64];
+        // LocalCtx already owns each checked domain and binder info.
+        let mut inline_names = [NameId::ANONYMOUS; 64];
         let mut inline_len = 0usize;
-        let mut extra_binders: Vec<(NameId, BinderInfo, ExprId, FVarId)> = Vec::new();
+        let mut extra_names = Vec::new();
         let mut let_peeled = 0u32;
 
         loop {
@@ -1197,12 +1198,11 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                     info: BinderInfo::Default,
                 });
                 let fv = tc.local_ctx.push_local(d_expr, cb.info);
-                let rec = (cb.name, cb.info, d_expr, fv);
-                if inline_len < inline_binders.len() {
-                    inline_binders[inline_len] = rec;
+                if inline_len < inline_names.len() {
+                    inline_names[inline_len] = cb.name;
                     inline_len += 1;
                 } else {
-                    extra_binders.push(rec);
+                    extra_names.push(cb.name);
                 }
                 let fv_val = whnf::intern_val(
                     tc,
@@ -1293,17 +1293,24 @@ pub(super) fn check_lam_val_is_prop_fast<'a>(
                 }
                 // Body has type in `Prop`, so `fun (x_0 : d_0) .. => body` has type `∀ x_0.. => body_ty : Prop`.
                 // Read back ONLY the small `body_ty_val` (never the lambda proof body!).
-                let mut acc = whnf::readback_val_public(env, tc, body_ty_val)?;
-                for &(bname, binfo, bdom, bfv) in extra_binders.iter().rev() {
-                    let abs = tc.pool.abstract_fvar(acc, bfv);
-                    acc = tc.pool.mk_forall(bname, bdom, abs, binfo);
+                let body = whnf::readback_val_public(env, tc, body_ty_val)?;
+                let ctx = &tc.local_ctx;
+                let locals = &ctx.decls()[saved_ctx_len..];
+                if locals.len() != inline_len + extra_names.len() {
+                    return Ok(None);
                 }
-                for i in (0..inline_len).rev() {
-                    let (bname, binfo, bdom, bfv) = inline_binders[i];
-                    let abs = tc.pool.abstract_fvar(acc, bfv);
-                    // Keep `bdom` unabstracted here; outer iterations call `abstract_fvar(acc, binders[j].3)`
-                    // across the enclosing `ForallE`, binding each earlier `FVar` in `bdom` at exact depth `i - 1 - j`.
-                    acc = tc.pool.mk_forall(bname, bdom, abs, binfo);
+                // Close the body once and each domain over just its earlier
+                // locals. For domain i, local j < i becomes #(i - 1 - j)
+                // under any binders internal to that domain.
+                let mut acc = abstract_fvar_telescope(
+                    &mut tc.pool, body, ctx, saved_ctx_len, locals.len(),
+                );
+                let names = inline_names[..inline_len].iter().chain(&extra_names);
+                for ((i, local), &name) in locals.iter().enumerate().rev().zip(names.rev()) {
+                    let dom = abstract_fvar_telescope(
+                        &mut tc.pool, local.ty, ctx, saved_ctx_len, i,
+                    );
+                    acc = tc.pool.mk_forall(name, dom, acc, local.binder_info);
                 }
                 return Ok(Some(Some(whnf::intern_expr_to_val(env, tc, acc)?)));
             }

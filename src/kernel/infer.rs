@@ -3431,7 +3431,7 @@ fn fmt_expr_summary(env: &KernelEnv<'_>, pool: &ExprPool<'_>, root: ExprId) -> S
 
 /// Abstract a telescope of `FVarId`s `[fv_0, ..., fv_{k-1}]` (`fv_0` = outermost, `fv_{k-1}` = innermost)
 /// into `BVar(depth + k - 1 - i)` in a single iterative DAG-memoized traversal.
-fn abstract_fvar_telescope(
+pub(super) fn abstract_fvar_telescope(
     pool: &mut ExprPool<'_>,
     expr: ExprId,
     ctx: &LocalCtx,
@@ -3448,6 +3448,14 @@ fn abstract_fvar_telescope(
         Some(h) => h,
         None => return expr,
     };
+    // Keep the extra lookups bounded for long dependent telescopes.
+    if count <= 8 {
+        let mut ids = [FVarId(0); 8];
+        for (dst, local) in ids.iter_mut().zip(&ctx.decls()[base..base + count]) {
+            *dst = local.id;
+        }
+        return pool.abstract_short_prefix(expr, root_hot, &ids[..count]);
+    }
     // Exclude both outer locals and binders beyond this prefix.
     pool.abstract_fvars_with(expr, root_hot, |id| {
         let index = ctx.index_of(id)?.checked_sub(base)?;

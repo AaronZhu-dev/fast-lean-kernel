@@ -1294,8 +1294,10 @@ pub struct ScratchArena {
     pub(crate) checked_binders_local: GenMap<u32, u32>,
     /// Reusable pair buffer for value-level `defeq` iterative congruence frames.
     pub(crate) defeq_val_pair_buf: Vec<(ValId, ValId)>,
-    /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
-    pub(crate) whnf_eval_pool: Vec<WhnfEvalScratch>,
+    // Nested evaluators need independent ownership. Move only a pointer
+    // on each checkout and return, keeping the stacks and memo maps in place.
+    #[allow(clippy::vec_box)]
+    pub(crate) whnf_eval_pool: Vec<Box<WhnfEvalScratch>>,
     /// Pool of reusable NbE readback scratch workspaces (re-entrancy safe).
     pub(crate) rb_pool: Vec<ReadbackScratch>,
     /// Pool of reusable value-level DefEq scratch workspaces (re-entrancy safe).
@@ -1569,12 +1571,12 @@ impl ScratchArena {
     }
 
     #[inline]
-    pub(crate) fn take_whnf_eval_scratch(&mut self) -> WhnfEvalScratch {
-        self.whnf_eval_pool.pop().unwrap_or_else(WhnfEvalScratch::new)
+    pub(crate) fn take_whnf_eval_scratch(&mut self) -> Box<WhnfEvalScratch> {
+        self.whnf_eval_pool.pop().unwrap_or_else(|| Box::new(WhnfEvalScratch::new()))
     }
 
     #[inline]
-    pub(crate) fn return_whnf_eval_scratch(&mut self, mut ws: WhnfEvalScratch) {
+    pub(crate) fn return_whnf_eval_scratch(&mut self, mut ws: Box<WhnfEvalScratch>) {
         ws.clear_o1();
         if self.whnf_eval_pool.len() < 8 {
             self.whnf_eval_pool.push(ws);
@@ -1880,6 +1882,20 @@ mod tests {
         assert!(map.slots.iter().all(Option::is_none));
         assert_eq!(map.insert(3, 44), None);
         assert_eq!(map.get(&3), Some(&44));
+    }
+
+    #[test]
+    fn nested_evaluators_reuse_distinct_workspaces_in_place() {
+        let mut arena = ScratchArena::with_cache_capacities(16, 16, 16);
+        let outer = arena.take_whnf_eval_scratch();
+        let inner = arena.take_whnf_eval_scratch();
+        let addr = std::ptr::from_ref(&*inner);
+        assert_ne!(addr, std::ptr::from_ref(&*outer));
+        arena.return_whnf_eval_scratch(inner);
+        let next = arena.take_whnf_eval_scratch();
+        assert_eq!(addr, std::ptr::from_ref(&*next));
+        arena.return_whnf_eval_scratch(next);
+        arena.return_whnf_eval_scratch(outer);
     }
 
     #[test]

@@ -328,6 +328,8 @@ pub struct ExprPool<'a> {
     arena: &'a GlobalArena,
     pub levels: LevelPool<'a>,
     scratch_exprs: Vec<ExprHot>,
+    // A global containing free variables can bypass the scratch interner.
+    global_capture: bool,
     scratch_cold_levels: Vec<LevelId>,
     scratch_cold_bignats: Vec<BigUint>,
     scratch_cold_strings: Vec<Box<str>>,
@@ -447,6 +449,7 @@ impl<'a> ExprPool<'a> {
             arena,
             levels,
             scratch_exprs: Vec::new(),
+            global_capture: false,
             scratch_cold_levels: Vec::new(),
             scratch_cold_bignats: Vec::new(),
             scratch_cold_strings: Vec::new(),
@@ -471,6 +474,7 @@ impl<'a> ExprPool<'a> {
     pub fn clear_scratch(&mut self) {
         self.scratch_table.clear_o1(self.scratch_exprs.len());
         self.scratch_exprs.clear();
+        self.global_capture = false;
         if let Some(cache) = &mut self.closures {
             cache.valid = 0;
         }
@@ -558,6 +562,18 @@ impl<'a> ExprPool<'a> {
     fn get_expr_hot(&self, id: ExprId) -> ExprHot {
         self.get_expr(id)
             .expect("ExprPool: ExprId out of bounds")
+    }
+
+    // All scratch parents are built after their children. Record the
+    // exception to scratch-only FVar provenance when attaching a global
+    // subtree. Such terms occur in kernel-internal, synthetic arenas.
+    #[inline]
+    fn child_hot(&mut self, id: ExprId) -> ExprHot {
+        let hot = self.get_expr_hot(id);
+        if id.0 & SCRATCH_EXPR_BIT == 0 && hot.flags & expr_flags::HAS_FVAR != 0 {
+            self.global_capture = true;
+        }
+        hot
     }
 
     #[inline]
@@ -735,8 +751,8 @@ impl<'a> ExprPool<'a> {
         let hot = kind.record(
             left,
             right,
-            self.get_expr_hot(left),
-            self.get_expr_hot(right),
+            self.child_hot(left),
+            self.child_hot(right),
             &mut self.scratch_cold_binders,
         );
         // Scratch storage is private and append-only until clear_scratch.
@@ -896,9 +912,9 @@ impl<'a> ExprPool<'a> {
             Ok(id) => return id,
             Err(vacant) => vacant,
         };
-        let t = self.get_expr_hot(ty);
-        let v = self.get_expr_hot(value);
-        let b = self.get_expr_hot(body);
+        let t = self.child_hot(ty);
+        let v = self.child_hot(value);
+        let b = self.child_hot(body);
         let mut flags = (t.flags | v.flags | b.flags) & PROP_FLAGS;
         if non_dep {
             flags |= expr_flags::NON_DEP_LET;
@@ -1036,7 +1052,7 @@ impl<'a> ExprPool<'a> {
             Ok(id) => return id,
             Err(vacant) => vacant,
         };
-        let s = self.get_expr_hot(struct_expr);
+        let s = self.child_hot(struct_expr);
         self.push_scratch(
             vacancy,
             ExprHot {
@@ -1088,7 +1104,7 @@ impl<'a> ExprPool<'a> {
             Ok(id) => return id,
             Err(vacant) => vacant,
         };
-        let e = self.get_expr_hot(inner);
+        let e = self.child_hot(inner);
         self.push_scratch(
             vacancy,
             ExprHot {
@@ -1642,7 +1658,41 @@ impl<'a> ExprPool<'a> {
     /// Iterative, DAG-memoized, with O(1) `HAS_FVAR` pruning.
     pub fn abstract_fvar(&mut self, expr: ExprId, fvar: FVarId) -> ExprId {
         let hot = self.get_expr_hot(expr);
-        self.abstract_fvars_with(expr, hot, |id| (id == fvar).then_some(0))
+        self.abstract_short_prefix(expr, hot, &[fvar])
+    }
+
+    /// Locals are ordered from outermost to innermost. Look up each
+    /// scratch leaf once, even if several binders never occur. An older
+    /// scratch node cannot contain a leaf allocated after it. Fall back
+    /// to the ordinary traversal if any global FVar could be involved.
+    pub(super) fn abstract_short_prefix(
+        &mut self,
+        expr: ExprId,
+        hot: ExprHot,
+        locals: &[FVarId],
+    ) -> ExprId {
+        if hot.flags & expr_flags::HAS_FVAR == 0 {
+            return expr;
+        }
+        let mut floor = 0;
+        if expr.0 & SCRATCH_EXPR_BIT != 0 && !self.global_capture {
+            floor = u32::MAX;
+            for &fv in locals {
+                let hash = hash_expr_u32_1(ExprTag::FVar, fv.0);
+                if let Ok(id) = self.scratch_table.find_or_slot(hash, |slot| {
+                    let e = self.scratch_exprs[slot as usize];
+                    e.tag == ExprTag::FVar && e.a == fv.0
+                }) {
+                    floor = floor.min(id.0);
+                }
+            }
+            if expr.0 < floor {
+                return expr;
+            }
+        }
+        self.abstract_from(expr, hot, floor, |id| {
+            locals.iter().rev().position(|&v| v == id).map(|i| i as u32)
+        })
     }
 
     /// Abstract a fixed set of locals. The resolver returns each local's
@@ -1651,6 +1701,16 @@ impl<'a> ExprPool<'a> {
         &mut self,
         expr: ExprId,
         hot: ExprHot,
+        relative: impl Fn(FVarId) -> Option<u32>,
+    ) -> ExprId {
+        self.abstract_from(expr, hot, 0, relative)
+    }
+
+    fn abstract_from(
+        &mut self,
+        expr: ExprId,
+        hot: ExprHot,
+        floor: u32,
         relative: impl Fn(FVarId) -> Option<u32>,
     ) -> ExprId {
         if (hot.flags & expr_flags::HAS_FVAR) == 0 {
@@ -1662,7 +1722,7 @@ impl<'a> ExprPool<'a> {
                 None => expr,
             };
         }
-        self.transform::<ABSTRACT_VARS>(expr, 0, |pool, id, hot, depth| {
+        self.transform::<ABSTRACT_VARS>(expr, floor, |pool, id, hot, depth| {
             Some(match relative(FVarId(hot.a)) {
                 Some(index) => pool.mk_bvar(depth + index),
                 None => id,
@@ -1939,7 +1999,7 @@ impl DepthWorkspace {
             let unchanged = if MODE == SUBST_LEVELS {
                 hot.flags & expr_flags::HAS_LEVEL_PARAM == 0
             } else if MODE == ABSTRACT_VARS {
-                hot.flags & expr_flags::HAS_FVAR == 0
+                id.0 < cutoff || hot.flags & expr_flags::HAS_FVAR == 0
             } else {
                 hot.loose_bvar_range != u16::MAX
                     && u32::from(hot.loose_bvar_range) <= cutoff.saturating_add(depth)
@@ -2268,6 +2328,54 @@ mod tests {
         assert_eq!(lam, pool.mk_lam(name, c, app, BinderInfo::Implicit));
         assert_eq!(term, pool.mk_let(name, c, lam, app, false));
         assert_ne!(term, pool.mk_let(name, c, lam, app, true));
+    }
+
+    #[test]
+    fn abstraction_floor_handles_global_captures_and_scratch_reuse() {
+        let mut arena = GlobalArena::new();
+        let fv = FVarId(17);
+        let global = arena.intern_fvar(fv);
+        let mut pool = ExprPool::new(&arena);
+        let name = NameId::ANONYMOUS;
+        for kind in 0..6 {
+            pool.clear_scratch();
+            let outer = pool.mk_fvar(FVarId(42));
+            let old = match kind {
+                0 => pool.mk_app(global, outer),
+                1 => pool.mk_lam(name, outer, global, BinderInfo::Default),
+                2 => pool.mk_forall(name, global, outer, BinderInfo::Default),
+                3 => pool.mk_let(name, outer, global, outer, false),
+                4 => pool.mk_proj(name, 0, global),
+                _ => pool.mk_mdata(global),
+            };
+            // This global occurrence predates the matching scratch leaf.
+            // A scratch-only age test would incorrectly skip it.
+            let local = pool.mk_fvar(fv);
+            let pair = pool.mk_app(old, local);
+            for term in [global, old, pair] {
+                let hot = pool.get_expr_hot(term);
+                let expected = pool.abstract_fvars_with(term, hot, |id| (id == fv).then_some(0));
+                assert_ne!(expected, term);
+                assert_eq!(pool.abstract_fvar(term, fv), expected);
+            }
+        }
+        pool.clear_scratch();
+        let before = pool.mk_fvar(FVarId(91));
+        let inner = pool.mk_fvar(FVarId(77));
+        let outer = pool.mk_fvar(fv);
+        let pair = pool.mk_app(outer, inner);
+        let nested = pool.mk_lam(name, before, pair, BinderInfo::Default);
+        let ids = [fv, FVarId(50), FVarId(77)];
+        for n in 100..500 {
+            pool.mk_fvar(FVarId(n));
+        }
+        let hot = pool.get_expr_hot(nested);
+        let result = pool.abstract_short_prefix(nested, hot, &ids);
+        let a = pool.mk_bvar(3);
+        let b = pool.mk_bvar(1);
+        let body = pool.mk_app(a, b);
+        assert_eq!(result, pool.mk_lam(name, before, body, BinderInfo::Default));
+        assert_eq!(pool.abstract_fvar(nested, FVarId(50)), nested);
     }
 
     #[test]
