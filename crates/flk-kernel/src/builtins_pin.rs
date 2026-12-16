@@ -2418,6 +2418,7 @@ impl PinProgram {
                             ctor: r.ctor.0,
                             fields: r.nfields,
                             rhs: rhs_e,
+                            simple_minor: u32::MAX,
                         });
                     }
                     let rec_id = owned.recs.len() as u32;

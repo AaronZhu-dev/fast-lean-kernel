@@ -16,35 +16,62 @@ enum CoreStep {
 }
 
 impl Check<'_> {
-    /// Apply a checked source expression body directly to `args`, peeling raw
-    /// source `Lam` binders with `extend` and avoiding intermediate closure allocation.
-    pub(crate) fn apply_source(&mut self, mut e: E, mut env: Env, args: &[V]) -> R<V> {
+    /// Apply a checked source expression body directly to `self.h.args[start..start+len]`,
+    /// peeling raw source `Lam` binders with `extend` without copying arguments into `SmallArgs`.
+    pub(crate) fn apply_source_span(
+        &mut self,
+        mut e: E,
+        mut env: Env,
+        start: usize,
+        len: usize,
+    ) -> R<V> {
         let mut i = 0usize;
-        while i < args.len() {
+        while i < len {
             let raw = self.p.expr(e);
             if raw.tag() != TAG_LAM {
                 break;
             }
-            env = self.extend(env, args[i], raw.b());
+            let arg = self.h.args[start + i];
+            env = self.extend(env, arg, raw.b());
             e = raw.b();
             i += 1;
         }
         let body = self.eval(e, env)?;
-        Ok(self.apps(body, &args[i..]))
+        Ok(self.apps_from_span(body, start + i, len - i))
     }
 
-    fn apply_rule(
+    fn apply_rule_with_slice_fields(
         &mut self,
         rule: RecRuleEntry,
         us: List,
         d: DeclEntry,
-        prefix: &[V],
+        prefix: (usize, usize),
         fields: &[V],
-        tail: &[V],
+        tail: (usize, usize),
     ) -> R<CoreStep> {
+        let (prefix_start, prefix_len) = prefix;
+        let (tail_start, tail_len) = tail;
+        if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
+            let minor = self.h.args[prefix_start + rule.simple_minor as usize];
+            let with_fields = self.apps(minor, fields);
+            let result = self.apps_from_span(with_fields, tail_start, tail_len);
+            return Ok(CoreStep::Continue(result));
+        }
         let mut env = self.root(d.params, us);
         let mut rhs = rule.rhs;
-        for &arg in prefix.iter().chain(fields) {
+        for i in 0..prefix_len {
+            let raw = self.p.expr(rhs);
+            if raw.tag() != TAG_LAM {
+                return Err(V2Error::invalid(
+                    "BAD_REC_RULE",
+                    "unabstracted recursor equation",
+                ));
+            }
+            let arg = self.h.args[prefix_start + i];
+            env = self.extend(env, arg, raw.b());
+            rhs = raw.b();
+        }
+        for &arg in fields {
             let raw = self.p.expr(rhs);
             if raw.tag() != TAG_LAM {
                 return Err(V2Error::invalid(
@@ -55,7 +82,55 @@ impl Check<'_> {
             env = self.extend(env, arg, raw.b());
             rhs = raw.b();
         }
-        let result = self.apply_source(rhs, env, tail)?;
+        let result = self.apply_source_span(rhs, env, tail_start, tail_len)?;
+        Ok(CoreStep::Continue(result))
+    }
+
+    fn apply_rule_spans(
+        &mut self,
+        rule: RecRuleEntry,
+        us: List,
+        d: DeclEntry,
+        prefix: (usize, usize),
+        fields: (usize, usize),
+        tail: (usize, usize),
+    ) -> R<CoreStep> {
+        let (prefix_start, prefix_len) = prefix;
+        let (fields_start, fields_len) = fields;
+        let (tail_start, tail_len) = tail;
+        if rule.simple_minor != u32::MAX && (rule.simple_minor as usize) < prefix_len {
+            let minor = self.h.args[prefix_start + rule.simple_minor as usize];
+            let with_fields = self.apps_from_span(minor, fields_start, fields_len);
+            let result = self.apps_from_span(with_fields, tail_start, tail_len);
+            return Ok(CoreStep::Continue(result));
+        }
+        let mut env = self.root(d.params, us);
+        let mut rhs = rule.rhs;
+        for i in 0..prefix_len {
+            let raw = self.p.expr(rhs);
+            if raw.tag() != TAG_LAM {
+                return Err(V2Error::invalid(
+                    "BAD_REC_RULE",
+                    "unabstracted recursor equation",
+                ));
+            }
+            let arg = self.h.args[prefix_start + i];
+            env = self.extend(env, arg, raw.b());
+            rhs = raw.b();
+        }
+        for i in 0..fields_len {
+            let raw = self.p.expr(rhs);
+            if raw.tag() != TAG_LAM {
+                return Err(V2Error::invalid(
+                    "BAD_REC_RULE",
+                    "unabstracted recursor equation",
+                ));
+            }
+            let arg = self.h.args[fields_start + i];
+            env = self.extend(env, arg, raw.b());
+            rhs = raw.b();
+        }
+        let result = self.apply_source_span(rhs, env, tail_start, tail_len)?;
         Ok(CoreStep::Continue(result))
     }
 
@@ -118,8 +193,7 @@ impl Check<'_> {
                     match self.node(self.head(a)) {
                         Val::Const(k, _) => {
                             if let Some(ctor) = self.p.ctor(k) {
-                                let args = self.args(a);
-                                let Some(&field) = args.get((ctor.params + i) as usize) else {
+                                let Some(field) = self.arg_at(a, (ctor.params + i) as usize) else {
                                     return Err(V2Error::invalid(
                                         "PROJ_MISSING_FIELD",
                                         "constructor field missing",
@@ -182,17 +256,19 @@ impl Check<'_> {
                 match d.kind {
                     DeclKind::Rec(i) => self.iota(t, d, &self.p.recs[i as usize], args),
                     DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
-                        let xs = self.args(t);
+                        let (xs_start, xs_len) = self.arg_span(t);
                         let pos = if qk == QuotKind::Lift { 5 } else { 4 };
-                        if xs.len() <= pos {
+                        if xs_len <= pos {
                             return Ok(CoreStep::Done(t));
                         }
-                        let q = self.whnf(xs[pos])?;
+                        let major_q = self.h.args[xs_start + pos];
+                        let q = self.whnf(major_q)?;
                         if let Val::Const(name, _) = self.node(self.head(q)) {
                             if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor)) {
                                 if let [_, _, a] = *self.slice(q) {
-                                    let f = self.app(xs[3], a);
-                                    let r = self.apps(f, &xs[pos + 1..]);
+                                    let fn_arg = self.h.args[xs_start + 3];
+                                    let f = self.app(fn_arg, a);
+                                    let r = self.apps_from_span(f, xs_start + pos + 1, xs_len - pos - 1);
                                     return Ok(CoreStep::Continue(r));
                                 }
                             }
@@ -209,14 +285,15 @@ impl Check<'_> {
                 }
             }
             Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
-                let xs = self.args(t);
+                let (xs_start, xs_len) = self.arg_span(t);
                 let mut f = head;
-                for (i, &x) in xs.iter().enumerate() {
+                for i in 0..xs_len {
                     f = self.core(f)?;
+                    let x = self.h.args[xs_start + i];
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
                             let env = self.extend(s.1, x, s.0);
-                            let y = self.apply_source(s.0, env, &xs[i + 1..])?;
+                            let y = self.apply_source_span(s.0, env, xs_start + i + 1, xs_len - i - 1)?;
                             return Ok(CoreStep::Continue(y));
                         }
                         Val::Lam(_, s) => f = self.inst(s, x)?,
@@ -230,7 +307,7 @@ impl Check<'_> {
                         | Val::Small(_)
                         | Val::Big(_)
                         | Val::Str(_) => {
-                            let r = self.apps(f, &xs[i..]);
+                            let r = self.apps_from_span(f, xs_start + i, xs_len - i);
                             if r == t {
                                 return Ok(CoreStep::Done(t));
                             }
@@ -268,12 +345,12 @@ impl Check<'_> {
     }
 
     fn iota(&mut self, t: V, d: DeclEntry, r: &RecEntry, us: List) -> R<CoreStep> {
-        let xs = self.args(t);
+        let (xs_start, xs_len) = self.arg_span(t);
         let pos = r.major();
-        if pos >= xs.len() {
+        if pos >= xs_len {
             return Ok(CoreStep::Done(t));
         }
-        let item = xs[pos];
+        let item = self.h.args[xs_start + pos];
 
         // Fast structure-eta shortcut for non-Prop non-recursive structures:
         // avoids normalizing `major` when its family syntactically lives in `Type`.
@@ -289,13 +366,13 @@ impl Check<'_> {
                                 for i in 0..rule.fields {
                                     fields.push(self.v(Val::Proj(c.induct, i, item)));
                                 }
-                                return self.apply_rule(
+                                return self.apply_rule_with_slice_fields(
                                     *rule,
                                     us,
                                     d,
-                                    &xs[..pos],
+                                    (xs_start, pos),
                                     &fields,
-                                    &xs[pos + 1..],
+                                    (xs_start + pos + 1, xs_len - pos - 1),
                                 );
                             }
                         }
@@ -330,15 +407,15 @@ impl Check<'_> {
                 let ty = self.whnf(ty)?;
                 if let Val::Const(owner, ls) = self.node(self.head(ty)) {
                     if owner == ind {
-                        let args = self.args(ty);
+                        let (ty_start, ty_len) = self.arg_span(ty);
                         let ctor = self.v(Val::Const(name, ls));
-                        let Some(params) = args.get(..info.params as usize) else {
+                        if ty_len < info.params as usize {
                             return Err(V2Error::invalid(
                                 "UNSATURATED_MAJOR",
                                 "unsaturated major premise type",
                             ));
-                        };
-                        let c = self.apps(ctor, params);
+                        }
+                        let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                         let mut projs = SmallArgs::new();
                         if r.k {
                             let ct = self.known_type(c)?;
@@ -367,17 +444,17 @@ impl Check<'_> {
         let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
             return Ok(CoreStep::Done(t));
         };
-        let fields = self.args(major);
-        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
+        let (f_start, f_len) = self.arg_span(major);
+        let Some(f_off) = f_len.checked_sub(rule.fields as usize) else {
             return Ok(CoreStep::Done(t));
         };
-        self.apply_rule(
+        self.apply_rule_spans(
             rule,
             us,
             d,
-            &xs[..pos - r.indices as usize],
-            &fields[start..],
-            &xs[pos + 1..],
+            (xs_start, pos - r.indices as usize),
+            (f_start + f_off, rule.fields as usize),
+            (xs_start + pos + 1, xs_len - pos - 1),
         )
     }
 
@@ -411,8 +488,8 @@ impl Check<'_> {
         match d.kind {
             DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) => {
                 let root = self.root(d.params, us);
-                let args = self.args(t);
-                let r = self.apply_source(rhs, root, &args)?;
+                let (args_start, args_len) = self.arg_span(t);
+                let r = self.apply_source_span(rhs, root, args_start, args_len)?;
                 self.h.memo[t as usize].delta = r;
                 Ok(r)
             }
@@ -506,18 +583,18 @@ impl Check<'_> {
         let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
             return Ok(CoreStep::Done(t));
         };
-        let fields = self.args(major);
-        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
+        let (f_start, f_len) = self.arg_span(major);
+        let Some(f_off) = f_len.checked_sub(rule.fields as usize) else {
             return Ok(CoreStep::Done(t));
         };
-        let xs = self.args(t);
-        self.apply_rule(
+        let (xs_start, xs_len) = self.arg_span(t);
+        self.apply_rule_spans(
             rule,
             us,
             d,
-            &xs[..pos - r.indices as usize],
-            &fields[start..],
-            &xs[pos + 1..],
+            (xs_start, pos - r.indices as usize),
+            (f_start + f_off, rule.fields as usize),
+            (xs_start + pos + 1, xs_len - pos - 1),
         )
     }
 
@@ -668,15 +745,15 @@ impl Check<'_> {
                                             DeclKind::Rec(rec_idx) => {
                                                 let r = &self.p.recs[rec_idx as usize];
                                                 let pos = r.major();
-                                                let xs = self.args(cur);
-                                                if pos >= xs.len() {
+                                                let (xs_start, xs_len) = self.arg_span(cur);
+                                                if pos >= xs_len {
                                                     self.h.memo[croot as usize].core = cur;
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].core = cur;
                                                     }
                                                     break cur;
                                                 }
-                                                let item = xs[pos];
+                                                let item = self.h.args[xs_start + pos];
                                                 // Fast structure-eta shortcut (identical to `iota`).
                                                 if let [rule] = r.rules.as_ref() {
                                                     let already_ctor = matches!(
@@ -702,13 +779,13 @@ impl Check<'_> {
                                                                                 ),
                                                                             ));
                                                                         }
-                                                                        match self.apply_rule(
+                                                                        match self.apply_rule_with_slice_fields(
                                                                             *rule,
                                                                             us,
                                                                             d,
-                                                                            &xs[..pos],
+                                                                            (xs_start, pos),
                                                                             &fields,
-                                                                            &xs[pos + 1..],
+                                                                            (xs_start + pos + 1, xs_len - pos - 1),
                                                                         )? {
                                                                             CoreStep::Done(res) => {
                                                                                 self.h.memo[croot
@@ -790,21 +867,22 @@ impl Check<'_> {
                                             DeclKind::Quot(
                                                 qk @ (QuotKind::Lift | QuotKind::Ind),
                                             ) => {
-                                                let xs = self.args(cur);
+                                                let (xs_start, xs_len) = self.arg_span(cur);
                                                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
-                                                if xs.len() <= pos {
+                                                if xs_len <= pos {
                                                     self.h.memo[croot as usize].core = cur;
                                                     if cur != croot {
                                                         self.h.memo[cur as usize].core = cur;
                                                     }
                                                     break cur;
                                                 }
+                                                let major_q = self.h.args[xs_start + pos];
                                                 stack.push(Frame::CoreQuot {
                                                     root: croot,
                                                     cur,
                                                     pos,
                                                 });
-                                                goal = Goal::Whnf(xs[pos]);
+                                                goal = Goal::Whnf(major_q);
                                                 continue 'dispatch;
                                             }
                                             DeclKind::Axiom
@@ -937,8 +1015,7 @@ impl Check<'_> {
                         let a = self.expand_literal(result)?;
                         if let Val::Const(k, _) = self.node(self.head(a)) {
                             if let Some(ctor) = self.p.ctor(k) {
-                                let args = self.args(a);
-                                let Some(&field) = args.get((ctor.params + idx) as usize) else {
+                                let Some(field) = self.arg_at(a, (ctor.params + idx) as usize) else {
                                     return Err(V2Error::invalid(
                                         "PROJ_MISSING_FIELD",
                                         "constructor field missing",
@@ -967,9 +1044,10 @@ impl Check<'_> {
                             let kind = self.decl(name)?.kind;
                             if matches!(kind, DeclKind::Quot(QuotKind::Ctor)) {
                                 if let [_, _, a] = *self.slice(result) {
-                                    let xs = self.args(cur);
-                                    let f = self.app(xs[3], a);
-                                    let r = self.apps(f, &xs[pos + 1..]);
+                                    let (xs_start, xs_len) = self.arg_span(cur);
+                                    let fn_arg = self.h.args[xs_start + 3];
+                                    let f = self.app(fn_arg, a);
+                                    let r = self.apps_from_span(f, xs_start + pos + 1, xs_len - pos - 1);
                                     self.charge_step()?;
                                     goal = Goal::Core {
                                         root: croot,
@@ -990,11 +1068,12 @@ impl Check<'_> {
                         cur,
                         idx,
                     } => {
-                        let xs = self.args(cur);
+                        let (xs_start, xs_len) = self.arg_span(cur);
                         match self.node(result) {
                             Val::Lam(_, s) if (s.0 & ABS) == 0 => {
-                                let env = self.extend(s.1, xs[idx], s.0);
-                                let y = self.apply_source(s.0, env, &xs[idx + 1..])?;
+                                let arg = self.h.args[xs_start + idx];
+                                let env = self.extend(s.1, arg, s.0);
+                                let y = self.apply_source_span(s.0, env, xs_start + idx + 1, xs_len - idx - 1)?;
                                 self.charge_step()?;
                                 goal = Goal::Core {
                                     root: croot,
@@ -1003,9 +1082,10 @@ impl Check<'_> {
                                 continue 'dispatch;
                             }
                             Val::Lam(_, s) => {
-                                let next_f = self.inst(s, xs[idx])?;
+                                let arg = self.h.args[xs_start + idx];
+                                let next_f = self.inst(s, arg)?;
                                 self.charge_step()?;
-                                if idx + 1 < xs.len() {
+                                if idx + 1 < xs_len {
                                     stack.push(Frame::CoreAppHead {
                                         root: croot,
                                         cur,
@@ -1033,7 +1113,7 @@ impl Check<'_> {
                             | Val::Small(_)
                             | Val::Big(_)
                             | Val::Str(_) => {
-                                let r = self.apps(result, &xs[idx..]);
+                                let r = self.apps_from_span(result, xs_start + idx, xs_len - idx);
                                 if r == cur {
                                     self.h.memo[croot as usize].core = cur;
                                     if cur != croot {
@@ -1123,15 +1203,15 @@ impl Check<'_> {
                         let ind = info.induct;
                         if let Val::Const(owner, ls) = self.node(self.head(ty)) {
                             if owner == ind {
-                                let args = self.args(ty);
+                                let (ty_start, ty_len) = self.arg_span(ty);
                                 let ctor = self.v(Val::Const(ctor_name, ls));
-                                let Some(params) = args.get(..info.params as usize) else {
+                                if ty_len < info.params as usize {
                                     return Err(V2Error::invalid(
                                         "UNSATURATED_MAJOR",
                                         "unsaturated major premise type",
                                     ));
-                                };
-                                let c = self.apps(ctor, params);
+                                }
+                                let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                                 if !self.prop(ty)? {
                                     let mut projs = SmallArgs::new();
                                     for i in 0..info.fields {
@@ -1178,15 +1258,15 @@ impl Check<'_> {
                         let mut major = item;
                         if let Val::Const(owner, ls) = self.node(self.head(ty)) {
                             if owner == info.induct {
-                                let args = self.args(ty);
+                                let (ty_start, ty_len) = self.arg_span(ty);
                                 let ctor = self.v(Val::Const(ctor_name, ls));
-                                let Some(params) = args.get(..info.params as usize) else {
+                                if ty_len < info.params as usize {
                                     return Err(V2Error::invalid(
                                         "UNSATURATED_MAJOR",
                                         "unsaturated major premise type",
                                     ));
-                                };
-                                let c = self.apps(ctor, params);
+                                }
+                                let c = self.apps_from_span(ctor, ty_start, info.params as usize);
                                 let ct = self.known_type(c)?;
                                 if self.eq(ct, ty)? {
                                     major = c;

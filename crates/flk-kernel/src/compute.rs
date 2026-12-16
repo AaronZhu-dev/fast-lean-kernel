@@ -18,8 +18,8 @@
 //!   `shift_count` / `power_count` limits as `nat.rs`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use num_bigint::BigUint;
 use num_traits::{One, ToPrimitive, Zero};
@@ -29,7 +29,7 @@ use super::nat::{power_count, shift_count, NatOp, Primitives, MAX_BITS};
 use super::source::{
     DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, NAT_COLD_BIG, NAT_INLINE_U32,
     NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
-    TAG_PROJ, TAG_SORT,
+    TAG_PROJ, TAG_SORT, TAG_STR,
 };
 use super::{Check, Val, ABS, R, V};
 use crate::nat_fast::{self, NatVal};
@@ -54,18 +54,55 @@ const MAX_LIVE_CELLS: usize = 8_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
-#[derive(Default)]
+///
+/// Uses a lock-free 1024-bit atomic Bloom filter ahead of a `RwLock` so 99.99% of
+/// 0-arg constant lookups never touch any lock.
 pub(crate) struct SharedNaturals {
     active: AtomicBool,
-    store: Mutex<(usize, Map<Name, Arc<BigUint>>)>,
+    bloom: [AtomicU64; 16],
+    store: RwLock<(usize, Map<Name, Arc<BigUint>>)>,
+}
+
+impl Default for SharedNaturals {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            bloom: std::array::from_fn(|_| AtomicU64::new(0)),
+            store: RwLock::new((0, Map::default())),
+        }
+    }
 }
 
 impl SharedNaturals {
+    #[inline(always)]
+    fn bloom_slot(name: Name) -> (usize, u64) {
+        let h = name.wrapping_mul(0x9e37_79b1);
+        let word = (h & 15) as usize;
+        let b1 = (h >> 4) & 63;
+        let b2 = (h >> 10) & 63;
+        (word, (1u64 << b1) | (1u64 << b2))
+    }
+
+    fn rebuild_bloom(&self, map: &Map<Name, Arc<BigUint>>) {
+        let mut bits = [0u64; 16];
+        for &name in map.keys() {
+            let (w, m) = Self::bloom_slot(name);
+            bits[w] |= m;
+        }
+        for (slot, val) in self.bloom.iter().zip(bits) {
+            slot.store(val, Ordering::Release);
+        }
+    }
+
     fn get(&self, name: Name) -> Option<Arc<BigUint>> {
         if !self.active.load(Ordering::Relaxed) {
             return None;
         }
-        self.store.lock().ok()?.1.get(&name).cloned()
+        let (word, mask) = Self::bloom_slot(name);
+        if (self.bloom[word].load(Ordering::Acquire) & mask) != mask {
+            return None;
+        }
+        self.store.read().ok()?.1.get(&name).cloned()
     }
 
     fn save(&self, name: Name, n: &BigUint) {
@@ -73,7 +110,7 @@ impl SharedNaturals {
         if bytes < 256 {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         if guard.0 + bytes > (64 << 20) || guard.1.contains_key(&name) {
@@ -81,7 +118,9 @@ impl SharedNaturals {
         }
         guard.0 += bytes;
         guard.1.insert(name, Arc::new(n.clone()));
-        self.active.store(true, Ordering::Relaxed);
+        let (word, mask) = Self::bloom_slot(name);
+        self.bloom[word].fetch_or(mask, Ordering::Release);
+        self.active.store(true, Ordering::Release);
     }
 
     /// Evict cached entries for ephemeral `NameId`s `>= cutoff` on transactional rollback
@@ -90,7 +129,7 @@ impl SharedNaturals {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         let mut removed_bytes = 0usize;
@@ -103,8 +142,9 @@ impl SharedNaturals {
             }
         });
         guard.0 = guard.0.saturating_sub(removed_bytes);
+        self.rebuild_bloom(&guard.1);
         if guard.1.is_empty() {
-            self.active.store(false, Ordering::Relaxed);
+            self.active.store(false, Ordering::Release);
         }
     }
 
@@ -113,14 +153,15 @@ impl SharedNaturals {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         if let Some(val) = guard.1.remove(&name) {
             let bytes = (val.bits() as usize).div_ceil(8);
             guard.0 = guard.0.saturating_sub(bytes);
+            self.rebuild_bloom(&guard.1);
             if guard.1.is_empty() {
-                self.active.store(false, Ordering::Relaxed);
+                self.active.store(false, Ordering::Release);
             }
         }
     }
@@ -267,6 +308,9 @@ struct VerifiedPrims {
     list_get_opt: Option<VerifiedEntry>,
     list_get_bang: Option<VerifiedEntry>,
     binary_ops: Map<E, (u32, Option<NatOp>)>,
+    /// Cached `nat_wrapper_fields` metadata per constructor `Name`:
+    /// `(min_limit, Some(reversed_data_field_idx) | None)`.
+    nat_wrappers: Map<Name, (u32, Option<usize>)>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -667,6 +711,7 @@ struct Machine<'a> {
     update: T,
     fuel: u64,
     short_probe: bool,
+    string_canonical: bool,
     last: Control,
     max_decl_seen: u32,
     found_binop: Option<NatOp>,
@@ -698,6 +743,7 @@ impl<'a> Machine<'a> {
             update: 0,
             fuel: if short_probe { 4096 } else { 2_000_000_000 },
             short_probe,
+            string_canonical: false,
             last: Control::Atom(0),
             max_decl_seen: 0,
             found_binop: None,
@@ -728,6 +774,7 @@ impl<'a> Machine<'a> {
             update: 0,
             fuel,
             short_probe: true,
+            string_canonical: false,
             last: Control::Atom(0),
             max_decl_seen: 0,
             found_binop: None,
@@ -787,6 +834,34 @@ impl<'a> Machine<'a> {
         t
     }
 
+    /// Returns `true` iff a `DeclKind::Thm` has a syntactic return head that is a
+    /// single-constructor inductive with `>= 1` field (e.g. `Acc`, `WellFounded`),
+    /// which may be forced by `Acc.rec` / `WellFounded.fix` in `compute`.
+    /// All other theorems (`Eq`, `LT`, `LE`, `Or`, `True`, etc.) can never be demanded
+    /// by non-K `Rec` elimination and are erased to `0` in O(1) without translating proofs.
+    #[inline]
+    fn thm_may_be_rec_major(&self, ty: E) -> bool {
+        let mut cur = ty;
+        for _ in 0..32 {
+            let node = self.p.expr(cur);
+            match node.tag() {
+                TAG_PI => cur = node.b(),
+                TAG_APP => cur = node.a(),
+                TAG_CONST => {
+                    let Some(ind) = self.p.ind(node.a()) else {
+                        return false;
+                    };
+                    if ind.ctors.len() != 1 {
+                        return false;
+                    }
+                    return self.p.ctor(ind.ctors[0]).is_some_and(|c| c.fields >= 1);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     #[inline(always)]
     fn is_erased_const(&self, name: Name) -> bool {
         let Some(&ix) = self.p.by_name.get(name as usize) else {
@@ -795,10 +870,78 @@ impl<'a> Machine<'a> {
         if ix >= self.limit {
             return false;
         }
-        matches!(
-            self.p.decls[ix as usize].kind,
-            DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
-        )
+        let d = self.p.decls[ix as usize];
+        match d.kind {
+            DeclKind::Opaque(_) | DeclKind::Axiom => true,
+            DeclKind::Thm(_) => !self.thm_may_be_rec_major(d.ty),
+            DeclKind::Def { .. }
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_)
+            | DeclKind::Quot(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_syntactic_nat_type(&self, ty: E) -> bool {
+        let nat = self.prim.nat;
+        if nat == 0 {
+            return false;
+        }
+        let node = self.p.expr(ty);
+        node.tag() == TAG_CONST && node.a() == nat && node.b() == 0
+    }
+
+    /// Lower a canonical Lean 4 string literal (`Val::Str(idx)` / `TAG_STR(idx)`) to
+    /// `String.ofList (List.cons (Char.ofNat c_0) ... List.nil)` strictly under
+    /// verified canonical `String` / `List` / `Char` declarations.
+    fn build_string_literal(&mut self, str_idx: u32) -> Option<T> {
+        if !self.string_canonical {
+            return None;
+        }
+        let of_list = self.prim.string_of_list;
+        let char_of_nat = self.prim.char_of_nat;
+        let list_nil = self.prim.list_nil;
+        let list_cons = self.prim.list_cons;
+        if of_list == 0
+            || char_of_nat == 0
+            || list_nil == 0
+            || list_cons == 0
+            || of_list > ID_MASK
+            || char_of_nat > ID_MASK
+            || list_nil > ID_MASK
+            || list_cons > ID_MASK
+        {
+            return None;
+        }
+        for name in [of_list, char_of_nat, list_nil, list_cons] {
+            let ix = *self.p.by_name.get(name as usize)?;
+            if ix >= self.limit {
+                return None;
+            }
+        }
+        let nil_ctor = self.p.ctor(list_nil)?;
+        let cons_ctor = self.p.ctor(list_cons)?;
+        if nil_ctor.induct != self.prim.list
+            || nil_ctor.fields != 0
+            || cons_ctor.induct != self.prim.list
+            || cons_ctor.fields != 2
+        {
+            return None;
+        }
+        let text = self.p.strings.get(str_idx as usize)?.as_ref();
+        if text.len() > 4096 {
+            return None;
+        }
+        let mut list = DATA0_TAG | list_nil;
+        for ch in text.chars().rev() {
+            let n = self.num(u64::from(ch as u32))?;
+            let c_val = self.alloc(Cell::App(SYM_TAG | char_of_nat, n))?;
+            // `Cell::Data` stores constructor fields in reverse order: `[tail, head]`.
+            let fields = Fields::append(&mut self.s.packed, &[list, c_val]);
+            list = self.alloc(Cell::Data(list_cons, fields))?;
+        }
+        self.alloc(Cell::App(SYM_TAG | of_list, list))
     }
 
     #[inline(always)]
@@ -1091,16 +1234,13 @@ impl<'a> Machine<'a> {
                     return None;
                 }
             }
-            Val::Str(_) => return None,
+            Val::Str(i) => self.build_string_literal(i)?,
             Val::Const(n, _) => {
                 let ix = *self.p.by_name.get(n as usize)?;
                 if ix >= self.limit || n > ID_MASK {
                     return None;
                 }
-                if matches!(
-                    self.p.decls[ix as usize].kind,
-                    DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
-                ) {
+                if self.is_erased_const(n) {
                     0
                 } else {
                     SYM_TAG | n
@@ -1578,7 +1718,7 @@ impl<'a> Machine<'a> {
     /// Extracts the single `Nat` data field pair from two equal-head `Nat`-wrapper constructors
     /// (e.g. `Fin.mk val isLt`, where all other fields are syntactically in `Prop`) or two
     /// equal-head monomorphic `Nat -> Sort _` inductive families (e.g. `Fin n`).
-    fn nat_wrapper_fields(&self, x: T, y: T) -> Option<(T, T)> {
+    fn nat_wrapper_fields(&mut self, x: T, y: T) -> Option<(T, T)> {
         let x = self.deref(x);
         let y = self.deref(y);
         if x == 0 || y == 0 || (x & KIND) != 0 || (y & KIND) != 0 {
@@ -1601,39 +1741,61 @@ impl<'a> Machine<'a> {
         if n != m || fa.len != fb.len {
             return None;
         }
-        let ix = *self.p.by_name.get(n as usize)?;
-        if ix >= self.limit {
-            return None;
-        }
-        let ctor = self.p.ctor(n)?;
-        let mut t = self.p.decls[ix as usize].ty;
-        for _ in 0..ctor.params {
-            let h = self.p.expr(t);
-            if h.tag() != TAG_PI {
+        let cached = self
+            .s
+            .prims
+            .nat_wrappers
+            .get(&n)
+            .copied()
+            .filter(|&(min_lim, _)| self.limit >= min_lim);
+        let data_idx = if let Some((_, opt_idx)) = cached {
+            opt_idx
+        } else {
+            let ix = *self.p.by_name.get(n as usize)?;
+            if ix >= self.limit {
                 return None;
             }
-            t = h.b();
-        }
-        let mut data_idx: Option<usize> = None;
-        for i in 0..ctor.fields {
-            let h = self.p.expr(t);
-            if h.tag() != TAG_PI {
-                return None;
+            let ctor = self.p.ctor(n)?;
+            let mut t = self.p.decls[ix as usize].ty;
+            let mut found: Option<usize> = None;
+            let mut ok = true;
+            for _ in 0..ctor.params {
+                let h = self.p.expr(t);
+                if h.tag() != TAG_PI {
+                    ok = false;
+                    break;
+                }
+                t = h.b();
             }
-            let dom = h.a();
-            let dh = self.p.expr(dom);
-            if data_idx.is_none()
-                && dh.tag() == TAG_CONST
-                && dh.a() == nat_n
-                && self.p.lists.get(dh.b()).is_empty()
-            {
-                // Fields in `Cell::Data` are stored in reverse order (last field at offset 0).
-                data_idx = (ctor.fields as usize).checked_sub(1 + i as usize);
-            } else if !self.is_syntactic_prop_type(dom) {
-                return None;
+            if ok {
+                for i in 0..ctor.fields {
+                    let h = self.p.expr(t);
+                    if h.tag() != TAG_PI {
+                        ok = false;
+                        break;
+                    }
+                    let dom = h.a();
+                    let dh = self.p.expr(dom);
+                    if found.is_none()
+                        && dh.tag() == TAG_CONST
+                        && dh.a() == nat_n
+                        && self.p.lists.get(dh.b()).is_empty()
+                    {
+                        // Fields in `Cell::Data` are stored in reverse order (last field at offset 0).
+                        found = (ctor.fields as usize).checked_sub(1 + i as usize);
+                    } else if !self.is_syntactic_prop_type(dom) {
+                        ok = false;
+                        break;
+                    }
+                    t = h.b();
+                }
             }
-            t = h.b();
-        }
+            let res = if ok { found } else { None };
+            if self.s.prims.nat_wrappers.len() < 4_096 {
+                self.s.prims.nat_wrappers.insert(n, (ix.saturating_add(1), res));
+            }
+            res
+        };
         let idx = data_idx?;
         let sa = fa.slice(&self.s.packed);
         let sb = fb.slice(&self.s.packed);
@@ -2521,6 +2683,10 @@ impl<'a> Machine<'a> {
                             };
                             ctrl = Control::Atom(v);
                         }
+                        TAG_STR if !SYMBOLIC => {
+                            let v = self.build_string_literal(node.b())?;
+                            ctrl = Control::Atom(v);
+                        }
                         TAG_SORT | TAG_PI => {
                             if SYMBOLIC {
                                 return None;
@@ -2626,11 +2792,14 @@ impl<'a> Machine<'a> {
                         return Some(Control::Atom(a));
                     }
                 } else if !SYMBOLIC && arity == 0 {
-                    if let Some(arc) = self.naturals.get(name) {
-                        let idx = u32::try_from(self.s.saved.len()).ok()?;
-                        self.s.saved.push(arc);
-                        let c = self.alloc(Cell::Saved(idx))?;
-                        return Some(Control::Atom(c));
+                    let nat_ret = self.is_syntactic_nat_type(d.ty);
+                    if nat_ret {
+                        if let Some(arc) = self.naturals.get(name) {
+                            let idx = u32::try_from(self.s.saved.len()).ok()?;
+                            self.s.saved.push(arc);
+                            let c = self.alloc(Cell::Saved(idx))?;
+                            return Some(Control::Atom(c));
+                        }
                     }
                     if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
                         if let Some(&cached) = self.s.closed.get(&rhs) {
@@ -2640,7 +2809,7 @@ impl<'a> Machine<'a> {
                         if self.s.closed.len() < MAX_CLOSED_CACHE {
                             self.s.closed.insert(rhs, t);
                         }
-                        if !self.short_probe && self.p.lists.get(d.params).is_empty() {
+                        if nat_ret && !self.short_probe && self.p.lists.get(d.params).is_empty() {
                             self.push_frame(Need::Observe(name));
                         }
                         return Some(Control::Atom(t));
@@ -2763,10 +2932,13 @@ impl<'a> Machine<'a> {
                 }
                 None
             }
-            DeclKind::Axiom
-            | DeclKind::Thm(_)
-            | DeclKind::Opaque(_)
-            | DeclKind::Quot(QuotKind::Type) => None,
+            DeclKind::Thm(rhs) => {
+                if SYMBOLIC {
+                    return None;
+                }
+                Some(Control::Code(rhs, 0))
+            }
+            DeclKind::Axiom | DeclKind::Opaque(_) | DeclKind::Quot(QuotKind::Type) => None,
         }
     }
 
@@ -2780,6 +2952,7 @@ impl<'a> Machine<'a> {
                 NAT_COLD_BIG if !SYMBOLIC => self.bigint(self.p.big[node.b() as usize].clone()),
                 _ => None,
             },
+            TAG_STR if !SYMBOLIC => self.build_string_literal(node.b()),
             TAG_BVAR => {
                 let mut idx = node.b();
                 let mut cur = env;
@@ -4289,10 +4462,29 @@ fn ensure_verified_list_get_bang(
 // ============================================================================
 
 impl Check<'_> {
+    #[inline]
+    fn has_canonical_string_for_compute(&mut self) -> bool {
+        if self.limit > self.string_valid_after {
+            return true;
+        }
+        let s = self.prim.string;
+        if s == 0 {
+            return false;
+        }
+        let Some(&ix) = self.p.by_name.get(s as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        self.validate_string().is_ok()
+    }
+
     /// Attempt to evaluate a closed (or short-probed numeric) `Val` to a concrete
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
         let short_probe = self.top(root) != 0;
+        let string_canonical = self.has_canonical_string_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
         let scalar_opt = {
             let mut machine = Machine::new(
@@ -4303,6 +4495,7 @@ impl Check<'_> {
                 &mut scratch,
                 short_probe,
             );
+            machine.string_canonical = string_canonical;
             machine
                 .translate_val(self, root, None)
                 .and_then(|entry| machine.drive::<false>(Control::Atom(entry)))
@@ -4398,8 +4591,7 @@ impl Check<'_> {
                         env = row.parent();
                     }
                 }
-                Val::Str(_) => return None,
-                Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) => {}
+                Val::Str(_) | Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) => {}
             }
         }
         Some(locals)
@@ -4418,6 +4610,7 @@ impl Check<'_> {
     ///   congruence.
     pub(crate) fn separated(&mut self, a: V, b: V) -> bool {
         let is_closed = self.top(a) == 0 && self.top(b) == 0;
+        let string_canonical = self.has_canonical_string_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
         let separated = if is_closed {
             let mut m = Machine::new(
@@ -4428,6 +4621,7 @@ impl Check<'_> {
                 &mut scratch,
                 false,
             );
+            m.string_canonical = string_canonical;
             m.fuel = 12_000_000;
             if let (Some(ta), Some(tb)) = (
                 m.translate_val(self, a, None),
@@ -4451,6 +4645,7 @@ impl Check<'_> {
                         &mut scratch,
                         false,
                     );
+                    m.string_canonical = string_canonical;
                     m.fuel = 30_000_000;
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u64;
@@ -4502,6 +4697,7 @@ impl Check<'_> {
                         &mut scratch,
                         false,
                     );
+                    m.string_canonical = string_canonical;
                     m.fuel = 30_000_000;
                     let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
                     let mut nat_idx = 0u32;

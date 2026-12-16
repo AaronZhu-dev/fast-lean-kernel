@@ -296,6 +296,55 @@ pub(crate) struct RecRuleEntry {
     pub(crate) ctor: Name,
     pub(crate) fields: u32,
     pub(crate) rhs: E,
+    /// When `rhs` is syntactically `λ p_0 .. p_{P-1} f_0 .. f_{F-1} => p_m f_0 .. f_{F-1}`
+    /// (standard non-recursive minor application), stores `m` (< `P`); otherwise `u32::MAX`.
+    pub(crate) simple_minor: u32,
+}
+
+fn detect_simple_rec_minor(exprs: &[u64], rhs: E, n_prefix: u32, n_fields: u32) -> u32 {
+    let Some(total_lams) = n_prefix.checked_add(n_fields) else {
+        return u32::MAX;
+    };
+    let mut cur = rhs;
+    for _ in 0..total_lams {
+        let Some(&raw) = exprs.get(cur as usize) else {
+            return u32::MAX;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_LAM {
+            return u32::MAX;
+        }
+        cur = node.b();
+    }
+    for expected_bvar in 0..n_fields {
+        let Some(&raw) = exprs.get(cur as usize) else {
+            return u32::MAX;
+        };
+        let node = SrcExpr::from_raw(raw);
+        if node.tag() != TAG_APP {
+            return u32::MAX;
+        }
+        let Some(&arg_raw) = exprs.get(node.b() as usize) else {
+            return u32::MAX;
+        };
+        let arg = SrcExpr::from_raw(arg_raw);
+        if arg.tag() != TAG_BVAR || arg.b() != expected_bvar {
+            return u32::MAX;
+        }
+        cur = node.a();
+    }
+    let Some(&head_raw) = exprs.get(cur as usize) else {
+        return u32::MAX;
+    };
+    let head = SrcExpr::from_raw(head_raw);
+    if head.tag() != TAG_BVAR {
+        return u32::MAX;
+    }
+    let bvar_idx = head.b();
+    if bvar_idx < n_fields || bvar_idx >= total_lams {
+        return u32::MAX;
+    }
+    total_lams - 1 - bvar_idx
 }
 
 #[derive(Clone, Debug)]
@@ -1711,10 +1760,21 @@ impl OwnedProgram {
                                         &info.level_params,
                                         rule.rhs,
                                     )?;
+                                    let n_prefix = info
+                                        .num_params
+                                        .saturating_add(info.num_motives)
+                                        .saturating_add(info.num_minors);
+                                    let simple_minor = detect_simple_rec_minor(
+                                        &self.exprs,
+                                        rhs,
+                                        n_prefix,
+                                        rule.nfields,
+                                    );
                                     rules.push(RecRuleEntry {
                                         ctor: rule.ctor.0,
                                         fields: rule.nfields,
                                         rhs,
+                                        simple_minor,
                                     });
                                 }
                                 let rec_id = self.recs.len() as u32;

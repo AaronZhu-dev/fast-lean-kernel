@@ -9336,3 +9336,278 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
         );
     }
 }
+
+#[test]
+fn issue327_compute_forged_string_and_lazy_thm_zero_sentinel_soundness() {
+    // 1. Forged `String` declaration (plain Axiom instead of canonical inductive) MUST NOT
+    //    be accepted even if a closed `LitStr` reaches `compute.rs`.
+    {
+        let b = Builder::new();
+        let (eq_n, eq_refl, _) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let type0 = b.type0();
+        let str_n = b.name(&["String"]);
+        b.push_decl(Decl::Axiom {
+            name: str_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let str_c = b.cnst(str_n, &[]);
+        let lit = b.0.borrow_mut().intern_str("forged");
+        let thm_n = b.name(&["bad_forged_string_lit"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[str_c, lit, lit]),
+            val: b.app(b.cnst(eq_refl, &[l1]), &[str_c, lit]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING"),
+            "forged String axiom must reject string literals",
+        );
+    }
+
+    // 2. Lazy `DeclKind::Thm` unfolding MUST preserve `Eq.rec` zero-sentinel soundness:
+    //    two distinct `Axiom` endpoints wrapped inside `Decl::Theorem` proofs cannot be
+    //    falsely equated by K-reduction in `compute.rs`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let prop = b.prop();
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let p_n = b.name(&["P327"]);
+        let q_n = b.name(&["Q327"]);
+        let p_ax_n = b.name(&["p_ax327"]);
+        let q_ax_n = b.name(&["q_ax327"]);
+        for nm in [p_n, q_n] {
+            b.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        let p_c = b.cnst(p_n, &[]);
+        let q_c = b.cnst(q_n, &[]);
+        b.push_decl(Decl::Axiom {
+            name: p_ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        b.push_decl(Decl::Axiom {
+            name: q_ax_n,
+            level_params: Box::new([]),
+            ty: q_c,
+            is_unsafe: false,
+        });
+        let t_p_n = b.name(&["thm_p327"]);
+        let t_q_n = b.name(&["thm_q327"]);
+        b.push_decl(Decl::Theorem {
+            name: t_p_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: b.cnst(p_ax_n, &[]),
+            all: Box::new([t_p_n]),
+        });
+        b.push_decl(Decl::Theorem {
+            name: t_q_n,
+            level_params: Box::new([]),
+            ty: q_c,
+            val: b.cnst(q_ax_n, &[]),
+            all: Box::new([t_q_n]),
+        });
+        // `h : Eq.{1} Prop P327 Q327` (false axiom between distinct Props).
+        let h_n = b.name(&["h_pq327"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[b.type0(), p_c, q_c]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[
+                b.type0(),
+                b.app(b.cnst(eq_n, &[l2]), &[b.type0(), p_c, b.bvar(0)]),
+            ],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[b.type0(), p_c, mot, btrue_c, q_c, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_eq_rec_zero_sentinel_with_thm"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Eq.rec over opaque Prop endpoints must never falsely K-reduce",
+        );
+    }
+
+    // 3. Valid `Prop` inductive eliminated into `Bool` via a `Decl::Theorem` proof (`Acc.rec`-style):
+    //    `inductive BoxP : Prop | intro (h : True) : BoxP`, `theorem bp : BoxP := BoxP.intro True.intro`,
+    //    `BoxP.rec (fun _ => Bool) (fun _ => Bool.true) bp = Bool.true := rfl`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, _) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let prop = b.prop();
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let true_n = b.name(&["True327"]);
+        let true_intro_n = b.name(&["True327", "intro"]);
+        let true_rec_n = b.name(&["True327", "rec"]);
+        let true_c = b.cnst(true_n, &[]);
+        let true_intro_c = b.cnst(true_intro_n, &[]);
+        let t_mot = b.pi(&[true_c], sort_u);
+        let t_min = b.app(b.bvar(0), &[true_intro_c]);
+        let t_rec_ty = b.pi(&[t_mot, t_min, true_c], b.app(b.bvar(2), &[b.bvar(0)]));
+        let t_rhs = b.lam(&[t_mot, t_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: true_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([true_n]),
+                ctors: Box::new([true_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: true_intro_n,
+                level_params: Box::new([]),
+                ty: true_c,
+                indep_ind: true_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: true_rec_n,
+                level_params: Box::new([u]),
+                ty: t_rec_ty,
+                all: Box::new([true_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: true_intro_n,
+                    nfields: 0,
+                    rhs: t_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        let box_n = b.name(&["BoxP327"]);
+        let box_intro_n = b.name(&["BoxP327", "intro"]);
+        let box_rec_n = b.name(&["BoxP327", "rec"]);
+        let box_c = b.cnst(box_n, &[]);
+        let box_intro_c = b.cnst(box_intro_n, &[]);
+        let b_mot = b.pi(&[box_c], sort_u);
+        let b_min = b.pi(&[true_c], b.app(b.bvar(1), &[b.app(box_intro_c, &[b.bvar(0)])]));
+        let b_rec_ty = b.pi(&[b_mot, b_min, box_c], b.app(b.bvar(2), &[b.bvar(0)]));
+        let b_rhs = b.lam(&[b_mot, b_min, true_c], b.app(b.bvar(1), &[b.bvar(0)]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([box_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_intro_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[true_c], box_c),
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: box_rec_n,
+                level_params: Box::new([u]),
+                ty: b_rec_ty,
+                all: Box::new([box_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: box_intro_n,
+                    nfields: 1,
+                    rhs: b_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let bp_thm_n = b.name(&["bp_thm327"]);
+        b.push_decl(Decl::Theorem {
+            name: bp_thm_n,
+            level_params: Box::new([]),
+            ty: box_c,
+            val: b.app(box_intro_c, &[true_intro_c]),
+            all: Box::new([bp_thm_n]),
+        });
+        let elim = b.app(
+            b.cnst(box_rec_n, &[l1]),
+            &[
+                b.lam(&[box_c], bool_c),
+                b.lam(&[true_c], btrue_c),
+                b.cnst(bp_thm_n, &[]),
+            ],
+        );
+        let ok_thm_n = b.name(&["ok_rec_on_thm_proof"]);
+        b.push_decl(Decl::Theorem {
+            name: ok_thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, elim, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([ok_thm_n]),
+        });
+        assert_accepted_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            "Prop inductive with 1 Prop field eliminated via Decl::Theorem proof must accept",
+        );
+    }
+}

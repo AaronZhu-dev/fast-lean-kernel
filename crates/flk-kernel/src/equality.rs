@@ -6,7 +6,10 @@ use rustc_hash::FxHashSet as Set;
 use super::locals::merge;
 use super::nat::{NatOp, NatStep};
 use super::source::{DeclKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM};
-use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use super::{
+    eq_key, Check, Scope, V2Error, Val, ABS, MAX_EQUAL_CACHE, MAX_SEMANTIC_DEPTH,
+    NATIVE_DEPTH_LIMIT, R, V,
+};
 
 impl Check<'_> {
     /// Strict alpha comparison without unfolding or proof irrelevance.
@@ -147,7 +150,7 @@ impl Check<'_> {
         if a == b {
             return Ok(true);
         }
-        let key = (a.min(b), a.max(b));
+        let key = eq_key(a, b);
         if let Some(&v) = self.h.equal.get(&key) {
             return Ok(v);
         }
@@ -158,6 +161,9 @@ impl Check<'_> {
         let res = self.compare(a, b);
         self.depth -= 1;
         let yes = res?;
+        if self.h.equal.len() >= MAX_EQUAL_CACHE {
+            self.h.equal.clear();
+        }
         self.h.equal.insert(key, yes);
         Ok(yes)
     }
@@ -654,10 +660,23 @@ impl Check<'_> {
             }
 
             if !observed && self.budget == u64::MAX {
-                let candidate = |c: &Self, term: V, other: V| {
-                    matches!(c.node(term), Val::App(..) | Val::Let(..) | Val::Proj(..))
-                        && (c.top(term) == 0
-                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_))))
+                let candidate = |c: &Self, term: V, other: V| match c.node(term) {
+                    Val::App(..) | Val::Let(..) | Val::Proj(..) => {
+                        c.top(term) == 0
+                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
+                    }
+                    Val::Const(k, 0) => {
+                        !c.is_scalar(term)
+                            && matches!(c.p.get(k).map(|d| d.kind), Some(DeclKind::Def { .. }))
+                    }
+                    Val::Const(..)
+                    | Val::Sort(_)
+                    | Val::Local(..)
+                    | Val::Pi(..)
+                    | Val::Lam(..)
+                    | Val::Small(_)
+                    | Val::Big(_)
+                    | Val::Str(_) => false,
                 };
                 if self.is_scalar(a) && candidate(self, b, a) {
                     observed = true;
@@ -940,8 +959,8 @@ impl Check<'_> {
         if self.structure(owner).is_none() {
             return Ok(false);
         }
-        let args = self.args(v);
-        if args.len() != (c.params + c.fields) as usize {
+        let (arg_start, arg_len) = self.arg_span(v);
+        if arg_len != (c.params + c.fields) as usize {
             return Ok(false);
         }
         let t = self.known_type(v)?;
@@ -951,7 +970,8 @@ impl Check<'_> {
         }
         for i in 0..c.fields {
             let p = self.v(Val::Proj(owner, i, x));
-            if !self.eq(args[(c.params + i) as usize], p)? {
+            let field_val = self.h.args[arg_start + (c.params + i) as usize];
+            if !self.eq(field_val, p)? {
                 return Ok(false);
             }
         }
@@ -1031,7 +1051,7 @@ impl Check<'_> {
         if cur_a == cur_b {
             return Ok(EqDrive::Deliver(true));
         }
-        let key = (cur_a.min(cur_b), cur_a.max(cur_b));
+        let key = eq_key(cur_a, cur_b);
         if let Some(&cached) = self.h.equal.get(&key) {
             return Ok(EqDrive::Deliver(cached));
         }
@@ -1294,10 +1314,23 @@ impl Check<'_> {
                 path_len += 1;
             }
             if !observed && self.budget == u64::MAX {
-                let candidate = |c: &Self, term: V, other: V| {
-                    matches!(c.node(term), Val::App(..) | Val::Let(..) | Val::Proj(..))
-                        && (c.top(term) == 0
-                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_))))
+                let candidate = |c: &Self, term: V, other: V| match c.node(term) {
+                    Val::App(..) | Val::Let(..) | Val::Proj(..) => {
+                        c.top(term) == 0
+                            || (c.numeric(term) && matches!(c.node(other), Val::Small(_)))
+                    }
+                    Val::Const(k, 0) => {
+                        !c.is_scalar(term)
+                            && matches!(c.p.get(k).map(|d| d.kind), Some(DeclKind::Def { .. }))
+                    }
+                    Val::Const(..)
+                    | Val::Sort(_)
+                    | Val::Local(..)
+                    | Val::Pi(..)
+                    | Val::Lam(..)
+                    | Val::Small(_)
+                    | Val::Big(_)
+                    | Val::Str(_) => false,
                 };
                 if self.is_scalar(a) && candidate(self, b, a) {
                     observed = true;
@@ -1512,6 +1545,9 @@ impl Check<'_> {
         while let Some(frame) = stack.pop() {
             match frame {
                 EqFrame::Memo { key } => {
+                    if self.h.equal.len() >= MAX_EQUAL_CACHE {
+                        self.h.equal.clear();
+                    }
                     self.h.equal.insert(key, result);
                 }
                 EqFrame::SpecResume(spec) => {
@@ -1821,7 +1857,7 @@ enum EqDrive {
 
 enum EqFrame {
     Memo {
-        key: (V, V),
+        key: u64,
     },
     SpecResume(Box<SpecResume>),
     SpecArgs {

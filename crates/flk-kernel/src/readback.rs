@@ -581,7 +581,7 @@ impl Check<'_> {
             }
             Val::Lam(dom, _) => {
                 let dom_str = self.describe(dom, depth - 1);
-                let src = self.h.memo[v as usize].src;
+                let src = self.memo_src(v);
                 if src != u32::MAX {
                     if let Some((bname, open, close)) = cold_binder_prefix(self.p.arena, src) {
                         return format!("fun {open}{bname} : {dom_str}{close} => ...");
@@ -591,7 +591,7 @@ impl Check<'_> {
             }
             Val::Pi(dom, _) => {
                 let dom_str = self.describe(dom, depth - 1);
-                let src = self.h.memo[v as usize].src;
+                let src = self.memo_src(v);
                 if src != u32::MAX {
                     if let Some((bname, open, close)) = cold_binder_prefix(self.p.arena, src) {
                         return format!("∀ {open}{bname} : {dom_str}{close}, ...");
@@ -661,7 +661,7 @@ impl Check<'_> {
             }
             Val::Lam(dom, scope) => {
                 let dom_str = self.pretty_val_inner(dom, depth - 1, local_names);
-                let src = self.h.memo[v as usize].src;
+                let src = self.memo_src(v);
                 let (bname, open, close) = if src != u32::MAX {
                     cold_binder_prefix(self.p.arena, src)
                         .unwrap_or_else(|| ("_".to_string(), "(", ")"))
@@ -690,7 +690,7 @@ impl Check<'_> {
             }
             Val::Pi(dom, scope) => {
                 let dom_str = self.pretty_val_inner(dom, depth - 1, local_names);
-                let src = self.h.memo[v as usize].src;
+                let src = self.memo_src(v);
                 let (bname, open, close) = if src != u32::MAX {
                     cold_binder_prefix(self.p.arena, src)
                         .unwrap_or_else(|| ("_".to_string(), "(", ")"))
@@ -1085,7 +1085,7 @@ impl Check<'_> {
 
     #[cold]
     fn readback_binder_meta(&self, v: V) -> (NameId, BinderInfo) {
-        let src = self.h.memo[v as usize].src;
+        let src = self.memo_src(v);
         if src != u32::MAX {
             if let Some(hot) = self.p.arena.expr_hot.get(src as usize) {
                 if matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {

@@ -364,39 +364,36 @@ impl Binding {
 
 const _: () = assert!(std::mem::size_of::<Binding>() == 32);
 
-/// 24-byte zero-hash flat per-value memoization slot indexed directly by `V`.
-/// `src` records the first-seen enclosing `Lam`/`Pi` `ExprId` (`u32::MAX` if none)
-/// for cold-path binder diagnostics without breaking `Val` alpha-equivalence hash-consing.
-#[derive(Clone, Copy, Debug)]
+/// 16-byte cache-line-aligned zero-hash flat per-value memoization slot indexed directly by `V`
+/// (4 slots per 64B cache line, zero cache-line splits).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
     pub(crate) core: V,
     pub(crate) wh: V,
     pub(crate) delta: V,
-    pub(crate) top: u32,
-    pub(crate) src: E,
 }
 
-impl Default for Memo {
-    #[inline(always)]
-    fn default() -> Self {
-        Self {
-            ty: 0,
-            core: 0,
-            wh: 0,
-            delta: 0,
-            top: 0,
-            src: u32::MAX,
-        }
-    }
-}
+const _: () = assert!(std::mem::size_of::<Memo>() == 16);
 
-const _: () = assert!(std::mem::size_of::<Memo>() == 24);
+pub(crate) const MAX_EQUAL_CACHE: usize = 262_144;
+pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
+
+#[inline(always)]
+pub(crate) fn eq_key(a: V, b: V) -> u64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (u64::from(lo) << 32) | u64::from(hi)
+}
 
 pub(crate) struct Heap {
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
+    pub(crate) top: Vec<u32>,
+    /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
+    /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
+    pub(crate) memo_src: Vec<E>,
     pub(crate) ids: Index,
     pub(crate) env: Vec<Binding>,
     pub(crate) roots: Vec<Env>,
@@ -406,7 +403,7 @@ pub(crate) struct Heap {
     pub(crate) replaced: Map<(V, V, V), V>,
     pub(crate) big: Vec<BigUint>,
     pub(crate) big_bytes: usize,
-    pub(crate) equal: Map<(V, V), bool>,
+    pub(crate) equal: Map<u64, bool>,
     pub(crate) checked_binders: Map<V, V>,
     pub(crate) levels: Levels,
     pub(crate) unique: u32,
@@ -424,6 +421,8 @@ impl Heap {
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
+            top: Vec::with_capacity(4096),
+            memo_src: Vec::new(),
             ids: Index::default(),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
@@ -446,10 +445,12 @@ impl Heap {
         // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
+        self.top.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
         let _ = self.ids.insert(&self.val, Val::Sort(0));
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
+        self.top.push(0);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
@@ -477,6 +478,14 @@ impl Heap {
         self.memo.clear();
         if self.memo.capacity() > 524_288 {
             self.memo.shrink_to(65_536);
+        }
+        self.top.clear();
+        if self.top.capacity() > 524_288 {
+            self.top.shrink_to(65_536);
+        }
+        self.memo_src.clear();
+        if self.memo_src.capacity() > 524_288 {
+            self.memo_src = Vec::new();
         }
         self.args.clear();
         if self.args.capacity() > 524_288 {
@@ -579,7 +588,23 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn top(&self, v: V) -> u32 {
-        self.h.memo[v as usize].top
+        self.h.top[v as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_src(&self, v: V) -> E {
+        self.h.memo_src.get(v as usize).copied().unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn record_memo_src(&mut self, v: V, e: E) {
+        let idx = v as usize;
+        if idx >= self.h.memo_src.len() {
+            self.h.memo_src.resize(idx + 1, u32::MAX);
+        }
+        if self.h.memo_src[idx] == u32::MAX {
+            self.h.memo_src[idx] = e;
+        }
     }
 
     #[inline(always)]
@@ -606,10 +631,8 @@ impl<'a> Check<'a> {
             Val::Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
             Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => 0,
         };
-        self.h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
         self.h.val.push(t);
         id as V
     }
@@ -664,11 +687,101 @@ impl<'a> Check<'a> {
         let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
         self.h.args.extend_from_slice(xs);
         self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
         id as V
+    }
+
+    /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
+    #[inline]
+    pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        let mut h = f;
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        let n = u32::try_from(span_len).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && args[span_start..span_start + span_len] == args[start as usize..][..k as usize])
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h.args.extend_from_within(span_start..span_start + span_len);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
+        id as V
+    }
+
+    /// Zero-copy `apps` appending `self.h.args[span_start..span_start+span_len]` to `f`
+    /// without allocating a temporary `SmallArgs` / `Vec` when `len > 8`.
+    #[inline]
+    pub(crate) fn apps_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        if span_len == 0 {
+            return f;
+        }
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            let f_s = f_start as usize;
+            let f_n = f_len as usize;
+            let total = f_n + span_len;
+            let mut h = g;
+            for &x in &self.h.args[f_s..f_s + f_n] {
+                h = fold(h, x);
+            }
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                h = fold(h, x);
+            }
+            let n = u32::try_from(total).expect("application arity overflow");
+            let vals = &self.h.val;
+            let args = &self.h.args;
+            let id = vals.len();
+            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+                matches!(vals[j], Val::App(h_g, start, k)
+                    if g == h_g && n == k
+                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
+                        && args[span_start..span_start + span_len] == args[start as usize + f_n..][..span_len])
+            }) {
+                return existing;
+            }
+            let mut top = self.top(f);
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+            self.h.args.reserve(total);
+            self.h.args.extend_from_within(f_s..f_s + f_n);
+            self.h.args.extend_from_within(span_start..span_start + span_len);
+            self.h.val.push(Val::App(g, start, n));
+            self.h.memo.push(Memo::default());
+            self.h.top.push(top);
+            return id as V;
+        }
+        self.reg_from_span(f, span_start, span_len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_span(&self, v: V) -> (usize, usize) {
+        if let Val::App(_, start, n) = self.node(v) {
+            (start as usize, n as usize)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_at(&self, v: V, idx: usize) -> Option<V> {
+        let (start, len) = self.arg_span(v);
+        (idx < len).then(|| self.h.args[start + idx])
     }
 
     #[inline(always)]
@@ -1125,8 +1238,8 @@ impl<'a> Check<'a> {
         self.depth -= 1;
         let val = res?;
         let v = self.v(val);
-        if matches!(node.tag(), TAG_LAM | TAG_PI) && self.h.memo[v as usize].src == u32::MAX {
-            self.h.memo[v as usize].src = e;
+        if matches!(node.tag(), TAG_LAM | TAG_PI) {
+            self.record_memo_src(v, e);
         }
         self.h.eval.put(e, key, v);
         Ok(v)
@@ -1431,18 +1544,14 @@ impl<'a> Check<'a> {
                     Frame::Lam { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Lam(result, scope));
-                        if self.h.memo[v as usize].src == u32::MAX {
-                            self.h.memo[v as usize].src = e;
-                        }
+                        self.record_memo_src(v, e);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
                     Frame::Pi { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Pi(result, scope));
-                        if self.h.memo[v as usize].src == u32::MAX {
-                            self.h.memo[v as usize].src = e;
-                        }
+                        self.record_memo_src(v, e);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }

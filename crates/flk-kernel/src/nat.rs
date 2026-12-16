@@ -557,6 +557,18 @@ impl Check<'_> {
                         true
                     };
                     if list_head_ok && list_decl_ok && char_decl_ok && char_of_nat_ok {
+                        let mut max_ix = self.p.by_name[self.prim.string as usize]
+                            .max(self.p.by_name[ctor_name as usize])
+                            .max(self.p.by_name[list_n as usize])
+                            .max(self.p.by_name[char_n as usize]);
+                        if self.prim.char_of_nat != 0 {
+                            if let Some(&ix) = self.p.by_name.get(self.prim.char_of_nat as usize) {
+                                if ix < self.limit {
+                                    max_ix = max_ix.max(ix);
+                                }
+                            }
+                        }
+                        self.string_valid_after = max_ix;
                         return Ok(());
                     }
                 }

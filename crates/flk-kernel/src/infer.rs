@@ -7,7 +7,10 @@
 use super::level::U;
 use super::locals::merge;
 use super::source::{DeclEntry, DeclKind, List, Name, E, TAG_PI};
-use super::{Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use super::{
+    Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_CHECKED_BINDERS, MAX_SEMANTIC_DEPTH,
+    NATIVE_DEPTH_LIMIT, R, V,
+};
 
 impl Check<'_> {
     #[inline]
@@ -368,6 +371,11 @@ impl Check<'_> {
             }
             break;
         }
+        if peeled_first.is_some()
+            && self.h.checked_binders.len() + 1 + peeled_rest.len() >= MAX_CHECKED_BINDERS
+        {
+            self.h.checked_binders.clear();
+        }
         if let Some((bv, bt)) = peeled_first {
             self.h.checked_binders.insert(bv, bt);
         }
@@ -658,15 +666,16 @@ impl Check<'_> {
                 format!("field {idx} does not exist"),
             ));
         }
-        let args = self.args(ty);
-        if args.len() != (info.params + info.indices) as usize {
+        let (arg_start, arg_len) = self.arg_span(ty);
+        if arg_len != (info.params + info.indices) as usize {
             return Err(V2Error::invalid(
                 "PROJ_UNSATURATED",
                 "unsaturated projection type",
             ));
         }
         let mut r = self.const_type(ctor, levels)?;
-        for &p in &args[..info.params as usize] {
+        for pi in 0..info.params as usize {
+            let p = self.h.args[arg_start + pi];
             let (_, s) = self.pi(r)?;
             r = self.inst(s, p)?;
         }
@@ -682,7 +691,16 @@ impl Check<'_> {
                 }
                 return Ok(field);
             }
-            let p = self.v(Val::Proj(n, j, x));
+            let dep_on_j = (s.0 & ABS) != 0 || (self.p.uses[s.0 as usize] & 1) != 0;
+            if !dep_on_j && !proof {
+                r = self.inst(s, 1)?;
+                continue;
+            }
+            let p = if dep_on_j {
+                self.v(Val::Proj(n, j, x))
+            } else {
+                1
+            };
             let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
                 let fresh = self.local(field);
@@ -1366,6 +1384,9 @@ impl Check<'_> {
                     }
                     Frame::LetBody { let_v, expected } => {
                         if let Some(t) = expected {
+                            if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
+                                self.h.checked_binders.clear();
+                            }
                             self.h.checked_binders.insert(let_v, t);
                             result = t;
                         } else {
@@ -1399,6 +1420,9 @@ impl Check<'_> {
                         continue 'dispatch;
                     }
                     Frame::CheckLamBody { lam_v, t } => {
+                        if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
+                            self.h.checked_binders.clear();
+                        }
                         self.h.checked_binders.insert(lam_v, t);
                         result = t;
                     }
