@@ -63,8 +63,10 @@ const MAX_DEMAND_FUEL: u64 = 250_000_000;
 const MAX_LIVE_CELLS: usize = 8_000_000;
 /// Initial GC cell threshold (1M cells).
 const INITIAL_CELL_THRESHOLD: usize = 1 << 20;
-/// Initial GC BigUint byte target (80 MiB).
-const INITIAL_BYTE_TARGET: usize = 80 << 20;
+/// Minimum allowance for new BigUint payloads between collections.
+const INITIAL_BYTE_TARGET: usize = 4 << 20;
+/// Preserve the old headroom for computations with large object graphs.
+const MAX_BYTE_GROWTH: usize = 80 << 20;
 /// Maximum byte target for BigUint heap (384 MiB).
 const MAX_BYTE_TARGET: usize = 384 << 20;
 
@@ -136,6 +138,8 @@ enum Need {
     Succ,
     Left(NativeNatBinOp),
     Right(NativeNatBinOp, T),
+    /// Only this frame can reach the freshly allocated left operand.
+    OwnedRight(NativeNatBinOp, T),
     Project(u32),
     Rec(DeclId),
     Quot,
@@ -1500,6 +1504,50 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         self.op_big(op, a, b)
     }
 
+    // The result is still private only before it is published by a
+    // thunk update. Transfer it directly to the pending binary frame.
+    fn retain_temporary(&mut self, first_big: usize, value: T) -> Option<T> {
+        use NativeNatBinOp::{Add, Xor};
+        let frame = self.s.frames.last_mut()?;
+        let Need::Left(op @ (Add | Xor)) = frame.need else {
+            return None;
+        };
+        if self.update != 0 || self.s.args.len() != self.base || self.base <= frame.base {
+            return None;
+        }
+        // Exclude returned operands and symbolic views of earlier values.
+        let Cell::Big(i) = *self.s.cells.get(value as usize)? else {
+            return None;
+        };
+        if i as usize != first_big {
+            return None;
+        }
+        let right = self.s.args.pop()?;
+        self.base = self.s.args.len();
+        frame.need = Need::OwnedRight(op, value);
+        Some(right)
+    }
+
+    fn consume_temporary(&mut self, op: NativeNatBinOp, a: T, b: T) -> Option<T> {
+        use NativeNatBinOp::{Add, Xor};
+        if let (Cell::Big(i), Some(&Cell::Big(j)), Add | Xor) =
+            (self.s.cells[a as usize], self.s.cells.get(b as usize), op)
+        {
+            if i != j {
+                let mut x = self.s.bigs[i as usize].take()?;
+                self.big_bytes = self.big_bytes.checked_sub((x.bits() as usize).div_ceil(8))?;
+                let y = self.s.bigs[j as usize].as_ref()?;
+                if op == Add {
+                    x += y;
+                } else {
+                    x ^= y;
+                }
+                return self.bigint(x);
+            }
+        }
+        self.op(op, a, b)
+    }
+
     fn op_bits(&mut self, op: NativeNatBinOp, a: T, b: T) -> Option<T> {
         use NativeNatBinOp::*;
         let ca = if (a & KIND) == 0 {
@@ -2136,7 +2184,9 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         self.s.weak.clear();
         self.s.lengths.clear();
         self.sparse_factors.invalidate();
-        if self.threshold > INITIAL_CELL_THRESHOLD {
+        // A small capture table can keep arbitrarily large transitive
+        // payloads alive. Release these optional memo roots on byte pressure.
+        if self.threshold > INITIAL_CELL_THRESHOLD || self.big_bytes > self.byte_target {
             self.s.captured.clear();
         }
 
@@ -2167,6 +2217,7 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
             gc_forward(old, &mut live, &mut f.update);
             match &mut f.need {
                 Need::Right(_, t)
+                | Need::OwnedRight(_, t)
                 | Need::KRight(t)
                 | Need::FieldLeft(t)
                 | Need::Length(t, _)
@@ -2275,7 +2326,12 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
         self.s.packed = new_packed;
         self.s.bigs = new_bigs;
         self.big_bytes = bytes;
-        self.byte_target = (bytes + INITIAL_BYTE_TARGET).min(MAX_BYTE_TARGET);
+        // The collector moves BigUint headers, not their backing limbs.
+        // Scale the allocation allowance with the graph we just traced.
+        let extra = used
+            .saturating_mul(128)
+            .clamp(INITIAL_BYTE_TARGET, MAX_BYTE_GROWTH);
+        self.byte_target = (bytes + extra).min(MAX_BYTE_TARGET);
         self.gc_count += 1;
         Some(())
     }
@@ -2823,7 +2879,17 @@ impl<'a, 'b> ScalarMachine<'a, 'b> {
                         continue 'run;
                     }
                     Need::Right(op, left_val) => {
+                        let first_big = self.s.bigs.len();
                         value = self.op(op, left_val, value)?;
+                        if !SYMBOLIC && self.s.bigs.len() != first_big {
+                            if let Some(right) = self.retain_temporary(first_big, value) {
+                                next = Atom(right);
+                                continue 'run;
+                            }
+                        }
+                    }
+                    Need::OwnedRight(op, left_val) => {
+                        value = self.consume_temporary(op, left_val, value)?;
                     }
                     Need::Rec(rec_did) => {
                         next = self.iota(rec_did, value)?;
@@ -4820,6 +4886,92 @@ mod tests {
         });
 
         a
+    }
+
+    #[test]
+    fn private_bigint_survives_collection_before_rhs_and_is_consumed_once() {
+        use NativeNatBinOp::{Add, Mul, Xor};
+        let a = &mut GlobalArena::new();
+        let key = a.intern_bvar(0);
+        let env = KernelEnv::new(a);
+        let tc = TcState::new(a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        for op in [Add, Xor] {
+            let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
+            let x = (BigUint::one() << 192usize) - 1u32;
+            let y = &x * 3u32;
+            let left = m.bigint(x).unwrap();
+            let right = m.bigint(y.clone()).unwrap();
+            m.s.captured.insert((key, NUM), left);
+            m.s.closed.insert(key, right);
+            m.s.args.push(right);
+            m.need(Need::Left(op));
+            m.s.args.push(NUM | 3);
+            m.need(Need::Left(Mul));
+            m.byte_target = m.big_bytes;
+            let expected = if op == Add {
+                ScalarResult::NatBig(&y + &y)
+            } else {
+                ScalarResult::NatSmall(0)
+            };
+            assert_eq!(m.run(left), Some(expected));
+            assert_eq!(m.gc_count, 1);
+            assert!(m.s.captured.is_empty());
+            assert_eq!(m.big_ref(m.s.closed[&key]).unwrap().0, &y);
+            assert_eq!(m.s.bigs.iter().filter(|v| v.is_none()).count(), 1);
+            assert_eq!(m.big_bytes, if op == Add { 50 } else { 25 });
+        }
+    }
+
+    #[test]
+    fn shared_and_returned_left_operands_are_never_consumed() {
+        use NativeNatBinOp::{Mul, Xor};
+        let a = &GlobalArena::new();
+        let env = KernelEnv::new(a);
+        let tc = TcState::new(a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        for factor in [1u32, 3] {
+            let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
+            let x = BigUint::one() << 128usize;
+            let y = &x * factor;
+            let left = m.bigint(x.clone()).unwrap();
+            let right = m.bigint(y.clone()).unwrap();
+            m.s.args.push(right);
+            m.need(Need::Left(Xor));
+            let shared = if factor == 1 {
+                left
+            } else {
+                m.update = m.alloc(Cell::Busy).unwrap();
+                m.update
+            };
+            m.s.args.push(NUM | factor);
+            m.need(Need::Left(Mul));
+            assert_eq!(m.run(left), Some(ScalarResult::NatSmall(0)));
+            assert_eq!(m.big_ref(m.deref(shared)).unwrap().0, &y);
+            assert_eq!(m.big_ref(left).unwrap().0, &x);
+            assert!(m.s.bigs.iter().all(Option::is_some));
+        }
+    }
+
+    #[test]
+    fn owned_add_preserves_shift_views_and_result_bit_limit() {
+        use NativeNatBinOp::{Add, ShiftRight};
+        let a = &GlobalArena::new();
+        let env = KernelEnv::new(a);
+        let tc = TcState::new(a);
+        let mut s = ScalarEvalScratch::default();
+        let mut prims = ScalarPrimsCache::default();
+        let mut m = ScalarMachine::new_probe(&env, &tc, &mut s, &mut prims, 1000);
+        let n = BigUint::one() << (MAX_NAT_RESULT_BITS - 1);
+        let x = m.bigint(n.clone()).unwrap();
+        let y = m.bigint(n.clone()).unwrap();
+        let view = m.op(ShiftRight, y, NUM | 8).unwrap();
+        let sum = m.consume_temporary(Add, x, view).unwrap();
+        assert_eq!(m.big_ref(sum).unwrap().0, &(&n + (&n >> 8usize)));
+        assert_eq!(m.consume_temporary(Add, x, y), None);
+        assert_eq!(m.big_ref(view).unwrap(), (&n, 8));
     }
 
     #[test]
