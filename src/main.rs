@@ -1661,6 +1661,49 @@ fn resolve_scope_roots(
     (roots, missing_roots)
 }
 
+/// O(E) linear scan checking whether ANY expression in `arena.expr_hot` (or any stripped
+/// lazy theorem dependency) actually references `sorryAx`. In real libraries importing
+/// `Init.Prelude` (which defines `sorryAx` without using it), this avoids building an
+/// 800k-node reverse dependency graph and walking ~80M expressions on every `--json` run.
+fn arena_mentions_sorry_ax(
+    arena: &GlobalArena,
+    lazy_axioms: Option<&LazyAxiomTracker>,
+) -> bool {
+    let mut sorry_slots: Vec<usize> = Vec::new();
+    let mut sorry_name_ids: Vec<u32> = Vec::new();
+    for (idx, decl) in arena.decls.iter().enumerate() {
+        let is_demoted = lazy_axioms.is_some_and(|la| la.demoted_theorem_slots.contains(&idx));
+        if !is_demoted {
+            if let Decl::Axiom { name, .. } = decl {
+                if arena.format_name(*name) == "sorryAx" {
+                    sorry_slots.push(idx);
+                    if !sorry_name_ids.contains(&name.0) {
+                        sorry_name_ids.push(name.0);
+                    }
+                }
+            }
+        }
+    }
+    if sorry_slots.is_empty() {
+        return false;
+    }
+    if arena.expr_hot.iter().any(|e| {
+        (e.tag == ExprTag::Const || e.tag == ExprTag::Proj) && sorry_name_ids.contains(&e.a)
+    }) {
+        return true;
+    }
+    if let Some(la) = lazy_axioms {
+        if la
+            .stripped_val_deps
+            .values()
+            .any(|deps| deps.iter().any(|d| sorry_slots.contains(d)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn collect_sorry_declarations_with_lazy(
     arena: &GlobalArena,
     name_to_decls: &FxHashMap<NameId, Vec<usize>>,
@@ -1670,7 +1713,7 @@ fn collect_sorry_declarations_with_lazy(
 ) -> Vec<String> {
     if arena.decls.is_empty()
         || scope_roots.is_empty()
-        || arena.lookup_name_path(&["sorryAx"]).is_none()
+        || !arena_mentions_sorry_ax(arena, lazy_axioms)
     {
         return Vec::new();
     }
@@ -1882,21 +1925,20 @@ fn collect_receipt_data(
         } else {
             collect_all_arena_axioms(arena, lazy_axioms)
         };
-        let sorry_declarations = if opts.skip_sorry_scan
-            || arena.lookup_name_path(&["sorryAx"]).is_none()
-        {
-            Vec::new()
-        } else {
-            let name_to_decls = build_name_to_decls(arena);
-            let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
-            collect_sorry_declarations_with_lazy(
-                arena,
-                &name_to_decls,
-                &scope_roots,
-                lazy_axioms,
-                extra_theorems,
-            )
-        };
+        let sorry_declarations =
+            if opts.skip_sorry_scan || !arena_mentions_sorry_ax(arena, lazy_axioms) {
+                Vec::new()
+            } else {
+                let name_to_decls = build_name_to_decls(arena);
+                let scope_roots: Vec<usize> = (0..arena.decls.len()).collect();
+                collect_sorry_declarations_with_lazy(
+                    arena,
+                    &name_to_decls,
+                    &scope_roots,
+                    lazy_axioms,
+                    extra_theorems,
+                )
+            };
         return ReceiptData {
             targets: Vec::new(),
             axioms,
@@ -2182,32 +2224,47 @@ fn audit_axioms_with_lazy(
         return None;
     }
 
-    let owned_map;
-    let name_to_decls = match precomputed_name_to_decls {
-        Some(map) => map,
-        None => {
-            owned_map = build_name_to_decls(arena);
-            &owned_map
-        }
+    // Fast path for full-arena `--allowed-axioms` without `--check-axioms-of` or `.kproof`
+    // overlays: every `Decl::Axiom` in `arena.decls` is already a root, so transitive
+    // reachability equals `collect_all_arena_axioms()` in O(N_decls) without walking exprs.
+    let (used_axioms, checked_axiom_roots, missing_roots) = if check_axioms_of.is_empty()
+        && mode != RunMode::OleanAndKProof
+        && delta_decl_start.is_none()
+        && upgraded_indices.is_empty()
+    {
+        (
+            collect_all_arena_axioms(arena, lazy_axioms),
+            arena.decls.len(),
+            Vec::new(),
+        )
+    } else {
+        let owned_map;
+        let name_to_decls = match precomputed_name_to_decls {
+            Some(map) => map,
+            None => {
+                owned_map = build_name_to_decls(arena);
+                &owned_map
+            }
+        };
+        let (roots, missing_roots) = resolve_scope_roots(
+            arena,
+            mode,
+            name_to_decls,
+            kproof_root_names,
+            delta_decl_start,
+            upgraded_indices,
+            check_axioms_of,
+        );
+        let checked_axiom_roots = roots.len();
+        let used_axioms = collect_transitive_axioms_with_lazy(
+            arena,
+            name_to_decls,
+            &roots,
+            lazy_axioms,
+            extra_theorems,
+        );
+        (used_axioms, checked_axiom_roots, missing_roots)
     };
-    let (roots, missing_roots) = resolve_scope_roots(
-        arena,
-        mode,
-        name_to_decls,
-        kproof_root_names,
-        delta_decl_start,
-        upgraded_indices,
-        check_axioms_of,
-    );
-    let checked_axiom_roots = roots.len();
-
-    let used_axioms = collect_transitive_axioms_with_lazy(
-        arena,
-        name_to_decls,
-        &roots,
-        lazy_axioms,
-        extra_theorems,
-    );
     let disallowed_axioms = allowed.map(|allowed_list| {
         let allowed_set: HashSet<&str> = allowed_list.iter().map(String::as_str).collect();
         used_axioms

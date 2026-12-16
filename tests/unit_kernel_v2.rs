@@ -1,7 +1,9 @@
 //! Unit and differential tests for `kernel_v2` against `kernel` (v1).
 
 use fast_lean_kernel::arena::intern::{ExprInput, GlobalArena};
-use fast_lean_kernel::kernel::decl::{check_arena_chunk_parallel, CheckConfig};
+use fast_lean_kernel::kernel::decl::{
+    check_arena_chunk_parallel, topo_sort_olean_arena, CheckConfig,
+};
 use fast_lean_kernel::kernel::CheckPolicy;
 use fast_lean_kernel::kernel_v2::{check_arena_v2, StreamingV2Session};
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
@@ -520,4 +522,221 @@ fn streaming_v2_session_multi_wave_theorems_and_rollback() {
         "expected bad wave-2 theorem to reject, got {out:?}"
     );
     arena.rollback(ckpt2);
+}
+
+#[test]
+fn topo_sort_two_tier_sorts_unsorted_prefix_and_rejects_cycles() {
+    // 1. Sorted prefix (A, x) followed by out-of-order (d2 depends on d1, d1 depends on x).
+    let mut arena = GlobalArena::new();
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let a_name = arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let d1_name = arena.intern_name_str(NameId::ANONYMOUS, "d1");
+    let d2_name = arena.intern_name_str(NameId::ANONYMOUS, "d2");
+    let a_c = arena.intern_expr(ExprInput::Const {
+        name: a_name,
+        levels: &[],
+    });
+    let x_c = arena.intern_expr(ExprInput::Const {
+        name: x_name,
+        levels: &[],
+    });
+    let d1_c = arena.intern_expr(ExprInput::Const {
+        name: d1_name,
+        levels: &[],
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: a_name,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_name,
+        level_params: Box::new([]),
+        ty: a_c,
+        is_unsafe: false,
+    });
+    // Push d2 BEFORE d1 so Tier 1 finds first_bad = 2 and Tier 2 reorders [d2, d1] -> [d1, d2].
+    arena.push_decl(Decl::Definition {
+        name: d2_name,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: d1_c,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d2_name]),
+    });
+    arena.push_decl(Decl::Definition {
+        name: d1_name,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: x_c,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d1_name]),
+    });
+
+    topo_sort_olean_arena(&mut arena).expect("Tier 2 sort must succeed");
+    let names: Vec<NameId> = arena.decls.iter().map(|d| d.name()).collect();
+    assert_eq!(names, vec![a_name, x_name, d1_name, d2_name]);
+
+    // Second call must hit Tier 1 fast-path and preserve order identically.
+    topo_sort_olean_arena(&mut arena).expect("Tier 1 fast-path must succeed");
+    let names2: Vec<NameId> = arena.decls.iter().map(|d| d.name()).collect();
+    assert_eq!(names2, vec![a_name, x_name, d1_name, d2_name]);
+
+    arena.finalize_readonly();
+    let cfg = CheckConfig::default();
+    let (v1_out, _) = check_arena_chunk_parallel(&arena, cfg);
+    let (v2_out, _) = check_arena_v2(&arena, cfg);
+    assert!(matches!(v1_out, KernelOutcome::Accepted));
+    assert!(matches!(v2_out, KernelOutcome::Accepted));
+
+    // 2. Mutual safe cycle must be rejected cleanly by Tier 2.
+    let mut cyc = GlobalArena::new();
+    let lvl1_c = cyc.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0_c = cyc.intern_expr(ExprInput::Sort(lvl1_c));
+    let ca = cyc.intern_name_str(NameId::ANONYMOUS, "A");
+    let c1 = cyc.intern_name_str(NameId::ANONYMOUS, "c1");
+    let c2 = cyc.intern_name_str(NameId::ANONYMOUS, "c2");
+    let ca_e = cyc.intern_expr(ExprInput::Const {
+        name: ca,
+        levels: &[],
+    });
+    let c1_e = cyc.intern_expr(ExprInput::Const {
+        name: c1,
+        levels: &[],
+    });
+    let c2_e = cyc.intern_expr(ExprInput::Const {
+        name: c2,
+        levels: &[],
+    });
+    cyc.push_decl(Decl::Axiom {
+        name: ca,
+        level_params: Box::new([]),
+        ty: type0_c,
+        is_unsafe: false,
+    });
+    cyc.push_decl(Decl::Definition {
+        name: c1,
+        level_params: Box::new([]),
+        ty: ca_e,
+        val: c2_e,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([c1]),
+    });
+    cyc.push_decl(Decl::Definition {
+        name: c2,
+        level_params: Box::new([]),
+        ty: ca_e,
+        val: c1_e,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([c2]),
+    });
+    // `topo_sort_olean_arena` appends any cyclic tail in deterministic original order,
+    // and both v1 and v2 checkers must reject the mutual safe cycle.
+    topo_sort_olean_arena(&mut cyc).expect("topo_sort appends cyclic tail deterministically");
+    let cyc_names: Vec<NameId> = cyc.decls.iter().map(|d| d.name()).collect();
+    assert_eq!(cyc_names, vec![ca, c1, c2]);
+    cyc.finalize_readonly();
+    let (cyc_v1, _) = check_arena_chunk_parallel(&cyc, cfg);
+    let (cyc_v2, _) = check_arena_v2(&cyc, cfg);
+    assert!(
+        matches!(cyc_v1, KernelOutcome::Rejected(_)),
+        "v1 must reject safe cycle, got {cyc_v1:?}"
+    );
+    assert!(
+        matches!(cyc_v2, KernelOutcome::Rejected(_)),
+        "v2 must reject safe cycle, got {cyc_v2:?}"
+    );
+}
+
+#[test]
+fn mdata_canonical_stripping_matches_v1_in_v2() {
+    let mut arena = GlobalArena::new();
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let a_name = arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let x_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let f_name = arena.intern_name_str(NameId::ANONYMOUS, "f");
+    let d_name = arena.intern_name_str(NameId::ANONYMOUS, "mdataDef");
+    let b_name = arena.intern_name_str(NameId::ANONYMOUS, "v");
+
+    let a_c = arena.intern_expr(ExprInput::Const {
+        name: a_name,
+        levels: &[],
+    });
+    let a_md = arena.intern_expr(ExprInput::MData { inner: a_c });
+    let x_c = arena.intern_expr(ExprInput::Const {
+        name: x_name,
+        levels: &[],
+    });
+    let x_md = arena.intern_expr(ExprInput::MData { inner: x_c });
+    let f_c = arena.intern_expr(ExprInput::Const {
+        name: f_name,
+        levels: &[],
+    });
+    let f_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: a_md,
+        body: a_md,
+        binder_info: BinderInfo::Default,
+    });
+    let app_md = arena.intern_expr(ExprInput::App {
+        fn_id: f_c,
+        arg_id: x_md,
+    });
+    let bvar0 = arena.intern_expr(ExprInput::BVar(0));
+    let bvar0_md = arena.intern_expr(ExprInput::MData { inner: bvar0 });
+    let let_md = arena.intern_expr(ExprInput::LetE {
+        binder_name: b_name,
+        ty: a_md,
+        value: app_md,
+        body: bvar0_md,
+        non_dep: false,
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: a_name,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_name,
+        level_params: Box::new([]),
+        ty: a_c,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: f_name,
+        level_params: Box::new([]),
+        ty: f_ty,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: d_name,
+        level_params: Box::new([]),
+        ty: a_md,
+        val: let_md,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d_name]),
+    });
+    arena.finalize_readonly();
+
+    let cfg = CheckConfig {
+        num_threads: 2,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 0,
+    };
+    let (v1_out, _) = check_arena_chunk_parallel(&arena, cfg);
+    let (v2_out, _) = check_arena_v2(&arena, cfg);
+    assert!(matches!(v1_out, KernelOutcome::Accepted));
+    assert!(matches!(v2_out, KernelOutcome::Accepted));
 }

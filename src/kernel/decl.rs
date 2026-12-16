@@ -631,25 +631,31 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
         return Ok(());
     }
 
+    #[derive(Clone, Copy)]
     enum UnitSpan {
         Single(u32),
         Block(InductiveBlockSpan),
     }
 
     let mut units: Vec<UnitSpan> = Vec::with_capacity(arena.decls.len());
-    let mut unit_of_name: FxHashMap<NameId, usize> =
-        FxHashMap::with_capacity_and_hasher(arena.decls.len(), Default::default());
-    let mut quot_units: [Option<usize>; 4] = [None; 4];
+    // Dense 1-based lookup (`0` = absent, `u_idx + 1` = owning unit) indexed by `NameId`.
+    let mut unit_of_name: Vec<u32> = vec![0u32; arena.names.len()];
+    let mut quot_units: [Option<u32>; 4] = [None; 4];
 
     let mut block_idx = 0usize;
     let mut decl_idx = 0usize;
     while decl_idx < arena.decls.len() {
         if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
             if span.types_start as usize == decl_idx {
-                let u_idx = units.len();
+                let u_idx = units.len() as u32;
+                let encoded = u_idx + 1;
                 for d in span.types_start..span.recs_end {
-                    let name = arena.decls[d as usize].name();
-                    unit_of_name.entry(name).or_insert(u_idx);
+                    let ni = arena.decls[d as usize].name().0 as usize;
+                    if let Some(slot) = unit_of_name.get_mut(ni) {
+                        if *slot == 0 {
+                            *slot = encoded;
+                        }
+                    }
                 }
                 units.push(UnitSpan::Block(span));
                 decl_idx = span.recs_end as usize;
@@ -657,9 +663,14 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
                 continue;
             }
         }
-        let u_idx = units.len();
+        let u_idx = units.len() as u32;
+        let encoded = u_idx + 1;
         let decl = &arena.decls[decl_idx];
-        unit_of_name.entry(decl.name()).or_insert(u_idx);
+        if let Some(slot) = unit_of_name.get_mut(decl.name().0 as usize) {
+            if *slot == 0 {
+                *slot = encoded;
+            }
+        }
         if let Decl::Quot { kind, .. } = decl {
             let qk = match kind {
                 QuotKind::Type => 0,
@@ -675,182 +686,461 @@ pub fn topo_sort_olean_arena(arena: &mut GlobalArena) -> Result<(), KernelError>
 
     let num_units = units.len();
     let wk = WellKnownNames::from_arena(arena);
+    let unit_enc = |opt: Option<NameId>| -> u32 {
+        opt.and_then(|n| unit_of_name.get(n.0 as usize).copied())
+            .unwrap_or(0)
+    };
+    let nat_u = unit_enc(wk.nat);
+    let bool_u = unit_enc(wk.bool_);
+    let eq_u = unit_enc(wk.eq);
+    let str_max_u = [
+        wk.string,
+        wk.string_of_list,
+        wk.string_mk,
+        wk.list,
+        wk.char_,
+        wk.char_of_nat,
+        wk.nat,
+    ]
+    .into_iter()
+    .map(unit_enc)
+    .max()
+    .unwrap_or(0);
 
-    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_units];
-    let mut in_deg: Vec<usize> = vec![0; num_units];
-    let mut stack: Vec<ExprId> = Vec::new();
-    let mut marks: Vec<usize> = vec![usize::MAX; arena.num_exprs()];
-    let mut deps: FxHashSet<usize> = FxHashSet::default();
-
-    for (u_idx, unit) in units.iter().enumerate() {
-        stack.clear();
-        deps.clear();
-
-        let add_opt = |opt: Option<NameId>, deps: &mut FxHashSet<usize>| {
-            if let Some(n) = opt {
-                if let Some(&dep) = unit_of_name.get(&n) {
-                    if dep != u_idx {
-                        deps.insert(dep);
-                    }
+    // Tier 1: O(E) bottom-up `max_unit[i]` pass verifies whether the arena is already
+    // topologically sorted (and computes the exact already-sorted prefix `0..first_bad`
+    // for Tier 2 pruning when any unit is out of order).
+    let n_exprs = arena.expr_hot.len();
+    let mut max_unit: Vec<u32> = vec![0u32; n_exprs];
+    let mut is_bottom_up = true;
+    for (i, e) in arena.expr_hot.iter().enumerate() {
+        let i_u32 = i as u32;
+        let m = match e.tag {
+            ExprTag::Const => {
+                let mut u = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                if Some(NameId(e.a)) == wk.nat_beq || Some(NameId(e.a)) == wk.nat_ble {
+                    u = u.max(bool_u);
                 }
+                u
             }
+            ExprTag::Proj => {
+                if e.c >= i_u32 {
+                    is_bottom_up = false;
+                    break;
+                }
+                let su = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                su.max(max_unit[e.c as usize])
+            }
+            ExprTag::MData => {
+                if e.a >= i_u32 {
+                    is_bottom_up = false;
+                    break;
+                }
+                max_unit[e.a as usize]
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                if e.a >= i_u32 || e.b >= i_u32 {
+                    is_bottom_up = false;
+                    break;
+                }
+                max_unit[e.a as usize].max(max_unit[e.b as usize])
+            }
+            ExprTag::LetE => {
+                if e.a >= i_u32 || e.b >= i_u32 || e.c >= i_u32 {
+                    is_bottom_up = false;
+                    break;
+                }
+                max_unit[e.a as usize]
+                    .max(max_unit[e.b as usize])
+                    .max(max_unit[e.c as usize])
+            }
+            ExprTag::LitNat => nat_u,
+            ExprTag::LitStr => str_max_u,
+            ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => 0,
         };
-
-        match *unit {
-            UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
-                Decl::Axiom { ty, is_unsafe, .. } => {
-                    if !*is_unsafe {
-                        stack.push(*ty);
-                    }
-                }
-                decl @ Decl::Definition {
-                    ty, val, safety, ..
-                } => match safety {
-                    DefinitionSafety::Safe => stack.extend([*ty, *val]),
-                    DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                        stack.extend([*ty, *val]);
-                    }
-                    DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-                },
-                Decl::Opaque {
-                    ty, val, is_unsafe, ..
-                } => {
-                    if !*is_unsafe {
-                        stack.extend([*ty, *val]);
-                    }
-                }
-                Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
-                Decl::Quot { ty, kind, .. } => {
-                    stack.push(*ty);
-                    add_opt(wk.eq, &mut deps);
-                    let rank = match kind {
-                        QuotKind::Type => 0,
-                        QuotKind::Ctor => 1,
-                        QuotKind::Lift => 2,
-                        QuotKind::Ind => 3,
-                    };
-                    for prev in quot_units[..rank].iter().flatten() {
-                        if *prev != u_idx {
-                            deps.insert(*prev);
-                        }
-                    }
-                }
-                Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
-            },
-            UnitSpan::Block(span) => {
-                let mut any_unsafe = false;
-                for d in span.types_start..span.recs_end {
-                    match &arena.decls[d as usize] {
-                        Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
-                        Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
-                        Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
-                    }
-                }
-                if !any_unsafe {
-                    for d in span.types_start..span.recs_end {
-                        match &arena.decls[d as usize] {
-                            Decl::Inductive(i) => stack.push(i.ty),
-                            Decl::Constructor(c) => stack.push(c.ty),
-                            Decl::Recursor(r) => {
-                                stack.push(r.ty);
-                                stack.extend(r.rules.iter().map(|rule| rule.rhs));
-                            }
-                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
-                        }
-                    }
-                }
-            }
-        }
-
-        let mut saw_lit_nat = false;
-        let mut saw_lit_str = false;
-        let mut saw_nat_cmp = false;
-
-        while let Some(eid) = stack.pop() {
-            let Some(mark) = marks.get_mut(eid.0 as usize) else {
-                continue;
-            };
-            if *mark == u_idx {
-                continue;
-            }
-            *mark = u_idx;
-            let e = arena.get_expr(eid);
-            match e.tag {
-                ExprTag::Const => {
-                    let cname = NameId(e.a);
-                    if let Some(&dep) = unit_of_name.get(&cname) {
-                        if dep != u_idx {
-                            deps.insert(dep);
-                        }
-                    }
-                    if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
-                        saw_nat_cmp = true;
-                    }
-                }
-                ExprTag::Proj => {
-                    if let Some(&dep) = unit_of_name.get(&NameId(e.a)) {
-                        if dep != u_idx {
-                            deps.insert(dep);
-                        }
-                    }
-                    stack.push(ExprId(e.c));
-                }
-                ExprTag::MData => stack.push(ExprId(e.a)),
-                ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                    stack.extend([ExprId(e.a), ExprId(e.b)]);
-                }
-                ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
-                ExprTag::LitNat => saw_lit_nat = true,
-                ExprTag::LitStr => saw_lit_str = true,
-                ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
-            }
-        }
-
-        if saw_lit_nat {
-            add_opt(wk.nat, &mut deps);
-        }
-        if saw_lit_str {
-            add_opt(wk.string, &mut deps);
-            add_opt(wk.string_of_list, &mut deps);
-            add_opt(wk.string_mk, &mut deps);
-            add_opt(wk.list, &mut deps);
-            add_opt(wk.char_, &mut deps);
-            add_opt(wk.char_of_nat, &mut deps);
-            add_opt(wk.nat, &mut deps);
-        }
-        if saw_nat_cmp {
-            add_opt(wk.bool_, &mut deps);
-        }
-
-        in_deg[u_idx] = deps.len();
-        for &dep in &deps {
-            succs[dep].push(u_idx);
-        }
+        max_unit[i] = m;
     }
 
-    let mut ready: BinaryHeap<Reverse<usize>> = BinaryHeap::new();
-    for (u_idx, &deg) in in_deg.iter().enumerate() {
+    let first_bad = if is_bottom_up {
+        let mut bad = num_units;
+        for (u_idx, unit) in units.iter().enumerate() {
+            let limit_enc = (u_idx as u32) + 1;
+            let root_ok = |eid: ExprId| -> bool {
+                max_unit
+                    .get(eid.0 as usize)
+                    .copied()
+                    .is_none_or(|m| m <= limit_enc)
+            };
+            let ok = match *unit {
+                UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
+                    Decl::Axiom { ty, is_unsafe, .. } => *is_unsafe || root_ok(*ty),
+                    decl @ Decl::Definition {
+                        ty, val, safety, ..
+                    } => match safety {
+                        DefinitionSafety::Safe => root_ok(*ty) && root_ok(*val),
+                        DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                            root_ok(*ty) && root_ok(*val)
+                        }
+                        DefinitionSafety::Partial | DefinitionSafety::Unsafe => true,
+                    },
+                    Decl::Opaque {
+                        ty, val, is_unsafe, ..
+                    } => *is_unsafe || (root_ok(*ty) && root_ok(*val)),
+                    Decl::Theorem { ty, val, .. } => root_ok(*ty) && root_ok(*val),
+                    Decl::Quot { ty, kind, .. } => {
+                        let rank = match kind {
+                            QuotKind::Type => 0,
+                            QuotKind::Ctor => 1,
+                            QuotKind::Lift => 2,
+                            QuotKind::Ind => 3,
+                        };
+                        root_ok(*ty)
+                            && eq_u <= limit_enc
+                            && quot_units[..rank]
+                                .iter()
+                                .flatten()
+                                .all(|&prev| (prev as usize) <= u_idx)
+                    }
+                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => true,
+                },
+                UnitSpan::Block(span) => {
+                    let mut any_unsafe = false;
+                    for d in span.types_start..span.recs_end {
+                        match &arena.decls[d as usize] {
+                            Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
+                            Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
+                            Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
+                            Decl::Axiom { .. }
+                            | Decl::Definition { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. }
+                            | Decl::Quot { .. }
+                            | Decl::Inductive(_)
+                            | Decl::Constructor(_)
+                            | Decl::Recursor(_) => {}
+                        }
+                    }
+                    if any_unsafe {
+                        true
+                    } else {
+                        let mut all_ok = true;
+                        for d in span.types_start..span.recs_end {
+                            match &arena.decls[d as usize] {
+                                Decl::Inductive(i) => all_ok &= root_ok(i.ty),
+                                Decl::Constructor(c) => all_ok &= root_ok(c.ty),
+                                Decl::Recursor(r) => {
+                                    all_ok &= root_ok(r.ty)
+                                        && r.rules.iter().all(|rule| root_ok(rule.rhs));
+                                }
+                                Decl::Axiom { .. }
+                                | Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. } => {}
+                            }
+                            if !all_ok {
+                                break;
+                            }
+                        }
+                        all_ok
+                    }
+                }
+            };
+            if !ok {
+                bad = u_idx;
+                break;
+            }
+        }
+        bad
+    } else {
+        0
+    };
+
+    // Fast-path: every active dependency satisfies `dep < u_idx` -> already sorted!
+    if first_bad == num_units {
+        return Ok(());
+    }
+
+    // Tier 2: Prefix-pruned, parallel edge extraction over `first_bad..num_units` into a
+    // flat CSR graph, followed by deterministic `BinaryHeap<Reverse<u32>>` Kahn.
+    // Every unit `< first_bad` is guaranteed to emit first in exact order `0..first_bad`,
+    // so only edges `(dep -> u)` with `dep >= first_bad` and `u >= first_bad` affect order.
+    let active_len = num_units - first_bad;
+    let first_bad_u32 = first_bad as u32;
+    let prune_max_unit: &[u32] = if is_bottom_up { &max_unit } else { &[] };
+
+    let extract_chunk = |range: std::ops::Range<usize>| -> Vec<(u32, u32)> {
+        let mut pairs: Vec<(u32, u32)> = Vec::with_capacity(range.len() * 4);
+        let mut stack: Vec<ExprId> = Vec::with_capacity(64);
+        let mut seen: FxHashSet<u32> = FxHashSet::default();
+        let mut deps: Vec<u32> = Vec::with_capacity(32);
+
+        for u_idx in range {
+            let u_u32 = u_idx as u32;
+            stack.clear();
+            if seen.capacity() > 4_096 {
+                seen = FxHashSet::default();
+            } else {
+                seen.clear();
+            }
+            deps.clear();
+
+            let add_opt = |opt: Option<NameId>, deps: &mut Vec<u32>| {
+                if let Some(n) = opt {
+                    let enc = unit_of_name.get(n.0 as usize).copied().unwrap_or(0);
+                    if enc != 0 {
+                        let dep = enc - 1;
+                        if dep >= first_bad_u32 && dep != u_u32 {
+                            deps.push(dep);
+                        }
+                    }
+                }
+            };
+
+            match units[u_idx] {
+                UnitSpan::Single(d_idx) => match &arena.decls[d_idx as usize] {
+                    Decl::Axiom { ty, is_unsafe, .. } => {
+                        if !*is_unsafe {
+                            stack.push(*ty);
+                        }
+                    }
+                    decl @ Decl::Definition {
+                        ty, val, safety, ..
+                    } => match safety {
+                        DefinitionSafety::Safe => stack.extend([*ty, *val]),
+                        DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
+                            stack.extend([*ty, *val]);
+                        }
+                        DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
+                    },
+                    Decl::Opaque {
+                        ty, val, is_unsafe, ..
+                    } => {
+                        if !*is_unsafe {
+                            stack.extend([*ty, *val]);
+                        }
+                    }
+                    Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
+                    Decl::Quot { ty, kind, .. } => {
+                        stack.push(*ty);
+                        add_opt(wk.eq, &mut deps);
+                        let rank = match kind {
+                            QuotKind::Type => 0,
+                            QuotKind::Ctor => 1,
+                            QuotKind::Lift => 2,
+                            QuotKind::Ind => 3,
+                        };
+                        for &prev in quot_units[..rank].iter().flatten() {
+                            if prev >= first_bad_u32 && prev != u_u32 {
+                                deps.push(prev);
+                            }
+                        }
+                    }
+                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+                },
+                UnitSpan::Block(span) => {
+                    let mut any_unsafe = false;
+                    for d in span.types_start..span.recs_end {
+                        match &arena.decls[d as usize] {
+                            Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
+                            Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
+                            Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
+                            Decl::Axiom { .. }
+                            | Decl::Definition { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. }
+                            | Decl::Quot { .. }
+                            | Decl::Inductive(_)
+                            | Decl::Constructor(_)
+                            | Decl::Recursor(_) => {}
+                        }
+                    }
+                    if !any_unsafe {
+                        for d in span.types_start..span.recs_end {
+                            match &arena.decls[d as usize] {
+                                Decl::Inductive(i) => stack.push(i.ty),
+                                Decl::Constructor(c) => stack.push(c.ty),
+                                Decl::Recursor(r) => {
+                                    stack.push(r.ty);
+                                    stack.extend(r.rules.iter().map(|rule| rule.rhs));
+                                }
+                                Decl::Axiom { .. }
+                                | Decl::Definition { .. }
+                                | Decl::Theorem { .. }
+                                | Decl::Opaque { .. }
+                                | Decl::Quot { .. } => {}
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut saw_lit_nat = false;
+            let mut saw_lit_str = false;
+            let mut saw_nat_cmp = false;
+
+            while let Some(eid) = stack.pop() {
+                let idx = eid.0 as usize;
+                if idx >= n_exprs {
+                    continue;
+                }
+                if !prune_max_unit.is_empty() && prune_max_unit[idx] <= first_bad_u32 {
+                    continue;
+                }
+                if !seen.insert(eid.0) {
+                    continue;
+                }
+                let e = arena.expr_hot[idx];
+                match e.tag {
+                    ExprTag::Const => {
+                        let enc = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                        if enc != 0 {
+                            let dep = enc - 1;
+                            if dep >= first_bad_u32 && dep != u_u32 {
+                                deps.push(dep);
+                            }
+                        }
+                        if Some(NameId(e.a)) == wk.nat_beq || Some(NameId(e.a)) == wk.nat_ble {
+                            saw_nat_cmp = true;
+                        }
+                    }
+                    ExprTag::Proj => {
+                        let enc = unit_of_name.get(e.a as usize).copied().unwrap_or(0);
+                        if enc != 0 {
+                            let dep = enc - 1;
+                            if dep >= first_bad_u32 && dep != u_u32 {
+                                deps.push(dep);
+                            }
+                        }
+                        stack.push(ExprId(e.c));
+                    }
+                    ExprTag::MData => stack.push(ExprId(e.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        stack.extend([ExprId(e.a), ExprId(e.b)]);
+                    }
+                    ExprTag::LetE => stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]),
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
+                    ExprTag::Sort | ExprTag::BVar | ExprTag::FVar => {}
+                }
+            }
+
+            if saw_lit_nat {
+                add_opt(wk.nat, &mut deps);
+            }
+            if saw_lit_str {
+                add_opt(wk.string, &mut deps);
+                add_opt(wk.string_of_list, &mut deps);
+                add_opt(wk.string_mk, &mut deps);
+                add_opt(wk.list, &mut deps);
+                add_opt(wk.char_, &mut deps);
+                add_opt(wk.char_of_nat, &mut deps);
+                add_opt(wk.nat, &mut deps);
+            }
+            if saw_nat_cmp {
+                add_opt(wk.bool_, &mut deps);
+            }
+
+            if !deps.is_empty() {
+                deps.sort_unstable();
+                deps.dedup();
+                for &dep in &deps {
+                    pairs.push((dep - first_bad_u32, u_u32 - first_bad_u32));
+                }
+            }
+        }
+        pairs
+    };
+
+    #[cfg(feature = "native-io")]
+    let edge_chunks: Vec<Vec<(u32, u32)>> = {
+        let hw = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(16);
+        if hw > 1 && active_len >= 2048 {
+            let chunk_size = active_len.div_ceil(hw);
+            std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(hw);
+                let mut lo = first_bad;
+                while lo < num_units {
+                    let hi = (lo + chunk_size).min(num_units);
+                    let f = &extract_chunk;
+                    handles.push(scope.spawn(move || f(lo..hi)));
+                    lo = hi;
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("topo_sort edge worker panicked"))
+                    .collect()
+            })
+        } else {
+            vec![extract_chunk(first_bad..num_units)]
+        }
+    };
+    #[cfg(not(feature = "native-io"))]
+    let edge_chunks: Vec<Vec<(u32, u32)>> = vec![extract_chunk(first_bad..num_units)];
+
+    // Build flat CSR adjacency (`offsets` + `edges`) + `in_deg` over `0..active_len`.
+    let mut out_deg: Vec<u32> = vec![0u32; active_len];
+    let mut in_deg: Vec<u32> = vec![0u32; active_len];
+    let mut total_edges = 0usize;
+    for chunk in &edge_chunks {
+        total_edges += chunk.len();
+        for &(dep_rel, u_rel) in chunk {
+            out_deg[dep_rel as usize] += 1;
+            in_deg[u_rel as usize] += 1;
+        }
+    }
+    let mut offsets: Vec<u32> = Vec::with_capacity(active_len + 1);
+    let mut acc = 0u32;
+    for &d in &out_deg {
+        offsets.push(acc);
+        acc += d;
+    }
+    offsets.push(acc);
+    let mut cursor = offsets[..active_len].to_vec();
+    let mut edges: Vec<u32> = vec![0u32; total_edges];
+    for chunk in edge_chunks {
+        for (dep_rel, u_rel) in chunk {
+            let pos = cursor[dep_rel as usize] as usize;
+            edges[pos] = u_rel;
+            cursor[dep_rel as usize] += 1;
+        }
+    }
+    drop(out_deg);
+    drop(cursor);
+    drop(max_unit);
+    drop(unit_of_name);
+
+    let mut ready: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    for (rel, &deg) in in_deg.iter().enumerate() {
         if deg == 0 {
-            ready.push(Reverse(u_idx));
+            ready.push(Reverse(rel as u32));
         }
     }
 
     let mut emit_order: Vec<usize> = Vec::with_capacity(num_units);
-    let mut emitted = vec![false; num_units];
-    while let Some(Reverse(u_idx)) = ready.pop() {
-        emitted[u_idx] = true;
+    for u_idx in 0..first_bad {
         emit_order.push(u_idx);
-        for &v in &succs[u_idx] {
-            in_deg[v] -= 1;
-            if in_deg[v] == 0 {
-                ready.push(Reverse(v));
+    }
+    let mut emitted = vec![false; active_len];
+    while let Some(Reverse(rel)) = ready.pop() {
+        let r = rel as usize;
+        emitted[r] = true;
+        emit_order.push(first_bad + r);
+        let lo = offsets[r] as usize;
+        let hi = offsets[r + 1] as usize;
+        for &v_rel in &edges[lo..hi] {
+            let vi = v_rel as usize;
+            in_deg[vi] -= 1;
+            if in_deg[vi] == 0 {
+                ready.push(Reverse(v_rel));
             }
         }
     }
-    for (u_idx, &was_emitted) in emitted.iter().enumerate() {
+    for (rel, &was_emitted) in emitted.iter().enumerate() {
         if !was_emitted {
-            emit_order.push(u_idx);
+            emit_order.push(first_bad + rel);
         }
     }
 

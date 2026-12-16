@@ -1320,10 +1320,10 @@ impl GlobalArena {
         shrink_vec(&mut self.decl_meta);
     }
 
-    /// Finalize a one-shot read-only arena before typechecking: reclaim geometric-growth
-    /// vector slack and drop `level_table` (which is never queried after parsing).
+    /// Finalize a one-shot read-only arena before typechecking: drop `level_table`
+    /// (never queried after parsing) without triggering multi-GB serial `realloc`/`memcpy`
+    /// shrink stalls on large `.olean` closures.
     pub fn finalize_readonly(&mut self) {
-        self.shrink_excess_capacity();
         self.level_table.drop_storage();
     }
 

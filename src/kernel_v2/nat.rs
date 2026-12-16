@@ -502,15 +502,25 @@ impl Check<'_> {
                         return Ok(Some(res));
                     }
                 }
-                // `Nat.add a b` is structurally recursive on `b`: when `a` is not a pure
-                // literal/arithmetic term and `b` is a small pure literal (`<= 16`), prefer
-                // lazy delta unfolding so `whnf` never strictly forces an expensive `a`.
-                if op == NatOp::Add && !self.is_pure_nat_val(a) && self.is_pure_nat_val(b) {
-                    if let Some(y) = self.number(b)? {
-                        if matches!(self.node(y), Val::Small(k) if k <= 16) {
-                            return Ok(None);
-                        }
+                // `Nat.add a b` is structurally recursive on `b`: when `a` is not already
+                // a concrete literal, evaluate `b` first (matching Lean's recursion order).
+                // If `b` reduces to a small literal (`<= 8`) and `a` is not a pure arithmetic
+                // term, defer to lazy delta unfolding so `whnf` never forces an expensive `a`.
+                if op == NatOp::Add
+                    && !self.is_nat_lit(a)
+                    && self.top(a) == 0
+                    && self.top(b) == 0
+                {
+                    let Some(y) = self.number(b)? else {
+                        return Ok(None);
+                    };
+                    if matches!(self.node(y), Val::Small(k) if k <= 8) && !self.is_pure_nat_val(a) {
+                        return Ok(None);
                     }
+                    let Some(x) = self.number(a)? else {
+                        return Ok(None);
+                    };
+                    return Ok(Some(self.binary_nat(op, x, y)?));
                 }
                 let Some(x) = self.number(a)? else {
                     return Ok(None);
@@ -546,6 +556,48 @@ impl Check<'_> {
         }
         self.decl(name)?;
         Ok(self.v(Val::Const(name, us)))
+    }
+
+    /// O(1) check whether `v` is already a concrete `Nat` literal (`Small`, `Big`, or `Nat.zero`).
+    #[inline]
+    pub(crate) fn is_nat_lit(&self, mut v: V) -> bool {
+        while let Val::Let(_, _, b) = self.node(v) {
+            v = b;
+        }
+        match self.node(v) {
+            Val::Small(_) | Val::Big(_) => true,
+            Val::Const(n, 0) => n == self.prim.zero && n != 0,
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Str(_) => false,
+        }
+    }
+
+    /// True iff `reduce_nat(term)` is safe to run before delta unfolding when comparing
+    /// `term` against `other`:
+    /// - If `other` is already a `Nat` literal, always allow `reduce_nat`.
+    /// - For `Nat.succ x`, avoid forcing an unreduced non-literal `x` prematurely when
+    ///   `other` is not a literal (structural `Nat.succ` peeling or delta on `other` is cheaper).
+    /// - All binary `NatOp`s (`Nat.add`/`mul`/`pow`/`div`/`beq`/...) run `reduce_nat`
+    ///   directly (with `reduce_nat` itself deferring small-RHS `Nat.add` on non-pure LHS).
+    #[inline]
+    pub(crate) fn allow_reduce_nat(&self, term: V, other: V) -> bool {
+        if self.is_nat_lit(other) {
+            return true;
+        }
+        let Val::App(f, _, len) = self.node(term) else {
+            return true;
+        };
+        if len == 1 && matches!(self.node(f), Val::Const(n, 0) if n == self.prim.succ && n != 0) {
+            return self.is_nat_lit(self.slice(term)[0]);
+        }
+        true
     }
 
     /// Returns `true` if `v` is a closed numeric/struct literal or non-recursive arithmetic
@@ -753,25 +805,6 @@ impl Check<'_> {
             }
         }
         true
-    }
-
-    /// True iff all operands of a `Nat.succ` or binary `NatOp` application are pure
-    /// non-recursive numeric expressions safe to evaluate before delta-unfolding.
-    #[inline]
-    pub(crate) fn is_pure_nat_operands(&self, v: V) -> bool {
-        let Val::App(f, _, len) = self.node(v) else {
-            return false;
-        };
-        match (self.node(f), len) {
-            (Val::Const(n, 0), 1) if n == self.prim.succ && n != 0 => {
-                self.is_pure_nat_val(self.slice(v)[0])
-            }
-            (Val::Const(n, 0), 2) if self.prim.ops.contains_key(&n) => {
-                let args = self.slice(v);
-                self.is_pure_nat_val(args[0]) && self.is_pure_nat_val(args[1])
-            }
-            _ => false,
-        }
     }
 
     pub(crate) fn expand_literal(&mut self, v: V) -> R<V> {

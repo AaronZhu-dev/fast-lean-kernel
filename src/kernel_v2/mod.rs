@@ -348,23 +348,23 @@ impl Heap {
             return;
         }
         self.env.clear();
-        if self.env.capacity() > 32_768 {
-            self.env.shrink_to(4_096);
+        if self.env.capacity() > 131_072 {
+            self.env.shrink_to(16_384);
         }
         self.val.clear();
-        if self.val.capacity() > 65_536 {
-            self.val.shrink_to(8_192);
+        if self.val.capacity() > 262_144 {
+            self.val.shrink_to(32_768);
         }
         self.memo.clear();
-        if self.memo.capacity() > 65_536 {
-            self.memo.shrink_to(8_192);
+        if self.memo.capacity() > 262_144 {
+            self.memo.shrink_to(32_768);
         }
         self.args.clear();
-        if self.args.capacity() > 131_072 {
-            self.args.shrink_to(16_384);
+        if self.args.capacity() > 262_144 {
+            self.args.shrink_to(32_768);
         }
-        self.ids.clear_and_shrink(65_536);
-        self.eids.clear_and_shrink(65_536);
+        self.ids.clear_and_shrink(262_144);
+        self.eids.clear_and_shrink(262_144);
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -1967,7 +1967,8 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
         ..CheckStats::default()
     };
     let setup_start = Timer::now();
-    let owned = match OwnedProgram::from_arena(arena, config.policy) {
+    let workers = resolve_threads(config.num_threads);
+    let owned = match OwnedProgram::from_arena(arena, config.policy, workers) {
         Ok(p) => p,
         Err(err) => {
             stats.dag_time = setup_start.elapsed();
@@ -1997,7 +1998,6 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
     let check_start = Timer::now();
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
-    let workers = resolve_threads(config.num_threads);
 
     let checked_res: R<usize> = (|| {
         let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;

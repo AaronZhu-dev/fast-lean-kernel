@@ -11,6 +11,8 @@ use std::borrow::Cow;
 use std::ops::Deref;
 
 use num_bigint::BigUint;
+#[cfg(feature = "native-io")]
+use rustc_hash::FxHashMap;
 use rustc_hash::FxHashSet;
 
 use super::index::{fold, mix, Index};
@@ -94,12 +96,14 @@ pub(crate) struct ListsCheckpoint {
 }
 
 /// Deduplicated flat pool of `u32` slices (used for universe parameter/argument lists).
-/// List ID `0` is always the empty slice `&[]`.
+/// List ID `0` is always the empty slice `&[]`. When `reserved_singletons > 0`, IDs
+/// `1..=reserved_singletons` directly encode `&[x]` as `x + 1` with zero hashing.
 #[derive(Default)]
 pub(crate) struct Lists {
     items: Vec<u32>,
     spans: Vec<(u32, u32)>,
     index: Index,
+    reserved_singletons: usize,
 }
 
 impl Lists {
@@ -107,6 +111,23 @@ impl Lists {
         let mut s = Self::default();
         s.spans.push((0, 0));
         s
+    }
+
+    pub(crate) fn with_singletons(count: usize) -> Self {
+        let count = count.min((1 << 24) - 1);
+        let mut items = Vec::with_capacity(count);
+        let mut spans = Vec::with_capacity(count + 1);
+        spans.push((0, 0));
+        for i in 0..count as u32 {
+            items.push(i);
+            spans.push((i, 1));
+        }
+        Self {
+            items,
+            spans,
+            index: Index::default(),
+            reserved_singletons: count,
+        }
     }
 
     #[inline(always)]
@@ -119,6 +140,9 @@ impl Lists {
     pub(crate) fn intern(&mut self, slice: &[u32]) -> List {
         if slice.is_empty() {
             return 0;
+        }
+        if slice.len() == 1 && (slice[0] as usize) < self.reserved_singletons {
+            return slice[0] + 1;
         }
         let mut h = slice.len() as u32;
         for &x in slice {
@@ -163,7 +187,8 @@ impl Lists {
         self.index.drop_storage();
         let items = &self.items;
         let spans = &self.spans;
-        for id in 1..spans.len() {
+        let start_id = 1 + self.reserved_singletons;
+        for id in start_id..spans.len() {
             let (st, ln) = spans[id];
             let slice = &items[st as usize..][..ln as usize];
             let mut h = slice.len() as u32;
@@ -431,7 +456,11 @@ fn check_decl_root_expr(
             ),
         ));
     }
-    strip_mdata(arena, expr.0)
+    if hot.tag == ExprTag::MData {
+        strip_mdata(arena, expr.0)
+    } else {
+        Ok(expr.0)
+    }
 }
 
 fn is_decl_unsafe(decl: &Decl) -> bool {
@@ -653,12 +682,31 @@ impl OwnedProgram {
         }
     }
 
-    pub(crate) fn from_arena(arena: &GlobalArena, policy: CheckPolicy) -> R<Self> {
+    pub(crate) fn from_arena(arena: &GlobalArena, policy: CheckPolicy, workers: usize) -> R<Self> {
         let mut owned = Self::new();
-        owned.exprs.reserve(arena.expr_hot.len());
+        owned.lists = Lists::with_singletons(arena.levels.len());
         owned.decls.reserve(arena.decls.len());
         owned.groups.reserve(arena.decls.len());
-        owned.sync_exprs(arena)?;
+        owned.inds.reserve(arena.inductive_blocks.len());
+        owned.recs.reserve(arena.inductive_blocks.len());
+        owned.ctors.reserve(arena.inductive_blocks.len() * 2);
+
+        #[cfg(feature = "native-io")]
+        {
+            if workers > 1 && arena.expr_hot.len() >= 65_536 {
+                owned.translate_exprs_parallel(arena, workers)?;
+            } else {
+                owned.exprs.reserve(arena.expr_hot.len());
+                owned.sync_exprs(arena)?;
+            }
+        }
+        #[cfg(not(feature = "native-io"))]
+        {
+            let _ = workers;
+            owned.exprs.reserve(arena.expr_hot.len());
+            owned.sync_exprs(arena)?;
+        }
+
         let _ = owned.sync_decls(arena, 0, policy)?;
         if owned.first_decline.is_none() && !arena.extra_theorems.is_empty() {
             owned.extra_theorems.reserve(arena.extra_theorems.len());
@@ -673,11 +721,403 @@ impl OwnedProgram {
         Ok(owned)
     }
 
-    pub(crate) fn sync_exprs(&mut self, arena: &GlobalArena) -> R<()> {
-        if arena.expr_hot.len() >= MAX_28BIT {
+    #[cfg(feature = "native-io")]
+    fn translate_exprs_parallel(&mut self, arena: &GlobalArena, workers: usize) -> R<()> {
+        let n = arena.expr_hot.len();
+        if n >= MAX_28BIT {
             return Err(V2Error::declined(format!(
-                "expression count {} exceeds 28-bit index limit",
-                arena.expr_hot.len()
+                "expression count {n} exceeds 28-bit index limit"
+            )));
+        }
+        if arena.names.len() >= MAX_28BIT {
+            return Err(V2Error::declined(format!(
+                "name count {} exceeds 28-bit index limit",
+                arena.names.len()
+            )));
+        }
+        let n_u32 = n as u32;
+        let num_levels = arena.levels.len();
+        let num_bignats = arena.cold_bignats.len();
+        let num_strings = arena.cold_strings.len();
+        let reserved_singletons = self.lists.reserved_singletons;
+
+        // Allocate via OS zero-page CoW so page faults happen in parallel across workers.
+        let mut exprs = vec![SrcExpr(0, 0); n];
+        let eff = workers.min(16).min(n / 16_384).max(1);
+        let chunk_len = n.div_ceil(eff);
+
+        struct ChunkOut {
+            lets: Vec<(E, E)>,
+            let_pos: Vec<u32>,
+            projs: Vec<(Name, u32)>,
+            proj_pos: Vec<u32>,
+            nat64s: Vec<u64>,
+            nat64_pos: Vec<u32>,
+            lists: Lists,
+            const2_pos: Vec<(u32, List)>,
+            mdata_pos: Vec<u32>,
+        }
+
+        let chunks_res: R<Vec<ChunkOut>> = std::thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(eff);
+            for (chunk_i, (hot_slice, out_slice)) in arena
+                .expr_hot
+                .chunks(chunk_len)
+                .zip(exprs.chunks_mut(chunk_len))
+                .enumerate()
+            {
+                let base_idx = chunk_i * chunk_len;
+                let cold_levels = &arena.cold_levels;
+                handles.push(scope.spawn(move || -> R<ChunkOut> {
+                    let mut out = ChunkOut {
+                        lets: Vec::new(),
+                        let_pos: Vec::new(),
+                        projs: Vec::new(),
+                        proj_pos: Vec::new(),
+                        nat64s: Vec::new(),
+                        nat64_pos: Vec::new(),
+                        lists: Lists::new(),
+                        const2_pos: Vec::new(),
+                        mdata_pos: Vec::new(),
+                    };
+                    let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+
+                    for (off, (&hot, dst)) in hot_slice.iter().zip(out_slice.iter_mut()).enumerate()
+                    {
+                        let idx = base_idx + off;
+                        *dst = match hot.tag {
+                            ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
+                            ExprTag::Sort => {
+                                if (hot.a as usize) >= num_levels {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_LEVEL",
+                                        format!("LevelId({}) out of bounds in expr {idx}", hot.a),
+                                    ));
+                                }
+                                SrcExpr::new(TAG_SORT, 0, hot.a)
+                            }
+                            ExprTag::Const => {
+                                let list_id = if hot.c == 0 {
+                                    0
+                                } else if hot.c == 1 {
+                                    let Some(&lid) = cold_levels.get(hot.b as usize) else {
+                                        return Err(V2Error::invalid(
+                                            "INVALID_LEVEL_SLICE",
+                                            format!("Const level slice out of bounds in expr {idx}"),
+                                        ));
+                                    };
+                                    if (lid.0 as usize) >= num_levels {
+                                        return Err(V2Error::invalid(
+                                            "INVALID_LEVEL",
+                                            format!(
+                                                "LevelId({}) out of bounds in Const expr {idx}",
+                                                lid.0
+                                            ),
+                                        ));
+                                    }
+                                    if (lid.0 as usize) < reserved_singletons {
+                                        lid.0 + 1
+                                    } else {
+                                        let local_id = out.lists.intern(&[lid.0]);
+                                        out.const2_pos.push((off as u32, local_id));
+                                        0
+                                    }
+                                } else {
+                                    let ls = hot.b as usize;
+                                    let le = ls.saturating_add(hot.c as usize);
+                                    let Some(slice) = cold_levels.get(ls..le) else {
+                                        return Err(V2Error::invalid(
+                                            "INVALID_LEVEL_SLICE",
+                                            format!("Const level slice out of bounds in expr {idx}"),
+                                        ));
+                                    };
+                                    lvl_buf.clear();
+                                    for &lid in slice {
+                                        if (lid.0 as usize) >= num_levels {
+                                            return Err(V2Error::invalid(
+                                                "INVALID_LEVEL",
+                                                format!(
+                                                    "LevelId({}) out of bounds in Const expr {idx}",
+                                                    lid.0
+                                                ),
+                                            ));
+                                        }
+                                        lvl_buf.push(lid.0);
+                                    }
+                                    let local_id = out.lists.intern(&lvl_buf);
+                                    out.const2_pos.push((off as u32, local_id));
+                                    0
+                                };
+                                SrcExpr::new(TAG_CONST, hot.a, list_id)
+                            }
+                            ExprTag::App => {
+                                if hot.a >= n_u32 || hot.b >= n_u32 {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("App child out of bounds in expr {idx}"),
+                                    ));
+                                }
+                                SrcExpr::new(TAG_APP, hot.a, hot.b)
+                            }
+                            ExprTag::Lam => {
+                                if hot.a >= n_u32 || hot.b >= n_u32 {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("Lam child out of bounds in expr {idx}"),
+                                    ));
+                                }
+                                SrcExpr::new(TAG_LAM, hot.a, hot.b)
+                            }
+                            ExprTag::ForallE => {
+                                if hot.a >= n_u32 || hot.b >= n_u32 {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("ForallE child out of bounds in expr {idx}"),
+                                    ));
+                                }
+                                SrcExpr::new(TAG_PI, hot.a, hot.b)
+                            }
+                            ExprTag::LetE => {
+                                if hot.a >= n_u32 || hot.b >= n_u32 || hot.c >= n_u32 {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("LetE child out of bounds in expr {idx}"),
+                                    ));
+                                }
+                                let local_idx = out.lets.len() as u32;
+                                out.lets.push((hot.a, hot.b));
+                                out.let_pos.push(off as u32);
+                                SrcExpr::new(TAG_LET, local_idx, hot.c)
+                            }
+                            ExprTag::LitNat => {
+                                if hot.c == 0 {
+                                    if hot.b == 0 {
+                                        SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
+                                    } else {
+                                        let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
+                                        let local_idx = out.nat64s.len() as u32;
+                                        out.nat64s.push(v);
+                                        out.nat64_pos.push(off as u32);
+                                        SrcExpr::new(TAG_NAT, NAT_TABLE_U64, local_idx)
+                                    }
+                                } else {
+                                    let big_idx = hot.c - 1;
+                                    if (big_idx as usize) >= num_bignats {
+                                        return Err(V2Error::invalid(
+                                            "INVALID_BIGNAT",
+                                            format!("cold_bignats index {big_idx} out of bounds"),
+                                        ));
+                                    }
+                                    SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
+                                }
+                            }
+                            ExprTag::LitStr => {
+                                if (hot.a as usize) >= num_strings {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_STRING",
+                                        format!("cold_strings index {} out of bounds", hot.a),
+                                    ));
+                                }
+                                SrcExpr::new(TAG_STR, 0, hot.a)
+                            }
+                            ExprTag::Proj => {
+                                if hot.c >= n_u32 {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_EXPR",
+                                        format!("Proj child out of bounds in expr {idx}"),
+                                    ));
+                                }
+                                let local_idx = out.projs.len() as u32;
+                                out.projs.push((hot.a, hot.b));
+                                out.proj_pos.push(off as u32);
+                                SrcExpr::new(TAG_PROJ, local_idx, hot.c)
+                            }
+                            ExprTag::MData => {
+                                out.mdata_pos.push(idx as u32);
+                                SrcExpr::new(TAG_INVALID, 0, 0)
+                            }
+                            ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
+                        };
+                    }
+                    Ok(out)
+                }));
+            }
+            let mut results = Vec::with_capacity(handles.len());
+            for h in handles {
+                results.push(
+                    h.join()
+                        .unwrap_or_else(|_| Err(V2Error::declined("ProgramView worker panicked")))?,
+                );
+            }
+            Ok(results)
+        });
+        let chunks = chunks_res?;
+
+        // Merge tiny per-chunk auxiliary tables and compute prefix offsets + list remaps.
+        let total_lets: usize = chunks.iter().map(|c| c.lets.len()).sum();
+        let total_projs: usize = chunks.iter().map(|c| c.projs.len()).sum();
+        let total_nat64s: usize = chunks.iter().map(|c| c.nat64s.len()).sum();
+        if total_lets >= MAX_28BIT {
+            return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
+        }
+        if total_projs >= MAX_28BIT {
+            return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
+        }
+
+        self.lets.reserve(total_lets);
+        self.projs.reserve(total_projs);
+        self.nat64s.reserve(total_nat64s);
+
+        struct PatchInfo {
+            let_base: u32,
+            proj_base: u32,
+            nat64_base: u32,
+            list_remap: Vec<List>,
+        }
+        let mut patches = Vec::with_capacity(chunks.len());
+        let mut all_mdata: Vec<u32> = Vec::new();
+
+        for chunk in &chunks {
+            let let_base = self.lets.len() as u32;
+            let proj_base = self.projs.len() as u32;
+            let nat64_base = self.nat64s.len() as u32;
+            self.lets.extend_from_slice(&chunk.lets);
+            self.projs.extend_from_slice(&chunk.projs);
+            self.nat64s.extend_from_slice(&chunk.nat64s);
+
+            let mut list_remap = Vec::with_capacity(chunk.lists.spans.len());
+            list_remap.push(0);
+            for lid in 1..chunk.lists.spans.len() {
+                let global_id = self.lists.intern(chunk.lists.get(lid as List));
+                list_remap.push(global_id);
+            }
+            patches.push(PatchInfo {
+                let_base,
+                proj_base,
+                nat64_base,
+                list_remap,
+            });
+            all_mdata.extend_from_slice(&chunk.mdata_pos);
+        }
+
+        // Resolve `MData` nodes into a compact 1-bit bitset + sparse target map so parents
+        // pointing at `MData` can be canonically rewritten in parallel with zero random DRAM reads.
+        let mut is_mdata: Vec<u64> = Vec::new();
+        let mut mdata_target: FxHashMap<u32, u32> = FxHashMap::default();
+        if !all_mdata.is_empty() {
+            is_mdata.resize(n.div_ceil(64), 0);
+            mdata_target.reserve(all_mdata.len());
+            for &idx in &all_mdata {
+                let inner = strip_mdata(arena, idx)?;
+                is_mdata[(idx as usize) >> 6] |= 1u64 << (idx & 63);
+                mdata_target.insert(idx, inner);
+            }
+        }
+        let has_mdata = !all_mdata.is_empty();
+        let is_mdata_ref = &is_mdata;
+        let mdata_target_ref = &mdata_target;
+
+        // Parallel sparse patch of relocated auxiliary indices + canonical MData child rewrite.
+        std::thread::scope(|scope| {
+            for ((out_slice, chunk), patch) in exprs
+                .chunks_mut(chunk_len)
+                .zip(chunks.iter())
+                .zip(patches.iter())
+            {
+                if !has_mdata
+                    && patch.let_base == 0
+                    && patch.proj_base == 0
+                    && patch.nat64_base == 0
+                    && chunk.const2_pos.is_empty()
+                {
+                    continue;
+                }
+                scope.spawn(move || {
+                    if patch.let_base != 0 {
+                        for &off in &chunk.let_pos {
+                            let cur = out_slice[off as usize];
+                            out_slice[off as usize] =
+                                SrcExpr::new(TAG_LET, cur.a() + patch.let_base, cur.b());
+                        }
+                    }
+                    if patch.proj_base != 0 {
+                        for &off in &chunk.proj_pos {
+                            let cur = out_slice[off as usize];
+                            out_slice[off as usize] =
+                                SrcExpr::new(TAG_PROJ, cur.a() + patch.proj_base, cur.b());
+                        }
+                    }
+                    if patch.nat64_base != 0 {
+                        for &off in &chunk.nat64_pos {
+                            let cur = out_slice[off as usize];
+                            out_slice[off as usize] = SrcExpr::new(
+                                TAG_NAT,
+                                NAT_TABLE_U64,
+                                cur.b() + patch.nat64_base,
+                            );
+                        }
+                    }
+                    for &(off, local_id) in &chunk.const2_pos {
+                        let cur = out_slice[off as usize];
+                        let gid = patch.list_remap[local_id as usize];
+                        out_slice[off as usize] = SrcExpr::new(TAG_CONST, cur.a(), gid);
+                    }
+                    if has_mdata {
+                        let resolve = |id: u32| -> u32 {
+                            if (is_mdata_ref[(id as usize) >> 6] & (1u64 << (id & 63))) != 0 {
+                                mdata_target_ref[&id]
+                            } else {
+                                id
+                            }
+                        };
+                        for cur in out_slice.iter_mut() {
+                            match cur.tag() {
+                                TAG_APP | TAG_LAM | TAG_PI => {
+                                    let a = resolve(cur.a());
+                                    let b = resolve(cur.b());
+                                    if a != cur.a() || b != cur.b() {
+                                        *cur = SrcExpr::new(cur.tag(), a, b);
+                                    }
+                                }
+                                TAG_LET | TAG_PROJ => {
+                                    let b = resolve(cur.b());
+                                    if b != cur.b() {
+                                        *cur = SrcExpr::new(cur.tag(), cur.a(), b);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        if has_mdata {
+            for (ty, val) in &mut self.lets {
+                if (is_mdata[(*ty as usize) >> 6] & (1u64 << (*ty & 63))) != 0 {
+                    *ty = mdata_target[ty];
+                }
+                if (is_mdata[(*val as usize) >> 6] & (1u64 << (*val & 63))) != 0 {
+                    *val = mdata_target[val];
+                }
+            }
+            for idx in all_mdata {
+                let inner = mdata_target[&idx];
+                exprs[idx as usize] = exprs[inner as usize];
+            }
+        }
+
+        self.exprs = exprs;
+        self.synced_exprs = n;
+        Ok(())
+    }
+
+    pub(crate) fn sync_exprs(&mut self, arena: &GlobalArena) -> R<()> {
+        let n = arena.expr_hot.len();
+        if n >= MAX_28BIT {
+            return Err(V2Error::declined(format!(
+                "expression count {n} exceeds 28-bit index limit"
             )));
         }
         if arena.names.len() >= MAX_28BIT {
@@ -687,20 +1127,19 @@ impl OwnedProgram {
             )));
         }
         let start = self.synced_exprs;
-        if start > arena.expr_hot.len() {
+        if start > n {
             return Err(V2Error::invalid(
                 "INVALID_EXPR_SYNC",
-                format!(
-                    "synced_exprs {start} exceeds arena expr count {}",
-                    arena.expr_hot.len()
-                ),
+                format!("synced_exprs {start} exceeds arena expr count {n}"),
             ));
         }
-        if start == arena.expr_hot.len() {
+        if start == n {
             return Ok(());
         }
 
-        let new_len = arena.expr_hot.len() - start;
+        let n_u32 = n as u32;
+        let new_len = n - start;
+        let let_start = self.lets.len();
         self.exprs.reserve(new_len);
         let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
         let mut mdata_indices: Vec<usize> = Vec::new();
@@ -721,6 +1160,20 @@ impl OwnedProgram {
                 ExprTag::Const => {
                     let list_id = if hot.c == 0 {
                         0
+                    } else if hot.c == 1 {
+                        let Some(&lid) = arena.cold_levels.get(hot.b as usize) else {
+                            return Err(V2Error::invalid(
+                                "INVALID_LEVEL_SLICE",
+                                format!("Const level slice out of bounds in expr {idx}"),
+                            ));
+                        };
+                        if (lid.0 as usize) >= arena.levels.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_LEVEL",
+                                format!("LevelId({}) out of bounds in Const expr {idx}", lid.0),
+                            ));
+                        }
+                        self.lists.intern(&[lid.0])
                     } else {
                         let ls = hot.b as usize;
                         let le = ls.saturating_add(hot.c as usize);
@@ -745,30 +1198,45 @@ impl OwnedProgram {
                     SrcExpr::new(TAG_CONST, hot.a, list_id)
                 }
                 ExprTag::App => {
-                    let f = strip_mdata(arena, hot.a)?;
-                    let x = strip_mdata(arena, hot.b)?;
-                    SrcExpr::new(TAG_APP, f, x)
+                    if hot.a >= n_u32 || hot.b >= n_u32 {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("App child out of bounds in expr {idx}"),
+                        ));
+                    }
+                    SrcExpr::new(TAG_APP, hot.a, hot.b)
                 }
                 ExprTag::Lam => {
-                    let d = strip_mdata(arena, hot.a)?;
-                    let b = strip_mdata(arena, hot.b)?;
-                    SrcExpr::new(TAG_LAM, d, b)
+                    if hot.a >= n_u32 || hot.b >= n_u32 {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("Lam child out of bounds in expr {idx}"),
+                        ));
+                    }
+                    SrcExpr::new(TAG_LAM, hot.a, hot.b)
                 }
                 ExprTag::ForallE => {
-                    let d = strip_mdata(arena, hot.a)?;
-                    let b = strip_mdata(arena, hot.b)?;
-                    SrcExpr::new(TAG_PI, d, b)
+                    if hot.a >= n_u32 || hot.b >= n_u32 {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("ForallE child out of bounds in expr {idx}"),
+                        ));
+                    }
+                    SrcExpr::new(TAG_PI, hot.a, hot.b)
                 }
                 ExprTag::LetE => {
-                    let ty = strip_mdata(arena, hot.a)?;
-                    let val = strip_mdata(arena, hot.b)?;
-                    let body = strip_mdata(arena, hot.c)?;
+                    if hot.a >= n_u32 || hot.b >= n_u32 || hot.c >= n_u32 {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("LetE child out of bounds in expr {idx}"),
+                        ));
+                    }
                     let let_idx = self.lets.len();
                     if let_idx >= MAX_28BIT {
                         return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
                     }
-                    self.lets.push((ty, val));
-                    SrcExpr::new(TAG_LET, let_idx as u32, body)
+                    self.lets.push((hot.a, hot.b));
+                    SrcExpr::new(TAG_LET, let_idx as u32, hot.c)
                 }
                 ExprTag::LitNat => {
                     if hot.c == 0 {
@@ -802,13 +1270,18 @@ impl OwnedProgram {
                     SrcExpr::new(TAG_STR, 0, hot.a)
                 }
                 ExprTag::Proj => {
-                    let s = strip_mdata(arena, hot.c)?;
+                    if hot.c >= n_u32 {
+                        return Err(V2Error::invalid(
+                            "INVALID_EXPR",
+                            format!("Proj child out of bounds in expr {idx}"),
+                        ));
+                    }
                     let proj_idx = self.projs.len();
                     if proj_idx >= MAX_28BIT {
                         return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
                     }
                     self.projs.push((hot.a, hot.b));
-                    SrcExpr::new(TAG_PROJ, proj_idx as u32, s)
+                    SrcExpr::new(TAG_PROJ, proj_idx as u32, hot.c)
                 }
                 ExprTag::MData => {
                     mdata_indices.push(idx);
@@ -819,13 +1292,45 @@ impl OwnedProgram {
             self.exprs.push(src);
         }
 
-        // Fill `MData` slots with their resolved inner `SrcExpr` in O(|MData|).
-        for idx in mdata_indices {
-            let inner = strip_mdata(arena, idx as u32)?;
-            self.exprs[idx] = self.exprs[inner as usize];
+        // Canonically rewrite children pointing to `MData` so `ExprId` pointer equality
+        // and `ValueCache` keys never fragment across `MData` wrappers.
+        if !mdata_indices.is_empty() || start > 0 {
+            let strip_if_mdata = |id: u32| -> R<u32> {
+                if arena.expr_hot[id as usize].tag == ExprTag::MData {
+                    strip_mdata(arena, id)
+                } else {
+                    Ok(id)
+                }
+            };
+            for cur in &mut self.exprs[start..n] {
+                match cur.tag() {
+                    TAG_APP | TAG_LAM | TAG_PI => {
+                        let a = strip_if_mdata(cur.a())?;
+                        let b = strip_if_mdata(cur.b())?;
+                        if a != cur.a() || b != cur.b() {
+                            *cur = SrcExpr::new(cur.tag(), a, b);
+                        }
+                    }
+                    TAG_LET | TAG_PROJ => {
+                        let b = strip_if_mdata(cur.b())?;
+                        if b != cur.b() {
+                            *cur = SrcExpr::new(cur.tag(), cur.a(), b);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            for (ty, val) in &mut self.lets[let_start..] {
+                *ty = strip_if_mdata(*ty)?;
+                *val = strip_if_mdata(*val)?;
+            }
+            for idx in mdata_indices {
+                let inner = strip_mdata(arena, idx as u32)?;
+                self.exprs[idx] = self.exprs[inner as usize];
+            }
         }
 
-        self.synced_exprs = arena.expr_hot.len();
+        self.synced_exprs = n;
         Ok(())
     }
 

@@ -37,7 +37,8 @@ const DATA0_TAG: u32 = 3 << 30;
 /// Marker bit inside `Cell::Evacuated(_, _, id)` indicating the full slot chain was evacuated.
 const COPIED_ALL: u32 = 1 << 31;
 
-const INITIAL_CELL_THRESHOLD: usize = 1 << 20;
+const INITIAL_CELL_THRESHOLD: usize = 1 << 17;
+const RAMP_CELL_THRESHOLD: usize = 1 << 20;
 const MAX_GC_GROWTH_STEP: usize = 4 << 20;
 const MAX_LIVE_CELLS: usize = 8_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
@@ -235,11 +236,11 @@ impl ComputeScratch {
 
     fn reset_and_shrink(&mut self) {
         self.cells.clear();
-        if self.cells.capacity() > 65_536 {
+        if self.cells.capacity() > 16_384 {
             self.cells = Vec::new();
         }
         self.packed.clear();
-        if self.packed.capacity() > 65_536 {
+        if self.packed.capacity() > 16_384 {
             self.packed = Vec::new();
         }
         self.bigs.clear();
@@ -247,11 +248,11 @@ impl ComputeScratch {
             self.bigs = Vec::new();
         }
         self.alt_cells.clear();
-        if self.alt_cells.capacity() > 65_536 {
+        if self.alt_cells.capacity() > 16_384 {
             self.alt_cells = Vec::new();
         }
         self.alt_packed.clear();
-        if self.alt_packed.capacity() > 65_536 {
+        if self.alt_packed.capacity() > 16_384 {
             self.alt_packed = Vec::new();
         }
         self.alt_bigs.clear();
@@ -1620,7 +1621,10 @@ impl<'a> Machine<'a> {
             return None;
         }
         let used = live_cells.max(self.s.packed.len());
-        self.threshold = (used + used.min(MAX_GC_GROWTH_STEP)).max(INITIAL_CELL_THRESHOLD);
+        // Ramp GC threshold smoothly from 128K -> 1M cells across GCs so normal `.olean`
+        // workers stay within ~2 MiB while heavy compute workloads avoid frequent GC cycles.
+        let ramped = self.threshold.saturating_mul(2).min(RAMP_CELL_THRESHOLD);
+        self.threshold = (used + used.min(MAX_GC_GROWTH_STEP)).max(ramped);
         self.byte_target = (self.big_bytes * 2).max(64 << 20);
         Some(new_ctrl)
     }

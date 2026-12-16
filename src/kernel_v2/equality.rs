@@ -366,7 +366,7 @@ impl Check<'_> {
     }
 
     #[inline]
-    fn arg_pair_cost(&self, x: V, y: V) -> u8 {
+    fn arg_pair_cost(&self, x: V, y: V, numeric_head: bool) -> u8 {
         if self.is_scalar(x) || self.is_scalar(y) {
             return 0;
         }
@@ -380,13 +380,15 @@ impl Check<'_> {
             }
             _ => {}
         }
-        let px = self.is_pure_nat_val(x);
-        let py = self.is_pure_nat_val(y);
-        if px && py {
-            return 1;
-        }
-        if px || py {
-            return 2;
+        if numeric_head || self.numeric(x) || self.numeric(y) {
+            let px = self.is_pure_nat_val(x);
+            let py = self.is_pure_nat_val(y);
+            if px && py {
+                return 1;
+            }
+            if px || py {
+                return 2;
+            }
         }
         if self.delta_height(x).is_none() && self.delta_height(y).is_none() {
             return 3;
@@ -420,50 +422,81 @@ impl Check<'_> {
             }
             return Ok(true);
         }
-        // Collect differing non-proof argument pairs and check cheaper/refutable ones first.
-        let mut inline_pairs = [(0u8, 0u32, 0u32); 8];
+        // Collect differing argument pairs in O(1) without calling `proof_argument` eagerly
+        // (avoids running `known_type`/`whnf` on trailing arguments when an earlier arg refutes).
+        let mut inline_pairs = [(0u32, 0u32); 8];
         let mut inline_len = 0usize;
-        let mut heap_pairs: Vec<(u8, V, V)> = Vec::new();
-        for i in 0..n {
-            let x = self.slice(a)[i];
-            let y = self.slice(b)[i];
-            if x == y || self.proof_argument(x)? {
-                continue;
-            }
-            let cost = self.arg_pair_cost(x, y);
-            if heap_pairs.is_empty() && inline_len < inline_pairs.len() {
-                inline_pairs[inline_len] = (cost, x, y);
-                inline_len += 1;
-            } else {
-                if heap_pairs.is_empty() {
-                    heap_pairs.reserve(n);
-                    heap_pairs.extend_from_slice(&inline_pairs[..inline_len]);
+        let mut heap_pairs: Vec<(V, V)> = Vec::new();
+        {
+            let sa = self.slice(a);
+            let sb = self.slice(b);
+            for i in 0..n {
+                let x = sa[i];
+                let y = sb[i];
+                if x == y {
+                    continue;
                 }
-                heap_pairs.push((cost, x, y));
+                if heap_pairs.is_empty() && inline_len < inline_pairs.len() {
+                    inline_pairs[inline_len] = (x, y);
+                    inline_len += 1;
+                } else {
+                    if heap_pairs.is_empty() {
+                        heap_pairs.reserve(n);
+                        heap_pairs.extend_from_slice(&inline_pairs[..inline_len]);
+                    }
+                    heap_pairs.push((x, y));
+                }
             }
         }
         if heap_pairs.is_empty() {
-            if inline_len >= 2 {
-                // Insertion sort on tiny inline slice (<= 8 elements).
+            if inline_len == 0 {
+                return Ok(true);
+            }
+            if inline_len == 1 {
+                let (x, y) = inline_pairs[0];
+                if !self.proof_argument(x)? && !self.eq(x, y)? {
+                    return Ok(false);
+                }
+                return Ok(true);
+            }
+            let numeric_head = self.numeric(a);
+            let mut scored = [(0u8, 0u32, 0u32); 8];
+            let mut needs_sort = false;
+            let mut prev_cost = 0u8;
+            for i in 0..inline_len {
+                let (x, y) = inline_pairs[i];
+                let cost = self.arg_pair_cost(x, y, numeric_head);
+                if i > 0 && cost < prev_cost {
+                    needs_sort = true;
+                }
+                prev_cost = cost;
+                scored[i] = (cost, x, y);
+            }
+            if needs_sort {
                 for i in 1..inline_len {
-                    let key = inline_pairs[i];
+                    let key = scored[i];
                     let mut j = i;
-                    while j > 0 && inline_pairs[j - 1].0 > key.0 {
-                        inline_pairs[j] = inline_pairs[j - 1];
+                    while j > 0 && scored[j - 1].0 > key.0 {
+                        scored[j] = scored[j - 1];
                         j -= 1;
                     }
-                    inline_pairs[j] = key;
+                    scored[j] = key;
                 }
             }
-            for &(_, x, y) in &inline_pairs[..inline_len] {
-                if !self.eq(x, y)? {
+            for &(_, x, y) in &scored[..inline_len] {
+                if !self.proof_argument(x)? && !self.eq(x, y)? {
                     return Ok(false);
                 }
             }
         } else {
-            heap_pairs.sort_by_key(|&(cost, _, _)| cost);
-            for (_, x, y) in heap_pairs {
-                if !self.eq(x, y)? {
+            let numeric_head = self.numeric(a);
+            let mut scored: Vec<(u8, V, V)> = heap_pairs
+                .into_iter()
+                .map(|(x, y)| (self.arg_pair_cost(x, y, numeric_head), x, y))
+                .collect();
+            scored.sort_by_key(|&(cost, _, _)| cost);
+            for (_, x, y) in scored {
+                if !self.proof_argument(x)? && !self.eq(x, y)? {
                     return Ok(false);
                 }
             }
@@ -705,7 +738,7 @@ impl Check<'_> {
             }
 
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-            if na && closed && self.is_pure_nat_operands(a) {
+            if na && closed && self.allow_reduce_nat(a, b) {
                 if let Some(v) = self.reduce_nat(a)? {
                     if v != a {
                         a = v;
@@ -713,7 +746,7 @@ impl Check<'_> {
                     }
                 }
             }
-            if nb && closed && self.is_pure_nat_operands(b) {
+            if nb && closed && self.allow_reduce_nat(b, a) {
                 if let Some(v) = self.reduce_nat(b)? {
                     if v != b {
                         b = v;
@@ -1052,7 +1085,7 @@ impl Check<'_> {
                             continue 'compare;
                         }
                         let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-                        if na && closed && self.is_pure_nat_operands(a) {
+                        if na && closed && self.allow_reduce_nat(a, b) {
                             if let Some(v) = self.reduce_nat(a)? {
                                 if v != a {
                                     a = v;
@@ -1060,7 +1093,7 @@ impl Check<'_> {
                                 }
                             }
                         }
-                        if nb && closed && self.is_pure_nat_operands(b) {
+                        if nb && closed && self.allow_reduce_nat(b, a) {
                             if let Some(v) = self.reduce_nat(b)? {
                                 if v != b {
                                     b = v;

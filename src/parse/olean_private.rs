@@ -396,8 +396,9 @@ fn load_parts(
     }
 
     if let Some(private) = private {
-        let (arena, constants, upgrades) =
+        let (mut arena, constants, upgrades) =
             lower_private_parts(&file.bytes, server.as_deref(), &private)?;
+        crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
@@ -408,7 +409,8 @@ fn load_parts(
                 .saturating_add(server.as_ref().map_or(0, |v| v.len() as u64)),
         })
     } else if let Some(server) = server {
-        let (arena, constants, upgrades) = lower_private_parts(&file.bytes, None, &server)?;
+        let (mut arena, constants, upgrades) = lower_private_parts(&file.bytes, None, &server)?;
+        crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants,
@@ -419,6 +421,7 @@ fn load_parts(
     } else {
         let mut arena = GlobalArena::new();
         let stats = load_olean_into_arena(&file.bytes, &mut arena)?;
+        crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
             arena,
             constants: stats.constants,
