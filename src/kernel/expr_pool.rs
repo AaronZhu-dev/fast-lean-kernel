@@ -1139,13 +1139,7 @@ impl<'a> ExprPool<'a> {
         c2: ExprId,
     ) -> ExprId {
         match hot.tag {
-            ExprTag::App => {
-                if c0.0 == hot.a && c1.0 == hot.b {
-                    orig
-                } else {
-                    self.mk_app(c0, c1)
-                }
-            }
+            ExprTag::App => unreachable!("application rebuilt by its own continuation"),
             ExprTag::Lam => {
                 if c0.0 == hot.a && c1.0 == hot.b {
                     orig
@@ -1853,13 +1847,22 @@ where
     }
 }
 
+// A reservation fits in the padding before the first expression ID.
+#[derive(Clone, Copy, Debug)]
+struct DepthSlot(u8);
+
+impl DepthSlot {
+    const SPILL: Self = Self(u8::MAX);
+}
+
 #[derive(Debug)]
+#[repr(u8)]
 enum DepthTask {
-    AppFn(ExprId, ExprId),
-    AppArg(ExprId, ExprId),
-    First(ExprId),
-    Second(ExprId, ExprId),
-    LetBody(ExprId, ExprId, ExprId),
+    AppFn(DepthSlot, ExprId, ExprId, ExprId),
+    AppArg(DepthSlot, ExprId, ExprId, ExprId),
+    First(DepthSlot, ExprId),
+    Second(DepthSlot, ExprId, ExprId),
+    LetBody(DepthSlot, ExprId, ExprId, ExprId),
 }
 
 // Keep the traversal specialized for each operation. Only closure
@@ -1870,33 +1873,34 @@ const SUBST_LEVELS: u8 = 2;
 const SUBST_CLOSURE: u8 = 3;
 
 impl DepthWorkspace {
+    // Reserve a direct slot before visiting children. Nested traversals have
+    // independent workspaces. An unfinished entry is never a usable result.
+    // Both completed and unfinished entries expire on every return path.
     #[inline]
-    fn lookup(&self, id: ExprId, depth: u32) -> Option<ExprId> {
+    fn probe(&mut self, id: ExprId, depth: u32) -> Result<ExprId, DepthSlot> {
         let first = DirectResults::index(id, depth);
-        for index in [first, first ^ 1] {
-            let (stamp, key, at, value) = self.direct.slots[index];
-            if stamp != self.direct.generation {
-                return None;
-            }
-            if key == id && at == depth {
-                return Some(value);
-            }
-        }
-        self.memo.get(&(id, depth)).copied()
-    }
-
-    #[inline]
-    fn remember(&mut self, orig: ExprId, depth: u32, value: ExprId) {
-        // A child may have filled either slot since entering the parent.
-        let first = DirectResults::index(orig, depth);
         for index in [first, first ^ 1] {
             let slot = &mut self.direct.slots[index];
             if slot.0 != self.direct.generation {
-                *slot = (self.direct.generation, orig, depth, value);
-                return;
+                *slot = (self.direct.generation, id, depth, ExprId::INVALID);
+                return Err(DepthSlot(index as u8));
+            }
+            if slot.1 == id && slot.2 == depth {
+                return Ok(slot.3);
             }
         }
-        self.memo.insert((orig, depth), value);
+        self.memo.get(&(id, depth)).copied().ok_or(DepthSlot::SPILL)
+    }
+
+    #[inline]
+    fn complete(&mut self, slot: DepthSlot, id: ExprId, depth: u32, value: ExprId) {
+        if slot.0 == DepthSlot::SPILL.0 {
+            self.memo.insert((id, depth), value);
+        } else {
+            let entry = &mut self.direct.slots[slot.0 as usize];
+            debug_assert_eq!((entry.0, entry.1, entry.3), (self.direct.generation, id, ExprId::INVALID));
+            entry.3 = value;
+        }
     }
 
     // Carry one result directly into its parent's frame. Children are visited
@@ -1939,57 +1943,80 @@ impl DepthWorkspace {
                 id
             } else if MODE != SUBST_LEVELS && hot.tag == variable {
                 leaf(pool, id, hot, depth)?
-            } else if let Some(cached) = self.lookup(id, memo_depth(hot, depth)) {
-                cached
-            } else if levels && matches!(hot.tag, ExprTag::Sort | ExprTag::Const) {
-                // Replacing a constant can itself traverse a DAG of levels.
-                let result = leaf(pool, id, hot, depth)?;
-                self.remember(id, memo_depth(hot, depth), result);
-                result
             } else {
-                match hot.tag {
-                    ExprTag::App => {
-                        self.stack.push(DepthTask::AppFn(id, ExprId(hot.b)));
-                        id = ExprId(hot.a);
-                        continue;
-                    }
-                    ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
-                    | ExprTag::Proj | ExprTag::MData => {
-                        self.stack.push(DepthTask::First(id));
-                        id = ExprId(if hot.tag == ExprTag::Proj { hot.c } else { hot.a });
-                        continue;
-                    }
-                    ExprTag::BVar | ExprTag::FVar | ExprTag::Sort | ExprTag::Const
-                    | ExprTag::LitNat | ExprTag::LitStr => id,
+                let at = memo_depth(hot, depth);
+                match self.probe(id, at) {
+                    Ok(ExprId::INVALID) => return None,
+                    Ok(cached) => cached,
+                    Err(slot) => match hot.tag {
+                        ExprTag::App => {
+                            self.stack.push(DepthTask::AppFn(slot, id, ExprId(hot.a), ExprId(hot.b)));
+                            id = ExprId(hot.a);
+                            continue;
+                        }
+                        ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE
+                        | ExprTag::Proj | ExprTag::MData => {
+                            self.stack.push(DepthTask::First(slot, id));
+                            id = ExprId(if hot.tag == ExprTag::Proj { hot.c } else { hot.a });
+                            continue;
+                        }
+                        ExprTag::BVar | ExprTag::FVar | ExprTag::Sort | ExprTag::Const
+                        | ExprTag::LitNat | ExprTag::LitStr => {
+                            let result = if levels && matches!(hot.tag, ExprTag::Sort | ExprTag::Const) {
+                                leaf(pool, id, hot, depth)?
+                            } else {
+                                id
+                            };
+                            self.complete(slot, id, at, result);
+                            result
+                        }
+                    },
                 }
             };
 
             while let Some(frame) = self.stack.last_mut() {
-                let (orig, hot, c0, c1, c2) = match *frame {
-                    DepthTask::AppFn(orig, arg) => {
-                        *frame = DepthTask::AppArg(orig, value);
+                let (slot, orig, hot, c0, c1, c2) = match *frame {
+                    DepthTask::AppFn(slot, orig, fun, arg) => {
+                        // Retain a candidate for identity only if the function
+                        // survived. Both continuations fit in a LetBody frame.
+                        let keep = if value == fun { arg } else { ExprId::INVALID };
+                        *frame = DepthTask::AppArg(slot, orig, value, keep);
                         id = arg;
                         continue 'visit;
                     }
-                    DepthTask::AppArg(orig, fun) => {
-                        (orig, pool.get_expr_hot(orig), fun, value, ExprId::INVALID)
+                    DepthTask::AppArg(slot, orig, fun, keep) => {
+                        self.stack.pop();
+                        value = if keep != ExprId::INVALID && value == keep {
+                            orig
+                        } else {
+                            pool.mk_app(fun, value)
+                        };
+                        // Only fused universe substitution can use the
+                        // depth-independent key for an application.
+                        let at = if MODE == SUBST_CLOSURE && slot.0 == DepthSlot::SPILL.0 {
+                            memo_depth(pool.get_expr_hot(orig), depth)
+                        } else {
+                            depth
+                        };
+                        self.complete(slot, orig, at, value);
+                        continue;
                     }
-                    DepthTask::First(orig) => {
+                    DepthTask::First(slot, orig) => {
                         let hot = pool.get_expr_hot(orig);
                         if !matches!(hot.tag, ExprTag::Proj | ExprTag::MData) {
                             if MODE != SUBST_LEVELS && hot.tag != ExprTag::LetE {
                                 depth = depth.checked_add(1).expect("binder depth overflow");
                             }
-                            *frame = DepthTask::Second(orig, value);
+                            *frame = DepthTask::Second(slot, orig, value);
                             id = ExprId(hot.b);
                             continue 'visit;
                         }
-                        (orig, hot, value, ExprId::INVALID, ExprId::INVALID)
+                        (slot, orig, hot, value, ExprId::INVALID, ExprId::INVALID)
                     }
-                    DepthTask::Second(orig, first) => {
+                    DepthTask::Second(slot, orig, first) => {
                         let hot = pool.get_expr_hot(orig);
                         if hot.tag == ExprTag::LetE {
-                            *frame = DepthTask::LetBody(orig, first, value);
+                            *frame = DepthTask::LetBody(slot, orig, first, value);
                             if MODE != SUBST_LEVELS {
                                 depth = depth.checked_add(1).expect("binder depth overflow");
                             }
@@ -1999,18 +2026,18 @@ impl DepthWorkspace {
                         if MODE != SUBST_LEVELS {
                             depth -= 1;
                         }
-                        (orig, hot, first, value, ExprId::INVALID)
+                        (slot, orig, hot, first, value, ExprId::INVALID)
                     }
-                    DepthTask::LetBody(orig, ty, val) => {
+                    DepthTask::LetBody(slot, orig, ty, val) => {
                         if MODE != SUBST_LEVELS {
                             depth -= 1;
                         }
-                        (orig, pool.get_expr_hot(orig), ty, val, value)
+                        (slot, orig, pool.get_expr_hot(orig), ty, val, value)
                     }
                 };
                 self.stack.pop();
                 value = pool.rebuild_compound(orig, hot, c0, c1, c2);
-                self.remember(orig, memo_depth(hot, depth), value);
+                self.complete(slot, orig, memo_depth(hot, depth), value);
             }
             debug_assert_eq!(depth, 0);
             return Some(value);
@@ -2417,6 +2444,54 @@ mod tests {
         assert_eq!(pool.abstract_fvar(term, FVarId(42)), expected);
         assert_eq!(pool.try_instantiate_bvar0(expected, fv), Some(term));
         assert_eq!(pool.instantiate_bvars(expected, &[fv, one]), term);
+    }
+
+    #[test]
+    fn pending_depth_slots_survive_collisions_and_clear_on_abort() {
+        assert_eq!(std::mem::size_of::<DepthTask>(), 16);
+        let mut work = DepthWorkspace::default();
+        let a = ExprId(0);
+        let mut same_pair = (1..)
+            .map(ExprId)
+            .filter(|&x| DirectResults::index(x, 0) / 2 == DirectResults::index(a, 0) / 2);
+        let b = same_pair.next().unwrap();
+        let c = same_pair.next().unwrap();
+        let first = work.probe(a, 0).unwrap_err();
+        let second = work.probe(b, 0).unwrap_err();
+        let spill = work.probe(c, 0).unwrap_err();
+        assert_ne!(first.0, second.0);
+        assert_eq!(spill.0, DepthSlot::SPILL.0);
+        work.complete(spill, c, 0, a);
+        work.complete(second, b, 0, c);
+        assert_eq!(work.probe(c, 0).unwrap(), a);
+        assert_eq!(work.probe(b, 0).unwrap(), c);
+        assert!(work.probe(b, 1).is_err());
+
+        // Abort before the outermost entry has a result.
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        pool.recycle_depth_workspace(work);
+        let mut next = pool.depth_workspaces.pop().unwrap();
+        assert!(next.probe(a, 0).is_err());
+        assert!(next.probe(b, 0).is_err());
+        assert!(next.probe(c, 0).is_err());
+    }
+
+    #[test]
+    fn application_identity_needs_both_transformed_children() {
+        let arena = GlobalArena::new();
+        let mut pool = ExprPool::new(&arena);
+        let x = pool.mk_bvar(0);
+        let y = pool.mk_bvar(1);
+        let f = pool.mk_fvar(FVarId(9));
+        let base = pool.mk_app(x, y);
+        let lhs = pool.mk_app(f, y);
+        let rhs = pool.mk_app(x, f);
+        // An identity replacement makes the short application path
+        // fall back to the shared depth traversal.
+        assert_eq!(pool.try_instantiate_bvars(base, &[x, y]), Some(base));
+        assert_eq!(pool.try_instantiate_bvars(base, &[f, y]), Some(lhs));
+        assert_eq!(pool.try_instantiate_bvars(base, &[x, f]), Some(rhs));
     }
 
     #[test]
