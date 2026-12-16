@@ -3,6 +3,44 @@ use crate::arena::intern::GlobalArena;
 use crate::types::{BinderInfo, LevelNode, QuotKind, ReducibilityHints};
 
 #[test]
+fn readback_schedules_only_learned_high_slots() {
+    let mut a = GlobalArena::new();
+    let u = a.intern_name_str(NameId::ANONYMOUS, "u");
+    let level = a.intern_level(LevelNode::Param(u));
+    let sort = a.intern_sort(level);
+    let high = a.intern_bvar(31);
+    let body = a.intern_app(sort, high);
+    let mut tc = TcState::new(&a);
+    let prop = tc.pool.mk_sort(LevelId::ZERO);
+    tc.pool.try_instantiate_closure(body, 32, |_| Some(prop), &[u], &[level]).unwrap();
+
+    // New values and a different universe substitution. The slot set
+    // remains valid, but the old expression result must not be used.
+    let names = tc.scratch.nbe_levels.intern_names_as_levels(&[u]);
+    let args = tc.scratch.nbe_levels.intern_levels(&[LevelId::ZERO]);
+    let lsubst = tc.scratch.nbe_levels.intern_subst(names, args);
+    let mut env = EMPTY_ENV;
+    for len in 1..=32 {
+        let val = tc.nbe.alloc_val(NbeVal::LitNatSmall(u64::from(len)));
+        env = tc.nbe.alloc_env(NbeEnvFrame { val, prev: env, len });
+    }
+    let id = tc.nbe.alloc_val(NbeVal::Thunk {
+        expr: body,
+        env,
+        lsubst,
+        alloc_delta: DeltaMode::Off,
+    });
+    let one = tc.pool.mk_nat_u64(1);
+    let expected = tc.pool.mk_app(prop, one);
+    let mut rs = ReadbackScratch::new();
+    assert_eq!(
+        try_canonical_readback_pair(&mut tc, id, id, &mut rs, 2).unwrap(),
+        Some((expected, expected))
+    );
+    assert!(tc.scratch.val_buf.is_empty());
+}
+
+#[test]
 fn closure_readback_preserves_scope_and_skips_dead_captures() {
     let mut a = GlobalArena::new();
     let u = a.intern_name_str(NameId::ANONYMOUS, "u");

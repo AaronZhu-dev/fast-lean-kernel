@@ -146,6 +146,7 @@ pub struct LevelPool<'a> {
     inst_memo: FxHashMap<LevelId, LevelId>,
     inst_param_map: FxHashMap<NameId, LevelId>,
     inst_cache: InstCache,
+    substitution_scope: Option<std::sync::Arc<()>>,
 }
 
 impl Default for LevelPool<'static> {
@@ -166,6 +167,7 @@ impl LevelPool<'static> {
             inst_memo: FxHashMap::default(),
             inst_param_map: FxHashMap::default(),
             inst_cache: InstCache::new(),
+            substitution_scope: None,
         }
     }
 }
@@ -187,6 +189,7 @@ impl<'a> LevelPool<'a> {
             inst_memo: FxHashMap::default(),
             inst_param_map: FxHashMap::default(),
             inst_cache: InstCache::new(),
+            substitution_scope: None,
         }
     }
 
@@ -223,6 +226,14 @@ impl<'a> LevelPool<'a> {
         self.inst_memo.clear();
         self.inst_param_map.clear();
         self.inst_cache.clear_o1();
+        self.substitution_scope = None;
+    }
+
+    /// Level IDs belong to this pool until the next scratch reset.
+    /// A lazily shared identity also detects replacing the public level pool.
+    pub(super) fn substitution_scope(&mut self) -> &std::sync::Arc<()> {
+        self.substitution_scope
+            .get_or_insert_with(|| std::sync::Arc::new(()))
     }
 
     /// Returns `true` if any scratch vector or cache map exceeds its steady-state capacity bound.

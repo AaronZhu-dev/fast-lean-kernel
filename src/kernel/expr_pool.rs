@@ -283,6 +283,45 @@ fn hash_expr_str(s: &str) -> u64 {
     mix64(h.finish())
 }
 
+// The result depends only on the original term, the ordered universe
+// substitution, the environment length and the slots actually read.
+// Store expression IDs, never evaluator handles that GC can recycle.
+#[derive(Debug)]
+struct ClosureResults {
+    scope: std::sync::Arc<()>,
+    valid: u64,
+    entries: Box<[ClosureEntry]>,
+}
+
+impl ClosureResults {
+    const SLOTS: usize = u64::BITS as usize;
+
+    #[inline]
+    fn index(body: ExprId) -> usize {
+        (body.0.wrapping_mul(0x9e37_79b9) >> (u32::BITS - Self::SLOTS.ilog2())) as usize
+    }
+
+    #[inline]
+    fn find(&self, body: ExprId, len: usize) -> Option<&ClosureEntry> {
+        let slot = Self::index(body);
+        let entry = &self.entries[slot];
+        (self.valid & (1 << slot) != 0 && entry.body == body && usize::from(entry.len) == len)
+            .then_some(entry)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ClosureEntry {
+    body: ExprId,
+    len: u8,
+    arity: u8,
+    params: [NameId; 8],
+    levels: [LevelId; 8],
+    live: u32,
+    values: [ExprId; 32],
+    result: ExprId,
+}
+
 /// Two-tier thread-local scratch expression pool over an immutable `GlobalArena`.
 #[derive(Debug)]
 pub struct ExprPool<'a> {
@@ -297,9 +336,9 @@ pub struct ExprPool<'a> {
     // Cache only immutable global results, so entries survive scratch resets.
     // Full child IDs are checked on every hit; direct-map collisions evict only.
     global_app_cache: [(u64, ExprId); 256],
-    // Reuse allocation capacity, never substitution results. A nested shift
-    // borrows a separate workspace while its caller's memo is still live.
+    // Nested shifts use a separate workspace while the caller's memo is live.
     depth_workspaces: Vec<DepthWorkspace>,
+    closures: Option<ClosureResults>,
 }
 
 impl<'a> ExprStore for ExprPool<'a> {
@@ -415,6 +454,7 @@ impl<'a> ExprPool<'a> {
             scratch_table: ScratchInternTable::default(),
             global_app_cache: [(0, ExprId::INVALID); 256],
             depth_workspaces: Vec::new(),
+            closures: None,
         }
     }
 
@@ -431,6 +471,9 @@ impl<'a> ExprPool<'a> {
     pub fn clear_scratch(&mut self) {
         self.scratch_table.clear_o1(self.scratch_exprs.len());
         self.scratch_exprs.clear();
+        if let Some(cache) = &mut self.closures {
+            cache.valid = 0;
+        }
         self.scratch_cold_levels.clear();
         self.scratch_cold_bignats.clear();
         self.scratch_cold_strings.clear();
@@ -1310,6 +1353,19 @@ impl<'a> ExprPool<'a> {
         self.instantiate_closure::<SUBST_VARS>(body, len, resolve, &[], &[])
     }
 
+    /// A successful walk resolves every referenced capture. For immutable
+    /// syntax the set depends only on the term and the environment length.
+    /// No value or level handles are used to decide which slots are live.
+    #[inline]
+    pub(super) fn closure_slots(&self, body: ExprId, len: usize) -> Option<u32> {
+        if body.0 & SCRATCH_EXPR_BIT != 0 {
+            return None;
+        }
+        Some(self.closures.as_ref()?.find(body, len)?.live)
+    }
+
+    /// The resolver must be stable for a slot throughout this call. An
+    /// incomplete walk never publishes a result or a partial usage mask.
     pub(super) fn try_instantiate_closure(
         &mut self,
         body: ExprId,
@@ -1321,14 +1377,82 @@ impl<'a> ExprPool<'a> {
         if params.is_empty() || args.is_empty() {
             return self.try_instantiate_from(body, len, resolve);
         }
-        self.instantiate_closure::<SUBST_CLOSURE>(body, len, resolve, params, args)
+        let arity = params.len();
+        if len > 32 || arity > 8 || arity != args.len() {
+            return self.instantiate_closure::<SUBST_CLOSURE>(body, len, resolve, params, args);
+        }
+
+        // Results are valid only while *both* expression and level IDs
+        // remain stable. clear_scratch also clears the validity bitmap.
+        let scope = self.levels.substitution_scope();
+        let slot = ClosureResults::index(body);
+        let bit = 1u64 << slot;
+        if let Some(cache) = &mut self.closures {
+            if !std::sync::Arc::ptr_eq(&cache.scope, scope) {
+                cache.scope = scope.clone();
+                cache.valid = 0;
+            }
+            if let Some(e) = cache.find(body, len) {
+                if usize::from(e.arity) == arity
+                    && e.params[..arity] == *params
+                    && e.levels[..arity] == *args
+                {
+                    let mut mask = e.live;
+                    while mask != 0 {
+                        let i = mask.trailing_zeros() as usize;
+                        if resolve(i) != Some(e.values[i]) {
+                            break;
+                        }
+                        mask &= mask - 1;
+                    }
+                    if mask == 0 {
+                        return Some(e.result);
+                    }
+                }
+            }
+        } else {
+            self.closures = Some(ClosureResults {
+                scope: scope.clone(),
+                valid: 0,
+                entries: vec![ClosureEntry::default(); ClosureResults::SLOTS].into_boxed_slice(),
+            });
+        }
+        let mut live = 0u32;
+        let mut values = [ExprId::INVALID; 32];
+        let result = self.instantiate_closure::<SUBST_CLOSURE>(
+            body,
+            len,
+            |i| {
+                // Capture each referenced expression once, even if the same
+                // variable occurs at several binder depths.
+                if live & (1 << i) == 0 {
+                    values[i] = resolve(i)?;
+                    live |= 1 << i;
+                }
+                Some(values[i])
+            },
+            params,
+            args,
+        )?;
+        let cache = self.closures.as_mut().expect("initialized closure cache");
+        let e = &mut cache.entries[slot];
+        e.body = body;
+        e.len = len as u8;
+        e.arity = arity as u8;
+        e.params[..arity].copy_from_slice(params);
+        e.levels[..arity].copy_from_slice(args);
+        e.live = live;
+        e.values = values;
+        e.result = result;
+        cache.valid |= bit;
+        Some(result)
     }
 
     fn instantiate_closure<const MODE: u8>(
         &mut self,
         body: ExprId,
         len: usize,
-        resolve: impl Fn(usize) -> Option<ExprId>,
+        mut resolve: impl FnMut(usize) -> Option<ExprId>,
         params: &[NameId],
         args: &[LevelId],
     ) -> Option<ExprId> {
@@ -2316,6 +2440,72 @@ mod tests {
         assert_eq!(work.direct.generation, 1);
         assert_eq!(pool.try_instantiate_bvars(dag, &[x, y]), Some(dag));
         assert_eq!(pool.instantiate_bvars(dag, &[y, x]), expected);
+    }
+
+    #[test]
+    fn closure_results_check_slots_levels_and_reset_boundaries() {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let v = arena.intern_name_str(NameId::ANONYMOUS, "v");
+        let level = arena.intern_level(LevelNode::Param(u));
+        let sort = arena.intern_sort(level);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let x = arena.intern_bvar(0);
+        let y = arena.intern_bvar(31);
+        let body = arena.intern_app(sort, y);
+        let other = (0..256)
+            .map(|i| arena.intern_bvar(100 + i))
+            .find(|&id| ClosureResults::index(id) == ClosureResults::index(body))
+            .unwrap();
+        let mut p = ExprPool::new(&arena);
+        let zero = &[LevelId::ZERO];
+        let apply = |p: &mut ExprPool<'_>, arg| {
+            p.try_instantiate_closure(body, 32, |i| {
+                assert_eq!(i, 31);
+                arg
+            }, &[u], zero)
+        };
+        assert_eq!(p.closure_slots(body, 32), None);
+        assert_eq!(apply(&mut p, None), None);
+        assert_eq!(p.closure_slots(body, 32), None);
+        let expected = p.mk_app(prop, sort);
+        assert_eq!(apply(&mut p, Some(sort)), Some(expected));
+        assert_eq!(p.closure_slots(body, 32), Some(1 << 31));
+        assert_eq!(p.closure_slots(body, 31), None);
+        assert_eq!(p.closure_slots(other, 32), None);
+        assert_eq!(apply(&mut p, None), None);
+        let changed = p.mk_app(prop, x);
+        assert_eq!(apply(&mut p, Some(x)), Some(changed));
+        let unchanged = p.mk_app(sort, x);
+        assert_eq!(
+            p.try_instantiate_closure(body, 32, |_| Some(x), &[v], zero),
+            Some(unchanged)
+        );
+        assert_eq!(
+            p.try_instantiate_closure(body, 32, |_| Some(x), &[u], &[level]),
+            Some(unchanged)
+        );
+        assert_eq!(
+            p.try_instantiate_closure(body, 31, |_| None, &[u], zero),
+            Some(changed)
+        );
+        assert_eq!(p.closure_slots(body, 31), Some(0));
+        assert_eq!(apply(&mut p, Some(x)), Some(changed));
+        let old_scope = p.closures.as_ref().unwrap().scope.clone();
+        p.levels.clear_scratch();
+        assert_eq!(apply(&mut p, Some(x)), Some(changed));
+        assert!(!std::sync::Arc::ptr_eq(&old_scope, &p.closures.as_ref().unwrap().scope));
+        p.clear_scratch();
+        assert_eq!(p.closure_slots(body, 32), None);
+        let fresh = p.mk_app(sort, prop);
+        assert_eq!(fresh, expected);
+        let after = p.mk_app(prop, sort);
+        assert_ne!(after, fresh);
+        assert_eq!(apply(&mut p, Some(sort)), Some(after));
+        assert_eq!(
+            p.try_instantiate_closure(body, 33, |_| Some(x), &[u], zero),
+            Some(p.mk_app(prop, x))
+        );
     }
 
     #[test]

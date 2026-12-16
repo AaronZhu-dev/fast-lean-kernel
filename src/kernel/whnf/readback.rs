@@ -574,12 +574,17 @@ fn readback_val_inner_bounded<'a>(
                             });
                             // Schedule only known live entries, keeping the full
                             // slice for de Bruijn indexing and partial environments.
-                            // Scratch expressions and high indices use the dense path.
+                            // For long environments, a previous full substitution can
+                            // supply the exact mask beyond the arena's low 14 bits.
                             use crate::arena::intern::expr_uses;
                             let values = get_val_slice(&tc.scratch.val_buf, env_vals);
                             let uses = tc.pool.arena().get_expr_uses(expr);
-                            if uses & expr_uses::HIGH == 0 && values.len() <= 14 {
-                                let mut mask = uses & ((1u16 << values.len()) - 1);
+                            let slots = if uses & expr_uses::HIGH == 0 && values.len() <= 14 {
+                                Some(u32::from(uses & ((1u16 << values.len()) - 1)))
+                            } else {
+                                tc.pool.closure_slots(expr, values.len())
+                            };
+                            if let Some(mut mask) = slots {
                                 while mask != 0 {
                                     let i = mask.ilog2();
                                     let ev = values[i as usize];
