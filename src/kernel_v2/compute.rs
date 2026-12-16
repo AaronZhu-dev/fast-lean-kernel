@@ -8,6 +8,7 @@
 //! - Uses `crate::kernel::nat_fast` for big-integer arithmetic and enforces the
 //!   same `MAX_BITS` / `shift_count` / `power_count` limits as `nat.rs`.
 
+use std::borrow::Cow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -47,19 +48,19 @@ const MAX_CLOSED_CACHE: usize = 16_384;
 #[derive(Default)]
 pub(crate) struct SharedNaturals {
     active: AtomicBool,
-    store: Mutex<(usize, Map<Name, Arc<BigUint>>)>,
+    store: Mutex<(usize, Map<Name, Arc<NatVal>>)>,
 }
 
 impl SharedNaturals {
-    fn get(&self, name: Name) -> Option<Arc<BigUint>> {
+    fn get(&self, name: Name) -> Option<Arc<NatVal>> {
         if !self.active.load(Ordering::Relaxed) {
             return None;
         }
         self.store.lock().ok()?.1.get(&name).cloned()
     }
 
-    fn save(&self, name: Name, n: &BigUint) {
-        let bytes = (n.bits() as usize).div_ceil(8);
+    fn save(&self, name: Name, n: &NatVal) {
+        let bytes = (n.bit_len() as usize).div_ceil(8);
         if bytes < 256 {
             return;
         }
@@ -88,7 +89,7 @@ impl SharedNaturals {
             if name < cutoff {
                 true
             } else {
-                removed_bytes += (val.bits() as usize).div_ceil(8);
+                removed_bytes += (val.bit_len() as usize).div_ceil(8);
                 false
             }
         });
@@ -107,7 +108,7 @@ impl SharedNaturals {
             return;
         };
         if let Some(val) = guard.1.remove(&name) {
-            let bytes = (val.bits() as usize).div_ceil(8);
+            let bytes = (val.bit_len() as usize).div_ceil(8);
             guard.0 = guard.0.saturating_sub(bytes);
             if guard.1.is_empty() {
                 self.active.store(false, Ordering::Relaxed);
@@ -212,11 +213,11 @@ enum Scalar {
 pub(crate) struct ComputeScratch {
     cells: Vec<Cell>,
     packed: Vec<T>,
-    bigs: Vec<Option<BigUint>>,
+    bigs: Vec<Option<NatVal>>,
     alt_cells: Vec<Cell>,
     alt_packed: Vec<T>,
-    alt_bigs: Vec<Option<BigUint>>,
-    saved: Vec<Arc<BigUint>>,
+    alt_bigs: Vec<Option<NatVal>>,
+    saved: Vec<Arc<NatVal>>,
     args: Vec<T>,
     frames: Vec<Frame>,
     closed: Map<E, T>,
@@ -375,10 +376,10 @@ fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -
 struct GcState<'a> {
     old_cells: &'a mut [Cell],
     old_packed: &'a [T],
-    old_bigs: &'a mut [Option<BigUint>],
+    old_bigs: &'a mut [Option<NatVal>],
     new_cells: Vec<Cell>,
     new_packed: Vec<T>,
-    new_bigs: Vec<Option<BigUint>>,
+    new_bigs: Vec<Option<NatVal>>,
     new_big_bytes: usize,
 }
 
@@ -408,7 +409,7 @@ impl GcState<'_> {
             Cell::Big(i) => {
                 let b = self.old_bigs[i as usize].take();
                 if let Some(ref big) = b {
-                    self.new_big_bytes += (big.bits() as usize).div_ceil(8);
+                    self.new_big_bytes += (big.bit_len() as usize).div_ceil(8);
                 }
                 let ni = self.new_bigs.len() as u32;
                 self.new_bigs.push(b);
@@ -572,7 +573,7 @@ impl<'a> Machine<'a> {
         let bytes = (n.bits() as usize).div_ceil(8);
         self.big_bytes += bytes;
         let idx = u32::try_from(self.s.bigs.len()).ok()?;
-        self.s.bigs.push(Some(n));
+        self.s.bigs.push(Some(NatVal::Big(n)));
         self.alloc(Cell::Big(idx))
     }
 
@@ -664,23 +665,25 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn as_nat_val(&self, t: T) -> Option<NatVal> {
+    // Immediate numbers fit in the returned value. Large operands stay
+    // in the machine or shared cache until the arithmetic result is ready.
+    fn as_nat_val(&self, t: T) -> Option<Cow<'_, NatVal>> {
         let t = self.deref(t);
         let kind = t & KIND;
         if kind == NUM_TAG {
-            return Some(NatVal::Small(u64::from(t & ID_MASK)));
+            return Some(Cow::Owned(NatVal::Small(u64::from(t & ID_MASK))));
         }
         if kind == DATA0_TAG {
             let name = t & ID_MASK;
-            return (name == self.prim.zero && name != 0).then_some(NatVal::Small(0));
+            return (name == self.prim.zero && name != 0).then_some(Cow::Owned(NatVal::Small(0)));
         }
         if kind != 0 || t == 0 {
             return None;
         }
         match self.s.cells[t as usize] {
-            Cell::Wide(k) => Some(NatVal::Small(k)),
-            Cell::Big(i) => self.s.bigs[i as usize].clone().map(NatVal::Big),
-            Cell::Saved(i) => Some(NatVal::Big((*self.s.saved[i as usize]).clone())),
+            Cell::Wide(k) => Some(Cow::Owned(NatVal::Small(k))),
+            Cell::Big(i) => self.s.bigs[i as usize].as_ref().map(Cow::Borrowed),
+            Cell::Saved(i) => Some(Cow::Borrowed(&self.s.saved[i as usize])),
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
@@ -895,14 +898,11 @@ impl<'a> Machine<'a> {
                         Cell::Wide(k) => (self.prim.succ, RecFields::One(self.num(k - 1)?)),
                         Cell::Big(i) => {
                             let b = self.s.bigs[i as usize].as_ref()?;
-                            let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(b, 1))?;
+                            let pred = self.nat_val_to_t(b.pred())?;
                             (self.prim.succ, RecFields::One(pred))
                         }
                         Cell::Saved(i) => {
-                            let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(
-                                &self.s.saved[i as usize],
-                                1,
-                            ))?;
+                            let pred = self.nat_val_to_t(self.s.saved[i as usize].pred())?;
                             (self.prim.succ, RecFields::One(pred))
                         }
                         Cell::Data(name, fields) => (name, RecFields::Packed(fields)),
@@ -1079,21 +1079,22 @@ impl<'a> Machine<'a> {
                 return self.num(z);
             }
         }
-        let x = self.as_nat_val(a)?;
-        let y = self.as_nat_val(b)?;
+        let lhs = self.as_nat_val(a)?;
+        let rhs = self.as_nat_val(b)?;
+        let (x, y) = (lhs.as_ref(), rhs.as_ref());
         match op {
-            NatOp::Beq => self.boolean(x.beq(&y)),
-            NatOp::Ble => self.boolean(x.ble(&y)),
-            NatOp::Add => self.nat_val_to_t(x.add(&y)),
-            NatOp::Sub => self.nat_val_to_t(x.sub(&y)),
-            NatOp::Mul => self.nat_val_to_t(x.mul(&y)),
-            NatOp::Div => self.nat_val_to_t(x.div(&y)),
-            NatOp::Mod => self.nat_val_to_t(x.mod_(&y)),
-            NatOp::Gcd => self.nat_val_to_t(x.gcd(&y)),
-            NatOp::And => self.nat_val_to_t(x.land(&y)),
-            NatOp::Or => self.nat_val_to_t(x.lor(&y)),
-            NatOp::Xor => self.nat_val_to_t(x.xor(&y)),
-            NatOp::Shr => self.nat_val_to_t(x.shift_right(&y)),
+            NatOp::Beq => self.boolean(x.beq(y)),
+            NatOp::Ble => self.boolean(x.ble(y)),
+            NatOp::Add => self.nat_val_to_t(x.add(y)),
+            NatOp::Sub => self.nat_val_to_t(x.sub(y)),
+            NatOp::Mul => self.nat_val_to_t(x.mul(y)),
+            NatOp::Div => self.nat_val_to_t(x.div(y)),
+            NatOp::Mod => self.nat_val_to_t(x.mod_(y)),
+            NatOp::Gcd => self.nat_val_to_t(x.gcd(y)),
+            NatOp::And => self.nat_val_to_t(x.land(y)),
+            NatOp::Or => self.nat_val_to_t(x.lor(y)),
+            NatOp::Xor => self.nat_val_to_t(x.xor(y)),
+            NatOp::Shr => self.nat_val_to_t(x.shift_right(y)),
             NatOp::Shl => {
                 let xb = x.bit_len();
                 if xb == 0 {
@@ -1102,17 +1103,17 @@ impl<'a> Machine<'a> {
                 let NatVal::Small(count) = y else {
                     return None;
                 };
-                let bits = shift_count(xb, count)?;
+                let bits = shift_count(xb, *count)?;
                 let res = match x {
                     NatVal::Small(k) => {
                         if bits < 64 && u64::from(bits) <= u64::from(k.leading_zeros()) {
-                            NatVal::Small(k << bits)
+                            NatVal::Small(*k << bits)
                         } else {
-                            NatVal::from_biguint(BigUint::from(k) << (bits as usize))
+                            NatVal::from_biguint(BigUint::from(*k) << (bits as usize))
                         }
                     }
                     NatVal::Big(big) => {
-                        NatVal::from_biguint(nat_fast::shift_left_big_u32_checked(&big, bits)?)
+                        NatVal::from_biguint(nat_fast::shift_left_big_u32_checked(big, bits)?)
                     }
                 };
                 self.nat_val_to_t(res)
@@ -1128,7 +1129,7 @@ impl<'a> Machine<'a> {
                 let NatVal::Small(k) = y else {
                     return None;
                 };
-                let exp = u32::try_from(k).ok().and_then(|e| power_count(xb, e))?;
+                let exp = u32::try_from(*k).ok().and_then(|e| power_count(xb, e))?;
                 let res = x.checked_pow(&NatVal::Small(u64::from(exp)))?;
                 self.nat_val_to_t(res)
             }
@@ -1697,8 +1698,10 @@ impl<'a> Machine<'a> {
         }
         match self.s.cells[t as usize] {
             Cell::Wide(k) => Some(Scalar::Small(k)),
-            Cell::Big(i) => self.s.bigs[i as usize].clone().map(Scalar::Big),
-            Cell::Saved(i) => Some(Scalar::Big((*self.s.saved[i as usize]).clone())),
+            Cell::Big(_) | Cell::Saved(_) => match self.as_nat_val(t)?.as_ref() {
+                NatVal::Small(k) => Some(Scalar::Small(*k)),
+                NatVal::Big(n) => Some(Scalar::Big(n.clone())),
+            },
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
@@ -1810,5 +1813,48 @@ impl Check<'_> {
         scratch.reset_and_shrink();
         self.compute = scratch;
         diff
+    }
+}
+
+#[cfg(test)]
+mod operand_tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::kernel::CheckPolicy;
+    use crate::kernel_v2::source::OwnedProgram;
+
+    #[test]
+    fn borrowed_nat_operands_survive_shared_use_and_collection() {
+        let arena = GlobalArena::new();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let prim = Primitives::new(&p);
+        let ns = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&p, &prim, &ns, 0, &mut scratch, false);
+        let x = (BigUint::from(1u32) << 2050usize) + 13u32;
+        let a = m.bigint(x.clone()).unwrap();
+        let b = m.num(3).unwrap();
+        assert!(matches!(m.as_nat_val(a), Some(Cow::Borrowed(_))));
+        let square = m.eval_nat_op(NatOp::Mul, a, a).unwrap();
+        assert_eq!(
+            m.as_nat_val(square).unwrap().as_ref(),
+            &NatVal::Big(&x * &x)
+        );
+        let zero = m.eval_nat_op(NatOp::Xor, a, a).unwrap();
+        assert_eq!(m.as_u64(zero), Some(0));
+        let shift = m.eval_nat_op(NatOp::Shl, a, b).unwrap();
+        let restored = m.eval_nat_op(NatOp::Shr, shift, b).unwrap();
+        assert!(m.same_endpoint(restored, a));
+        ns.save(7, m.as_nat_val(a).unwrap().as_ref());
+        m.s.saved.push(ns.get(7).unwrap());
+        let saved = m.alloc(Cell::Saved(0)).unwrap();
+        assert!(matches!(m.as_nat_val(saved), Some(Cow::Borrowed(_))));
+        let sum = m.eval_nat_op(NatOp::Add, saved, a).unwrap();
+        let Control::Atom(live) = m.gc(Control::Atom(sum)).unwrap() else {
+            panic!("lost result during collection");
+        };
+        assert_eq!(m.as_nat_val(live).unwrap().as_ref(), &NatVal::Big(&x + &x));
+        assert_eq!(m.big_bytes, ((&x + &x).bits() as usize).div_ceil(8));
     }
 }
