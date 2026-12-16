@@ -62,7 +62,10 @@ pub enum CheckPolicy {
 
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "native-io")]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{
+    atomic::{AtomicU32, AtomicUsize, Ordering},
+    Condvar, Mutex,
+};
 use std::time::Duration;
 #[cfg(feature = "native-io")]
 use std::time::Instant;
@@ -2113,21 +2116,7 @@ pub fn check_arena_v2_consuming(
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
 
-    let checked_res: R<usize> = (|| {
-        let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
-        if program.first_decline.is_none() {
-            checked += run_compiler_partials(
-                &program,
-                &program.compiler_partials,
-                &prim,
-                &naturals,
-                workers,
-            )?;
-            checked +=
-                run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
-        }
-        Ok(checked)
-    })();
+    let checked_res: R<usize> = run_program_phases(&program, &prim, &naturals, workers);
 
     stats.check_time = check_start.elapsed();
     match checked_res {
@@ -2186,21 +2175,7 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
     let prim = Primitives::new(&program);
     let naturals = SharedNaturals::default();
 
-    let checked_res: R<usize> = (|| {
-        let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
-        if program.first_decline.is_none() {
-            checked += run_compiler_partials(
-                &program,
-                &program.compiler_partials,
-                &prim,
-                &naturals,
-                workers,
-            )?;
-            checked +=
-                run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
-        }
-        Ok(checked)
-    })();
+    let checked_res: R<usize> = run_program_phases(&program, &prim, &naturals, workers);
 
     stats.check_time = check_start.elapsed();
     match checked_res {
@@ -2221,6 +2196,598 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
     }
 }
 
+/// Execute all verification phases (`groups`, `compiler_partials` Pass 2a + 2b, and
+/// `extra_theorems`) inside a single scoped worker pool so `Check` + `Heap` + `ComputeScratch`
+/// persist across phases without repeated OS thread spawn/teardown overhead.
+fn run_program_phases(
+    program: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+) -> R<usize> {
+    let has_partials = program.first_decline.is_none() && !program.compiler_partials.is_empty();
+    let has_extras = program.first_decline.is_none() && !program.extra_theorems.is_empty();
+    let max_work = program
+        .groups
+        .len()
+        .max(if has_partials {
+            program.compiler_partials.len()
+        } else {
+            0
+        })
+        .max(if has_extras {
+            program.extra_theorems.len()
+        } else {
+            0
+        });
+    if max_work == 0 {
+        return Ok(0);
+    }
+    let eff = workers.min(max_work);
+    if eff <= 1 {
+        let mut checker = Check::new(program, prim.clone(), naturals);
+        let mut checked = 0usize;
+        for &g in program.groups.iter() {
+            checked += checker.check_group(g)?;
+        }
+        if has_partials {
+            for &d in program.compiler_partials.iter() {
+                checker.check_partial_type(d)?;
+            }
+            for &d in program.compiler_partials.iter() {
+                checker.check_partial_body(d)?;
+            }
+            checked += program.compiler_partials.len();
+            if has_extras {
+                // Phase 2a/2b ran with `allow_partials = true`; clear cached partial
+                // constants before checking logical `extra_theorems`.
+                checker.h.clear();
+            }
+        }
+        if has_extras {
+            for &d in program.extra_theorems.iter() {
+                checker.check_extra_theorem(d)?;
+            }
+            checked += program.extra_theorems.len();
+        }
+        return Ok(checked);
+    }
+    #[cfg(feature = "native-io")]
+    {
+        run_parallel_program_phases(program, prim, naturals, eff, has_partials, has_extras)
+    }
+    #[cfg(not(feature = "native-io"))]
+    {
+        unreachable!()
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct PhaseBarrierState {
+    generation: usize,
+    arrived: usize,
+    aborted: bool,
+}
+
+/// Abortable reusable barrier so spawn errors or panics can never deadlock waiting workers.
+#[cfg(feature = "native-io")]
+struct PhaseBarrier {
+    total: usize,
+    state: Mutex<PhaseBarrierState>,
+    cv: Condvar,
+}
+
+#[cfg(feature = "native-io")]
+impl PhaseBarrier {
+    fn new(total: usize) -> Self {
+        Self {
+            total,
+            state: Mutex::new(PhaseBarrierState {
+                generation: 0,
+                arrived: 0,
+                aborted: false,
+            }),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn wait(&self) -> bool {
+        let mut s = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if s.aborted {
+            return false;
+        }
+        let generation = s.generation;
+        s.arrived += 1;
+        if s.arrived == self.total {
+            s.arrived = 0;
+            s.generation = generation.wrapping_add(1);
+            self.cv.notify_all();
+            return true;
+        }
+        while s.generation == generation && !s.aborted {
+            s = match self.cv.wait(s) {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+        }
+        !s.aborted
+    }
+
+    fn abort(&self) {
+        let mut s = match self.state.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        s.aborted = true;
+        self.cv.notify_all();
+    }
+}
+
+#[cfg(feature = "native-io")]
+struct BarrierAbortGuard<'a> {
+    barrier: &'a PhaseBarrier,
+    armed: bool,
+}
+
+#[cfg(feature = "native-io")]
+impl Drop for BarrierAbortGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.barrier.abort();
+        }
+    }
+}
+
+/// O(1)-amortized static cost estimate for a verification group (inductive block or decl).
+#[cfg(feature = "native-io")]
+fn estimate_group_weight(
+    program: &ProgramView<'_>,
+    g: source::Group,
+    prev_max_e: &mut u32,
+) -> u64 {
+    let span = (g.end - g.first) as u64;
+    let first = program.decls[g.first as usize];
+    let mut cur_max_e = first.ty;
+    let mut bonus = 1u64;
+    match first.kind {
+        DeclKind::Def { rhs, height } => {
+            cur_max_e = cur_max_e.max(rhs);
+            bonus = (height as u64).saturating_mul(32).saturating_add(4);
+        }
+        DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
+            cur_max_e = cur_max_e.max(rhs);
+            bonus = 4;
+        }
+        DeclKind::Ind(ind_idx) => {
+            for ix in (g.first + 1)..g.end {
+                let d = program.decls[ix as usize];
+                cur_max_e = cur_max_e.max(d.ty);
+                if let DeclKind::Rec(rec_idx) = d.kind {
+                    for rule in program.recs[rec_idx as usize].rules.iter() {
+                        cur_max_e = cur_max_e.max(rule.rhs);
+                    }
+                }
+            }
+            let ind = &program.inds[ind_idx as usize];
+            bonus = 256u64
+                .saturating_add(span.saturating_mul(128))
+                .saturating_add(
+                    ((ind.ctors.len() as u64) + (ind.params as u64) + (ind.indices as u64))
+                        .saturating_mul(32),
+                )
+                .saturating_add((ind.nested as u64).saturating_mul(128));
+        }
+        DeclKind::Axiom | DeclKind::Quot(_) | DeclKind::Ctor(_) | DeclKind::Rec(_) => {}
+    }
+    let delta_e = cur_max_e.saturating_sub(*prev_max_e) as u64;
+    *prev_max_e = (*prev_max_e).max(cur_max_e);
+    delta_e.saturating_add(bonus)
+}
+
+#[cfg(feature = "native-io")]
+struct DualQueuePlan {
+    /// Queue 1 (Heavy-LPT): indices into `groups`, sorted descending by static weight.
+    heavy: Vec<usize>,
+    /// Queue 2 (Ascending-Tapered): remaining indices into `groups`, strictly ascending.
+    light: Vec<usize>,
+}
+
+#[cfg(feature = "native-io")]
+impl DualQueuePlan {
+    fn build(program: &ProgramView<'_>, groups: &[source::Group], workers: usize) -> Self {
+        let n = groups.len();
+        if workers <= 1 || n < 16 {
+            return Self {
+                heavy: Vec::new(),
+                light: (0..n).collect(),
+            };
+        }
+        let mut weights = Vec::with_capacity(n);
+        let mut prev_max_e = 0u32;
+        let mut sum = 0u64;
+        for &g in groups {
+            let w = estimate_group_weight(program, g, &mut prev_max_e);
+            weights.push(w);
+            sum = sum.saturating_add(w);
+        }
+        let avg = sum / (n as u64);
+        let heavy_threshold = avg.saturating_mul(2).max(32);
+        let k_max = (workers.saturating_mul(16))
+            .min(n / 4)
+            .max(workers.saturating_mul(2))
+            .min(256)
+            .min(n);
+
+        let mut heavy_pairs: Vec<(usize, u64)> = Vec::new();
+        for (idx, &w) in weights.iter().enumerate() {
+            if w >= heavy_threshold {
+                heavy_pairs.push((idx, w));
+            }
+        }
+        if heavy_pairs.is_empty() {
+            return Self {
+                heavy: Vec::new(),
+                light: (0..n).collect(),
+            };
+        }
+        if heavy_pairs.len() > k_max {
+            heavy_pairs
+                .select_nth_unstable_by(k_max, |a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            heavy_pairs.truncate(k_max);
+        }
+        heavy_pairs.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut is_heavy = vec![false; n];
+        let mut heavy = Vec::with_capacity(heavy_pairs.len());
+        for (idx, _) in heavy_pairs {
+            is_heavy[idx] = true;
+            heavy.push(idx);
+        }
+        let mut light = Vec::with_capacity(n - heavy.len());
+        for (idx, &h) in is_heavy.iter().enumerate() {
+            if !h {
+                light.push(idx);
+            }
+        }
+        Self { heavy, light }
+    }
+}
+
+#[cfg(feature = "native-io")]
+#[inline]
+fn record_earliest_err(slot: &mut Option<(u32, V2Error)>, decl_idx: u32, err: V2Error) {
+    if slot.as_ref().is_none_or(|(prev, _)| decl_idx < *prev) {
+        *slot = Some((decl_idx, err));
+    }
+}
+
+/// Worker loop for Dual-Queue Heavy-LPT (Queue 1, 1-by-1 with `h_max_decl` monotonicity guard)
+/// followed by a single `Heap::clear()` transition into Ascending-Tapered Queue 2.
+#[cfg(feature = "native-io")]
+fn run_dual_queue_worker(
+    checker: &mut Check<'_>,
+    groups: &[source::Group],
+    plan: &DualQueuePlan,
+    workers: usize,
+    q1_next: &AtomicUsize,
+    q2_next: &AtomicUsize,
+    earliest_err: &AtomicU32,
+) -> (usize, Option<(u32, V2Error)>) {
+    let mut checked = 0usize;
+    let mut best_err: Option<(u32, V2Error)> = None;
+
+    // Queue 1: Heavy-LPT (popped 1-by-1; `h_max_decl` guards non-monotonic visibility).
+    let q1_len = plan.heavy.len();
+    let mut h_max_decl = 0u32;
+    let mut ran_q1 = false;
+    if q1_len > 0 {
+        loop {
+            let pos = q1_next.fetch_add(1, Ordering::Relaxed);
+            if pos >= q1_len {
+                break;
+            }
+            let g = groups[plan.heavy[pos]];
+            if g.first >= earliest_err.load(Ordering::Acquire) {
+                continue;
+            }
+            if g.first < h_max_decl {
+                checker.h.clear();
+            }
+            h_max_decl = h_max_decl.max(g.first);
+            ran_q1 = true;
+            match checker.check_group(g) {
+                Ok(n) => checked += n,
+                Err(e) => {
+                    earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, g.first, e);
+                }
+            }
+        }
+    }
+
+    // Single Q1 -> Q2 transition clear before ascending Queue 2.
+    let q2_len = plan.light.len();
+    if ran_q1 && q2_len > 0 {
+        checker.h.clear();
+    }
+
+    // Queue 2: Strictly ascending `g.first` with CAS-tapering chunk size down to 1.
+    let max_chunk = if q2_len < 512 {
+        16
+    } else if q2_len < 16_384 {
+        64
+    } else {
+        2048
+    };
+    let denom = workers.saturating_mul(4).max(1);
+    loop {
+        let cur = q2_next.load(Ordering::Relaxed);
+        if cur >= q2_len {
+            break;
+        }
+        if groups[plan.light[cur]].first >= earliest_err.load(Ordering::Acquire) {
+            break;
+        }
+        let remaining = q2_len - cur;
+        let chunk = (remaining / denom).clamp(1, max_chunk);
+        let end = (cur + chunk).min(q2_len);
+        if q2_next
+            .compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            for &gi in &plan.light[cur..end] {
+                let g = groups[gi];
+                if g.first >= earliest_err.load(Ordering::Acquire) {
+                    break;
+                }
+                match checker.check_group(g) {
+                    Ok(n) => checked += n,
+                    Err(e) => {
+                        earliest_err.fetch_min(g.first, Ordering::AcqRel);
+                        record_earliest_err(&mut best_err, g.first, e);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    (checked, best_err)
+}
+
+#[cfg(feature = "native-io")]
+fn run_tapered_entries_worker<F>(
+    checker: &mut Check<'_>,
+    entries: &[DeclEntry],
+    workers: usize,
+    next: &AtomicUsize,
+    earliest_err: &AtomicU32,
+    check_one: &F,
+) -> Option<(u32, V2Error)>
+where
+    F: Fn(&mut Check<'_>, DeclEntry) -> R<()>,
+{
+    let count = entries.len();
+    if count == 0 {
+        return None;
+    }
+    let max_chunk = if count < 256 {
+        8
+    } else if count < 8_192 {
+        32
+    } else {
+        512
+    };
+    let denom = workers.saturating_mul(4).max(1);
+    let mut best_err: Option<(u32, V2Error)> = None;
+    loop {
+        let cur = next.load(Ordering::Relaxed);
+        if cur >= count {
+            break;
+        }
+        if (cur as u32) >= earliest_err.load(Ordering::Acquire) {
+            break;
+        }
+        let remaining = count - cur;
+        let chunk = (remaining / denom).clamp(1, max_chunk);
+        let end = (cur + chunk).min(count);
+        if next
+            .compare_exchange_weak(cur, end, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            for (idx, &entry) in entries.iter().enumerate().take(end).skip(cur) {
+                let idx_u32 = idx as u32;
+                if idx_u32 >= earliest_err.load(Ordering::Acquire) {
+                    break;
+                }
+                if let Err(e) = check_one(checker, entry) {
+                    earliest_err.fetch_min(idx_u32, Ordering::AcqRel);
+                    record_earliest_err(&mut best_err, idx_u32, e);
+                    break;
+                }
+            }
+        }
+    }
+    best_err
+}
+
+#[cfg(feature = "native-io")]
+fn run_parallel_program_phases(
+    program: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    workers: usize,
+    has_partials: bool,
+    has_extras: bool,
+) -> R<usize> {
+    const WORKER_STACK: usize = 8 * 1024 * 1024;
+    let plan = DualQueuePlan::build(program, &program.groups, workers);
+    let q1_next = AtomicUsize::new(0);
+    let q2_next = AtomicUsize::new(0);
+    let g_earliest_err = AtomicU32::new(u32::MAX);
+
+    let p2a_next = AtomicUsize::new(0);
+    let p2a_earliest_err = AtomicU32::new(u32::MAX);
+    let p2b_next = AtomicUsize::new(0);
+    let p2b_earliest_err = AtomicU32::new(u32::MAX);
+    let p3_next = AtomicUsize::new(0);
+    let p3_earliest_err = AtomicU32::new(u32::MAX);
+
+    let need_barrier = has_partials || has_extras;
+    let barrier = PhaseBarrier::new(workers);
+
+    std::thread::scope(|scope| {
+        let mut spawn_guard = BarrierAbortGuard {
+            barrier: &barrier,
+            armed: true,
+        };
+        let mut joins = Vec::with_capacity(workers);
+        for worker_id in 0..workers {
+            let plan = &plan;
+            let q1_next = &q1_next;
+            let q2_next = &q2_next;
+            let g_earliest_err = &g_earliest_err;
+            let p2a_next = &p2a_next;
+            let p2a_earliest_err = &p2a_earliest_err;
+            let p2b_next = &p2b_next;
+            let p2b_earliest_err = &p2b_earliest_err;
+            let p3_next = &p3_next;
+            let p3_earliest_err = &p3_earliest_err;
+            let barrier = &barrier;
+            let prim = prim.clone();
+            let join = std::thread::Builder::new()
+                .name(format!("kernel-v2-{worker_id}"))
+                .stack_size(WORKER_STACK)
+                .spawn_scoped(scope, move || -> (usize, Option<(u32, V2Error)>) {
+                    let mut guard = BarrierAbortGuard {
+                        barrier,
+                        armed: true,
+                    };
+                    let mut checker = Check::new(program, prim, naturals);
+
+                    // Phase 1: Safe groups (Dual-Queue Heavy-LPT + Ascending-Tapered).
+                    let (checked_g, err_g) = run_dual_queue_worker(
+                        &mut checker,
+                        &program.groups,
+                        plan,
+                        workers,
+                        q1_next,
+                        q2_next,
+                        g_earliest_err,
+                    );
+                    if !need_barrier {
+                        guard.armed = false;
+                        return (checked_g, err_g);
+                    }
+                    if !barrier.wait() {
+                        guard.armed = false;
+                        return (checked_g, err_g);
+                    }
+                    if g_earliest_err.load(Ordering::Acquire) != u32::MAX {
+                        guard.armed = false;
+                        return (checked_g, err_g);
+                    }
+
+                    // Phase 2a & 2b: Compiler-only `partial` definitions (all types, then all bodies).
+                    if has_partials {
+                        let err_2a = run_tapered_entries_worker(
+                            &mut checker,
+                            &program.compiler_partials,
+                            workers,
+                            p2a_next,
+                            p2a_earliest_err,
+                            &|c, d| c.check_partial_type(d),
+                        );
+                        if !barrier.wait() {
+                            guard.armed = false;
+                            return (checked_g, err_2a);
+                        }
+                        if p2a_earliest_err.load(Ordering::Acquire) != u32::MAX {
+                            guard.armed = false;
+                            return (checked_g, err_2a);
+                        }
+
+                        let err_2b = run_tapered_entries_worker(
+                            &mut checker,
+                            &program.compiler_partials,
+                            workers,
+                            p2b_next,
+                            p2b_earliest_err,
+                            &|c, d| c.check_partial_body(d),
+                        );
+                        if !has_extras {
+                            guard.armed = false;
+                            return (checked_g, err_2b);
+                        }
+                        if !barrier.wait() {
+                            guard.armed = false;
+                            return (checked_g, err_2b);
+                        }
+                        if p2b_earliest_err.load(Ordering::Acquire) != u32::MAX {
+                            guard.armed = false;
+                            return (checked_g, err_2b);
+                        }
+                        // Phase 2b ran with `allow_partials = true`; clear cached partial
+                        // constants before Phase 3 (`allow_partials = false`).
+                        checker.h.clear();
+                    }
+
+                    // Phase 3: Extra theorem proofs (logical visibility).
+                    let err_3 = if has_extras {
+                        run_tapered_entries_worker(
+                            &mut checker,
+                            &program.extra_theorems,
+                            workers,
+                            p3_next,
+                            p3_earliest_err,
+                            &|c, d| c.check_extra_theorem(d),
+                        )
+                    } else {
+                        None
+                    };
+                    guard.armed = false;
+                    (checked_g, err_3)
+                })
+                .map_err(|e| V2Error::declined(format!("failed to spawn worker thread: {e}")))?;
+            joins.push(join);
+        }
+        spawn_guard.armed = false;
+
+        let mut best_err: Option<(u32, V2Error)> = None;
+        let mut total_checked = 0usize;
+        let mut panicked = false;
+        for join in joins {
+            match join.join() {
+                Ok((n, err_opt)) => {
+                    total_checked += n;
+                    if let Some((idx, e)) = err_opt {
+                        record_earliest_err(&mut best_err, idx, e);
+                    }
+                }
+                Err(_) => {
+                    panicked = true;
+                }
+            }
+        }
+        if let Some((_, err)) = best_err {
+            return Err(err);
+        }
+        if panicked {
+            return Err(V2Error::declined("kernel_v2 worker thread panicked"));
+        }
+        if has_partials {
+            total_checked += program.compiler_partials.len();
+        }
+        if has_extras {
+            total_checked += program.extra_theorems.len();
+        }
+        Ok(total_checked)
+    })
+}
+
 #[cfg(feature = "native-io")]
 fn run_parallel_groups(
     program: &ProgramView<'_>,
@@ -2230,71 +2797,59 @@ fn run_parallel_groups(
     workers: usize,
 ) -> R<usize> {
     const WORKER_STACK: usize = 8 * 1024 * 1024;
-    let count = groups.len();
-    let chunk = if count < 4096 {
-        1
-    } else if count < 80_000 {
-        12
-    } else {
-        (count / (workers * 32)).clamp(256, 8192)
-    };
-    let next = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
+    let plan = DualQueuePlan::build(program, groups, workers);
+    let q1_next = AtomicUsize::new(0);
+    let q2_next = AtomicUsize::new(0);
+    let earliest_err = AtomicU32::new(u32::MAX);
 
     std::thread::scope(|scope| {
         let mut joins = Vec::with_capacity(workers);
         for worker_id in 0..workers {
-            let next = &next;
-            let cancelled = &cancelled;
+            let plan = &plan;
+            let q1_next = &q1_next;
+            let q2_next = &q2_next;
+            let earliest_err = &earliest_err;
             let prim = prim.clone();
             let join = std::thread::Builder::new()
                 .name(format!("kernel-v2-{worker_id}"))
                 .stack_size(WORKER_STACK)
-                .spawn_scoped(scope, move || -> R<usize> {
+                .spawn_scoped(scope, move || -> (usize, Option<(u32, V2Error)>) {
                     let mut checker = Check::new(program, prim, naturals);
-                    let mut checked = 0usize;
-                    loop {
-                        let lo = next.fetch_add(chunk, Ordering::Relaxed);
-                        if lo >= count {
-                            break;
-                        }
-                        let hi = (lo + chunk).min(count);
-                        for &g in &groups[lo..hi] {
-                            if cancelled.load(Ordering::Relaxed) {
-                                return Ok(checked);
-                            }
-                            match checker.check_group(g) {
-                                Ok(n) => checked += n,
-                                Err(e) => {
-                                    cancelled.store(true, Ordering::Relaxed);
-                                    return Err(e);
-                                }
-                            }
-                        }
-                    }
-                    Ok(checked)
+                    run_dual_queue_worker(
+                        &mut checker,
+                        groups,
+                        plan,
+                        workers,
+                        q1_next,
+                        q2_next,
+                        earliest_err,
+                    )
                 })
                 .map_err(|e| V2Error::declined(format!("failed to spawn worker thread: {e}")))?;
             joins.push(join);
         }
 
-        let mut first_err: Option<V2Error> = None;
+        let mut best_err: Option<(u32, V2Error)> = None;
         let mut total_checked = 0usize;
+        let mut panicked = false;
         for join in joins {
-            let res = join
-                .join()
-                .unwrap_or_else(|_| Err(V2Error::declined("kernel_v2 worker thread panicked")));
-            match res {
-                Ok(n) => total_checked += n,
-                Err(e) => {
-                    if first_err.is_none() {
-                        first_err = Some(e);
+            match join.join() {
+                Ok((n, err_opt)) => {
+                    total_checked += n;
+                    if let Some((idx, e)) = err_opt {
+                        record_earliest_err(&mut best_err, idx, e);
                     }
+                }
+                Err(_) => {
+                    panicked = true;
                 }
             }
         }
-        if let Some(err) = first_err {
+        if let Some((_, err)) = best_err {
             return Err(err);
+        }
+        if panicked {
+            return Err(V2Error::declined("kernel_v2 worker thread panicked"));
         }
         Ok(total_checked)
     })
@@ -2313,64 +2868,53 @@ where
     F: Fn(&mut Check<'_>, DeclEntry) -> R<()> + Sync,
 {
     const WORKER_STACK: usize = 8 * 1024 * 1024;
-    let count = entries.len();
-    let chunk = if count < 512 {
-        1
-    } else if count < 8_192 {
-        8
-    } else {
-        (count / (workers * 32)).clamp(32, 1024)
-    };
     let next = AtomicUsize::new(0);
-    let cancelled = AtomicBool::new(false);
+    let earliest_err = AtomicU32::new(u32::MAX);
 
     std::thread::scope(|scope| {
         let mut joins = Vec::with_capacity(workers);
         for worker_id in 0..workers {
             let next = &next;
-            let cancelled = &cancelled;
+            let earliest_err = &earliest_err;
             let prim = prim.clone();
             let check_one = &check_one;
             let join = std::thread::Builder::new()
                 .name(format!("kernel-v2-e-{worker_id}"))
                 .stack_size(WORKER_STACK)
-                .spawn_scoped(scope, move || -> R<()> {
+                .spawn_scoped(scope, move || -> Option<(u32, V2Error)> {
                     let mut checker = Check::new(program, prim, naturals);
-                    loop {
-                        let lo = next.fetch_add(chunk, Ordering::Relaxed);
-                        if lo >= count {
-                            break;
-                        }
-                        let hi = (lo + chunk).min(count);
-                        for &entry in &entries[lo..hi] {
-                            if cancelled.load(Ordering::Relaxed) {
-                                return Ok(());
-                            }
-                            if let Err(e) = check_one(&mut checker, entry) {
-                                cancelled.store(true, Ordering::Relaxed);
-                                return Err(e);
-                            }
-                        }
-                    }
-                    Ok(())
+                    run_tapered_entries_worker(
+                        &mut checker,
+                        entries,
+                        workers,
+                        next,
+                        earliest_err,
+                        check_one,
+                    )
                 })
                 .map_err(|e| V2Error::declined(format!("failed to spawn worker thread: {e}")))?;
             joins.push(join);
         }
 
-        let mut first_err: Option<V2Error> = None;
+        let mut best_err: Option<(u32, V2Error)> = None;
+        let mut panicked = false;
         for join in joins {
-            let res = join
-                .join()
-                .unwrap_or_else(|_| Err(V2Error::declined("kernel_v2 worker thread panicked")));
-            if let Err(e) = res {
-                if first_err.is_none() {
-                    first_err = Some(e);
+            match join.join() {
+                Ok(err_opt) => {
+                    if let Some((idx, e)) = err_opt {
+                        record_earliest_err(&mut best_err, idx, e);
+                    }
+                }
+                Err(_) => {
+                    panicked = true;
                 }
             }
         }
-        if let Some(err) = first_err {
+        if let Some((_, err)) = best_err {
             return Err(err);
+        }
+        if panicked {
+            return Err(V2Error::declined("kernel_v2 worker thread panicked"));
         }
         Ok(())
     })
@@ -2679,23 +3223,11 @@ impl V2Session {
 
         let check_start = Timer::now();
         let naturals = SharedNaturals::default();
-        let checked_res: R<usize> = (|| {
+        let checked_res: R<usize> = {
             let program = owned.view(arena);
             let prim = Primitives::new(&program);
-            let mut checked = run_groups(&program, &program.groups, &prim, &naturals, workers)?;
-            if program.first_decline.is_none() {
-                checked += run_compiler_partials(
-                    &program,
-                    &program.compiler_partials,
-                    &prim,
-                    &naturals,
-                    workers,
-                )?;
-                checked +=
-                    run_theorems(&program, &program.extra_theorems, &prim, &naturals, workers)?;
-            }
-            Ok(checked)
-        })();
+            run_program_phases(&program, &prim, &naturals, workers)
+        };
         stats.check_time = check_start.elapsed();
 
         match checked_res {
@@ -3896,5 +4428,269 @@ mod tests {
             c.app(f, y),
             "instantiating renamed binder with w must preserve free y"
         );
+    }
+
+    #[test]
+    fn dual_queue_deterministic_earliest_error_across_threads() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.push_uninterned_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.push_uninterned_sort(l1);
+        let x_name = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let p_name = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_const = a.push_uninterned_const(p_name, &[]);
+        a.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        // 40 declarations:
+        // - index 3 is a light decl with an intentional type mismatch (`Prop : Prop` is invalid)
+        // - index 35 is a HUGE heavy decl (200 nested binders -> guaranteed Queue 1 Heavy-LPT)
+        //   that ALSO has a type mismatch!
+        // Across all thread counts, deterministic earliest-error selection MUST report index 3!
+        for i in 1..40usize {
+            let name = a.intern_name_str(NameId::ANONYMOUS, &format!("d_{i}"));
+            if i == 3 {
+                a.push_decl(Decl::Definition {
+                    name,
+                    level_params: Box::new([]),
+                    ty: p_const,
+                    val: prop, // invalid: `Prop : Type`, not `P`
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([]),
+                });
+            } else if i == 35 {
+                let mut e = a.push_uninterned_bvar(0);
+                for _ in 0..200 {
+                    e = a.push_uninterned_lam(x_name, prop, e, BinderInfo::Default);
+                }
+                a.push_decl(Decl::Definition {
+                    name,
+                    level_params: Box::new([]),
+                    ty: p_const,
+                    val: e, // invalid heavy decl!
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([]),
+                });
+            } else {
+                let ty = a.push_uninterned_sort(if i % 2 == 0 { LevelId::ZERO } else { l1 });
+                let _ = type0;
+                a.push_decl(Decl::Axiom {
+                    name,
+                    level_params: Box::new([]),
+                    ty,
+                    is_unsafe: false,
+                });
+            }
+        }
+        a.finalize_readonly();
+
+        let (base_out, _) = check_arena_v2(
+            &a,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let KernelOutcome::Rejected(base_err) = base_out else {
+            panic!("expected Rejected on 1T, got {base_out:?}");
+        };
+        assert!(
+            base_err.detail.contains("[decl=d_3]"),
+            "expected earliest decl d_3, got: {}",
+            base_err.detail
+        );
+
+        for threads in [2, 4, 8] {
+            let (out, _) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            let KernelOutcome::Rejected(err) = out else {
+                panic!("expected Rejected on {threads}T, got {out:?}");
+            };
+            assert_eq!(err.code, base_err.code);
+            assert!(
+                err.detail.contains("[decl=d_3]"),
+                "{threads}T must deterministically report earliest decl d_3 (not heavy d_35): {}",
+                err.detail
+            );
+        }
+    }
+
+    #[test]
+    fn dual_queue_heavy_lpt_monotonicity_prevents_visibility_leak() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.push_uninterned_sort(LevelId::ZERO);
+        let x_name = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let p_name = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_const = a.push_uninterned_const(p_name, &[]);
+        a.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let late_name = a.intern_name_str(NameId::ANONYMOUS, "late_helper");
+        let late_const = a.push_uninterned_const(late_name, &[]);
+
+        // Build 32 decls:
+        // - d_10 is heavy (~180 nodes) and illegally references `late_helper` (at index 28).
+        // - d_28 (`late_helper`) is even heavier (~400 nodes) so Queue 1 pops d_28 BEFORE d_10!
+        // `h_max_decl` monotonicity MUST clear `checker.h` before d_10 so d_10 cannot see `late_helper`.
+        for i in 1..32usize {
+            if i == 10 {
+                let d10 = a.intern_name_str(NameId::ANONYMOUS, "d_10");
+                let mut body = late_const;
+                let mut ty = p_const;
+                for _ in 0..90 {
+                    body = a.push_uninterned_lam(x_name, prop, body, BinderInfo::Default);
+                    ty = a.push_uninterned_forall(x_name, prop, ty, BinderInfo::Default);
+                }
+                a.push_decl(Decl::Definition {
+                    name: d10,
+                    level_params: Box::new([]),
+                    ty,
+                    val: body,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([]),
+                });
+            } else if i == 28 {
+                let mut body = a.push_uninterned_bvar(0);
+                let mut ty = p_const;
+                for _ in 0..200 {
+                    body = a.push_uninterned_lam(x_name, p_const, body, BinderInfo::Default);
+                    ty = a.push_uninterned_forall(x_name, p_const, ty, BinderInfo::Default);
+                }
+                a.push_decl(Decl::Definition {
+                    name: late_name,
+                    level_params: Box::new([]),
+                    ty,
+                    val: body,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([]),
+                });
+            } else {
+                let n = a.intern_name_str(NameId::ANONYMOUS, &format!("ok_{i}"));
+                a.push_decl(Decl::Axiom {
+                    name: n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    is_unsafe: false,
+                });
+            }
+        }
+        a.finalize_readonly();
+
+        for threads in [1, 2, 4] {
+            let (out, _) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::StrictArena,
+                    ..CheckConfig::default()
+                },
+            );
+            let KernelOutcome::Rejected(err) = out else {
+                panic!("expected UNKNOWN_CONST on {threads}T, got {out:?}");
+            };
+            assert_eq!(err.code, "UNKNOWN_CONST", "{err}");
+            assert!(err.detail.contains("[decl=d_10]"), "{err}");
+        }
+    }
+
+    #[test]
+    fn single_scoped_pool_enforces_partial_to_extra_theorem_soundness_barrier() {
+        use crate::types::{BinderInfo, DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut a = GlobalArena::new_uninterned();
+        let prop = a.push_uninterned_sort(LevelId::ZERO);
+        let p_name = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let p_const = a.push_uninterned_const(p_name, &[]);
+        let x_name = a.intern_name_str(NameId::ANONYMOUS, "x");
+        a.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let p_to_p = a.push_uninterned_forall(x_name, p_const, p_const, BinderInfo::Default);
+        let b0 = a.push_uninterned_bvar(0);
+        let id_p = a.push_uninterned_lam(x_name, p_const, b0, BinderInfo::Default);
+
+        for i in 0..20usize {
+            let n = a.intern_name_str(NameId::ANONYMOUS, &format!("ax_{i}"));
+            a.push_decl(Decl::Axiom {
+                name: n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        let part_name = a.intern_name_str(NameId::ANONYMOUS, "my_partial");
+        let part_const = a.push_uninterned_const(part_name, &[]);
+        let part_b0 = a.push_uninterned_bvar(0);
+        let part_rec_app = a.push_uninterned_app(part_const, part_b0);
+        let part_body = a.push_uninterned_lam(x_name, p_const, part_rec_app, BinderInfo::Default);
+        a.push_decl(Decl::Definition {
+            name: part_name,
+            level_params: Box::new([]),
+            ty: p_to_p,
+            val: part_body,
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Partial,
+            all: Box::new([part_name]),
+        });
+        // A valid theorem in main arena, plus an extra theorem whose proof illegally references
+        // `my_partial` — MUST be rejected after Phase 2b -> Phase 3 heap clear!
+        let thm_name = a.intern_name_str(NameId::ANONYMOUS, "t_extra");
+        a.push_decl(Decl::Theorem {
+            name: thm_name,
+            level_params: Box::new([]),
+            ty: p_to_p,
+            val: id_p,
+            all: Box::new([]),
+        });
+        a.extra_theorems.push(Decl::Theorem {
+            name: thm_name,
+            level_params: Box::new([]),
+            ty: p_to_p,
+            val: part_const,
+            all: Box::new([]),
+        });
+        a.finalize_readonly();
+
+        for threads in [1, 2, 4] {
+            let (out, _) = check_arena_v2(
+                &a,
+                CheckConfig {
+                    num_threads: threads,
+                    policy: CheckPolicy::OleanLibrary,
+                    ..CheckConfig::default()
+                },
+            );
+            let KernelOutcome::Rejected(err) = out else {
+                panic!("expected Rejected on {threads}T, got {out:?}");
+            };
+            assert_eq!(err.code, "UNKNOWN_CONST", "{err}");
+            assert!(err.detail.contains("[decl=t_extra]"), "{err}");
+        }
     }
 }
