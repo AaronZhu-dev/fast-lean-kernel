@@ -3,8 +3,9 @@
 //! All reduction results are memoized directly into the flat parallel `Heap::memo[v]`
 //! array (`core`, `wh`, `delta`) with zero hash lookups.
 
+use super::nat::NatStep;
 use super::source::{DeclEntry, DeclKind, List, Name, RecEntry, RecRuleEntry, E, TAG_LAM};
-use super::{Check, Env, SmallArgs, V2Error, Val, ABS, R, V};
+use super::{Check, Env, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 use crate::types::QuotKind;
 
 enum CoreStep {
@@ -62,6 +63,9 @@ impl Check<'_> {
         let cached = self.h.memo[root as usize].core;
         if cached != 0 {
             return Ok(cached);
+        }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.whnf_core_iter(root, false);
         }
         self.start()?;
         let mut t = root;
@@ -402,6 +406,9 @@ impl Check<'_> {
         if cached != 0 {
             return Ok(cached);
         }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.whnf_core_iter(t, true);
+        }
         self.start()?;
         let mut v = self.core(t)?;
         let mut anchor = v;
@@ -412,9 +419,15 @@ impl Check<'_> {
                 v = prev;
                 break;
             }
-            if let Some(n) = self.reduce_nat(v)? {
-                v = n;
-                break;
+            match self.reduce_nat(v)? {
+                NatStep::Reduced(n) => {
+                    v = n;
+                    break;
+                }
+                NatStep::DeferDelta => {
+                    break;
+                }
+                NatStep::Fallback => {}
             }
             let next = self.delta(v)?;
             if next == v {
@@ -433,4 +446,596 @@ impl Check<'_> {
         self.h.memo[t as usize].wh = v;
         Ok(v)
     }
+
+    /// Heap-backed iterative `whnf` / `core` engine triggered when `self.depth >= NATIVE_DEPTH_LIMIT`.
+    /// Eliminates all native stack recursion across `Proj -> whnf`, `iota -> whnf`, `Quot -> whnf`,
+    /// `reduce_app -> core`, and `whnf -> delta -> core`, guaranteeing O(1) OS stack up to
+    /// `MAX_SEMANTIC_DEPTH`.
+    #[cold]
+    fn whnf_core_iter(&mut self, root: V, full_whnf: bool) -> R<V> {
+        enum Frame {
+            CoreFinish {
+                orig: V,
+                last_t: V,
+            },
+            WhnfAfterInitCore {
+                orig: V,
+            },
+            WhnfAfterStepCore {
+                orig: V,
+                anchor: V,
+                steps: u64,
+            },
+            Proj {
+                t: V,
+                field_idx: u32,
+            },
+            Quot {
+                t: V,
+                f_arg: V,
+                tail: SmallArgs,
+            },
+            AppHead {
+                t: V,
+                xs: SmallArgs,
+                idx: usize,
+            },
+            IotaMajor {
+                t: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                item: V,
+                second_pass: bool,
+            },
+            IotaKType {
+                t: V,
+                d: DeclEntry,
+                rec_idx: u32,
+                us: List,
+                item: V,
+                major: V,
+            },
+        }
+
+        enum Work {
+            CoreStart(V),
+            CoreStep(V),
+            WhnfStart(V),
+            WhnfLoop {
+                orig: V,
+                v: V,
+                anchor: V,
+                steps: u64,
+            },
+            Deliver(V),
+        }
+
+        let mut stack: Vec<Frame> = Vec::with_capacity(128);
+        let mut work = if full_whnf {
+            Work::WhnfStart(root)
+        } else {
+            Work::CoreStart(root)
+        };
+
+        loop {
+            if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
+                return Err(V2Error::declined("checker recursion depth limit"));
+            }
+            self.steps += 1;
+            if self.steps >= self.budget {
+                return Err(V2Error::BudgetExhausted);
+            }
+
+            match work {
+                Work::WhnfStart(t) => {
+                    let cached = self.h.memo[t as usize].wh;
+                    if cached != 0 {
+                        work = Work::Deliver(cached);
+                        continue;
+                    }
+                    stack.push(Frame::WhnfAfterInitCore { orig: t });
+                    work = Work::CoreStart(t);
+                }
+
+                Work::WhnfLoop {
+                    orig,
+                    v,
+                    anchor,
+                    steps,
+                } => {
+                    let prev = self.h.memo[v as usize].wh;
+                    if prev != 0 {
+                        self.h.memo[orig as usize].wh = prev;
+                        work = Work::Deliver(prev);
+                        continue;
+                    }
+                    match self.reduce_nat(v)? {
+                        NatStep::Reduced(n) => {
+                            self.h.memo[orig as usize].wh = n;
+                            work = Work::Deliver(n);
+                            continue;
+                        }
+                        NatStep::DeferDelta => {
+                            self.h.memo[orig as usize].wh = v;
+                            work = Work::Deliver(v);
+                            continue;
+                        }
+                        NatStep::Fallback => {}
+                    }
+                    let next = self.delta(v)?;
+                    if next == v {
+                        self.h.memo[orig as usize].wh = v;
+                        work = Work::Deliver(v);
+                        continue;
+                    }
+                    stack.push(Frame::WhnfAfterStepCore {
+                        orig,
+                        anchor,
+                        steps,
+                    });
+                    work = Work::CoreStart(next);
+                }
+
+                Work::CoreStart(orig) => {
+                    let cached = self.h.memo[orig as usize].core;
+                    if cached != 0 {
+                        work = Work::Deliver(cached);
+                        continue;
+                    }
+                    stack.push(Frame::CoreFinish { orig, last_t: orig });
+                    work = Work::CoreStep(orig);
+                }
+
+                Work::CoreStep(mut t) => {
+                    // Peel Let / cached steps inline without pushing frames.
+                    loop {
+                        let c = self.h.memo[t as usize].core;
+                        if c != 0 {
+                            if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
+                                *last_t = t;
+                            }
+                            work = Work::Deliver(c);
+                            break;
+                        }
+                        match self.node(t) {
+                            Val::Let(_, _, b) => {
+                                self.steps += 1;
+                                if self.steps >= self.budget {
+                                    return Err(V2Error::BudgetExhausted);
+                                }
+                                t = b;
+                                continue;
+                            }
+                            Val::Proj(_, i, x) => {
+                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
+                                    *last_t = t;
+                                }
+                                stack.push(Frame::Proj { t, field_idx: i });
+                                work = Work::WhnfStart(x);
+                                break;
+                            }
+                            Val::App(..) => {
+                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
+                                    *last_t = t;
+                                }
+                                let head = self.head(t);
+                                match self.node(head) {
+                                    Val::Const(n, args) => {
+                                        let d = self.decl(n)?;
+                                        match d.kind {
+                                            DeclKind::Rec(ri) => {
+                                                let xs = self.args(t);
+                                                let r = &self.p.recs[ri as usize];
+                                                let pos = r.major();
+                                                if pos >= xs.len() {
+                                                    work = Work::Deliver(t);
+                                                    break;
+                                                }
+                                                let item = xs[pos];
+                                                // Structure-eta fast path (matches `iota`).
+                                                if let [rule] = r.rules.as_ref() {
+                                                    let already_ctor = matches!(
+                                                        self.node(self.head(item)),
+                                                        Val::Const(k, _) if k == rule.ctor
+                                                    );
+                                                    if !r.k && !already_ctor {
+                                                        if let Some(c) = self.p.ctor(rule.ctor) {
+                                                            if self.structure(c.induct).is_some() {
+                                                                if let Some(fam) = self.p.get(c.induct) {
+                                                                    if self.p.returns_type(fam.ty)
+                                                                        && d.group == fam.group
+                                                                    {
+                                                                        let mut fields = SmallArgs::new();
+                                                                        for fi in 0..rule.fields {
+                                                                            fields.push(self.v(Val::Proj(
+                                                                                c.induct, fi, item,
+                                                                            )));
+                                                                        }
+                                                                        let CoreStep::Continue(next) =
+                                                                            self.apply_rule(
+                                                                                *rule,
+                                                                                args,
+                                                                                d,
+                                                                                &xs[..pos],
+                                                                                &fields,
+                                                                                &xs[pos + 1..],
+                                                                            )?
+                                                                        else {
+                                                                            work = Work::Deliver(t);
+                                                                            break;
+                                                                        };
+                                                                        t = next;
+                                                                        continue;
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if r.k && r.rules.len() == 1 {
+                                                    // K-reduction inspects type first without forcing `item`.
+                                                    let ty = self.known_type(item)?;
+                                                    stack.push(Frame::IotaKType {
+                                                        t,
+                                                        d,
+                                                        rec_idx: ri,
+                                                        us: args,
+                                                        item,
+                                                        major: item,
+                                                    });
+                                                    work = Work::WhnfStart(ty);
+                                                    break;
+                                                }
+                                                stack.push(Frame::IotaMajor {
+                                                    t,
+                                                    d,
+                                                    rec_idx: ri,
+                                                    us: args,
+                                                    item,
+                                                    second_pass: false,
+                                                });
+                                                work = Work::WhnfStart(item);
+                                                break;
+                                            }
+                                            DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
+                                                let xs = self.args(t);
+                                                let pos = if qk == QuotKind::Lift { 5 } else { 4 };
+                                                if xs.len() <= pos {
+                                                    work = Work::Deliver(t);
+                                                    break;
+                                                }
+                                                let f_arg = xs[3];
+                                                let q_arg = xs[pos];
+                                                let tail = SmallArgs::from_slice(&xs[pos + 1..]);
+                                                stack.push(Frame::Quot { t, f_arg, tail });
+                                                work = Work::WhnfStart(q_arg);
+                                                break;
+                                            }
+                                            DeclKind::Axiom
+                                            | DeclKind::Def { .. }
+                                            | DeclKind::Thm(_)
+                                            | DeclKind::Opaque(_)
+                                            | DeclKind::Quot(QuotKind::Type | QuotKind::Ctor)
+                                            | DeclKind::Ind(_)
+                                            | DeclKind::Ctor(_) => {
+                                                work = Work::Deliver(t);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {
+                                        let xs = self.args(t);
+                                        if xs.is_empty() {
+                                            t = head;
+                                            continue;
+                                        }
+                                        stack.push(Frame::AppHead { t, xs, idx: 0 });
+                                        work = Work::CoreStart(head);
+                                        break;
+                                    }
+                                    Val::Sort(_)
+                                    | Val::Local(..)
+                                    | Val::App(..)
+                                    | Val::Pi(..)
+                                    | Val::Small(_)
+                                    | Val::Big(_)
+                                    | Val::Str(_) => {
+                                        work = Work::Deliver(t);
+                                        break;
+                                    }
+                                }
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::Const(..)
+                            | Val::Pi(..)
+                            | Val::Lam(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_) => {
+                                if let Some(Frame::CoreFinish { last_t, .. }) = stack.last_mut() {
+                                    *last_t = t;
+                                }
+                                work = Work::Deliver(t);
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                Work::Deliver(res) => {
+                    let Some(frame) = stack.pop() else {
+                        return Ok(res);
+                    };
+                    match frame {
+                        Frame::CoreFinish { orig, last_t } => {
+                            self.h.memo[orig as usize].core = res;
+                            if last_t != orig && self.h.memo[last_t as usize].core == 0 {
+                                self.h.memo[last_t as usize].core = res;
+                            }
+                            work = Work::Deliver(res);
+                        }
+                        Frame::WhnfAfterInitCore { orig } => {
+                            work = Work::WhnfLoop {
+                                orig,
+                                v: res,
+                                anchor: res,
+                                steps: 0,
+                            };
+                        }
+                        Frame::WhnfAfterStepCore {
+                            orig,
+                            mut anchor,
+                            mut steps,
+                        } => {
+                            if res == anchor {
+                                self.h.memo[orig as usize].wh = res;
+                                work = Work::Deliver(res);
+                                continue;
+                            }
+                            steps += 1;
+                            if steps.is_power_of_two() {
+                                anchor = res;
+                            }
+                            work = Work::WhnfLoop {
+                                orig,
+                                v: res,
+                                anchor,
+                                steps,
+                            };
+                        }
+                        Frame::Proj { t, field_idx } => {
+                            let a = self.expand_literal(res)?;
+                            match self.node(self.head(a)) {
+                                Val::Const(k, _) => {
+                                    if let Some(ctor) = self.p.ctor(k) {
+                                        let args = self.args(a);
+                                        let Some(&field) =
+                                            args.get((ctor.params + field_idx) as usize)
+                                        else {
+                                            return Err(V2Error::invalid(
+                                                "PROJ_MISSING_FIELD",
+                                                "constructor field missing",
+                                            ));
+                                        };
+                                        work = Work::CoreStep(field);
+                                        continue;
+                                    }
+                                    work = Work::Deliver(t);
+                                }
+                                Val::Sort(_)
+                                | Val::Local(..)
+                                | Val::App(..)
+                                | Val::Pi(..)
+                                | Val::Lam(..)
+                                | Val::Let(..)
+                                | Val::Proj(..)
+                                | Val::Small(_)
+                                | Val::Big(_)
+                                | Val::Str(_) => {
+                                    work = Work::Deliver(t);
+                                }
+                            }
+                        }
+                        Frame::Quot { t, f_arg, tail } => {
+                            if let Val::Const(name, _) = self.node(self.head(res)) {
+                                if matches!(self.decl(name)?.kind, DeclKind::Quot(QuotKind::Ctor))
+                                {
+                                    if let [_, _, a] = *self.slice(res) {
+                                        let f = self.app(f_arg, a);
+                                        let next = self.apps(f, &tail);
+                                        work = Work::CoreStep(next);
+                                        continue;
+                                    }
+                                }
+                            }
+                            work = Work::Deliver(t);
+                        }
+                        Frame::AppHead { t, xs, idx } => match self.node(res) {
+                            Val::Lam(_, s) if (s.0 & ABS) == 0 => {
+                                let env = self.extend(s.1, xs[idx], s.0);
+                                let next = self.apply_source(s.0, env, &xs[idx + 1..])?;
+                                work = Work::CoreStep(next);
+                            }
+                            Val::Lam(_, s) => {
+                                let f = self.inst(s, xs[idx])?;
+                                if idx + 1 < xs.len() {
+                                    stack.push(Frame::AppHead {
+                                        t,
+                                        xs,
+                                        idx: idx + 1,
+                                    });
+                                    work = Work::CoreStart(f);
+                                } else {
+                                    work = Work::CoreStep(f);
+                                }
+                            }
+                            Val::Sort(_)
+                            | Val::Local(..)
+                            | Val::Const(..)
+                            | Val::App(..)
+                            | Val::Pi(..)
+                            | Val::Let(..)
+                            | Val::Proj(..)
+                            | Val::Small(_)
+                            | Val::Big(_)
+                            | Val::Str(_) => {
+                                let r = self.apps(res, &xs[idx..]);
+                                if r == t {
+                                    work = Work::Deliver(t);
+                                } else {
+                                    work = Work::CoreStep(r);
+                                }
+                            }
+                        },
+                        Frame::IotaMajor {
+                            t,
+                            d,
+                            rec_idx,
+                            us,
+                            item,
+                            second_pass,
+                        } => {
+                            let major = if second_pass {
+                                res
+                            } else {
+                                self.expand_literal(res)?
+                            };
+                            let r = &self.p.recs[rec_idx as usize];
+                            if !second_pass
+                                && r.rules.len() == 1
+                                && !matches!(
+                                    self.node(self.head(major)),
+                                    Val::Const(n, _) if self.p.ctor(n).is_some()
+                                )
+                            {
+                                let name = r.rules[0].ctor;
+                                let ind = self
+                                    .p
+                                    .ctor(name)
+                                    .ok_or_else(|| {
+                                        V2Error::invalid("UNKNOWN_CTOR", "missing constructor")
+                                    })?
+                                    .induct;
+                                if r.k || self.structure(ind).is_some() {
+                                    let ty = self.known_type(item)?;
+                                    stack.push(Frame::IotaKType {
+                                        t,
+                                        d,
+                                        rec_idx,
+                                        us,
+                                        item,
+                                        major,
+                                    });
+                                    work = Work::WhnfStart(ty);
+                                    continue;
+                                }
+                            }
+                            work = match self.iota_apply_major_iter(t, d, rec_idx, us, major)? {
+                                WhnfWork::CoreStep(next) => Work::CoreStep(next),
+                                WhnfWork::Deliver(v) => Work::Deliver(v),
+                            };
+                        }
+                        Frame::IotaKType {
+                            t,
+                            d,
+                            rec_idx,
+                            us,
+                            item,
+                            mut major,
+                        } => {
+                            let r = &self.p.recs[rec_idx as usize];
+                            let name = r.rules[0].ctor;
+                            let info = self.p.ctor(name).ok_or_else(|| {
+                                V2Error::invalid("UNKNOWN_CTOR", "missing constructor")
+                            })?;
+                            let ind = info.induct;
+                            let ty = res;
+                            if let Val::Const(owner, ls) = self.node(self.head(ty)) {
+                                if owner == ind {
+                                    let args = self.args(ty);
+                                    let ctor = self.v(Val::Const(name, ls));
+                                    let Some(params) = args.get(..info.params as usize) else {
+                                        return Err(V2Error::invalid(
+                                            "UNSATURATED_MAJOR",
+                                            "unsaturated major premise type",
+                                        ));
+                                    };
+                                    let mut c = self.apps(ctor, params);
+                                    if r.k {
+                                        let ct = self.known_type(c)?;
+                                        if self.eq(ct, ty)? {
+                                            major = c;
+                                        }
+                                    } else if !self.prop(ty)? {
+                                        for fi in 0..info.fields {
+                                            let p = self.v(Val::Proj(ind, fi, major));
+                                            c = self.app(c, p);
+                                        }
+                                        major = c;
+                                    }
+                                }
+                            }
+                            if r.k && major == item {
+                                stack.push(Frame::IotaMajor {
+                                    t,
+                                    d,
+                                    rec_idx,
+                                    us,
+                                    item,
+                                    second_pass: true,
+                                });
+                                work = Work::WhnfStart(item);
+                                continue;
+                            }
+                            work = match self.iota_apply_major_iter(t, d, rec_idx, us, major)? {
+                                WhnfWork::CoreStep(next) => Work::CoreStep(next),
+                                WhnfWork::Deliver(v) => Work::Deliver(v),
+                            };
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn iota_apply_major_iter(
+        &mut self,
+        t: V,
+        d: DeclEntry,
+        rec_idx: u32,
+        us: List,
+        major: V,
+    ) -> R<WhnfWork> {
+        let Val::Const(k, _) = self.node(self.head(major)) else {
+            return Ok(WhnfWork::Deliver(t));
+        };
+        let r = &self.p.recs[rec_idx as usize];
+        let Some(&rule) = r.rules.iter().find(|rule| rule.ctor == k) else {
+            return Ok(WhnfWork::Deliver(t));
+        };
+        let fields = self.args(major);
+        let Some(start) = fields.len().checked_sub(rule.fields as usize) else {
+            return Ok(WhnfWork::Deliver(t));
+        };
+        let xs = self.args(t);
+        let pos = r.major();
+        match self.apply_rule(
+            rule,
+            us,
+            d,
+            &xs[..pos - r.indices as usize],
+            &fields[start..],
+            &xs[pos + 1..],
+        )? {
+            CoreStep::Done(v) => Ok(WhnfWork::Deliver(v)),
+            CoreStep::Continue(next) => Ok(WhnfWork::CoreStep(next)),
+        }
+    }
+}
+
+enum WhnfWork {
+    CoreStep(V),
+    Deliver(V),
 }

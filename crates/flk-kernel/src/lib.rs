@@ -336,16 +336,26 @@ pub(crate) enum Val {
     Str(u32),
 }
 
-/// Persistent lexical environment node with 8-way inline jump table (`jump[0] = self`,
-/// `jump[1] = parent`, `jump[8] = 8th ancestor`) for O(1) near `BVar` lookup.
+/// Persistent lexical environment node with 4-way inline jump table (`jump[0] = parent`,
+/// `jump[1] = 2nd ancestor`, ..., `jump[3] = 4th ancestor`) for O(1) near `BVar` lookup
+/// in an exact 32-byte half-cache-line layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
     pub(crate) slot: V,
     pub(crate) sub: u32,
-    pub(crate) jump: [Env; 9],
+    pub(crate) jump: [Env; 4],
     pub(crate) pad: Env,
     pub(crate) top: u32,
 }
+
+impl Binding {
+    #[inline(always)]
+    pub(crate) fn parent(self) -> Env {
+        self.jump[0]
+    }
+}
+
+const _: () = assert!(std::mem::size_of::<Binding>() == 32);
 
 /// 24-byte zero-hash flat per-value memoization slot indexed directly by `V`.
 /// `src` records the first-seen enclosing `Lam`/`Pi` `ExprId` (`u32::MAX` if none)
@@ -437,7 +447,7 @@ impl Heap {
         self.roots.push(0);
         self.env.push(Binding {
             slot: 0,
-            jump: [0; 9],
+            jump: [0; 4],
             sub: 0,
             pad: 0,
             top: 0,
@@ -734,7 +744,7 @@ impl<'a> Check<'a> {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
                 slot: 0,
-                jump: [id; 9],
+                jump: [id; 4],
                 sub,
                 pad: 0,
                 top: 0,
@@ -763,24 +773,14 @@ impl<'a> Check<'a> {
             let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
             let nodes = &self.h.env;
             if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
-                nodes[i].jump[1] == env && nodes[i].slot == x
+                nodes[i].jump[0] == env && nodes[i].slot == x
             }) {
                 return id;
             }
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
-        let jump = [
-            next_id,
-            env,
-            parent.jump[1],
-            parent.jump[2],
-            parent.jump[3],
-            parent.jump[4],
-            parent.jump[5],
-            parent.jump[6],
-            parent.jump[7],
-        ];
+        let jump = [env, parent.jump[0], parent.jump[1], parent.jump[2]];
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -859,11 +859,15 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
-        while n >= 8 {
-            env = self.h.env[env as usize].jump[8];
-            n -= 8;
+        while n >= 4 {
+            env = self.h.env[env as usize].jump[3];
+            n -= 4;
         }
-        self.h.env[env as usize].jump[(n & 7) as usize]
+        if n == 0 {
+            env
+        } else {
+            self.h.env[env as usize].jump[(n - 1) as usize]
+        }
     }
 
     #[inline(always)]
@@ -1108,8 +1112,8 @@ impl<'a> Check<'a> {
                 e: E,
                 key: Env,
                 env: Env,
-                exprs: Vec<E>,
-                vals: Vec<V>,
+                expr_start: usize,
+                val_start: usize,
             },
             Lam {
                 e: E,
@@ -1152,6 +1156,8 @@ impl<'a> Check<'a> {
         }
 
         let mut stack: Vec<Frame> = Vec::with_capacity(64);
+        let mut expr_pool: Vec<E> = Vec::with_capacity(64);
+        let mut val_pool: Vec<V> = Vec::with_capacity(64);
         let mut cur_e = root_e;
         let mut cur_env = root_env;
         let mut result: V;
@@ -1175,10 +1181,11 @@ impl<'a> Check<'a> {
                 } else {
                     match node.tag() {
                         TAG_APP => {
-                            let mut exprs = Vec::with_capacity(4);
+                            let expr_start = expr_pool.len();
+                            let val_start = val_pool.len();
                             let mut cursor = node;
                             let head_e = loop {
-                                exprs.push(cursor.b());
+                                expr_pool.push(cursor.b());
                                 let next_f = cursor.a();
                                 let fnode = self.p.expr(next_f);
                                 if fnode.tag() != TAG_APP {
@@ -1186,17 +1193,14 @@ impl<'a> Check<'a> {
                                 }
                                 cursor = fnode;
                             };
-                            exprs.push(head_e);
-                            let first = exprs.pop().unwrap();
-                            let count = exprs.len() + 1;
                             stack.push(Frame::App {
                                 e: cur_e,
                                 key,
                                 env: cur_env,
-                                exprs,
-                                vals: Vec::with_capacity(count),
+                                expr_start,
+                                val_start,
                             });
-                            cur_e = first;
+                            cur_e = head_e;
                             continue 'dispatch;
                         }
                         TAG_LAM => {
@@ -1318,23 +1322,25 @@ impl<'a> Check<'a> {
                         e,
                         key,
                         env,
-                        mut exprs,
-                        mut vals,
+                        expr_start,
+                        val_start,
                     } => {
-                        vals.push(result);
-                        if let Some(next_e) = exprs.pop() {
+                        val_pool.push(result);
+                        if expr_pool.len() > expr_start {
+                            let next_e = expr_pool.pop().unwrap();
                             stack.push(Frame::App {
                                 e,
                                 key,
                                 env,
-                                exprs,
-                                vals,
+                                expr_start,
+                                val_start,
                             });
                             cur_e = next_e;
                             cur_env = env;
                             continue 'dispatch;
                         }
-                        let v = self.apps(vals[0], &vals[1..]);
+                        let v = self.apps(val_pool[val_start], &val_pool[val_start + 1..]);
+                        val_pool.truncate(val_start);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
@@ -1704,7 +1710,7 @@ impl<'a> Check<'a> {
                             while self.h.env[env as usize].slot != 0 {
                                 let row = self.h.env[env as usize];
                                 slots.push(row.slot);
-                                env = row.jump[1];
+                                env = row.parent();
                             }
                             if let Some(first_slot) = slots.pop() {
                                 let cap = slots.len() + 1;
@@ -1831,7 +1837,7 @@ impl<'a> Check<'a> {
                         while self.h.env[env as usize].slot != 0 {
                             let row = self.h.env[env as usize];
                             todo.push(row.slot);
-                            env = row.jump[1];
+                            env = row.parent();
                         }
                     }
                 }
@@ -1868,7 +1874,7 @@ impl<'a> Check<'a> {
         while self.h.env[env as usize].slot != 0 {
             let row = self.h.env[env as usize];
             args.push(self.replace(row.slot, x, a)?);
-            env = row.jump[1];
+            env = row.parent();
         }
         for &k in args.iter().rev() {
             env = self.push(env, k);

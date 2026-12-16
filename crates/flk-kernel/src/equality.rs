@@ -4,6 +4,7 @@
 use rustc_hash::FxHashSet as Set;
 
 use super::locals::merge;
+use super::nat::{NatOp, NatStep};
 use super::source::{DeclKind, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM};
 use super::{Check, Scope, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
 
@@ -522,32 +523,11 @@ impl Check<'_> {
     }
 
     fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
-        if self.steps >= 3072
-            && self.budget == u64::MAX
-            && self.top(a) == 0
-            && self.top(b) == 0
-            && matches!(
-                (self.node(a), self.node(b)),
-                (Val::Const(_, 0), Val::App(..))
-                    | (Val::App(..), Val::Const(_, 0))
-                    | (Val::Const(_, 0), Val::Const(_, 0))
-            )
-            && self.delta_height(a).is_some()
-            && self.delta_height(b).is_some()
-        {
-            let t = self.known_type(a)?;
-            if let Val::Const(k, _) = self.node(self.head(t)) {
-                if self.structure(k).is_some()
-                    && self.known_type(b)? == t
-                    && self.separated(a, b)
-                {
-                    return Ok(false);
-                }
-            }
-        }
-
+        let start_steps = self.steps;
         let mut proof_tested = false;
         let mut observed = false;
+        let mut sep_tested = false;
+        let mut spec_failed = false;
         let mut path_buf = [(0u32, 0u32); 32];
         let mut path_len = 0usize;
 
@@ -589,15 +569,20 @@ impl Check<'_> {
                         && !matches!(
                             self.node(self.head(a)),
                             Val::Lam(..) | Val::Let(..) | Val::Local(..)
-                        )
-                        && self.speculate(a, b, true)? == Some(true) =>
+                        ) =>
                 {
-                    return Ok(true);
+                    match self.speculate(a, b, true)? {
+                        Some(true) => return Ok(true),
+                        None => spec_failed = true,
+                        Some(false) => {}
+                    }
                 }
-                (Val::Proj(n, i, x), Val::Proj(m, j, y))
-                    if n == m && i == j && self.speculate(x, y, false)? == Some(true) =>
-                {
-                    return Ok(true);
+                (Val::Proj(n, i, x), Val::Proj(m, j, y)) if n == m && i == j => {
+                    match self.speculate(x, y, false)? {
+                        Some(true) => return Ok(true),
+                        None => spec_failed = true,
+                        Some(false) => {}
+                    }
                 }
                 _ => {}
             }
@@ -704,7 +689,33 @@ impl Check<'_> {
                 _ => {}
             }
 
-            let (ha, hb) = (self.delta_height(a), self.delta_height(b));
+            let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
+            if !sep_tested && self.budget == u64::MAX && (ha.is_some() || hb.is_some()) {
+                let closed_pair = self.top(a) == 0 && self.top(b) == 0;
+                let local_steps = self.steps.saturating_sub(start_steps);
+                let trigger = if closed_pair {
+                    if local_steps >= 3072 {
+                        true
+                    } else if ha.is_some()
+                        && hb.is_some()
+                        && matches!((self.node(a), self.node(b)), (Val::Const(_, 0), Val::Const(_, 0)))
+                    {
+                        let t = self.known_type(a)?;
+                        matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
+                            && self.known_type(b)? == t
+                    } else {
+                        false
+                    }
+                } else {
+                    spec_failed || local_steps >= 3072
+                };
+                if trigger {
+                    sep_tested = true;
+                    if self.separated(a, b) {
+                        return Ok(false);
+                    }
+                }
+            }
             let na = self.numeric(a);
             let nb = self.numeric(b);
             if (na || nb)
@@ -738,20 +749,34 @@ impl Check<'_> {
             }
 
             let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-            if na && closed && self.allow_reduce_nat(a, b) {
-                if let Some(v) = self.reduce_nat(a)? {
-                    if v != a {
+            let try_nat_a = na
+                && ((closed && self.allow_reduce_nat(a, b))
+                    || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+            if try_nat_a {
+                match self.reduce_nat(a)? {
+                    NatStep::Reduced(v) if v != a => {
                         a = v;
                         continue;
                     }
+                    NatStep::DeferDelta => {
+                        ha = None;
+                    }
+                    NatStep::Reduced(_) | NatStep::Fallback => {}
                 }
             }
-            if nb && closed && self.allow_reduce_nat(b, a) {
-                if let Some(v) = self.reduce_nat(b)? {
-                    if v != b {
+            let try_nat_b = nb
+                && ((closed && self.allow_reduce_nat(b, a))
+                    || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+            if try_nat_b {
+                match self.reduce_nat(b)? {
+                    NatStep::Reduced(v) if v != b => {
                         b = v;
                         continue;
                     }
+                    NatStep::DeferDelta => {
+                        hb = None;
+                    }
+                    NatStep::Reduced(_) | NatStep::Fallback => {}
                 }
             }
 
@@ -1073,7 +1098,7 @@ impl Check<'_> {
                             }
                             _ => {}
                         }
-                        let (ha, hb) = (self.delta_height(a), self.delta_height(b));
+                        let (mut ha, mut hb) = (self.delta_height(a), self.delta_height(b));
                         let na = self.numeric(a);
                         let nb = self.numeric(b);
                         if na && !nb && hb.is_some() {
@@ -1085,20 +1110,34 @@ impl Check<'_> {
                             continue 'compare;
                         }
                         let closed = (na || nb) && self.top(a) == 0 && self.top(b) == 0;
-                        if na && closed && self.allow_reduce_nat(a, b) {
-                            if let Some(v) = self.reduce_nat(a)? {
-                                if v != a {
+                        let try_nat_a = na
+                            && ((closed && self.allow_reduce_nat(a, b))
+                                || matches!(self.node(self.head(a)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                        if try_nat_a {
+                            match self.reduce_nat(a)? {
+                                NatStep::Reduced(v) if v != a => {
                                     a = v;
                                     continue 'compare;
                                 }
+                                NatStep::DeferDelta => {
+                                    ha = None;
+                                }
+                                NatStep::Reduced(_) | NatStep::Fallback => {}
                             }
                         }
-                        if nb && closed && self.allow_reduce_nat(b, a) {
-                            if let Some(v) = self.reduce_nat(b)? {
-                                if v != b {
+                        let try_nat_b = nb
+                            && ((closed && self.allow_reduce_nat(b, a))
+                                || matches!(self.node(self.head(b)), Val::Const(k, 0) if self.prim.ops.get(&k) == Some(&NatOp::Sub)));
+                        if try_nat_b {
+                            match self.reduce_nat(b)? {
+                                NatStep::Reduced(v) if v != b => {
                                     b = v;
                                     continue 'compare;
                                 }
+                                NatStep::DeferDelta => {
+                                    hb = None;
+                                }
+                                NatStep::Reduced(_) | NatStep::Fallback => {}
                             }
                         }
                         if ha.is_some() || hb.is_some() {

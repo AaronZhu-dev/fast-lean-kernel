@@ -186,8 +186,7 @@ pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
 
 /// Return (a >> shift) & mask without constructing the unmasked quotient.
 /// Only read the source limbs that can affect a short mask.
-#[cfg(test)]
-pub(crate) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
+pub fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
     let n = mask.iter_u64_digits().len();
     if n > 128 || a.bits().saturating_sub(shift) <= 2 * mask.bits() {
         return None;
@@ -212,8 +211,7 @@ pub(crate) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigU
 
 /// Return `(a >> shift) & mask` for arbitrary-width masks without allocating the
 /// unmasked shifted quotient, skipping zero limbs of `mask`.
-#[cfg(test)]
-pub(crate) fn shifted_land_big(a: &BigUint, shift: u64, mask: &BigUint) -> BigUint {
+pub fn shifted_land_big(a: &BigUint, shift: u64, mask: &BigUint) -> BigUint {
     let a_bits = a.bits();
     if shift >= a_bits || mask.is_zero() {
         return BigUint::ZERO;
@@ -1663,7 +1661,7 @@ pub fn sqr_big_ref(a: &BigUint) -> BigUint {
 /// integer only until the next collection. Drop all keys before recycling
 /// handles, including when an evaluation returns to its caller.
 #[derive(Default)]
-pub(crate) struct SparseFactors(Option<Box<SparseRows>>);
+pub struct SparseFactors(Option<Box<SparseRows>>);
 
 #[derive(Default)]
 struct SparseRows {
@@ -1673,10 +1671,9 @@ struct SparseRows {
     next: usize,
 }
 
-#[cfg(test)]
 impl SparseFactors {
     #[inline]
-    pub(crate) fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         if let Some(cache) = self.0.as_mut() {
             for (key, _) in &mut cache.rows {
                 *key = None;
@@ -1684,6 +1681,11 @@ impl SparseFactors {
         }
     }
 
+    pub fn mul_refs(&mut self, a: &BigUint, b: &BigUint, i: u32, j: u32) -> BigUint {
+        mul_big_inner(a, b, Some((self, i, j)))
+    }
+
+    #[cfg(test)]
     pub(super) fn mul(&mut self, values: &[BigUint], i: u32, j: u32) -> BigUint {
         mul_big_inner(&values[i as usize], &values[j as usize], Some((self, i, j)))
     }

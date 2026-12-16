@@ -247,7 +247,7 @@ impl Check<'_> {
                 }
                 let slot = if xs.len() + 1 == i { row.slot } else { 1 };
                 xs.push(slot);
-                old = row.jump[1];
+                old = row.parent();
                 if slot != row.slot {
                     last = xs.len();
                     scope = old;
