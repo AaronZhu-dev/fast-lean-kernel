@@ -1468,3 +1468,196 @@ enum EqFrame {
         b: V,
     },
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::kernel::compute::SharedNaturals;
+    use crate::kernel::nat::Primitives;
+    use crate::kernel::source::OwnedProgram;
+    use crate::kernel::CheckPolicy;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
+        RecursorRule,
+    };
+
+    fn mk_wrap_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId, NameId) {
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let su = a.intern_sort(lu);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let nw = a.intern_name_str(NameId::ANONYMOUS, "Wrap");
+        let nmk = a.intern_name_str(nw, "mk");
+        let nrec = a.intern_name_str(nw, "rec");
+        let cw = a.intern_const(nw, &[]);
+        let cmk = a.intern_const(nmk, &[]);
+        let ind_ty = a.intern_forall(nx, type0, type0, BinderInfo::Default);
+        let w_b1 = a.intern_app(cw, b1);
+        let mk_ty = {
+            let t = a.intern_forall(nx, b0, w_b1, BinderInfo::Default);
+            a.intern_forall(nx, type0, t, BinderInfo::Default)
+        };
+        let w_b0 = a.intern_app(cw, b0);
+        let mot_ty = a.intern_forall(nx, w_b0, su, BinderInfo::Default);
+        let mk_b2_b0 = {
+            let t = a.intern_app(cmk, b2);
+            a.intern_app(t, b0)
+        };
+        let min_ret = a.intern_app(b1, mk_b2_b0);
+        let min_ty = a.intern_forall(nx, b1, min_ret, BinderInfo::Default);
+        let w_b2 = a.intern_app(cw, b2);
+        let rec_ret = a.intern_app(b2, b0);
+        let rec_ty = {
+            let t = a.intern_forall(nx, w_b2, rec_ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, min_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, mot_ty, t, BinderInfo::Default);
+            a.intern_forall(nx, type0, t, BinderInfo::Default)
+        };
+        let rhs_body = a.intern_app(b1, b0);
+        let rhs = {
+            let t = a.intern_lam(nx, b2, rhs_body, BinderInfo::Default);
+            let t = a.intern_lam(nx, min_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, mot_ty, t, BinderInfo::Default);
+            a.intern_lam(nx, type0, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nw,
+                level_params: Box::new([]),
+                ty: ind_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nw]),
+                ctors: Box::new([nmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: nmk,
+                level_params: Box::new([]),
+                ty: mk_ty,
+                indep_ind: nw,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: nrec,
+                level_params: Box::new([nu]),
+                ty: rec_ty,
+                all: Box::new([nw]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: nmk, nfields: 1, rhs }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let na = a.intern_name_str(NameId::ANONYMOUS, "A");
+        let nb = a.intern_name_str(NameId::ANONYMOUS, "B");
+        let nwa = a.intern_name_str(NameId::ANONYMOUS, "wa");
+        let nwb = a.intern_name_str(NameId::ANONYMOUS, "wb");
+        let ea = a.intern_const(na, &[]);
+        let eb = a.intern_const(nb, &[]);
+        let ty_wa = a.intern_app(cw, ea);
+        let ty_wb = a.intern_app(cw, eb);
+        a.push_decl(Decl::Axiom { name: na, level_params: Box::new([]), ty: type0, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nb, level_params: Box::new([]), ty: type0, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nwa, level_params: Box::new([]), ty: ty_wa, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nwb, level_params: Box::new([]), ty: ty_wb, is_unsafe: false });
+        a.finalize_readonly();
+        (a, nw, nmk, na, nb, nwa, nwb)
+    }
+
+    #[test]
+    fn struct_eta_accepts_same_type() {
+        let (a, nw, nmk, na, _nb, nwa, _nwb) = mk_wrap_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        let vmk = c.v(Val::Const(nmk.0, 0));
+        let va = c.v(Val::Const(na.0, 0));
+        let vwa = c.v(Val::Const(nwa.0, 0));
+        let p0 = c.v(Val::Proj(nw.0, 0, vwa));
+        let reconstructed = c.apps(vmk, &[va, p0]);
+        assert!(c.struct_eta(reconstructed, vwa).unwrap());
+    }
+
+    #[test]
+    fn struct_eta_rejects_mismatched_types() {
+        let (a, nw, nmk, na, _nb, _nwa, nwb) = mk_wrap_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        let vmk = c.v(Val::Const(nmk.0, 0));
+        let va = c.v(Val::Const(na.0, 0));
+        let vwb = c.v(Val::Const(nwb.0, 0));
+        let p0 = c.v(Val::Proj(nw.0, 0, vwb));
+        // `Wrap.mk A (Wrap.0 wb)` has type `Wrap A`, while `wb` has type `Wrap B`.
+        let mismatched = c.apps(vmk, &[va, p0]);
+        assert!(
+            !c.struct_eta(mismatched, vwb).unwrap(),
+            "struct_eta must reject mismatched structure types"
+        );
+    }
+
+    #[test]
+    fn same_syntax_accepts_equal_const_levels() {
+        let mut a = GlobalArena::new();
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nfoo = a.intern_name_str(NameId::ANONYMOUS, "Foo");
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let u = c.h.levels.param(nu.0);
+        let u0 = c.h.levels.max(u, 0);
+        let l1 = c.h.levels.lists.intern(&[u]);
+        let l2 = c.h.levels.lists.intern(&[u0]);
+        let c1 = c.v(Val::Const(nfoo.0, l1));
+        let c2 = c.v(Val::Const(nfoo.0, l2));
+        assert!(c.same_syntax(c1, c2).unwrap());
+    }
+
+    #[test]
+    fn same_syntax_rejects_mismatched_const_levels() {
+        let mut a = GlobalArena::new();
+        let nfoo = a.intern_name_str(NameId::ANONYMOUS, "Foo");
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let zero = 0;
+        let one = c.h.levels.succ(0);
+        let l0 = c.h.levels.lists.intern(&[zero]);
+        let l1 = c.h.levels.lists.intern(&[one]);
+        let c0 = c.v(Val::Const(nfoo.0, l0));
+        let c1 = c.v(Val::Const(nfoo.0, l1));
+        assert!(
+            !c.same_syntax(c0, c1).unwrap(),
+            "same_syntax must reject Val::Const with distinct universe arguments"
+        );
+    }
+}

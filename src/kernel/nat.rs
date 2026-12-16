@@ -1129,3 +1129,149 @@ impl Check<'_> {
         Ok(self.app(succ, pred))
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::kernel::source::OwnedProgram;
+    use crate::kernel::CheckPolicy;
+    use crate::types::{
+        BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
+        RecursorRule,
+    };
+
+    fn build_eq_arena(forged_fields: u32) -> (GlobalArena, NameId) {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nu1 = a.intern_name_str(NameId::ANONYMOUS, "u_1");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lu1 = a.intern_level(LevelNode::Param(nu1));
+        let su = a.intern_sort(lu);
+        let su1 = a.intern_sort(lu1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+        let neq = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let nrefl = a.intern_name_str(neq, "refl");
+        let nrec = a.intern_name_str(neq, "rec");
+        let equ = a.intern_const(neq, &[lu]);
+        let reflu = a.intern_const(nrefl, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, su, t, BinderInfo::Default)
+        };
+        let refl_ret = {
+            let t = a.intern_app(equ, b1);
+            let t = a.intern_app(t, b0);
+            a.intern_app(t, b0)
+        };
+        let refl_ty = {
+            let t = a.intern_forall(nx, b0, refl_ret, BinderInfo::Default);
+            a.intern_forall(nx, su, t, BinderInfo::Default)
+        };
+        let mot_eq = {
+            let t = a.intern_app(equ, b2);
+            let t = a.intern_app(t, b1);
+            a.intern_app(t, b0)
+        };
+        let mot_ty = {
+            let t = a.intern_forall(nx, mot_eq, su1, BinderInfo::Default);
+            a.intern_forall(nx, b1, t, BinderInfo::Default)
+        };
+        let min_refl = {
+            let t = a.intern_app(reflu, b2);
+            a.intern_app(t, b1)
+        };
+        let min_ty = {
+            let t = a.intern_app(b0, b1);
+            a.intern_app(t, min_refl)
+        };
+        let maj = {
+            let t = a.intern_app(equ, b4);
+            let t = a.intern_app(t, b3);
+            a.intern_app(t, b0)
+        };
+        let ret = {
+            let t = a.intern_app(b3, b1);
+            a.intern_app(t, b0)
+        };
+        let rec_ty = {
+            let t = a.intern_forall(nx, maj, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, min_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, mot_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, su, t, BinderInfo::Default)
+        };
+        let rhs = {
+            let t = a.intern_lam(nx, min_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(nx, mot_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+            a.intern_lam(nx, su, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: neq,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([neq]),
+                ctors: Box::new([nrefl]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: nrefl,
+                level_params: Box::new([nu]),
+                ty: refl_ty,
+                indep_ind: neq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: forged_fields,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: nrec,
+                level_params: Box::new([nu1, nu]),
+                ty: rec_ty,
+                all: Box::new([neq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+        a.finalize_readonly();
+        (a, nrefl)
+    }
+
+    #[test]
+    fn eq_refl_accepts_canonical_shape() {
+        let (a, nrefl) = build_eq_arena(0);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        assert_eq!(prim.eq_refl, nrefl.0);
+    }
+
+    #[test]
+    fn eq_refl_rejects_forged_shape() {
+        let (a, _nrefl) = build_eq_arena(1);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        assert_eq!(prim.eq_refl, 0, "forged Eq.refl with fields != 0 must not register shortcut");
+    }
+}

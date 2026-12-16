@@ -3725,3 +3725,56 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn replace_scope_non_capturing_substitutes() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let prop = c.v(Val::Sort(0));
+        let x = c.local(prop);
+        let y = c.local(prop);
+        let w = c.local(prop);
+        let z = c.local(prop);
+        let body = c.app(x, y);
+        let scope = Scope(ABS | y, body);
+        let replaced = c.replace_scope(scope, x, w).unwrap();
+        let inst = c.inst(replaced, z).unwrap();
+        assert_eq!(inst, c.app(w, z));
+    }
+
+    #[test]
+    fn replace_scope_avoids_variable_capture() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let prop = c.v(Val::Sort(0));
+        let f = c.local(prop);
+        let x = c.local(prop);
+        let y = c.local(prop);
+        let w = c.local(prop);
+        // `fun y => f x`: substituting `x := y` MUST alpha-rename binder `y` so `y` is NOT captured!
+        let body = c.app(f, x);
+        let scope = Scope(ABS | y, body);
+        let replaced = c.replace_scope(scope, x, y).unwrap();
+        assert_ne!(replaced.0, ABS | y, "binder y must be alpha-renamed to avoid capture");
+        let inst = c.inst(replaced, w).unwrap();
+        assert_eq!(
+            inst,
+            c.app(f, y),
+            "instantiating renamed binder with w must preserve free y"
+        );
+    }
+}

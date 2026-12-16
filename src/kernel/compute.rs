@@ -1812,3 +1812,98 @@ impl Check<'_> {
         diff
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::kernel::nat::Primitives;
+    use crate::kernel::source::OwnedProgram;
+    use crate::kernel::CheckPolicy;
+
+    #[test]
+    fn shared_naturals_retains_base_entries() {
+        let sn = SharedNaturals::default();
+        let big = BigUint::from(1u32) << 2100usize;
+        sn.save(10, &big);
+        sn.retain_names_below(15);
+        assert_eq!(sn.get(10).as_deref(), Some(&big));
+    }
+
+    #[test]
+    fn shared_naturals_retain_names_below_evicts_ephemeral() {
+        let sn = SharedNaturals::default();
+        let big_base = BigUint::from(1u32) << 2100usize;
+        let big_ephem = BigUint::from(3u32) << 2100usize;
+        sn.save(10, &big_base);
+        sn.save(20, &big_ephem);
+        sn.retain_names_below(15);
+        assert_eq!(sn.get(10).as_deref(), Some(&big_base));
+        assert!(
+            sn.get(20).is_none(),
+            "retain_names_below must evict ephemeral NameIds >= cutoff"
+        );
+    }
+
+    #[test]
+    fn same_endpoint_accepts_equal_small() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        let x = m.num(42).unwrap();
+        assert!(m.same_endpoint(x, x));
+    }
+
+    #[test]
+    fn same_endpoint_rejects_zero_sentinel() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        assert!(
+            !m.same_endpoint(0, 0),
+            "erased proof / empty sentinel 0 must NEVER equate with 0"
+        );
+    }
+
+    #[test]
+    fn eval_nat_div_nonzero() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        let x = m.num(7).unwrap();
+        let y = m.num(2).unwrap();
+        let r = m.eval_nat_op(NatOp::Div, x, y).unwrap();
+        assert_eq!(m.as_u64(r), Some(3));
+    }
+
+    #[test]
+    fn eval_nat_div_by_zero_is_zero() {
+        let mut a = GlobalArena::new();
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        let x = m.num(7).unwrap();
+        let z = m.num(0).unwrap();
+        let r = m.eval_nat_op(NatOp::Div, x, z).unwrap();
+        assert_eq!(m.as_u64(r), Some(0));
+    }
+}

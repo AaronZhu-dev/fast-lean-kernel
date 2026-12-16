@@ -1364,3 +1364,71 @@ enum IterGoal {
     Infer(V),
     Check(V, V),
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::kernel::compute::SharedNaturals;
+    use crate::kernel::nat::Primitives;
+    use crate::kernel::source::OwnedProgram;
+    use crate::kernel::CheckPolicy;
+    use crate::types::{BinderInfo, Decl, LevelId, NameId};
+
+    fn mk_pqf_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId) {
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let np = a.intern_name_str(NameId::ANONYMOUS, "P");
+        let nq = a.intern_name_str(NameId::ANONYMOUS, "Q");
+        let nf = a.intern_name_str(NameId::ANONYMOUS, "f");
+        let nhp = a.intern_name_str(NameId::ANONYMOUS, "hp");
+        let nhq = a.intern_name_str(NameId::ANONYMOUS, "hq");
+        let ep = a.intern_const(np, &[]);
+        let eq = a.intern_const(nq, &[]);
+        let f_ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
+        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nf, level_params: Box::new([]), ty: f_ty, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nhp, level_params: Box::new([]), ty: ep, is_unsafe: false });
+        a.push_decl(Decl::Axiom { name: nhq, level_params: Box::new([]), ty: eq, is_unsafe: false });
+        a.finalize_readonly();
+        (a, np, nq, nf, nhp, nhq)
+    }
+
+    #[test]
+    fn valid_app_infers_and_caches() {
+        let (a, np, _nq, nf, nhp, _nhq) = mk_pqf_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        let vf = c.v(Val::Const(nf.0, 0));
+        let vhp = c.v(Val::Const(nhp.0, 0));
+        let good = c.app(vf, vhp);
+        let vp = c.v(Val::Const(np.0, 0));
+        assert_eq!(c.infer(good).unwrap(), vp);
+        assert_eq!(c.infer(good).unwrap(), vp);
+    }
+
+    #[test]
+    fn known_type_abs_tag_cannot_bypass_infer() {
+        let (a, np, _nq, nf, _nhp, nhq) = mk_pqf_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        let vf = c.v(Val::Const(nf.0, 0));
+        let vhq = c.v(Val::Const(nhq.0, 0));
+        let bad = c.app(vf, vhq);
+        let vp = c.v(Val::Const(np.0, 0));
+        // Conversion-only known_type skips argument verification and tags memo with ABS.
+        assert_eq!(c.known_type(bad).unwrap(), vp);
+        // Full infer MUST NOT treat the ABS-tagged memo entry as verified.
+        assert!(c.infer(bad).is_err(), "known_type ABS tag must not bypass infer");
+    }
+}

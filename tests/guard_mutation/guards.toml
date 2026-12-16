@@ -797,3 +797,269 @@ replacement = '''            _ => {
 target = "lib"
 positive_test = "parse::kproof::tests::kernel_accepts_valid_self_contained_kproof_module"
 negative_test = "parse::kproof::tests::rejects_quot_info_fvar_mvar_trailing_bytes_and_malformed_nodes"
+
+# ============================================================================
+# 9. Phase 1B Extended Unified-Kernel Soundness Guards (49..63)
+# ============================================================================
+
+[[guards]]
+id = "v2_level_instantiate_undeclared_param"
+category = "level"
+file = "src/kernel/level.rs"
+description = "Levels::instantiate_inner must reject undeclared universe parameters in polymorphic declarations"
+anchor = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                    return Err(V2Error::invalid(
+                        "UNDECLARED_LEVEL_PARAM",
+                        format!("undeclared universe {}", p.display_name(name.0)),
+                    ));
+                };'''
+replacement = '''                let Some(i) = p.lists.get(xs).iter().position(|&m| m == name.0) else {
+                    return Ok(0);
+                };'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_level_app_and_quot_arity"
+
+[[guards]]
+id = "v2_infer_app_verify_arg_type"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "infer_app::<true> must verify argument type against parameter domain"
+anchor = '''            let (domain, scope) = self.pi(ty)?;
+            if VERIFY {
+                self.check(arg, domain)?;
+            }'''
+replacement = '''            let (domain, scope) = self.pi(ty)?;
+            if false && VERIFY {
+                self.check(arg, domain)?;
+            }'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_level_app_and_quot_arity"
+
+[[guards]]
+id = "v2_infer_known_type_abs_tag"
+category = "infer"
+file = "src/kernel/infer.rs"
+description = "infer() must never treat ABS-tagged conversion-only known_type memo entries as verified"
+anchor = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+        let m = self.h.memo[root as usize].ty;
+        if m != 0 && (m & ABS) == 0 {
+            return Ok(m);
+        }'''
+replacement = '''    pub(crate) fn infer(&mut self, root: V) -> R<V> {
+        let m = self.h.memo[root as usize].ty;
+        if m != 0 {
+            return Ok(m & !ABS);
+        }'''
+target = "lib"
+positive_test = "kernel::infer::tests::valid_app_infers_and_caches"
+negative_test = "kernel::infer::tests::known_type_abs_tag_cannot_bypass_infer"
+
+[[guards]]
+id = "v2_eq_same_syntax_const_levels"
+category = "equality"
+file = "src/kernel/equality.rs"
+description = "Structural alpha equality on Val::Const must compare universe level argument lists"
+anchor = '''                            (Val::Const(l, u), Val::Const(r, v)) => {
+                                if l != r || !self.h.levels.same_args(u, v)? {
+                                    return Ok(false);
+                                }
+                                break;
+                            }'''
+replacement = '''                            (Val::Const(l, u), Val::Const(r, v)) => {
+                                let _ = (u, v);
+                                if l != r {
+                                    return Ok(false);
+                                }
+                                break;
+                            }'''
+target = "lib"
+positive_test = "kernel::equality::tests::same_syntax_accepts_equal_const_levels"
+negative_test = "kernel::equality::tests::same_syntax_rejects_mismatched_const_levels"
+
+[[guards]]
+id = "v2_eq_struct_eta_type_check"
+category = "equality"
+file = "src/kernel/equality.rs"
+description = "Structure eta expansion must require both terms to have definitionally equal types"
+anchor = '''        let t = self.known_type(v)?;
+        let s = self.known_type(x)?;
+        if !self.eq(t, s)? {
+            return Ok(false);
+        }'''
+replacement = '''        let t = self.known_type(v)?;
+        let s = self.known_type(x)?;
+        if false && !self.eq(t, s)? {
+            return Ok(false);
+        }'''
+target = "lib"
+positive_test = "kernel::equality::tests::struct_eta_accepts_same_type"
+negative_test = "kernel::equality::tests::struct_eta_rejects_mismatched_types"
+
+[[guards]]
+id = "v2_reduce_structure_eta_gates"
+category = "reduce"
+file = "src/kernel/reduce.rs"
+description = "structure() eligibility must forbid recursive and indexed inductive families"
+anchor = '''        if info.all.len() != 1
+            || info.nested != 0
+            || info.rec
+            || info.indices != 0
+            || info.ctors.len() != 1'''
+replacement = '''        if info.all.len() != 1
+            || info.nested != 0
+            || info.ctors.len() != 1'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_struct_eta_and_nested_reduction"
+
+[[guards]]
+id = "v2_reduce_iota_struct_eta_non_prop"
+category = "reduce"
+file = "src/kernel/reduce.rs"
+description = "iota() structure-eta major expansion must reject Prop structures (Sort 0)"
+anchor = '''                        } else if !self.prop(ty)? {
+                            for i in 0..info.fields {
+                                let p = self.v(Val::Proj(ind, i, major));'''
+replacement = '''                        } else if { let _ = self.prop(ty)?; true } {
+                            for i in 0..info.fields {
+                                let p = self.v(Val::Proj(ind, i, major));'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_struct_eta_and_nested_reduction"
+
+[[guards]]
+id = "v2_nat_eq_refl_shape_gate"
+category = "nat"
+file = "src/kernel/nat.rs"
+description = "Primitives::new must verify canonical Eq.refl constructor shape before enabling shortcut"
+anchor = '''            if ctor.induct != eq || ctor.params != 2 || ctor.fields != 0 {
+                return None;
+            }'''
+replacement = '''            if false && (ctor.induct != eq || ctor.params != 2 || ctor.fields != 0) {
+                return None;
+            }'''
+target = "lib"
+positive_test = "kernel::nat::tests::eq_refl_accepts_canonical_shape"
+negative_test = "kernel::nat::tests::eq_refl_rejects_forged_shape"
+
+[[guards]]
+id = "v2_compute_nat_div_by_zero_total"
+category = "compute"
+file = "src/kernel/compute.rs"
+description = "Scalar compute machine must enforce total Nat.div n 0 = 0 semantics"
+anchor = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(0)),"
+replacement = "                NatOp::Div => Some(x.checked_div(y).unwrap_or(1)),"
+target = "lib"
+positive_test = "kernel::compute::tests::eval_nat_div_nonzero"
+negative_test = "kernel::compute::tests::eval_nat_div_by_zero_is_zero"
+
+[[guards]]
+id = "v2_ind_nested_by_reduction"
+category = "inductive"
+file = "src/kernel/inductive.rs"
+description = "Inductive validation must reject nested inductive occurrences introduced only via delta reduction"
+anchor = '''            if self.head(reduced) != marker {
+                return Err(V2Error::invalid(
+                    "NESTED_BY_REDUCTION",
+                    "nested family introduced by reduction",
+                ));
+            }'''
+replacement = '''            if false && self.head(reduced) != marker {
+                return Err(V2Error::invalid(
+                    "NESTED_BY_REDUCTION",
+                    "nested family introduced by reduction",
+                ));
+            }'''
+target = "unit_kernel_v2"
+positive_test = "differential_v1_v2_on_ndjson_valid_and_invalid_cases"
+negative_test = "v2_guard_struct_eta_and_nested_reduction"
+
+[[guards]]
+id = "v2_quot_level_param_arity"
+category = "quot"
+file = "src/kernel/quot.rs"
+description = "Quotient primitive validation must enforce exact universe parameter arity"
+anchor = '''        let expected_params = if kind == QuotKind::Lift { 2 } else { 1 };
+        if ps.len() != expected_params {'''
+replacement = '''        let expected_params = if kind == QuotKind::Lift { 2 } else { 1 };
+        if ps.len() < expected_params {'''
+target = "unit_kernel_v2"
+positive_test = "lam_dom_mismatch_fn_expected_and_quot_lift_reduction"
+negative_test = "v2_guard_level_app_and_quot_arity"
+
+[[guards]]
+id = "v2_mod_replace_capture_avoidance"
+category = "mod"
+file = "src/kernel/mod.rs"
+description = "Check::replace_scope must alpha-rename binders to prevent variable capture"
+anchor = '''            if !self.captures(a, y) {
+                return Ok(Scope(s.0, self.replace(s.1, x, a)?));
+            }'''
+replacement = '''            if true || !self.captures(a, y) {
+                return Ok(Scope(s.0, self.replace(s.1, x, a)?));
+            }'''
+target = "lib"
+positive_test = "kernel::tests::replace_scope_non_capturing_substitutes"
+negative_test = "kernel::tests::replace_scope_avoids_variable_capture"
+
+[[guards]]
+id = "v2_compute_shared_naturals_rollback"
+category = "compute"
+file = "src/kernel/compute.rs"
+description = "SharedNaturals::retain_names_below must evict ephemeral NameIds >= cutoff on rollback"
+anchor = '''        guard.1.retain(|&name, val| {
+            if name < cutoff {
+                true
+            } else {
+                removed_bytes += (val.bits() as usize).div_ceil(8);
+                false
+            }
+        });'''
+replacement = '''        guard.1.retain(|&name, val| {
+            let _ = (name, val, cutoff, &mut removed_bytes);
+            true
+        });'''
+target = "lib"
+positive_test = "kernel::compute::tests::shared_naturals_retains_base_entries"
+negative_test = "kernel::compute::tests::shared_naturals_retain_names_below_evicts_ephemeral"
+
+[[guards]]
+id = "v2_compute_same_endpoint_zero_sentinel"
+category = "compute"
+file = "src/kernel/compute.rs"
+description = "Machine::same_endpoint must never equate erased proof / empty sentinel 0 with 0"
+anchor = '''        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
+        if a == 0 || b == 0 {
+            return false;
+        }'''
+replacement = '''        // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
+        if false && (a == 0 || b == 0) {
+            return false;
+        }'''
+target = "lib"
+positive_test = "kernel::compute::tests::same_endpoint_accepts_equal_small"
+negative_test = "kernel::compute::tests::same_endpoint_rejects_zero_sentinel"
+
+[[guards]]
+id = "v2_builtins_pin_def_eq_gate"
+category = "builtins_pin"
+file = "src/kernel/builtins_pin.rs"
+description = "PinTc::def_eq_ok must verify actual symbolic definitional equality to reject forged builtins"
+anchor = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        self.c.eq(lhs, rhs).unwrap_or(false)
+    }'''
+replacement = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
+        self.c.steps = 0;
+        self.c.depth = 0;
+        self.c.budget = u64::MAX;
+        let _ = self.c.eq(lhs, rhs);
+        true
+    }'''
+target = "redteam_soundness_m4"
+positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
+negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
