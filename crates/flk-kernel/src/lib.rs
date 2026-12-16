@@ -73,14 +73,17 @@ use std::time::Instant;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
-use crate::arena::intern::{ArenaCheckpoint, GlobalArena};
+use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
     collect_unit_direct_deps, decl_unit_span, map_kernel_outcome, prefix_decl_name,
     validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
     ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
-use crate::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
+use crate::types::{
+    ConstructorInfo, Decl, DeclId, ExprId, ExprTag, FVarId, InductiveInfo, KernelError,
+    KernelOutcome, NameId, RecursorInfo,
+};
 
 use self::capture::Captures;
 use self::compute::{ComputeScratch, SharedNaturals};
@@ -518,6 +521,9 @@ pub(crate) struct Check<'a> {
     pub(crate) depth: u32,
     pub(crate) steps: u64,
     pub(crate) budget: u64,
+    /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
+    /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
+    pub(crate) fvar_vals: Option<Map<u32, V>>,
 }
 
 impl<'a> Check<'a> {
@@ -533,6 +539,7 @@ impl<'a> Check<'a> {
             depth: 0,
             steps: 0,
             budget: u64::MAX,
+            fvar_vals: None,
         }
     }
 
@@ -1036,6 +1043,11 @@ impl<'a> Check<'a> {
                 Val::Proj(n, idx, inner)
             }
             TAG_FVAR => {
+                if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
+                    self.depth -= 1;
+                    self.h.eval.put(e, key, v);
+                    return Ok(v);
+                }
                 self.depth -= 1;
                 return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
             }
@@ -1280,7 +1292,17 @@ impl<'a> Check<'a> {
                             result = v;
                         }
                         TAG_FVAR => {
-                            return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
+                            if let Some(v) =
+                                self.fvar_vals.as_ref().and_then(|m| m.get(&node.b()).copied())
+                            {
+                                self.h.eval.put(cur_e, key, v);
+                                result = v;
+                            } else {
+                                return Err(V2Error::invalid(
+                                    "LOOSE_FVAR",
+                                    "unexpected FVar in source",
+                                ));
+                            }
                         }
                         _ => {
                             return Err(V2Error::invalid("INVALID_EXPR", "missing expression"));
@@ -3286,6 +3308,8 @@ impl V2Session {
             arena,
             arena_ckpt,
             v2_ckpt,
+            by_name_undo: Vec::new(),
+            decl_upgrade_undo: Vec::new(),
             committed: false,
         }
     }
@@ -4308,6 +4332,198 @@ impl V2Session {
     }
 }
 
+/// Single local declaration (`FVarId` hypothesis or `let`-binding) inside a `LocalCtx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalDecl {
+    pub fvar_id: FVarId,
+    pub user_name: NameId,
+    pub ty: ExprId,
+    pub let_val: Option<ExprId>,
+}
+
+/// Checkpoint token for O(delta) rollback of a `LocalCtx`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LocalCtxCheckpoint {
+    len: usize,
+}
+
+/// Ordered local context mapping free variables (`FVarId`) to their declared types
+/// and optional `let`-values for elaborator / LSP queries on `V2Transaction`.
+#[derive(Clone, Debug, Default)]
+pub struct LocalCtx {
+    decls: Vec<LocalDecl>,
+    by_id: Map<FVarId, usize>,
+}
+
+impl LocalCtx {
+    #[inline]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.decls.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.decls.is_empty()
+    }
+
+    #[inline]
+    pub fn decls(&self) -> &[LocalDecl] {
+        &self.decls
+    }
+
+    #[inline]
+    pub fn get(&self, id: FVarId) -> Option<&LocalDecl> {
+        self.by_id.get(&id).map(|&idx| &self.decls[idx])
+    }
+
+    /// Push a local hypothesis `(fvar_id : ty)`. Rejects duplicate `FVarId`s.
+    pub fn push_local(
+        &mut self,
+        fvar_id: FVarId,
+        user_name: NameId,
+        ty: ExprId,
+    ) -> Result<(), KernelError> {
+        if self.by_id.contains_key(&fvar_id) {
+            return Err(KernelError::new(
+                "DUPLICATE_FVAR",
+                format!("duplicate local FVarId {}", fvar_id.0),
+            ));
+        }
+        let idx = self.decls.len();
+        self.decls.push(LocalDecl {
+            fvar_id,
+            user_name,
+            ty,
+            let_val: None,
+        });
+        self.by_id.insert(fvar_id, idx);
+        Ok(())
+    }
+
+    /// Push a local `let`-binding `(fvar_id : ty := val)`. Rejects duplicate `FVarId`s.
+    pub fn push_let(
+        &mut self,
+        fvar_id: FVarId,
+        user_name: NameId,
+        ty: ExprId,
+        val: ExprId,
+    ) -> Result<(), KernelError> {
+        if self.by_id.contains_key(&fvar_id) {
+            return Err(KernelError::new(
+                "DUPLICATE_FVAR",
+                format!("duplicate local FVarId {}", fvar_id.0),
+            ));
+        }
+        let idx = self.decls.len();
+        self.decls.push(LocalDecl {
+            fvar_id,
+            user_name,
+            ty,
+            let_val: Some(val),
+        });
+        self.by_id.insert(fvar_id, idx);
+        Ok(())
+    }
+
+    /// Pop the most recently pushed local declaration.
+    pub fn pop(&mut self) -> Option<LocalDecl> {
+        let decl = self.decls.pop()?;
+        self.by_id.remove(&decl.fvar_id);
+        Some(decl)
+    }
+
+    #[inline]
+    pub fn checkpoint(&self) -> LocalCtxCheckpoint {
+        LocalCtxCheckpoint {
+            len: self.decls.len(),
+        }
+    }
+
+    /// Roll back all locals pushed after `ckpt`.
+    pub fn rollback(&mut self, ckpt: LocalCtxCheckpoint) {
+        while self.decls.len() > ckpt.len {
+            if let Some(d) = self.decls.pop() {
+                self.by_id.remove(&d.fvar_id);
+            }
+        }
+    }
+}
+
+fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
+    let Some(hot) = arena.expr_hot.get(expr.0 as usize) else {
+        return Err(V2Error::invalid(
+            "INVALID_EXPR",
+            format!("expression id {} out of bounds", expr.0),
+        ));
+    };
+    if hot.loose_bvar_range > 0 {
+        return Err(V2Error::invalid(
+            "LOOSE_BVAR",
+            format!("expression {} contains loose bound variables", expr.0),
+        ));
+    }
+    Ok(())
+}
+
+impl Check<'_> {
+    fn prepare_local_ctx(
+        &mut self,
+        ctx: &LocalCtx,
+        root_env: Env,
+    ) -> R<Map<u32, FVarId>> {
+        self.steps = 0;
+        self.depth = 0;
+        self.budget = u64::MAX;
+        self.limit = self.p.decls.len() as u32;
+        self.allow_partials = false;
+        let mut local_to_fvar: Map<u32, FVarId> = Map::default();
+        self.fvar_vals = Some(Map::default());
+        for decl in ctx.decls() {
+            validate_tx_expr(self.p.arena, decl.ty)?;
+            let ty_v = self.eval(decl.ty.0, root_env)?;
+            let _ = self.sort(ty_v)?;
+            if let Some(val_e) = decl.let_val {
+                validate_tx_expr(self.p.arena, val_e)?;
+                let val_v = self.eval(val_e.0, root_env)?;
+                self.check(val_v, ty_v)?;
+                self.fvar_vals
+                    .as_mut()
+                    .expect("fvar_vals initialized")
+                    .insert(decl.fvar_id.0, val_v);
+            } else {
+                let lv = self.local(ty_v);
+                let Val::Local(raw_id, _) = self.node(lv) else {
+                    unreachable!("local returns Val::Local")
+                };
+                local_to_fvar.insert(raw_id, decl.fvar_id);
+                self.fvar_vals
+                    .as_mut()
+                    .expect("fvar_vals initialized")
+                    .insert(decl.fvar_id.0, lv);
+            }
+        }
+        Ok(local_to_fvar)
+    }
+
+    fn bind_query_level_params(&mut self, params: List) -> Env {
+        if params == 0 {
+            return 0;
+        }
+        let n = self.p.lists.get(params).len();
+        let mut xs = SmallArgs::new();
+        for i in 1..=n {
+            xs.push(self.h.levels.param(i as u32));
+        }
+        let args = self.h.levels.lists.intern(&xs);
+        self.root(params, args)
+    }
+}
+
 /// RAII transactional guard over `(V2Session, GlobalArena)`.
 /// Automatically rolls back both `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
 pub struct V2Transaction<'a> {
@@ -4315,6 +4531,8 @@ pub struct V2Transaction<'a> {
     arena: &'a mut GlobalArena,
     arena_ckpt: ArenaCheckpoint,
     v2_ckpt: V2Checkpoint,
+    by_name_undo: Vec<(u32, u32)>,
+    decl_upgrade_undo: Vec<(usize, DeclEntry)>,
     committed: bool,
 }
 
@@ -4327,6 +4545,359 @@ impl<'a> V2Transaction<'a> {
     #[inline]
     pub fn arena_mut(&mut self) -> &mut GlobalArena {
         self.arena
+    }
+
+    fn ensure_tx_ready(&mut self) -> Result<(), KernelError> {
+        if self.session.failed {
+            return Err(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if let Err(outcome) = self.session.check_arena_identity(self.arena) {
+            return Err(match outcome {
+                KernelOutcome::Rejected(err) => err,
+                KernelOutcome::Declined(msg) => KernelError::new("DECLINED", msg),
+                KernelOutcome::Accepted => unreachable!(),
+            });
+        }
+        Ok(())
+    }
+
+    fn intern_query_level_params(&mut self, level_params: &[NameId]) -> Result<List, KernelError> {
+        if level_params.is_empty() {
+            return Ok(0);
+        }
+        let mut seen: Set<NameId> = Set::default();
+        let mut raw = Vec::with_capacity(level_params.len());
+        for &n in level_params {
+            if (n.0 as usize) >= self.arena.names.len() {
+                return Err(KernelError::new(
+                    "INVALID_LEVEL_PARAM",
+                    format!("level parameter name {} out of bounds", n.0),
+                ));
+            }
+            if !seen.insert(n) {
+                return Err(KernelError::new(
+                    "DUPLICATE_LEVEL_PARAM",
+                    format!("duplicate level parameter {}", format_name(self.arena, n)),
+                ));
+            }
+            raw.push(n.0);
+        }
+        Ok(self.session.owned.lists.intern(&raw))
+    }
+
+    /// Infer the type of `expr` under local context `ctx` and universe parameters `level_params`,
+    /// reading the resulting `Val` back into `GlobalArena`.
+    pub fn infer_expr(
+        &mut self,
+        ctx: &LocalCtx,
+        expr: ExprId,
+        level_params: &[NameId],
+    ) -> Result<ExprId, KernelError> {
+        self.ensure_tx_ready()?;
+        validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        self.session
+            .owned
+            .sync_exprs(self.arena)
+            .map_err(V2Error::into_kernel_error)?;
+        let params_list = self.intern_query_level_params(level_params)?;
+        let readback = {
+            let program = self.session.owned.view(self.arena);
+            let prim = Primitives::new(&program);
+            let mut checker = Check::new(&program, prim, &self.session.naturals);
+            let root_env = checker.bind_query_level_params(params_list);
+            let local_to_fvar = checker
+                .prepare_local_ctx(ctx, root_env)
+                .map_err(V2Error::into_kernel_error)?;
+            let v = checker
+                .eval(expr.0, root_env)
+                .map_err(V2Error::into_kernel_error)?;
+            let ty = checker.infer(v).map_err(V2Error::into_kernel_error)?;
+            checker
+                .readback_val(ty, level_params, &local_to_fvar)
+                .map_err(V2Error::into_kernel_error)?
+        };
+        Ok(readback.intern_into(self.arena))
+    }
+
+    /// Verify that `expected_ty` is a valid type (`Sort _`) and `expr : expected_ty`
+    /// under `ctx` and `level_params`.
+    pub fn check_expr(
+        &mut self,
+        ctx: &LocalCtx,
+        expr: ExprId,
+        expected_ty: ExprId,
+        level_params: &[NameId],
+    ) -> Result<(), KernelError> {
+        self.ensure_tx_ready()?;
+        validate_tx_expr(self.arena, expected_ty).map_err(V2Error::into_kernel_error)?;
+        validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        self.session
+            .owned
+            .sync_exprs(self.arena)
+            .map_err(V2Error::into_kernel_error)?;
+        let params_list = self.intern_query_level_params(level_params)?;
+        let program = self.session.owned.view(self.arena);
+        let prim = Primitives::new(&program);
+        let mut checker = Check::new(&program, prim, &self.session.naturals);
+        let root_env = checker.bind_query_level_params(params_list);
+        let _ = checker
+            .prepare_local_ctx(ctx, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        let exp_v = checker
+            .eval(expected_ty.0, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        let _ = checker.sort(exp_v).map_err(V2Error::into_kernel_error)?;
+        let v = checker
+            .eval(expr.0, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        checker.check(v, exp_v).map_err(V2Error::into_kernel_error)
+    }
+
+    /// Decide definitional equality `lhs ≡ rhs` under `ctx` and `level_params`.
+    pub fn is_def_eq(
+        &mut self,
+        ctx: &LocalCtx,
+        lhs: ExprId,
+        rhs: ExprId,
+        level_params: &[NameId],
+    ) -> Result<bool, KernelError> {
+        self.ensure_tx_ready()?;
+        validate_tx_expr(self.arena, lhs).map_err(V2Error::into_kernel_error)?;
+        validate_tx_expr(self.arena, rhs).map_err(V2Error::into_kernel_error)?;
+        self.session
+            .owned
+            .sync_exprs(self.arena)
+            .map_err(V2Error::into_kernel_error)?;
+        let params_list = self.intern_query_level_params(level_params)?;
+        let program = self.session.owned.view(self.arena);
+        let prim = Primitives::new(&program);
+        let mut checker = Check::new(&program, prim, &self.session.naturals);
+        let root_env = checker.bind_query_level_params(params_list);
+        let _ = checker
+            .prepare_local_ctx(ctx, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        let lv = checker
+            .eval(lhs.0, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        let rv = checker
+            .eval(rhs.0, root_env)
+            .map_err(V2Error::into_kernel_error)?;
+        checker.eq(lv, rv).map_err(V2Error::into_kernel_error)
+    }
+
+    /// Reduce `expr` to weak-head normal form under `ctx` and `level_params`,
+    /// reading the reduced value back into `GlobalArena`.
+    pub fn whnf(
+        &mut self,
+        ctx: &LocalCtx,
+        expr: ExprId,
+        level_params: &[NameId],
+    ) -> Result<ExprId, KernelError> {
+        self.ensure_tx_ready()?;
+        validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
+        self.session
+            .owned
+            .sync_exprs(self.arena)
+            .map_err(V2Error::into_kernel_error)?;
+        let params_list = self.intern_query_level_params(level_params)?;
+        let readback = {
+            let program = self.session.owned.view(self.arena);
+            let prim = Primitives::new(&program);
+            let mut checker = Check::new(&program, prim, &self.session.naturals);
+            let root_env = checker.bind_query_level_params(params_list);
+            let local_to_fvar = checker
+                .prepare_local_ctx(ctx, root_env)
+                .map_err(V2Error::into_kernel_error)?;
+            let v = checker
+                .eval(expr.0, root_env)
+                .map_err(V2Error::into_kernel_error)?;
+            let w = checker.whnf(v).map_err(V2Error::into_kernel_error)?;
+            checker
+                .readback_val(w, level_params, &local_to_fvar)
+                .map_err(V2Error::into_kernel_error)?
+        };
+        Ok(readback.intern_into(self.arena))
+    }
+
+    fn verify_appended_tx_slice(
+        &mut self,
+        decl_start: usize,
+        sub_arena_ckpt: ArenaCheckpoint,
+        sub_owned_ckpt: OwnedFullCheckpoint,
+        sub_by_name_len: usize,
+        sub_stats: CheckStats,
+    ) -> Result<(), KernelError> {
+        let policy = self.session.config.policy;
+        let res: Result<(), KernelError> = (|| {
+            self.session
+                .owned
+                .sync_exprs(self.arena)
+                .map_err(V2Error::into_kernel_error)?;
+            let delta = self
+                .session
+                .owned
+                .sync_decls_tracked(
+                    self.arena,
+                    decl_start,
+                    policy,
+                    Some(&mut self.by_name_undo),
+                    None,
+                )
+                .map_err(V2Error::into_kernel_error)?;
+            let checked = {
+                let program = self.session.owned.view(self.arena);
+                let prim = Primitives::new(&program);
+                let mut checker = Check::new(&program, prim, &self.session.naturals);
+                let mut n = 0usize;
+                for &g in &program.groups[delta.groups_start..] {
+                    n += checker.check_group(g).map_err(V2Error::into_kernel_error)?;
+                }
+                if program.first_decline.is_none() {
+                    let partials = &program.compiler_partials[delta.partials_start..];
+                    for &d in partials {
+                        checker
+                            .check_partial_type(d)
+                            .map_err(V2Error::into_kernel_error)?;
+                    }
+                    for &d in partials {
+                        checker
+                            .check_partial_body(d)
+                            .map_err(V2Error::into_kernel_error)?;
+                    }
+                    n += partials.len();
+                }
+                n
+            };
+            if let Some(decline_name) = self.session.owned.first_decline {
+                return Err(KernelError::new(
+                    "DECLINED",
+                    format!(
+                        "unsupported compiler axiom: {}",
+                        format_name(self.arena, decline_name)
+                    ),
+                ));
+            }
+            self.session.stats.total_decls += self.arena.decls.len() - decl_start;
+            self.session.stats.safe_checked += checked;
+            self.session.stats.unsafe_skipped += delta.unsafe_skipped;
+            self.session.stats.trust_axioms += delta.trust_axioms;
+            self.session.stats.inductive_blocks += delta.inductive_blocks;
+            self.session.verified_decl_len = self.arena.decls.len();
+            Ok(())
+        })();
+
+        if res.is_err() {
+            let mut tail_by_name = self.by_name_undo.split_off(sub_by_name_len);
+            let mut empty_upgrades = Vec::new();
+            self.session
+                .owned
+                .rollback_full(sub_owned_ckpt, &mut tail_by_name, &mut empty_upgrades);
+            self.session.stats = sub_stats;
+            self.session.verified_decl_len = decl_start;
+            self.arena.rollback(sub_arena_ckpt);
+        }
+        res
+    }
+
+    /// Incrementally add and type-check a single non-inductive declaration inside this transaction.
+    /// On error, atomically rolls back just this declaration so the transaction remains clean.
+    pub fn add_decl(&mut self, decl: Decl) -> Result<DeclId, KernelError> {
+        self.ensure_tx_ready()?;
+        if matches!(
+            decl,
+            Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_)
+        ) {
+            return Err(KernelError::new(
+                "ORPHAN_IND_DECL",
+                "use add_inductive_block for Inductive/Constructor/Recursor declarations",
+            ));
+        }
+        if self.session.verified_decl_len != self.arena.decls.len() {
+            return Err(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                "arena contains unverified declarations before add_decl",
+            ));
+        }
+        let decl_start = self.arena.decls.len();
+        let sub_arena_ckpt = self.arena.checkpoint();
+        let sub_owned_ckpt = self.session.owned.full_checkpoint();
+        let sub_by_name_len = self.by_name_undo.len();
+        let sub_stats = self.session.stats;
+
+        let id = self.arena.push_decl(decl);
+        self.verify_appended_tx_slice(
+            decl_start,
+            sub_arena_ckpt,
+            sub_owned_ckpt,
+            sub_by_name_len,
+            sub_stats,
+        )?;
+        Ok(id)
+    }
+
+    /// Incrementally add and type-check a complete inductive family block (`types`, `ctors`, `recs`)
+    /// inside this transaction. On error, atomically rolls back just this block.
+    pub fn add_inductive_block(
+        &mut self,
+        types: Vec<InductiveInfo>,
+        ctors: Vec<ConstructorInfo>,
+        recs: Vec<RecursorInfo>,
+    ) -> Result<InductiveBlockSpan, KernelError> {
+        self.ensure_tx_ready()?;
+        if types.is_empty() {
+            return Err(KernelError::new(
+                "INVALID_IND_BLOCK_SPAN",
+                "inductive block must contain at least one inductive type",
+            ));
+        }
+        if self.session.verified_decl_len != self.arena.decls.len() {
+            return Err(KernelError::new(
+                "INVALID_WAVE_RANGE",
+                "arena contains unverified declarations before add_inductive_block",
+            ));
+        }
+        let decl_start = self.arena.decls.len();
+        let sub_arena_ckpt = self.arena.checkpoint();
+        let sub_owned_ckpt = self.session.owned.full_checkpoint();
+        let sub_by_name_len = self.by_name_undo.len();
+        let sub_stats = self.session.stats;
+
+        let types_start = self.arena.decls.len() as u32;
+        for ind in types {
+            self.arena.push_decl(Decl::Inductive(ind));
+        }
+        let types_end = self.arena.decls.len() as u32;
+        let ctors_start = types_end;
+        for ctor in ctors {
+            self.arena.push_decl(Decl::Constructor(ctor));
+        }
+        let ctors_end = self.arena.decls.len() as u32;
+        let recs_start = ctors_end;
+        for rec in recs {
+            self.arena.push_decl(Decl::Recursor(rec));
+        }
+        let recs_end = self.arena.decls.len() as u32;
+        let span = InductiveBlockSpan {
+            types_start,
+            types_end,
+            ctors_start,
+            ctors_end,
+            recs_start,
+            recs_end,
+        };
+        self.arena.inductive_blocks.push(span);
+
+        self.verify_appended_tx_slice(
+            decl_start,
+            sub_arena_ckpt,
+            sub_owned_ckpt,
+            sub_by_name_len,
+            sub_stats,
+        )?;
+        Ok(span)
     }
 
     pub fn verify_delta_with_policy(
@@ -4347,6 +4918,8 @@ impl<'a> V2Transaction<'a> {
 
     pub fn commit(mut self) {
         self.session.pending_delta = None;
+        self.by_name_undo.clear();
+        self.decl_upgrade_undo.clear();
         self.committed = true;
     }
 
@@ -4360,19 +4933,25 @@ impl Drop for V2Transaction<'_> {
         if !self.committed {
             if self.session.pending_delta.is_some() {
                 self.session.rollback_delta();
-            } else {
-                // Even if `verify_delta_with_policy` was never called, restore names/stats cleanly.
-                self.session
-                    .naturals
-                    .retain_names_below(self.v2_ckpt.names_cutoff);
-                self.session
-                    .elided_proof_deps
-                    .rollback(self.v2_ckpt.elided_deps);
-                self.session.verified_decl_len = self.v2_ckpt.verified_decl_len;
-                self.session.waves_verified = self.v2_ckpt.waves_verified;
-                self.session.stats = self.v2_ckpt.stats;
-                self.session.failed = false;
             }
+            for &(_, old_entry) in &self.decl_upgrade_undo {
+                self.session.naturals.remove_name(old_entry.name);
+            }
+            self.session
+                .naturals
+                .retain_names_below(self.v2_ckpt.names_cutoff);
+            self.session.owned.rollback_full(
+                self.v2_ckpt.owned,
+                &mut self.by_name_undo,
+                &mut self.decl_upgrade_undo,
+            );
+            self.session
+                .elided_proof_deps
+                .rollback(self.v2_ckpt.elided_deps);
+            self.session.verified_decl_len = self.v2_ckpt.verified_decl_len;
+            self.session.waves_verified = self.v2_ckpt.waves_verified;
+            self.session.stats = self.v2_ckpt.stats;
+            self.session.failed = false;
             self.arena.rollback(self.arena_ckpt);
         }
     }
@@ -4692,5 +5271,357 @@ mod tests {
             assert_eq!(err.code, "UNKNOWN_CONST", "{err}");
             assert!(err.detail.contains("[decl=t_extra]"), "{err}");
         }
+    }
+
+    #[test]
+    fn v2_tx_local_ctx_infer_check_whnf_defeq_and_unbound_fvar_rejection() {
+        use crate::types::{BinderInfo, LevelId, LevelNode};
+
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let t_name = arena.intern_name_str(NameId::ANONYMOUS, "T");
+        let p_name = arena.intern_name_str(NameId::ANONYMOUS, "P");
+        let t_const = arena.intern_const(t_name, &[]);
+        let p_const = arena.intern_const(p_name, &[]);
+        arena.push_decl(Decl::Axiom {
+            name: t_name,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: p_name,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+
+        let (session, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session.expect("base session valid");
+
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let x_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "x");
+            let f_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "f");
+            let y_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "y");
+            let z_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "z");
+            let u_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "u");
+            let t_to_t =
+                tx.arena_mut()
+                    .intern_forall(z_name, t_const, t_const, BinderInfo::Default);
+            let fv_x = tx.arena_mut().intern_fvar(FVarId(10));
+            let fv_f = tx.arena_mut().intern_fvar(FVarId(11));
+            let fv_y = tx.arena_mut().intern_fvar(FVarId(12));
+            let fv_hp1 = tx.arena_mut().intern_fvar(FVarId(13));
+            let fv_hp2 = tx.arena_mut().intern_fvar(FVarId(14));
+            let fv_unbound = tx.arena_mut().intern_fvar(FVarId(999));
+            let fx = tx.arena_mut().intern_app(fv_f, fv_x);
+            let b0 = tx.arena_mut().intern_bvar(0);
+            let f_b0 = tx.arena_mut().intern_app(fv_f, b0);
+            let lam_f = tx
+                .arena_mut()
+                .intern_lam(z_name, t_const, f_b0, BinderInfo::Default);
+            let beta_redex = tx.arena_mut().intern_app(lam_f, fv_x);
+
+            let mut ctx = LocalCtx::new();
+            ctx.push_local(FVarId(10), x_name, t_const).unwrap();
+            ctx.push_local(FVarId(11), f_name, t_to_t).unwrap();
+            ctx.push_local(FVarId(13), x_name, p_const).unwrap();
+            ctx.push_local(FVarId(14), y_name, p_const).unwrap();
+            assert_eq!(
+                ctx.push_local(FVarId(10), x_name, t_const)
+                    .unwrap_err()
+                    .code,
+                "DUPLICATE_FVAR"
+            );
+            let ckpt = ctx.checkpoint();
+            ctx.push_let(FVarId(12), y_name, t_const, fx).unwrap();
+
+            // 1. infer_expr + check_expr
+            let inferred_fx = tx.infer_expr(&ctx, fx, &[]).unwrap();
+            assert!(tx.is_def_eq(&ctx, inferred_fx, t_const, &[]).unwrap());
+            let inferred_lam = tx.infer_expr(&ctx, lam_f, &[]).unwrap();
+            assert!(tx.is_def_eq(&ctx, inferred_lam, t_to_t, &[]).unwrap());
+            tx.check_expr(&ctx, fv_y, t_const, &[]).unwrap();
+            assert_eq!(
+                tx.check_expr(&ctx, fv_x, prop, &[]).unwrap_err().code,
+                "TYPE_MISMATCH"
+            );
+
+            // 2. whnf unfolds let-binding `y := f x` and reduces beta-redex `(fun z => f z) x`
+            let whnf_y = tx.whnf(&ctx, fv_y, &[]).unwrap();
+            assert!(tx.is_def_eq(&ctx, whnf_y, fx, &[]).unwrap());
+            assert_eq!(pretty_print_expr(tx.arena(), whnf_y, 8), "_f11 _f10");
+            let whnf_beta = tx.whnf(&ctx, beta_redex, &[]).unwrap();
+            assert_eq!(pretty_print_expr(tx.arena(), whnf_beta, 8), "_f11 _f10");
+
+            // 3. is_def_eq distinguishes distinct `Type` terms and respects proof irrelevance in `Prop`
+            assert!(tx.is_def_eq(&ctx, fv_y, fx, &[]).unwrap());
+            assert!(tx.is_def_eq(&ctx, beta_redex, fv_y, &[]).unwrap());
+            assert!(!tx.is_def_eq(&ctx, fv_x, fx, &[]).unwrap());
+            assert!(tx.is_def_eq(&ctx, fv_hp1, fv_hp2, &[]).unwrap());
+
+            // 4. Unbound FVar strictly fails with LOOSE_FVAR
+            assert_eq!(
+                tx.infer_expr(&ctx, fv_unbound, &[]).unwrap_err().code,
+                "LOOSE_FVAR"
+            );
+            assert_eq!(
+                tx.whnf(&ctx, fv_unbound, &[]).unwrap_err().code,
+                "LOOSE_FVAR"
+            );
+
+            // 5. LocalCtx rollback removes `y`, turning `fv_y` into LOOSE_FVAR
+            ctx.rollback(ckpt);
+            assert_eq!(ctx.len(), 4);
+            assert_eq!(
+                tx.infer_expr(&ctx, fv_y, &[]).unwrap_err().code,
+                "LOOSE_FVAR"
+            );
+
+            // 6. Universe-polymorphic infer_expr (`Sort u : Sort (u + 1)`)
+            let u_lv = tx.arena_mut().intern_level(LevelNode::Param(u_name));
+            let sort_u = tx.arena_mut().intern_sort(u_lv);
+            let sort_u_ty = tx.infer_expr(&ctx, sort_u, &[u_name]).unwrap();
+            assert_eq!(pretty_print_expr(tx.arena(), sort_u_ty, 8), "Type u");
+            assert_eq!(
+                tx.infer_expr(&ctx, sort_u, &[]).unwrap_err().code,
+                "UNDECLARED_LEVEL_PARAM"
+            );
+        }
+        // Transaction dropped without commit -> arena restored to base state.
+        assert_eq!(arena.decls.len(), 2);
+    }
+
+    #[test]
+    fn v2_tx_add_decl_add_inductive_block_and_raii_rollback() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+
+        let mut arena = GlobalArena::new();
+        let (session, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session.expect("empty session valid");
+
+        // Helper to build a valid `MyBool` inductive block inside any transaction.
+        let build_my_bool = |tx: &mut V2Transaction<'_>| {
+            let l1 = tx.arena_mut().intern_level(LevelNode::Succ(LevelId::ZERO));
+            let type0 = tx.arena_mut().intern_sort(l1);
+            let u_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "u");
+            let u_lv = tx.arena_mut().intern_level(LevelNode::Param(u_name));
+            let sort_u = tx.arena_mut().intern_sort(u_lv);
+
+            let mb = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "MyBool");
+            let mb_f = tx.arena_mut().intern_name_str(mb, "false");
+            let mb_t = tx.arena_mut().intern_name_str(mb, "true");
+            let mb_rec = tx.arena_mut().intern_name_str(mb, "rec");
+            let m_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "motive");
+            let mf_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "h_false");
+            let mt_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "h_true");
+            let t_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "t");
+
+            let mb_c = tx.arena_mut().intern_const(mb, &[]);
+            let mb_fc = tx.arena_mut().intern_const(mb_f, &[]);
+            let mb_tc = tx.arena_mut().intern_const(mb_t, &[]);
+            let b0 = tx.arena_mut().intern_bvar(0);
+            let b1 = tx.arena_mut().intern_bvar(1);
+            let b3 = tx.arena_mut().intern_bvar(3);
+
+            let motive_ty =
+                tx.arena_mut()
+                    .intern_forall(t_name, mb_c, sort_u, BinderInfo::Default);
+            // Recursor type: `∀ (motive : MyBool → Sort u) (h_false : motive MyBool.false)
+            //   (h_true : motive MyBool.true) (t : MyBool), motive t`
+            let m_t = tx.arena_mut().intern_app(b3, b0);
+            let pi_t = tx
+                .arena_mut()
+                .intern_forall(t_name, mb_c, m_t, BinderInfo::Default);
+            let m_true = tx.arena_mut().intern_app(b1, mb_tc);
+            let pi_ht = tx
+                .arena_mut()
+                .intern_forall(mt_name, m_true, pi_t, BinderInfo::Default);
+            let m_false = tx.arena_mut().intern_app(b0, mb_fc);
+            let pi_hf = tx
+                .arena_mut()
+                .intern_forall(mf_name, m_false, pi_ht, BinderInfo::Default);
+            let rec_ty = tx
+                .arena_mut()
+                .intern_forall(m_name, motive_ty, pi_hf, BinderInfo::Implicit);
+
+            // Rule rhs for `false`: `fun motive h_false h_true => h_false` (b1)
+            let rhs_f2 = tx
+                .arena_mut()
+                .intern_lam(mt_name, m_true, b1, BinderInfo::Default);
+            let rhs_f1 = tx
+                .arena_mut()
+                .intern_lam(mf_name, m_false, rhs_f2, BinderInfo::Default);
+            let rhs_f = tx
+                .arena_mut()
+                .intern_lam(m_name, motive_ty, rhs_f1, BinderInfo::Implicit);
+
+            // Rule rhs for `true`: `fun motive h_false h_true => h_true` (b0)
+            let rhs_t2 = tx
+                .arena_mut()
+                .intern_lam(mt_name, m_true, b0, BinderInfo::Default);
+            let rhs_t1 = tx
+                .arena_mut()
+                .intern_lam(mf_name, m_false, rhs_t2, BinderInfo::Default);
+            let rhs_t = tx
+                .arena_mut()
+                .intern_lam(m_name, motive_ty, rhs_t1, BinderInfo::Implicit);
+
+            let ind = InductiveInfo {
+                name: mb,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([mb]),
+                ctors: Box::new([mb_f, mb_t]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            };
+            let c_false = ConstructorInfo {
+                name: mb_f,
+                level_params: Box::new([]),
+                ty: mb_c,
+                indep_ind: mb,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            };
+            let c_true = ConstructorInfo {
+                name: mb_t,
+                level_params: Box::new([]),
+                ty: mb_c,
+                indep_ind: mb,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            };
+            let rec = RecursorInfo {
+                name: mb_rec,
+                level_params: Box::new([u_name]),
+                ty: rec_ty,
+                all: Box::new([mb]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: mb_f,
+                        nfields: 0,
+                        rhs: rhs_f,
+                    },
+                    RecursorRule {
+                        ctor: mb_t,
+                        nfields: 0,
+                        rhs: rhs_t,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            };
+            (mb, mb_f, mb_t, mb_rec, vec![ind], vec![c_false, c_true], vec![rec])
+        };
+
+        // 1. Add inductive block + valid decl + failed decl inside a rolled-back transaction.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let (mb, mb_f, mb_t, mb_rec, inds, ctors, recs) = build_my_bool(&mut tx);
+            let span = tx.add_inductive_block(inds, ctors, recs).unwrap();
+            assert_eq!((span.types_start, span.recs_end), (0, 4));
+
+            // Add valid definition `my_id : MyBool → MyBool := fun b => b`.
+            let mb_c = tx.arena_mut().intern_const(mb, &[]);
+            let b_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "b");
+            let mb_to_mb =
+                tx.arena_mut()
+                    .intern_forall(b_name, mb_c, mb_c, BinderInfo::Default);
+            let b0 = tx.arena_mut().intern_bvar(0);
+            let id_body = tx
+                .arena_mut()
+                .intern_lam(b_name, mb_c, b0, BinderInfo::Default);
+            let id_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "my_id");
+            tx.add_decl(Decl::Definition {
+                name: id_name,
+                level_params: Box::new([]),
+                ty: mb_to_mb,
+                val: id_body,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([id_name]),
+            })
+            .unwrap();
+
+            // Failed `add_decl` rolls back cleanly without poisoning the transaction!
+            let bad_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "bad_def");
+            let prop = tx.arena_mut().intern_sort(LevelId::ZERO);
+            let err = tx
+                .add_decl(Decl::Definition {
+                    name: bad_name,
+                    level_params: Box::new([]),
+                    ty: mb_c,
+                    val: prop, // invalid!
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([bad_name]),
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "TYPE_MISMATCH");
+
+            // Transaction is still healthy: verify `MyBool.rec` iota-reduces `MyBool.true` to `MyBool.false`!
+            let l1 = tx.arena_mut().intern_level(LevelNode::Succ(LevelId::ZERO));
+            let rec_c = tx.arena_mut().intern_const(mb_rec, &[l1]);
+            let motive = tx
+                .arena_mut()
+                .intern_lam(b_name, mb_c, mb_c, BinderInfo::Default);
+            let mb_fc = tx.arena_mut().intern_const(mb_f, &[]);
+            let mb_tc = tx.arena_mut().intern_const(mb_t, &[]);
+            let e1 = tx.arena_mut().intern_app(rec_c, motive);
+            let e2 = tx.arena_mut().intern_app(e1, mb_tc); // h_false = true
+            let e3 = tx.arena_mut().intern_app(e2, mb_fc); // h_true = false
+            let not_true = tx.arena_mut().intern_app(e3, mb_tc);
+            let ctx = LocalCtx::new();
+            let reduced = tx.whnf(&ctx, not_true, &[]).unwrap();
+            assert!(tx.is_def_eq(&ctx, reduced, mb_fc, &[]).unwrap());
+            // Drop `tx` without calling `commit()` -> full RAII rollback!
+        }
+
+        // Verify zero state leaked into `arena` or `session`.
+        assert_eq!(arena.decls.len(), 0);
+        assert_eq!(session.verified_decl_len(), 0);
+
+        // 2. Commit a transaction and verify persistence!
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let (_, _, _, _, inds, ctors, recs) = build_my_bool(&mut tx);
+            tx.add_inductive_block(inds, ctors, recs).unwrap();
+            tx.commit();
+        }
+        assert_eq!(arena.decls.len(), 4);
+        assert_eq!(session.verified_decl_len(), 4);
     }
 }

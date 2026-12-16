@@ -26,6 +26,15 @@ enum KLevel {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LevelView {
+    Zero,
+    Succ(U),
+    Max(U, U),
+    IMax(U, U),
+    Param(u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum PosState {
     Zero,
     Positive,
@@ -75,6 +84,17 @@ impl Levels {
         s.succ(0); // 1 = Succ(Zero)
         s.bind(0, 0); // sub 0 = empty substitution
         s
+    }
+
+    #[inline]
+    pub(crate) fn view_node(&self, u: U) -> LevelView {
+        match self.nodes[u as usize] {
+            KLevel::Zero => LevelView::Zero,
+            KLevel::Succ(a) => LevelView::Succ(a),
+            KLevel::Max(a, b) => LevelView::Max(a, b),
+            KLevel::IMax(a, b) => LevelView::IMax(a, b),
+            KLevel::Param(p) => LevelView::Param(p),
+        }
     }
 
     #[inline]

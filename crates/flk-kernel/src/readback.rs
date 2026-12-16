@@ -4,9 +4,12 @@
 //! `GlobalArena::expr_hot`) ONLY when constructing error messages or diagnostic
 //! output. Never called on the hot type-checking or reduction path.
 
-use super::{Check, Val, ABS, V};
+use super::level::{LevelView, U};
+use super::{Check, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, R, V};
 use crate::arena::intern::GlobalArena;
-use crate::types::{BinderInfo, ExprId, ExprTag, LevelId, LevelNode, NameId, NameNode};
+use crate::types::{BinderInfo, ExprId, ExprTag, FVarId, LevelId, LevelNode, NameId, NameNode};
+use num_bigint::BigUint;
+use rustc_hash::FxHashMap as Map;
 
 /// Format a `NameId` from `GlobalArena` as a dotted Lean name string.
 pub(crate) fn format_name(arena: &GlobalArena, id: NameId) -> String {
@@ -729,6 +732,344 @@ impl Check<'_> {
             Val::Small(k) => k.to_string(),
             Val::Big(i) => self.big(i).to_string(),
             Val::Str(i) => format!("{:?}", self.p.strings[i as usize]),
+        }
+    }
+
+    /// Cold-path readback of a kernel `Val` into a standalone `ReadbackExpr` tree
+    /// that can be interned into a mutable `GlobalArena` after `Check` is dropped.
+    #[cold]
+    pub(crate) fn readback_val(
+        &mut self,
+        v: V,
+        level_params: &[NameId],
+        local_to_fvar: &Map<u32, FVarId>,
+    ) -> R<ReadbackExpr> {
+        let mut binders: Vec<u32> = Vec::new();
+        self.readback_val_inner(v, level_params, local_to_fvar, &mut binders, 0)
+    }
+
+    #[cold]
+    fn readback_level(&self, u: U, level_params: &[NameId], depth: u32) -> R<ReadbackLevel> {
+        if depth >= 4096 {
+            return Err(V2Error::declined("level readback depth limit exceeded"));
+        }
+        match self.h.levels.view_node(u) {
+            LevelView::Zero => Ok(ReadbackLevel::Zero),
+            LevelView::Succ(a) => Ok(ReadbackLevel::Succ(Box::new(
+                self.readback_level(a, level_params, depth + 1)?,
+            ))),
+            LevelView::Max(a, b) => Ok(ReadbackLevel::Max(
+                Box::new(self.readback_level(a, level_params, depth + 1)?),
+                Box::new(self.readback_level(b, level_params, depth + 1)?),
+            )),
+            LevelView::IMax(a, b) => Ok(ReadbackLevel::IMax(
+                Box::new(self.readback_level(a, level_params, depth + 1)?),
+                Box::new(self.readback_level(b, level_params, depth + 1)?),
+            )),
+            LevelView::Param(p) => {
+                if p >= 1 && (p as usize) <= level_params.len() {
+                    Ok(ReadbackLevel::Param(level_params[(p - 1) as usize]))
+                } else {
+                    Ok(ReadbackLevel::Param(NameId(p)))
+                }
+            }
+        }
+    }
+
+    #[cold]
+    fn readback_binder_meta(&self, v: V) -> (NameId, BinderInfo) {
+        let src = self.h.memo[v as usize].src;
+        if src != u32::MAX {
+            if let Some(hot) = self.p.arena.expr_hot.get(src as usize) {
+                if matches!(hot.tag, ExprTag::Lam | ExprTag::ForallE) {
+                    if let Some(b) = self.p.arena.cold_binders.get(hot.c as usize) {
+                        return (b.name, b.info);
+                    }
+                }
+            }
+        }
+        (NameId::ANONYMOUS, BinderInfo::Default)
+    }
+
+    #[cold]
+    fn readback_val_inner(
+        &mut self,
+        v: V,
+        level_params: &[NameId],
+        local_to_fvar: &Map<u32, FVarId>,
+        binders: &mut Vec<u32>,
+        depth: u32,
+    ) -> R<ReadbackExpr> {
+        if depth >= MAX_SEMANTIC_DEPTH {
+            return Err(V2Error::declined("readback depth limit exceeded"));
+        }
+        match self.node(v) {
+            Val::Sort(u) => Ok(ReadbackExpr::Sort(self.readback_level(u, level_params, 0)?)),
+            Val::Local(id, _) => {
+                if let Some(pos) = binders.iter().rposition(|&b| b == id) {
+                    let bvar = (binders.len() - 1 - pos) as u32;
+                    return Ok(ReadbackExpr::BVar(bvar));
+                }
+                if let Some(&fvar) = local_to_fvar.get(&id) {
+                    return Ok(ReadbackExpr::FVar(fvar));
+                }
+                Err(V2Error::invalid(
+                    "INTERNAL_READBACK",
+                    "unbound local encountered during value readback",
+                ))
+            }
+            Val::Const(n, us) => {
+                let raw_us = self.h.levels.lists.get(us).to_vec();
+                let mut levels = Vec::with_capacity(raw_us.len());
+                for u in raw_us {
+                    levels.push(self.readback_level(u, level_params, 0)?);
+                }
+                Ok(ReadbackExpr::Const(NameId(n), levels))
+            }
+            Val::App(f, ..) => {
+                let args = self.args(v);
+                let mut acc =
+                    self.readback_val_inner(f, level_params, local_to_fvar, binders, depth + 1)?;
+                for &arg in args.iter() {
+                    let arg_e = self.readback_val_inner(
+                        arg,
+                        level_params,
+                        local_to_fvar,
+                        binders,
+                        depth + 1,
+                    )?;
+                    acc = ReadbackExpr::App(Box::new(acc), Box::new(arg_e));
+                }
+                Ok(acc)
+            }
+            Val::Lam(dom, scope) => {
+                let (name, info) = self.readback_binder_meta(v);
+                let dom_e =
+                    self.readback_val_inner(dom, level_params, local_to_fvar, binders, depth + 1)?;
+                let x = self.local(dom);
+                let Val::Local(x_id, _) = self.node(x) else {
+                    unreachable!("local returns Val::Local")
+                };
+                let body_v = self.inst(scope, x)?;
+                binders.push(x_id);
+                let body_e = self.readback_val_inner(
+                    body_v,
+                    level_params,
+                    local_to_fvar,
+                    binders,
+                    depth + 1,
+                );
+                binders.pop();
+                Ok(ReadbackExpr::Lam {
+                    name,
+                    info,
+                    dom: Box::new(dom_e),
+                    body: Box::new(body_e?),
+                })
+            }
+            Val::Pi(dom, scope) => {
+                let (name, info) = self.readback_binder_meta(v);
+                let dom_e =
+                    self.readback_val_inner(dom, level_params, local_to_fvar, binders, depth + 1)?;
+                let x = self.local(dom);
+                let Val::Local(x_id, _) = self.node(x) else {
+                    unreachable!("local returns Val::Local")
+                };
+                let body_v = self.inst(scope, x)?;
+                binders.push(x_id);
+                let body_e = self.readback_val_inner(
+                    body_v,
+                    level_params,
+                    local_to_fvar,
+                    binders,
+                    depth + 1,
+                );
+                binders.pop();
+                Ok(ReadbackExpr::ForallE {
+                    name,
+                    info,
+                    dom: Box::new(dom_e),
+                    body: Box::new(body_e?),
+                })
+            }
+            // `Val::Let` in `kernel_v2` has already substituted its binding into `body`.
+            Val::Let(_, _, body) => {
+                self.readback_val_inner(body, level_params, local_to_fvar, binders, depth + 1)
+            }
+            Val::Proj(n, idx, x) => {
+                let inner =
+                    self.readback_val_inner(x, level_params, local_to_fvar, binders, depth + 1)?;
+                Ok(ReadbackExpr::Proj(NameId(n), idx, Box::new(inner)))
+            }
+            Val::Small(k) => Ok(ReadbackExpr::LitNatU64(k)),
+            Val::Big(i) => Ok(ReadbackExpr::LitNatBig(self.big(i).clone())),
+            Val::Str(i) => Ok(ReadbackExpr::LitStr(self.p.strings[i as usize].to_string())),
+        }
+    }
+}
+
+/// Owned cold-path universe level tree produced by `Check::readback_val`.
+#[derive(Clone, Debug)]
+pub(crate) enum ReadbackLevel {
+    Zero,
+    Succ(Box<ReadbackLevel>),
+    Max(Box<ReadbackLevel>, Box<ReadbackLevel>),
+    IMax(Box<ReadbackLevel>, Box<ReadbackLevel>),
+    Param(NameId),
+}
+
+impl ReadbackLevel {
+    #[cold]
+    pub(crate) fn intern_into(&self, arena: &mut GlobalArena) -> LevelId {
+        match self {
+            Self::Zero => LevelId::ZERO,
+            Self::Succ(a) => {
+                let a = a.intern_into(arena);
+                arena.intern_level(LevelNode::Succ(a))
+            }
+            Self::Max(a, b) => {
+                let a = a.intern_into(arena);
+                let b = b.intern_into(arena);
+                arena.intern_level(LevelNode::Max(a, b))
+            }
+            Self::IMax(a, b) => {
+                let a = a.intern_into(arena);
+                let b = b.intern_into(arena);
+                arena.intern_level(LevelNode::IMax(a, b))
+            }
+            Self::Param(n) => arena.intern_level(LevelNode::Param(*n)),
+        }
+    }
+}
+
+/// Owned cold-path expression tree produced by `Check::readback_val` so it can be
+/// interned back into `GlobalArena` without holding an immutable borrow on the arena.
+#[derive(Clone, Debug)]
+pub(crate) enum ReadbackExpr {
+    BVar(u32),
+    Sort(ReadbackLevel),
+    Const(NameId, Vec<ReadbackLevel>),
+    App(Box<ReadbackExpr>, Box<ReadbackExpr>),
+    Lam {
+        name: NameId,
+        info: BinderInfo,
+        dom: Box<ReadbackExpr>,
+        body: Box<ReadbackExpr>,
+    },
+    ForallE {
+        name: NameId,
+        info: BinderInfo,
+        dom: Box<ReadbackExpr>,
+        body: Box<ReadbackExpr>,
+    },
+    LitNatU64(u64),
+    LitNatBig(BigUint),
+    LitStr(String),
+    Proj(NameId, u32, Box<ReadbackExpr>),
+    FVar(FVarId),
+}
+
+impl ReadbackExpr {
+    #[cold]
+    pub(crate) fn intern_into(&self, arena: &mut GlobalArena) -> ExprId {
+        let uninterned = arena.is_uninterned_exprs();
+        match self {
+            Self::BVar(i) => {
+                if uninterned {
+                    arena.push_uninterned_bvar(*i)
+                } else {
+                    arena.intern_bvar(*i)
+                }
+            }
+            Self::Sort(u) => {
+                let lv = u.intern_into(arena);
+                if uninterned {
+                    arena.push_uninterned_sort(lv)
+                } else {
+                    arena.intern_sort(lv)
+                }
+            }
+            Self::Const(name, us) => {
+                let levels: Vec<LevelId> = us.iter().map(|u| u.intern_into(arena)).collect();
+                if uninterned {
+                    arena.push_uninterned_const(*name, &levels)
+                } else {
+                    arena.intern_const(*name, &levels)
+                }
+            }
+            Self::App(f, a) => {
+                let f = f.intern_into(arena);
+                let a = a.intern_into(arena);
+                if uninterned {
+                    arena.push_uninterned_app(f, a)
+                } else {
+                    arena.intern_app(f, a)
+                }
+            }
+            Self::Lam {
+                name,
+                info,
+                dom,
+                body,
+            } => {
+                let dom = dom.intern_into(arena);
+                let body = body.intern_into(arena);
+                if uninterned {
+                    arena.push_uninterned_lam(*name, dom, body, *info)
+                } else {
+                    arena.intern_lam(*name, dom, body, *info)
+                }
+            }
+            Self::ForallE {
+                name,
+                info,
+                dom,
+                body,
+            } => {
+                let dom = dom.intern_into(arena);
+                let body = body.intern_into(arena);
+                if uninterned {
+                    arena.push_uninterned_forall(*name, dom, body, *info)
+                } else {
+                    arena.intern_forall(*name, dom, body, *info)
+                }
+            }
+            Self::LitNatU64(k) => {
+                if uninterned {
+                    arena.push_uninterned_nat_u64(*k)
+                } else {
+                    arena.intern_nat_u64(*k)
+                }
+            }
+            Self::LitNatBig(big) => {
+                if uninterned {
+                    arena.push_uninterned_nat_big(big)
+                } else {
+                    arena.intern_nat_big(big)
+                }
+            }
+            Self::LitStr(s) => {
+                if uninterned {
+                    arena.push_uninterned_str(s)
+                } else {
+                    arena.intern_str(s)
+                }
+            }
+            Self::Proj(name, idx, inner) => {
+                let inner = inner.intern_into(arena);
+                if uninterned {
+                    arena.push_uninterned_proj(*name, *idx, inner)
+                } else {
+                    arena.intern_proj(*name, *idx, inner)
+                }
+            }
+            Self::FVar(id) => {
+                if uninterned {
+                    arena.push_uninterned_fvar(*id)
+                } else {
+                    arena.intern_fvar(*id)
+                }
+            }
         }
     }
 }
