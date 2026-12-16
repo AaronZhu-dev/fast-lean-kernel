@@ -315,7 +315,10 @@ impl Check<'_> {
         }
         let d_zero = self.decl(self.prim.zero)?;
         let Some(c_zero) = self.p.ctor(d_zero.name) else {
-            return Err(V2Error::invalid("INVALID_NAT", "Nat.zero must be a constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.zero must be a constructor",
+            ));
         };
         if c_zero.induct != d.name
             || d_zero.params != 0
@@ -331,7 +334,10 @@ impl Check<'_> {
         }
         let d_succ = self.decl(self.prim.succ)?;
         let Some(c_succ) = self.p.ctor(d_succ.name) else {
-            return Err(V2Error::invalid("INVALID_NAT", "Nat.succ must be a constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.succ must be a constructor",
+            ));
         };
         let succ_ty = self.p.expr(d_succ.ty);
         if c_succ.induct != d.name
@@ -399,7 +405,11 @@ impl Check<'_> {
             let ba_n = self.prim.byte_array;
             let utf8_n = self.prim.is_valid_utf8;
             let n1 = self.p.expr(d_ctor.ty);
-            if ba_n != 0 && utf8_n != 0 && n1.tag() == TAG_PI && self.src_is_const_no_levels(n1.a(), ba_n) {
+            if ba_n != 0
+                && utf8_n != 0
+                && n1.tag() == TAG_PI
+                && self.src_is_const_no_levels(n1.a(), ba_n)
+            {
                 let n2 = self.p.expr(n1.b());
                 if n2.tag() == TAG_PI && self.src_is_const_no_levels(n2.b(), d.name) {
                     let dom1 = self.p.expr(n2.a());
@@ -612,7 +622,10 @@ impl Check<'_> {
         }
         let d = self.decl(n)?;
         if !matches!(d.kind, DeclKind::Ctor(_)) {
-            return Err(V2Error::invalid("INVALID_BOOL", "expected Bool constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_BOOL",
+                "expected Bool constructor",
+            ));
         }
         Ok(self.v(Val::Const(n, 0)))
     }
@@ -722,9 +735,7 @@ impl Check<'_> {
                     return Ok(self.v(Val::Small(1)));
                 }
                 let exp = match &y {
-                    NatVal::Small(k) => u32::try_from(*k)
-                        .ok()
-                        .and_then(|e| power_count(xb, e)),
+                    NatVal::Small(k) => u32::try_from(*k).ok().and_then(|e| power_count(xb, e)),
                     NatVal::Big(_) => None,
                 }
                 .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
@@ -787,7 +798,9 @@ impl Check<'_> {
     pub(crate) fn is_scalar(&self, v: V) -> bool {
         match self.node(v) {
             Val::Small(_) | Val::Big(_) => true,
-            Val::Const(k, 0) if k != 0 && (k == self.prim.yes || k == self.prim.no || k == self.prim.zero) => {
+            Val::Const(k, 0)
+                if k != 0 && (k == self.prim.yes || k == self.prim.no || k == self.prim.zero) =>
+            {
                 true
             }
             Val::Sort(_)
@@ -1766,11 +1779,11 @@ mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
     use crate::source::OwnedProgram;
-    use crate::CheckPolicy;
     use crate::types::{
         BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
         RecursorRule,
     };
+    use crate::CheckPolicy;
 
     fn build_eq_arena(forged_fields: u32) -> (GlobalArena, NameId) {
         let mut a = GlobalArena::new();
@@ -1879,7 +1892,11 @@ mod tests {
                 num_indices: 1,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: nrefl,
+                    nfields: 0,
+                    rhs,
+                }]),
                 k: true,
                 is_unsafe: false,
             }],
@@ -1903,7 +1920,10 @@ mod tests {
         let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
         let view = owned.view(&a);
         let prim = Primitives::new(&view);
-        assert_eq!(prim.eq_refl, 0, "forged Eq.refl with fields != 0 must not register shortcut");
+        assert_eq!(
+            prim.eq_refl, 0,
+            "forged Eq.refl with fields != 0 must not register shortcut"
+        );
     }
 
     #[test]
@@ -1971,8 +1991,16 @@ mod tests {
                 num_motives: 0,
                 num_minors: 0,
                 rules: Box::new([
-                    RecursorRule { ctor: nzero, nfields: 0, rhs: nat_c },
-                    RecursorRule { ctor: nsucc, nfields: 1, rhs: nat_c },
+                    RecursorRule {
+                        ctor: nzero,
+                        nfields: 0,
+                        rhs: nat_c,
+                    },
+                    RecursorRule {
+                        ctor: nsucc,
+                        nfields: 1,
+                        rhs: nat_c,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -2015,7 +2043,10 @@ mod tests {
 
         // Concrete `Nat.sub 65536 65536` must still reduce natively to 0.
         let conc_sub = c.apps(sub_c, &[huge, huge]);
-        assert_eq!(c.reduce_nat(conc_sub).unwrap(), NatStep::Reduced(c.v(Val::Small(0))));
+        assert_eq!(
+            c.reduce_nat(conc_sub).unwrap(),
+            NatStep::Reduced(c.v(Val::Small(0)))
+        );
 
         // Deep nested `Nat.add` chain (2,000 deep, RHS >= 10) at `depth = NATIVE_DEPTH_LIMIT` must reduce cleanly.
         let ten = c.v(Val::Small(10));

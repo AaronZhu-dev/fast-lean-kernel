@@ -8,10 +8,7 @@ use crate::types::QuotKind;
 impl Check<'_> {
     fn quotient_name(&self, path: &[&str], label: &str, expected_kind: QuotKind) -> R<Name> {
         let Some(n) = self.p.lookup_path(path) else {
-            return Err(V2Error::invalid(
-                "MISSING_QUOT",
-                format!("missing {label}"),
-            ));
+            return Err(V2Error::invalid("MISSING_QUOT", format!("missing {label}")));
         };
         let d = self.decl(n)?;
         if !matches!(d.kind, DeclKind::Quot(k) if k == expected_kind) {
@@ -27,9 +24,9 @@ impl Check<'_> {
         let Some(eq) = self.p.lookup_path(&["Eq"]) else {
             return Err(V2Error::invalid("QUOT_MISSING_EQ", "quotients require Eq"));
         };
-        let d = self.decl(eq).map_err(|_| {
-            V2Error::invalid("QUOT_MISSING_EQ", "quotients require Eq")
-        })?;
+        let d = self
+            .decl(eq)
+            .map_err(|_| V2Error::invalid("QUOT_MISSING_EQ", "quotients require Eq"))?;
         let Some(ind) = self.p.ind(eq) else {
             return Err(V2Error::invalid("BAD_EQ", "Eq is not inductive"));
         };

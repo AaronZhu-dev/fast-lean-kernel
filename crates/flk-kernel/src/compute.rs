@@ -1440,7 +1440,8 @@ impl<'a> Machine<'a> {
                             if k == 0 {
                                 (self.prim.succ, RecFields::One(NUM_TAG))
                             } else if k <= 64 {
-                                let pred = self.num(if k == 64 { u64::MAX } else { (1u64 << k) - 1 })?;
+                                let pred =
+                                    self.num(if k == 64 { u64::MAX } else { (1u64 << k) - 1 })?;
                                 (self.prim.succ, RecFields::One(pred))
                             } else {
                                 let pred = self.alloc(Cell::Ones(k))?;
@@ -1459,7 +1460,10 @@ impl<'a> Machine<'a> {
                                 (self.prim.succ, RecFields::One(pred))
                             } else {
                                 let nv = self.as_nat_val(v)?;
-                                (self.prim.succ, RecFields::One(self.nat_val_to_t(nv.pred())?))
+                                (
+                                    self.prim.succ,
+                                    RecFields::One(self.nat_val_to_t(nv.pred())?),
+                                )
                             }
                         }
                         Cell::Shifted(..) | Cell::Inverted(..) => {
@@ -1467,7 +1471,10 @@ impl<'a> Machine<'a> {
                             if nv.bit_len() == 0 {
                                 (self.prim.zero, RecFields::Empty)
                             } else {
-                                (self.prim.succ, RecFields::One(self.nat_val_to_t(nv.pred())?))
+                                (
+                                    self.prim.succ,
+                                    RecFields::One(self.nat_val_to_t(nv.pred())?),
+                                )
                             }
                         }
                         Cell::Data(name, fields) => (name, RecFields::Packed(fields)),
@@ -1557,7 +1564,10 @@ impl<'a> Machine<'a> {
                 };
                 let ix = *self.p.by_name.get(name as usize)?;
                 if ix >= self.limit
-                    || !matches!(self.p.decls[ix as usize].kind, DeclKind::Quot(QuotKind::Ctor))
+                    || !matches!(
+                        self.p.decls[ix as usize].kind,
+                        DeclKind::Quot(QuotKind::Ctor)
+                    )
                 {
                     return None;
                 }
@@ -1795,7 +1805,10 @@ impl<'a> Machine<'a> {
             }
             let res = if ok { found } else { None };
             if self.s.prims.nat_wrappers.len() < 4_096 {
-                self.s.prims.nat_wrappers.insert(n, (ix.saturating_add(1), res));
+                self.s
+                    .prims
+                    .nat_wrappers
+                    .insert(n, (ix.saturating_add(1), res));
             }
             res
         };
@@ -1845,7 +1858,12 @@ impl<'a> Machine<'a> {
                 // Unevaluated `SYM_TAG` drops universe arguments; only equate monomorphic constants.
                 let n = a & ID_MASK;
                 return self.p.by_name.get(n as usize).is_some_and(|&ix| {
-                    ix < self.limit && self.p.lists.get(self.p.decls[ix as usize].params).is_empty()
+                    ix < self.limit
+                        && self
+                            .p
+                            .lists
+                            .get(self.p.decls[ix as usize].params)
+                            .is_empty()
                 });
             }
             return true;
@@ -2010,7 +2028,11 @@ impl<'a> Machine<'a> {
                         }
                         let rem = u64::from(k) - s;
                         return if rem <= 64 {
-                            self.num(if rem == 64 { u64::MAX } else { (1u64 << rem) - 1 })
+                            self.num(if rem == 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << rem) - 1
+                            })
                         } else {
                             self.alloc(Cell::Ones(rem as u32))
                         };
@@ -2600,7 +2622,8 @@ impl<'a> Machine<'a> {
                                                 if cur == 0 || (cur & KIND) != 0 {
                                                     return None;
                                                 }
-                                                let Cell::Slot(_, prev) = self.s.cells[cur as usize]
+                                                let Cell::Slot(_, prev) =
+                                                    self.s.cells[cur as usize]
                                                 else {
                                                     return None;
                                                 };
@@ -2647,12 +2670,11 @@ impl<'a> Machine<'a> {
                             } else if SYMBOLIC {
                                 return None;
                             } else {
-                                let lam_env =
-                                    if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
-                                        0
-                                    } else {
-                                        env
-                                    };
+                                let lam_env = if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
+                                    0
+                                } else {
+                                    env
+                                };
                                 let lam = self.alloc(Cell::Lam(node.b(), lam_env))?;
                                 ctrl = Control::Atom(lam);
                             }
@@ -2910,10 +2932,7 @@ impl<'a> Machine<'a> {
                 if SYMBOLIC {
                     return None;
                 }
-                if arity == 1
-                    && self.has_canonical_nat()
-                    && self.p.lists.get(d.params).is_empty()
-                {
+                if arity == 1 && self.has_canonical_nat() && self.p.lists.get(d.params).is_empty() {
                     let th = self.p.expr(d.ty);
                     if th.tag() == TAG_PI {
                         let dh = self.p.expr(th.a());
@@ -3821,9 +3840,7 @@ fn ensure_verified_list_brec_on(
             m.s.args.extend([1, nil_val, 2, 3]);
             m.drive::<true>(Control::Atom(brec_sym));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(1))
-                || !m.s.frames.is_empty()
-                || m.s.args.len() != 2
+            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
             {
                 return Some(false);
             }
@@ -3868,9 +3885,7 @@ fn ensure_verified_list_brec_on(
             m.s.args.extend([7, 6, 5]);
             m.drive::<true>(Control::Code(spine[3], env_c));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(1))
-                || !m.s.frames.is_empty()
-                || m.s.args.len() != 2
+            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
             {
                 return Some(false);
             }
@@ -3883,10 +3898,7 @@ fn ensure_verified_list_brec_on(
             };
             let (cn, cspan) = m.ctor_head(cons_val)?;
             let slice = cspan.slice(&m.s.packed);
-            if cn != cons_n
-                || slice.len() != 2
-                || m.deref(slice[0]) != 6
-                || m.deref(slice[1]) != 5
+            if cn != cons_n || slice.len() != 2 || m.deref(slice[0]) != 6 || m.deref(slice[1]) != 5
             {
                 return Some(false);
             }
@@ -4115,9 +4127,7 @@ fn ensure_verified_list_get(
             m.s.args.extend([fin0, below_val, cons_val]);
             m.drive::<true>(Control::Code(spine[3], env_c));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(4))
-                || !m.s.frames.is_empty()
-                || !m.s.args.is_empty()
+            if !matches!(m.last, Control::Atom(4)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
             {
                 return Some(false);
             }
@@ -4141,9 +4151,7 @@ fn ensure_verified_list_get(
             m.s.args.extend([fin_sk, below_val, cons_val]);
             m.drive::<true>(Control::Code(spine[3], env_c));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(6))
-                || !m.s.frames.is_empty()
-                || m.s.args.len() != 1
+            if !matches!(m.last, Control::Atom(6)) || !m.s.frames.is_empty() || m.s.args.len() != 1
             {
                 return Some(false);
             }
@@ -4154,9 +4162,7 @@ fn ensure_verified_list_get(
             m.push_frame(Need::Project(0));
             m.drive::<true>(Control::Atom(next_fin));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(9))
-                || !m.s.frames.is_empty()
-                || !m.s.args.is_empty()
+            if !matches!(m.last, Control::Atom(9)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
             {
                 return Some(false);
             }
@@ -4417,9 +4423,7 @@ fn ensure_verified_list_get_bang(
             m.s.args.extend([NUM_TAG, below_val, cons_val]);
             m.drive::<true>(Control::Code(spine[3], env_c));
             max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(5))
-                || !m.s.frames.is_empty()
-                || !m.s.args.is_empty()
+            if !matches!(m.last, Control::Atom(5)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
             {
                 return Some(false);
             }
@@ -4911,8 +4915,16 @@ mod tests {
                 num_motives: 0,
                 num_minors: 0,
                 rules: Box::new([
-                    RecursorRule { ctor: nfalse, nfields: 0, rhs: bty },
-                    RecursorRule { ctor: ntrue, nfields: 0, rhs: bty },
+                    RecursorRule {
+                        ctor: nfalse,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                    RecursorRule {
+                        ctor: ntrue,
+                        nfields: 0,
+                        rhs: bty,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -4924,7 +4936,14 @@ mod tests {
         let prim = Primitives::new(&view);
         let nats = SharedNaturals::default();
         let mut scratch = ComputeScratch::default();
-        let mut m = Machine::new(&view, &prim, &nats, view.decls.len() as u32, &mut scratch, false);
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
 
         let p65536 = m.alloc(Cell::Power(65_536)).unwrap();
         let ten = m.num(10).unwrap();
@@ -5007,8 +5026,16 @@ mod tests {
                 num_motives: 0,
                 num_minors: 0,
                 rules: Box::new([
-                    RecursorRule { ctor: np1, nfields: 0, rhs: pty },
-                    RecursorRule { ctor: np2, nfields: 0, rhs: pty },
+                    RecursorRule {
+                        ctor: np1,
+                        nfields: 0,
+                        rhs: pty,
+                    },
+                    RecursorRule {
+                        ctor: np2,
+                        nfields: 0,
+                        rhs: pty,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -5067,8 +5094,16 @@ mod tests {
                 num_motives: 0,
                 num_minors: 0,
                 rules: Box::new([
-                    RecursorRule { ctor: nt1, nfields: 0, rhs: tty },
-                    RecursorRule { ctor: nt2, nfields: 0, rhs: tty },
+                    RecursorRule {
+                        ctor: nt1,
+                        nfields: 0,
+                        rhs: tty,
+                    },
+                    RecursorRule {
+                        ctor: nt2,
+                        nfields: 0,
+                        rhs: tty,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -5163,8 +5198,16 @@ mod tests {
                 num_motives: 0,
                 num_minors: 0,
                 rules: Box::new([
-                    RecursorRule { ctor: nfalse, nfields: 0, rhs: bty },
-                    RecursorRule { ctor: ntrue, nfields: 0, rhs: bty },
+                    RecursorRule {
+                        ctor: nfalse,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                    RecursorRule {
+                        ctor: ntrue,
+                        nfields: 0,
+                        rhs: bty,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -5209,7 +5252,11 @@ mod tests {
                 num_indices: 0,
                 num_motives: 0,
                 num_minors: 0,
-                rules: Box::new([RecursorRule { ctor: ndec_intro, nfields: 2, rhs: dec_c }]),
+                rules: Box::new([RecursorRule {
+                    ctor: ndec_intro,
+                    nfields: 2,
+                    rhs: dec_c,
+                }]),
                 k: false,
                 is_unsafe: false,
             }],
@@ -5977,7 +6024,10 @@ mod tests {
         assert!(matches!(nat_eq_nat, Some(Scalar::Bool(true))));
 
         let nat_eq_bool = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | bool_n.0), false);
-        assert!(nat_eq_bool.is_none(), "Nat and Bool must never equate in compute");
+        assert!(
+            nat_eq_bool.is_none(),
+            "Nat and Bool must never equate in compute"
+        );
 
         let poly_quot = run_eq_rec(
             &|m| {

@@ -210,7 +210,11 @@ pub(super) fn stub_signature(d: &Decl) -> Option<(ExprId, &[NameId], bool)> {
             is_unsafe,
             ..
         } => (level_params, ty, *is_unsafe),
-        Decl::Axiom { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => return None,
+        Decl::Axiom { .. }
+        | Decl::Quot { .. }
+        | Decl::Inductive(_)
+        | Decl::Constructor(_)
+        | Decl::Recursor(_) => return None,
     };
     Some((*ty, level_params, is_unsafe))
 }
@@ -322,9 +326,9 @@ fn load_parts(
         open_regular_contained_file(&file.path, &expected.canonical_root, &file.path).map_err(
             |_| {
                 KernelError::new(
-                    "olean_changed_since_discovery",
-                    "public module path became unreadable or escaped root between discovery and decode",
-                )
+            "olean_changed_since_discovery",
+            "public module path became unreadable or escaped root between discovery and decode",
+        )
             },
         )?;
     let public_id = Some(FileIdentity::from_metadata(
@@ -393,9 +397,8 @@ fn load_parts(
     }
 
     if let Some(sink) = digest_sink {
-        let mut batch = Vec::with_capacity(
-            1 + usize::from(private.is_some()) + usize::from(server.is_some()),
-        );
+        let mut batch =
+            Vec::with_capacity(1 + usize::from(private.is_some()) + usize::from(server.is_some()));
         batch.push(LoadedInputDigest {
             module: module.to_owned(),
             kind: "olean",
@@ -452,8 +455,9 @@ fn load_parts(
         let est_names = (est_exprs / 16).clamp(32, 1 << 20);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).clamp(16, 1 << 18);
-        let mut arena =
-            GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls);
+        let mut arena = GlobalArena::with_capacity_uninterned_exprs(
+            est_names, est_levels, est_exprs, est_decls,
+        );
         let stats = load_olean_into_arena(&pub_bytes, &mut arena)?;
         crate::kernel::decl::topo_sort_olean_arena(&mut arena)?;
         Ok(DecodedShard {
@@ -586,7 +590,14 @@ pub fn load_module_closure_with_private_with_after_discovery_hook<F: FnOnce()>(
     num_threads: usize,
     after_discovery: F,
 ) -> Result<(GlobalArena, PrivateClosureSummary)> {
-    load_module_closure_with_private_inner(search, entries, options, num_threads, None, after_discovery)
+    load_module_closure_with_private_inner(
+        search,
+        entries,
+        options,
+        num_threads,
+        None,
+        after_discovery,
+    )
 }
 
 fn load_module_closure_with_private_inner<F: FnOnce()>(
@@ -630,8 +641,7 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
             .map_err(io_error)?;
         let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
         let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot =
-                srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
+            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
             metadata_with_private_reader(
                 pub_reader,
                 Some((BufReader::with_capacity(8192, priv_f), priv_len)),
@@ -700,7 +710,14 @@ fn load_module_closure_with_private_inner<F: FnOnce()>(
         jobs,
         threads,
         |job| job.total_bytes.min(usize::MAX as u64).max(4096) as usize,
-        |idx, job| load_parts(&load_order[idx], job.file, job.sidecar, digest_sink.as_ref()),
+        |idx, job| {
+            load_parts(
+                &load_order[idx],
+                job.file,
+                job.sidecar,
+                digest_sink.as_ref(),
+            )
+        },
         |_has_private| {
             estimate_closure_capacities(
                 module_count,

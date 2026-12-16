@@ -84,7 +84,10 @@ pub unsafe extern "C" fn flk_verify_ndjson(
         Some(unsafe { std::slice::from_raw_parts_mut(err_buf, err_buf_len) })
     };
     if len > 0 && data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     }
     let bytes: &[u8] = if len == 0 {
@@ -128,7 +131,10 @@ pub unsafe extern "C" fn flk_verify_kproof(
         Some(unsafe { std::slice::from_raw_parts_mut(err_buf, err_buf_len) })
     };
     if len > 0 && data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     }
     let bytes: &[u8] = if len == 0 {
@@ -179,7 +185,10 @@ pub unsafe extern "C" fn flk_verify_snapshot(
         Some(unsafe { std::slice::from_raw_parts_mut(err_buf, err_buf_len) })
     };
     if len > 0 && data.is_null() {
-        write_err(err_slice, "INVALID_ARG: null data pointer with non-zero length");
+        write_err(
+            err_slice,
+            "INVALID_ARG: null data pointer with non-zero length",
+        );
         return FLK_STATUS_INVALID_ARG;
     }
     let bytes: &[u8] = if len == 0 {
@@ -212,7 +221,14 @@ mod tests {
 
         let mut err_buf = [0u8; 256];
         let null_rc = unsafe {
-            flk_verify_ndjson(std::ptr::null(), 10, true, 1, err_buf.as_mut_ptr(), err_buf.len())
+            flk_verify_ndjson(
+                std::ptr::null(),
+                10,
+                true,
+                1,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
         };
         assert_eq!(null_rc, FLK_STATUS_INVALID_ARG);
 

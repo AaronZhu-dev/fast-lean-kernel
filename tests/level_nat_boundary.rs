@@ -131,7 +131,10 @@ fn nat_demotion_back_to_small_on_sub_div_mod_xor_shift_right_and_more() {
     // mod_: Big % Small and Big % Big demote to Small
     let mod_small = two64_plus_42.mod_(&nat(100));
     assert!(mod_small.is_small());
-    assert_eq!(mod_small, nat((two64_plus_42.to_u128().unwrap() % 100) as u64));
+    assert_eq!(
+        mod_small,
+        nat((two64_plus_42.to_u128().unwrap() % 100) as u64)
+    );
 
     let mod_big = two64_plus_42.mod_(&two64);
     assert!(mod_big.is_small());
@@ -296,7 +299,10 @@ fn nat_checked_shift_left_and_shift_right_boundaries() {
     let zmax = NatVal::ZERO.checked_shift_left(&nat(u64::MAX));
     assert_eq!(zmax, Some(NatVal::Small(0)));
     assert!(zmax.unwrap().is_small());
-    assert_eq!(NatVal::ZERO.checked_shift_left(&huge), Some(NatVal::Small(0)));
+    assert_eq!(
+        NatVal::ZERO.checked_shift_left(&huge),
+        Some(NatVal::Small(0))
+    );
 
     // checked_shift_left(x > 0, > u32::MAX) == None
     assert_eq!(NatVal::ONE.checked_shift_left(&over_u32), None);
@@ -305,7 +311,10 @@ fn nat_checked_shift_left_and_shift_right_boundaries() {
     assert_eq!(NatVal::ONE.checked_shift_left(&huge), None);
 
     // x << 0 == x
-    assert_eq!(nat(u64::MAX).checked_shift_left(&NatVal::ZERO), Some(nat(u64::MAX)));
+    assert_eq!(
+        nat(u64::MAX).checked_shift_left(&NatVal::ZERO),
+        Some(nat(u64::MAX))
+    );
     assert_eq!(two64.checked_shift_left(&NatVal::ZERO), Some(two64.clone()));
 
     // Bit-width edge for Small -> Big promotion
@@ -370,7 +379,10 @@ fn nat_remaining_ops_gcd_cmp_bitwise_hash_display_decimal() {
     // from_decimal_bytes edge cases
     assert_eq!(NatVal::from_decimal_bytes(b""), None);
     assert_eq!(NatVal::from_decimal_bytes(b"0000"), Some(NatVal::ZERO));
-    assert_eq!(NatVal::from_decimal_bytes(b"00018446744073709551615"), Some(nat(u64::MAX)));
+    assert_eq!(
+        NatVal::from_decimal_bytes(b"00018446744073709551615"),
+        Some(nat(u64::MAX))
+    );
     assert_eq!(NatVal::from_decimal_bytes(b"1844674407370955161a"), None);
 }
 

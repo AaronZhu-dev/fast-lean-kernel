@@ -398,9 +398,7 @@ mod linux_impl {
         // SAFETY: `raw_syscall6` executes an OS syscall; all callers in this module pass
         // stack-pinned `#[repr(C)]` structs or scalar descriptors valid for the call duration.
         #[allow(unsafe_code)]
-        let ret = unsafe {
-            raw_syscall6(nr, args[0], args[1], args[2], args[3], args[4], args[5])
-        };
+        let ret = unsafe { raw_syscall6(nr, args[0], args[1], args[2], args[3], args[4], args[5]) };
         if (-MAX_KERNEL_ERRNO..0).contains(&ret) {
             Err(io::Error::from_raw_os_error((-ret) as i32))
         } else {
@@ -445,8 +443,9 @@ mod linux_impl {
     }
 
     fn verify_single_threaded() -> Result<(), String> {
-        let status = std::fs::read_to_string("/proc/self/status")
-            .map_err(|e| format!("failed to read /proc/self/status for single-thread check: {e}"))?;
+        let status = std::fs::read_to_string("/proc/self/status").map_err(|e| {
+            format!("failed to read /proc/self/status for single-thread check: {e}")
+        })?;
         let threads = parse_proc_status_threads(&status)?;
         if threads != 1 {
             return Err(format!(
@@ -494,9 +493,7 @@ mod linux_impl {
             [0, 0, LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
         )
         .map_err(|e| {
-            format!(
-                "Landlock is unavailable on this kernel ({e}); cannot enforce --sandbox-dir"
-            )
+            format!("Landlock is unavailable on this kernel ({e}); cannot enforce --sandbox-dir")
         })?;
 
         let mut handled_fs = LANDLOCK_ACCESS_FS_ABI1_MASK;
@@ -533,7 +530,14 @@ mod linux_impl {
         };
         let ruleset_fd = syscall(
             SYS_LANDLOCK_CREATE_RULESET,
-            [(&attr as *const LandlockRulesetAttr) as usize, attr_size, 0, 0, 0, 0],
+            [
+                (&attr as *const LandlockRulesetAttr) as usize,
+                attr_size,
+                0,
+                0,
+                0,
+                0,
+            ],
         )
         .map_err(|e| format!("landlock_create_ruleset failed: {e}"))?;
         let ruleset_guard = FdGuard(ruleset_fd);
@@ -706,7 +710,10 @@ mod linux_impl {
         for idx in allow_patch_indices {
             insns[idx].jt = rel_jump(idx, ret_allow_idx)?;
         }
-        insns[default_deny_idx] = bpf_stmt(BPF_JMP_JA, rel_jump(default_deny_idx, ret_eperm_idx)? as u32);
+        insns[default_deny_idx] = bpf_stmt(
+            BPF_JMP_JA,
+            rel_jump(default_deny_idx, ret_eperm_idx)? as u32,
+        );
         insns[clone_jset_idx] = bpf_jump(
             BPF_JMP_JSET_K,
             CLONE_THREAD,
@@ -792,7 +799,11 @@ mod linux_impl {
                         pc += 1 + jump as usize;
                     }
                     BPF_JMP_JSET_K => {
-                        let jump = if (acc & insn.k) != 0 { insn.jt } else { insn.jf };
+                        let jump = if (acc & insn.k) != 0 {
+                            insn.jt
+                        } else {
+                            insn.jf
+                        };
                         pc += 1 + jump as usize;
                     }
                     BPF_RET_K => return insn.k,
@@ -805,7 +816,11 @@ mod linux_impl {
         #[test]
         fn seccomp_program_enforces_exact_syscall_policy() {
             let prog = build_seccomp_program().expect("seccomp BPF program must build cleanly");
-            assert!(prog.len() < 128, "unexpectedly large BPF program: {}", prog.len());
+            assert!(
+                prog.len() < 128,
+                "unexpectedly large BPF program: {}",
+                prog.len()
+            );
             assert_eq!(
                 eval_seccomp_bpf(&prog, 0x1234_5678, 0, [0; 6]),
                 SECCOMP_RET_KILL_PROCESS
@@ -829,7 +844,12 @@ mod linux_impl {
                 enosys
             );
             assert_eq!(
-                eval_seccomp_bpf(&prog, arch::AUDIT_ARCH, arch::SYS_CLONE, [17, 0, 0, 0, 0, 0]),
+                eval_seccomp_bpf(
+                    &prog,
+                    arch::AUDIT_ARCH,
+                    arch::SYS_CLONE,
+                    [17, 0, 0, 0, 0, 0]
+                ),
                 eperm
             );
             assert_eq!(
@@ -844,7 +864,12 @@ mod linux_impl {
 
             // openat read-only vs writable flags
             assert_eq!(
-                eval_seccomp_bpf(&prog, arch::AUDIT_ARCH, arch::SYS_OPENAT, [0, 0, 0, 0, 0, 0]),
+                eval_seccomp_bpf(
+                    &prog,
+                    arch::AUDIT_ARCH,
+                    arch::SYS_OPENAT,
+                    [0, 0, 0, 0, 0, 0]
+                ),
                 SECCOMP_RET_ALLOW
             );
             assert_eq!(

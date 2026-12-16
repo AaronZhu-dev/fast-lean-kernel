@@ -99,7 +99,10 @@ struct TimingStats {
 }
 
 fn summarize_ns(samples_ns: &mut [u128]) -> TimingStats {
-    assert!(!samples_ns.is_empty(), "timing sample slice must not be empty");
+    assert!(
+        !samples_ns.is_empty(),
+        "timing sample slice must not be empty"
+    );
     samples_ns.sort_unstable();
     let n = samples_ns.len();
     let p50_ns = if n % 2 == 1 {
@@ -474,7 +477,11 @@ impl KProofSynthBuilder {
     }
 }
 
-fn build_synthetic_kproof(target_names: usize, target_exprs: usize, target_decls: usize) -> Vec<u8> {
+fn build_synthetic_kproof(
+    target_names: usize,
+    target_exprs: usize,
+    target_decls: usize,
+) -> Vec<u8> {
     assert!(target_names >= 32 && target_exprs >= 64 && target_decls >= 8);
     let mut b = KProofSynthBuilder::new();
     let n_mod = b.name_str(0, "BenchMod");
@@ -641,8 +648,9 @@ fn run_kproof_bench(mode: BenchMode) -> KProofBenchReport {
             .filter(|s| !s.is_empty())
             .map(|p| {
                 let path = PathBuf::from(p);
-                let real_bytes = fs::read(&path)
-                    .unwrap_or_else(|e| panic!("failed reading FLK_BENCH_KPROOF {}: {e}", path.display()));
+                let real_bytes = fs::read(&path).unwrap_or_else(|e| {
+                    panic!("failed reading FLK_BENCH_KPROOF {}: {e}", path.display())
+                });
                 measure_kproof_blob(&real_bytes, Some(path.display().to_string()), mode)
             })
     } else {
@@ -764,8 +772,12 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
         // Overflow add & mul
         ovf_add_a.push(NatVal::from_u64(u64::MAX - (rng.next_u64() % 1024)));
         ovf_add_b.push(NatVal::from_u64(2048 + (rng.next_u64() % 8192)));
-        ovf_mul_a.push(NatVal::from_u64((1u64 << 36) + (rng.next_u64() & 0xFFFF_FFFF)));
-        ovf_mul_b.push(NatVal::from_u64((1u64 << 36) + (rng.next_u64() & 0xFFFF_FFFF)));
+        ovf_mul_a.push(NatVal::from_u64(
+            (1u64 << 36) + (rng.next_u64() & 0xFFFF_FFFF),
+        ));
+        ovf_mul_b.push(NatVal::from_u64(
+            (1u64 << 36) + (rng.next_u64() & 0xFFFF_FFFF),
+        ));
 
         // Overflow pow (stays bounded in 65..=256 bits)
         let ob = 3 + (rng.next_u64() % 7);
@@ -774,8 +786,10 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
         ovf_pow_exp.push(NatVal::from_u64(oe));
 
         // Multi-limb Big values (128..320 bits)
-        let p_hi = NatVal::from_u64(2 + (rng.next_u64() % 13)).pow(&NatVal::from_u64(75 + (i as u64 % 30)));
-        let p_lo = NatVal::from_u64(3 + (rng.next_u64() % 17)).pow(&NatVal::from_u64(60 + (i as u64 % 25)));
+        let p_hi = NatVal::from_u64(2 + (rng.next_u64() % 13))
+            .pow(&NatVal::from_u64(75 + (i as u64 % 30)));
+        let p_lo = NatVal::from_u64(3 + (rng.next_u64() % 17))
+            .pow(&NatVal::from_u64(60 + (i as u64 % 25)));
         let ba = p_hi.add(&NatVal::from_u64((rng.next_u64() | 1) & 0xFFFF_FFFF));
         let bb = p_lo.add(&NatVal::from_u64((rng.next_u64() | 1) & 0xFFFF_FFFF));
         big_a.push(ba);
@@ -791,7 +805,10 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
 
         // Mix <= 19-digit SWAR decimals and 25..=48-digit Big decimals
         if i % 2 == 0 {
-            dec_strs.push(format!("{}", 1_000_000_000_000u64 + (rng.next_u64() % 8_999_999_999_999)));
+            dec_strs.push(format!(
+                "{}",
+                1_000_000_000_000u64 + (rng.next_u64() % 8_999_999_999_999)
+            ));
         } else {
             let hi = 1_000_000_000_000_000_000u64 + (rng.next_u64() % 8_999_999_999_999_999_999);
             let lo = 1_000_000_000_000_000_000u64 + (rng.next_u64() % 8_999_999_999_999_999_999);
@@ -824,39 +841,63 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
 
     let mut cases = Vec::with_capacity(9);
 
-    cases.push(bench_nat_case("small_add_sub_mul", "small_u64", fast_ops, rounds, |i| {
-        let idx = i & (N - 1);
-        let a = &small_a_bb[idx];
-        let b = &small_b_bb[idx];
-        let r = match i & 3 {
-            0 => a.add(b),
-            1 => a.sub(b),
-            2 => small_mul_a_bb[idx].mul(&small_mul_b_bb[idx]),
-            _ => a.land(b),
-        };
-        black_box(r.to_u64().unwrap_or(1))
-    }));
+    cases.push(bench_nat_case(
+        "small_add_sub_mul",
+        "small_u64",
+        fast_ops,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let a = &small_a_bb[idx];
+            let b = &small_b_bb[idx];
+            let r = match i & 3 {
+                0 => a.add(b),
+                1 => a.sub(b),
+                2 => small_mul_a_bb[idx].mul(&small_mul_b_bb[idx]),
+                _ => a.land(b),
+            };
+            black_box(r.to_u64().unwrap_or(1))
+        },
+    ));
 
-    cases.push(bench_nat_case("small_div_mod", "small_u64", fast_ops, rounds, |i| {
-        let idx = i & (N - 1);
-        let a = &small_a_bb[idx];
-        let b = &small_div_b_bb[idx];
-        let r = if i & 1 == 0 { a.div(b) } else { a.mod_(b) };
-        black_box(r.to_u64().unwrap_or(1))
-    }));
+    cases.push(bench_nat_case(
+        "small_div_mod",
+        "small_u64",
+        fast_ops,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let a = &small_a_bb[idx];
+            let b = &small_div_b_bb[idx];
+            let r = if i & 1 == 0 { a.div(b) } else { a.mod_(b) };
+            black_box(r.to_u64().unwrap_or(1))
+        },
+    ));
 
-    cases.push(bench_nat_case("small_gcd_u64", "small_u64", med_ops * 2, rounds, |i| {
-        let idx = i & (N - 1);
-        let a = small_a_bb[idx].to_u64().unwrap();
-        let b = small_b_bb[idx].to_u64().unwrap();
-        black_box(gcd_u64(a, b))
-    }));
+    cases.push(bench_nat_case(
+        "small_gcd_u64",
+        "small_u64",
+        med_ops * 2,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let a = small_a_bb[idx].to_u64().unwrap();
+            let b = small_b_bb[idx].to_u64().unwrap();
+            black_box(gcd_u64(a, b))
+        },
+    ));
 
-    cases.push(bench_nat_case("small_pow", "small_u64", fast_ops, rounds, |i| {
-        let idx = i & (N - 1);
-        let r = small_pow_base_bb[idx].pow(&small_pow_exp_bb[idx]);
-        black_box(r.to_u64().unwrap_or(1))
-    }));
+    cases.push(bench_nat_case(
+        "small_pow",
+        "small_u64",
+        fast_ops,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let r = small_pow_base_bb[idx].pow(&small_pow_exp_bb[idx]);
+            black_box(r.to_u64().unwrap_or(1))
+        },
+    ));
 
     cases.push(bench_nat_case(
         "overflow_add_mul_to_big",
@@ -888,25 +929,37 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
         },
     ));
 
-    cases.push(bench_nat_case("big_div_mod", "big_arith", med_ops, rounds, |i| {
-        let idx = i & (N - 1);
-        let r = match i % 3 {
-            0 => big_a_bb[idx].mod_(&big_mod_div_bb[idx]),
-            1 => big_a_bb[idx].div(&big_mod_div_bb[idx]),
-            _ => big_a_bb[idx].mod_(&big_b_bb[idx]),
-        };
-        black_box(r.bit_len())
-    }));
+    cases.push(bench_nat_case(
+        "big_div_mod",
+        "big_arith",
+        med_ops,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let r = match i % 3 {
+                0 => big_a_bb[idx].mod_(&big_mod_div_bb[idx]),
+                1 => big_a_bb[idx].div(&big_mod_div_bb[idx]),
+                _ => big_a_bb[idx].mod_(&big_b_bb[idx]),
+            };
+            black_box(r.bit_len())
+        },
+    ));
 
-    cases.push(bench_nat_case("big_gcd_lehmer", "big_arith", heavy_ops, rounds, |i| {
-        let idx = i & (N - 1);
-        let r = if i & 1 == 0 {
-            big_a_bb[idx].gcd(&big_b_bb[idx])
-        } else {
-            big_a_bb[idx].gcd(&big_mod_div_bb[idx])
-        };
-        black_box(r.bit_len())
-    }));
+    cases.push(bench_nat_case(
+        "big_gcd_lehmer",
+        "big_arith",
+        heavy_ops,
+        rounds,
+        |i| {
+            let idx = i & (N - 1);
+            let r = if i & 1 == 0 {
+                big_a_bb[idx].gcd(&big_b_bb[idx])
+            } else {
+                big_a_bb[idx].gcd(&big_mod_div_bb[idx])
+            };
+            black_box(r.bit_len())
+        },
+    ));
 
     cases.push(bench_nat_case(
         "decimal_parse_swar_and_big",
@@ -921,7 +974,11 @@ fn run_nat_fast_bench(mode: BenchMode) -> NatBenchReport {
     ));
 
     let total_ops: u64 = cases.iter().map(|c| c.ops).sum();
-    let total_secs: f64 = cases.iter().map(|c| c.elapsed_ms / 1000.0).sum::<f64>().max(1e-9);
+    let total_secs: f64 = cases
+        .iter()
+        .map(|c| c.elapsed_ms / 1000.0)
+        .sum::<f64>()
+        .max(1e-9);
     let aggregate_mops_per_s = safe_rate(total_ops as f64 / 1e6, total_secs);
 
     NatBenchReport {
@@ -997,10 +1054,7 @@ fn build_synthetic_ndjson(num_chains: usize, chain_len: usize) -> (Vec<u8>, usiz
     for c in 0..num_chains {
         let def_name = next_in;
         next_in += 1;
-        let _ = writeln!(
-            s,
-            r#"{{"in":{def_name},"str":{{"pre":5,"str":"id_{c}"}}}}"#
-        );
+        let _ = writeln!(s, r#"{{"in":{def_name},"str":{{"pre":5,"str":"id_{c}"}}}}"#);
         let _ = writeln!(
             s,
             r#"{{"def":{{"name":{def_name},"levelParams":[1],"type":7,"value":9,"hints":"abbrev","safety":"safe","all":[{def_name}]}}}}"#
@@ -1076,10 +1130,9 @@ fn run_ndjson_bench(mode: BenchMode) -> NdjsonBenchReport {
         policy: CheckPolicy::StrictArena,
         cache_shard_limit: 4096,
     };
-    let (check1_t, (out1, st1)) =
-        measure_adaptive(warmups, min_iters, max_iters, budget, || {
-            check_ndjson_bytes_with_config(black_box(&bytes), cfg_1t)
-        });
+    let (check1_t, (out1, st1)) = measure_adaptive(warmups, min_iters, max_iters, budget, || {
+        check_ndjson_bytes_with_config(black_box(&bytes), cfg_1t)
+    });
     assert!(
         matches!(out1, KernelOutcome::Accepted),
         "1-thread check must accept synthetic ndjson, got {out1:?}"
@@ -1101,8 +1154,8 @@ fn run_ndjson_bench(mode: BenchMode) -> NdjsonBenchReport {
     );
     assert_eq!(st_mt.total_decls, expected_decls);
 
-    let mk_phase = |t: TimingStats, threads: usize, last_dag_ms: f64, last_check_ms: f64| {
-        NdjsonPhaseMetrics {
+    let mk_phase =
+        |t: TimingStats, threads: usize, last_dag_ms: f64, last_check_ms: f64| NdjsonPhaseMetrics {
             iterations: t.iterations,
             threads,
             p50_ms: t.p50_ms,
@@ -1113,8 +1166,7 @@ fn run_ndjson_bench(mode: BenchMode) -> NdjsonBenchReport {
             mb_per_s: safe_rate(mib * t.iterations as f64, t.total_s),
             last_dag_ms,
             last_check_ms,
-        }
-    };
+        };
 
     NdjsonBenchReport {
         bytes: bytes.len(),
@@ -1184,7 +1236,10 @@ fn json_str(input: &str) -> String {
 }
 
 fn json_f64(v: f64) -> String {
-    assert!(v.is_finite(), "non-finite float cannot be serialized to JSON: {v}");
+    assert!(
+        v.is_finite(),
+        "non-finite float cannot be serialized to JSON: {v}"
+    );
     if v == 0.0 {
         return "0.0".to_string();
     }
@@ -1212,12 +1267,20 @@ fn push_kproof_run_json(out: &mut String, indent: &str, m: &KProofRunMetrics) {
     let _ = writeln!(out, "{indent}  \"levels\": {},", m.levels);
     let _ = writeln!(out, "{indent}  \"exprs\": {},", m.exprs);
     let _ = writeln!(out, "{indent}  \"constants\": {},", m.constants);
-    let _ = writeln!(out, "{indent}  \"inductive_blocks\": {},", m.inductive_blocks);
+    let _ = writeln!(
+        out,
+        "{indent}  \"inductive_blocks\": {},",
+        m.inductive_blocks
+    );
     let _ = writeln!(out, "{indent}  \"p50_ms\": {},", json_f64(m.p50_ms));
     let _ = writeln!(out, "{indent}  \"mean_ms\": {},", json_f64(m.mean_ms));
     let _ = writeln!(out, "{indent}  \"min_ms\": {},", json_f64(m.min_ms));
     let _ = writeln!(out, "{indent}  \"ops_per_s\": {},", json_f64(m.ops_per_s));
-    let _ = writeln!(out, "{indent}  \"exprs_per_s\": {},", json_f64(m.exprs_per_s));
+    let _ = writeln!(
+        out,
+        "{indent}  \"exprs_per_s\": {},",
+        json_f64(m.exprs_per_s)
+    );
     let _ = writeln!(out, "{indent}  \"mb_per_s\": {}", json_f64(m.mb_per_s));
     let _ = write!(out, "{indent}}}");
 }
@@ -1230,10 +1293,22 @@ fn push_ndjson_phase_json(out: &mut String, indent: &str, m: &NdjsonPhaseMetrics
     let _ = writeln!(out, "{indent}  \"mean_ms\": {},", json_f64(m.mean_ms));
     let _ = writeln!(out, "{indent}  \"min_ms\": {},", json_f64(m.min_ms));
     let _ = writeln!(out, "{indent}  \"ops_per_s\": {},", json_f64(m.ops_per_s));
-    let _ = writeln!(out, "{indent}  \"decls_per_s\": {},", json_f64(m.decls_per_s));
+    let _ = writeln!(
+        out,
+        "{indent}  \"decls_per_s\": {},",
+        json_f64(m.decls_per_s)
+    );
     let _ = writeln!(out, "{indent}  \"mb_per_s\": {},", json_f64(m.mb_per_s));
-    let _ = writeln!(out, "{indent}  \"last_dag_ms\": {},", json_f64(m.last_dag_ms));
-    let _ = writeln!(out, "{indent}  \"last_check_ms\": {}", json_f64(m.last_check_ms));
+    let _ = writeln!(
+        out,
+        "{indent}  \"last_dag_ms\": {},",
+        json_f64(m.last_dag_ms)
+    );
+    let _ = writeln!(
+        out,
+        "{indent}  \"last_check_ms\": {}",
+        json_f64(m.last_check_ms)
+    );
     let _ = write!(out, "{indent}}}");
 }
 
@@ -1339,7 +1414,7 @@ enum JsonVal {
 }
 
 impl JsonVal {
-    fn as_obj(&self) -> &[ (String, JsonVal) ] {
+    fn as_obj(&self) -> &[(String, JsonVal)] {
         match self {
             Self::Obj(fields) => fields,
             other => panic!("expected JSON object, got {other:?}"),
@@ -1580,7 +1655,9 @@ impl<'a> SimpleJsonParser<'a> {
             }
         }
         let slice = std::str::from_utf8(&self.bytes[start..self.pos]).map_err(|e| e.to_string())?;
-        let val: f64 = slice.parse().map_err(|e: std::num::ParseFloatError| e.to_string())?;
+        let val: f64 = slice
+            .parse()
+            .map_err(|e: std::num::ParseFloatError| e.to_string())?;
         if !val.is_finite() {
             return Err(format!("non-finite JSON number `{slice}`"));
         }
@@ -1589,15 +1666,22 @@ impl<'a> SimpleJsonParser<'a> {
 }
 
 fn assert_nonneg_finite(v: f64, label: &str) {
-    assert!(v.is_finite() && v >= 0.0, "{label} must be finite >= 0, got {v}");
+    assert!(
+        v.is_finite() && v >= 0.0,
+        "{label} must be finite >= 0, got {v}"
+    );
 }
 
 fn assert_pos_finite(v: f64, label: &str) {
-    assert!(v.is_finite() && v > 0.0, "{label} must be finite > 0, got {v}");
+    assert!(
+        v.is_finite() && v > 0.0,
+        "{label} must be finite > 0, got {v}"
+    );
 }
 
 fn validate_report_json(json: &str) {
-    let root = SimpleJsonParser::parse(json).expect("generated microbench report must be valid JSON");
+    let root =
+        SimpleJsonParser::parse(json).expect("generated microbench report must be valid JSON");
     assert_eq!(root.field("schema_version").as_f64(), 1.0);
     assert!(matches!(root.field("suite"), JsonVal::Str(s) if s == "fast-lean-kernel-microbench"));
     assert!(matches!(root.field("mode"), JsonVal::Str(s) if s == "smoke" || s == "full"));
@@ -1635,7 +1719,10 @@ fn validate_report_json(json: &str) {
 
     // 4. nat_fast_hotpath
     let nf = benchmarks.field("nat_fast_hotpath");
-    assert_pos_finite(nf.field("aggregate_mops_per_s").as_f64(), "aggregate_mops_per_s");
+    assert_pos_finite(
+        nf.field("aggregate_mops_per_s").as_f64(),
+        "aggregate_mops_per_s",
+    );
     let cases = nf.field("cases").as_arr();
     assert_eq!(cases.len(), 9);
     for c in cases {
@@ -1653,10 +1740,22 @@ fn validate_report_json(json: &str) {
     }
     for phase in ["parse_only", "parse_and_check_1t", "parse_and_check_mt"] {
         let p = nd.field(phase);
-        for k in ["p50_ms", "mean_ms", "min_ms", "last_dag_ms", "last_check_ms"] {
+        for k in [
+            "p50_ms",
+            "mean_ms",
+            "min_ms",
+            "last_dag_ms",
+            "last_check_ms",
+        ] {
             assert_nonneg_finite(p.field(k).as_f64(), k);
         }
-        for k in ["iterations", "threads", "ops_per_s", "decls_per_s", "mb_per_s"] {
+        for k in [
+            "iterations",
+            "threads",
+            "ops_per_s",
+            "decls_per_s",
+            "mb_per_s",
+        ] {
             assert_pos_finite(p.field(k).as_f64(), k);
         }
     }
@@ -1725,10 +1824,7 @@ fn bench_kproof_parse_and_intern() {
 fn bench_nat_fast_hotpath() {
     let _lock = BENCH_SERIALIZER.lock().unwrap_or_else(|e| e.into_inner());
     let r = run_nat_fast_bench(BenchMode::Full);
-    println!(
-        "[nat_fast] aggregate_Mops/s={:.2}",
-        r.aggregate_mops_per_s
-    );
+    println!("[nat_fast] aggregate_Mops/s={:.2}", r.aggregate_mops_per_s);
     for c in &r.cases {
         println!(
             "  {:<28} ({:<15}) ops={:8} elapsed_ms={:7.3} Mops/s={:8.2}",

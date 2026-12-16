@@ -726,12 +726,32 @@ impl Check<'_> {
     #[cold]
     fn known_type_iter_inner(&mut self, root: V) -> R<V> {
         enum KFrame {
-            AppHead { app_v: V, start: usize, end: usize },
-            Proj { proj_v: V, name: Name, idx: u32, x: V },
-            PiDom { pi_v: V, body: V },
-            PiBody { pi_v: V, u: U },
-            LamBody { lam_v: V, x: V },
-            LetChain { orig: V },
+            AppHead {
+                app_v: V,
+                start: usize,
+                end: usize,
+            },
+            Proj {
+                proj_v: V,
+                name: Name,
+                idx: u32,
+                x: V,
+            },
+            PiDom {
+                pi_v: V,
+                body: V,
+            },
+            PiBody {
+                pi_v: V,
+                u: U,
+            },
+            LamBody {
+                lam_v: V,
+                x: V,
+            },
+            LetChain {
+                orig: V,
+            },
         }
 
         let mut stack: Vec<KFrame> = Vec::with_capacity(64);
@@ -1228,83 +1248,44 @@ impl Check<'_> {
                         end,
                         arg,
                         cont,
-                    } => {
-                        match cont {
-                            AppCont::Scope(scope) => {
-                                if (scope.0 & ABS) != 0 {
-                                    let ty = self.inst(scope, arg)?;
-                                    if next_i >= end {
-                                        self.h.memo[app_v as usize].ty = ty;
-                                        result = ty;
-                                    } else {
-                                        let next_arg = self.h.args[next_i];
-                                        let (domain, next_scope) = self.pi(ty)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Scope(next_scope),
-                                        });
-                                        goal = IterGoal::Check(next_arg, domain);
-                                        continue 'dispatch;
-                                    }
+                    } => match cont {
+                        AppCont::Scope(scope) => {
+                            if (scope.0 & ABS) != 0 {
+                                let ty = self.inst(scope, arg)?;
+                                if next_i >= end {
+                                    self.h.memo[app_v as usize].ty = ty;
+                                    result = ty;
                                 } else {
-                                    let e = scope.0;
-                                    let env = self.extend(scope.1, arg, e);
-                                    if next_i < end && self.p.expr(e).tag() == TAG_PI {
-                                        let pi = self.p.expr(e);
-                                        let next_arg = self.h.args[next_i];
-                                        let d = self.eval(pi.a(), env)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Raw { e: pi.b(), env },
-                                        });
-                                        goal = IterGoal::Check(next_arg, d);
-                                        continue 'dispatch;
-                                    }
-                                    let ty = self.eval(e, env)?;
-                                    if next_i >= end {
-                                        self.h.memo[app_v as usize].ty = ty;
-                                        result = ty;
-                                    } else {
-                                        let next_arg = self.h.args[next_i];
-                                        let (domain, next_scope) = self.pi(ty)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Scope(next_scope),
-                                        });
-                                        goal = IterGoal::Check(next_arg, domain);
-                                        continue 'dispatch;
-                                    }
-                                }
-                            }
-                            AppCont::Raw { e, env } => {
-                                let next_env = self.extend(env, arg, e);
-                                if next_i < end && self.p.expr(e).tag() == TAG_PI {
-                                    let pi = self.p.expr(e);
                                     let next_arg = self.h.args[next_i];
-                                    let d = self.eval(pi.a(), next_env)?;
+                                    let (domain, next_scope) = self.pi(ty)?;
                                     stack.push(Frame::AppArg {
                                         app_v,
                                         next_i: next_i + 1,
                                         end,
                                         arg: next_arg,
-                                        cont: AppCont::Raw {
-                                            e: pi.b(),
-                                            env: next_env,
-                                        },
+                                        cont: AppCont::Scope(next_scope),
+                                    });
+                                    goal = IterGoal::Check(next_arg, domain);
+                                    continue 'dispatch;
+                                }
+                            } else {
+                                let e = scope.0;
+                                let env = self.extend(scope.1, arg, e);
+                                if next_i < end && self.p.expr(e).tag() == TAG_PI {
+                                    let pi = self.p.expr(e);
+                                    let next_arg = self.h.args[next_i];
+                                    let d = self.eval(pi.a(), env)?;
+                                    stack.push(Frame::AppArg {
+                                        app_v,
+                                        next_i: next_i + 1,
+                                        end,
+                                        arg: next_arg,
+                                        cont: AppCont::Raw { e: pi.b(), env },
                                     });
                                     goal = IterGoal::Check(next_arg, d);
                                     continue 'dispatch;
                                 }
-                                let ty = self.eval(e, next_env)?;
+                                let ty = self.eval(e, env)?;
                                 if next_i >= end {
                                     self.h.memo[app_v as usize].ty = ty;
                                     result = ty;
@@ -1323,7 +1304,44 @@ impl Check<'_> {
                                 }
                             }
                         }
-                    }
+                        AppCont::Raw { e, env } => {
+                            let next_env = self.extend(env, arg, e);
+                            if next_i < end && self.p.expr(e).tag() == TAG_PI {
+                                let pi = self.p.expr(e);
+                                let next_arg = self.h.args[next_i];
+                                let d = self.eval(pi.a(), next_env)?;
+                                stack.push(Frame::AppArg {
+                                    app_v,
+                                    next_i: next_i + 1,
+                                    end,
+                                    arg: next_arg,
+                                    cont: AppCont::Raw {
+                                        e: pi.b(),
+                                        env: next_env,
+                                    },
+                                });
+                                goal = IterGoal::Check(next_arg, d);
+                                continue 'dispatch;
+                            }
+                            let ty = self.eval(e, next_env)?;
+                            if next_i >= end {
+                                self.h.memo[app_v as usize].ty = ty;
+                                result = ty;
+                            } else {
+                                let next_arg = self.h.args[next_i];
+                                let (domain, next_scope) = self.pi(ty)?;
+                                stack.push(Frame::AppArg {
+                                    app_v,
+                                    next_i: next_i + 1,
+                                    end,
+                                    arg: next_arg,
+                                    cont: AppCont::Scope(next_scope),
+                                });
+                                goal = IterGoal::Check(next_arg, domain);
+                                continue 'dispatch;
+                            }
+                        }
+                    },
                     Frame::ProjObj {
                         proj_v,
                         name,
@@ -1472,8 +1490,8 @@ mod tests {
     use crate::compute::SharedNaturals;
     use crate::nat::Primitives;
     use crate::source::OwnedProgram;
-    use crate::CheckPolicy;
     use crate::types::{BinderInfo, Decl, LevelId, NameId};
+    use crate::CheckPolicy;
 
     fn mk_pqf_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId) {
         let mut a = GlobalArena::new();
@@ -1487,11 +1505,36 @@ mod tests {
         let ep = a.intern_const(np, &[]);
         let eq = a.intern_const(nq, &[]);
         let f_ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
-        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nf, level_params: Box::new([]), ty: f_ty, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nhp, level_params: Box::new([]), ty: ep, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nhq, level_params: Box::new([]), ty: eq, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nq,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nf,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nhp,
+            level_params: Box::new([]),
+            ty: ep,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nhq,
+            level_params: Box::new([]),
+            ty: eq,
+            is_unsafe: false,
+        });
         a.finalize_readonly();
         (a, np, nq, nf, nhp, nhq)
     }
@@ -1529,6 +1572,9 @@ mod tests {
         // Conversion-only known_type skips argument verification and tags memo with ABS.
         assert_eq!(c.known_type(bad).unwrap(), vp);
         // Full infer MUST NOT treat the ABS-tagged memo entry as verified.
-        assert!(c.infer(bad).is_err(), "known_type ABS tag must not bypass infer");
+        assert!(
+            c.infer(bad).is_err(),
+            "known_type ABS tag must not bypass infer"
+        );
     }
 }

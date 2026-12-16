@@ -12,9 +12,9 @@
 use std::cell::RefCell;
 
 use fast_lean_kernel::arena::intern::GlobalArena;
+use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::kernel::decl::{CheckConfig, CheckStats};
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
@@ -1651,7 +1651,10 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         let mk_ty = b.pi(&[true_c], b.app(iw_c, &[b0]));
         let mot_ty = b.pi(&[true_c, b.app(iw_c, &[b0])], sort_u);
         let min_ty = b.pi(&[true_c], b.app(b1, &[b0, b.app(mk_c, &[b0])]));
-        let rec_ty = b.pi(&[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])], b.app(b3, &[b1, b0]));
+        let rec_ty = b.pi(
+            &[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])],
+            b.app(b3, &[b1, b0]),
+        );
         let rhs = b.lam(&[mot_ty, min_ty, true_c], b.app(b1, &[b0]));
         b.push_inductive_block(
             vec![InductiveInfo {
@@ -1980,7 +1983,10 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         let rec_1_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s1_c], b.app(b4, &[b0]));
         let rec_2_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b3, &[b0]));
         let ih_call = b.app(s2_rec_c, &[b4, b3, b2, b1, b0]);
-        let rhs_1 = b.lam(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b2, &[b0, ih_call]));
+        let rhs_1 = b.lam(
+            &[mot_1, mot_2, min_1, min_2, s2_c],
+            b.app(b2, &[b0, ih_call]),
+        );
         let rhs_2 = b.lam(&[mot_1, mot_2, min_1, min_2], b0);
 
         b.push_inductive_block(
@@ -6400,7 +6406,10 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
         let list_u = b.cnst(list_n, &[lu]);
         let list_u_b0 = b.app(list_u, &[b0]);
         let list_mot = b.pi(&[list_u_b0], sort_v);
-        let list_rec_ty = b.pi(&[su_plus1, list_mot, b.app(list_u, &[b1])], b.app(b1, &[b0]));
+        let list_rec_ty = b.pi(
+            &[su_plus1, list_mot, b.app(list_u, &[b1])],
+            b.app(b1, &[b0]),
+        );
         b.push_inductive_block(
             vec![InductiveInfo {
                 name: list_n,
@@ -6755,12 +6764,21 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
             &[b2, b.app(list_u, &[b3]), b.app(b3, &[b0])],
             b.app(b4, &[b.app(list_cons_u, &[b5, b2, b1])]),
         );
-        let list_rec_ty =
-            b.pi(&[su_plus1, list_mot, m_nil, m_cons, b.app(list_u, &[b3])], b.app(b3, &[b0]));
+        let list_rec_ty = b.pi(
+            &[su_plus1, list_mot, m_nil, m_cons, b.app(list_u, &[b3])],
+            b.app(b3, &[b0]),
+        );
         let rhs_nil = b.lam(&[su_plus1, list_mot, m_nil, m_cons], b1);
         let rhs_cons = b.lam(
             &[su_plus1, list_mot, m_nil, m_cons, b3, b.app(list_u, &[b4])],
-            b.app(b2, &[b1, b0, b.app(b.cnst(list_rec, &[lv, lu]), &[b5, b4, b3, b2, b0])]),
+            b.app(
+                b2,
+                &[
+                    b1,
+                    b0,
+                    b.app(b.cnst(list_rec, &[lv, lu]), &[b5, b4, b3, b2, b0]),
+                ],
+            ),
         );
         b.push_inductive_block(
             vec![InductiveInfo {
@@ -6808,8 +6826,16 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
                 num_motives: 1,
                 num_minors: 2,
                 rules: Box::new([
-                    RecursorRule { ctor: list_nil, nfields: 0, rhs: rhs_nil },
-                    RecursorRule { ctor: list_cons, nfields: 2, rhs: rhs_cons },
+                    RecursorRule {
+                        ctor: list_nil,
+                        nfields: 0,
+                        rhs: rhs_nil,
+                    },
+                    RecursorRule {
+                        ctor: list_cons,
+                        nfields: 2,
+                        rhs: rhs_cons,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -7083,8 +7109,12 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     let b = Builder::new();
     // Build a 20-layer shared diamond DAG of `Max(0, 0)` where every layer has distinct left/right children
     // (`a_k != b_k`), so tree traversal takes 2^20 steps while DAG-dedup takes <= 42 steps!
-    let mut left = b.0.borrow_mut().intern_level(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
-    let mut right = b.0.borrow_mut().intern_level(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
+    let mut left =
+        b.0.borrow_mut()
+            .intern_level(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
+    let mut right =
+        b.0.borrow_mut()
+            .intern_level(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
     for _ in 0..20 {
         let next_l = b.0.borrow_mut().intern_level(LevelNode::Max(left, right));
         let next_r = b.0.borrow_mut().intern_level(LevelNode::Max(right, left));
@@ -7117,7 +7147,10 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     let mot_ty = b.pi(&[b1, b.app(eq_u, &[b2, b1, b0])], sort_u1);
     let minor_ty = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
     let eq_major = b.app(eq_u, &[b4, b3, b0]);
-    let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_ty, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
     let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty], b0);
 
     let eq_info = InductiveInfo {
@@ -7263,8 +7296,14 @@ fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() 
     let minor_auth = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
     let minor_forged = b.pi(&[b2], b.app(b1, &[b0, b.app(refl_u, &[b3, b2, b0])]));
     let eq_major = b.app(eq_u, &[b4, b3, b0]);
-    let rec_auth_ty = b.pi(&[sort_u, b0, mot_ty, minor_auth, b3, eq_major], b.app(b3, &[b1, b0]));
-    let rec_forged_ty = b.pi(&[sort_u, b0, mot_ty, minor_forged, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_auth_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_auth, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
+    let rec_forged_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_forged, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
     let rhs_auth = b.lam(&[sort_u, b0, mot_ty, minor_auth], b0);
     let rhs_forged = b.lam(&[sort_u, b0, mot_ty, minor_forged, b3], b.app(b1, &[b0]));
 
@@ -7690,7 +7729,8 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     );
 
     // End-to-end CLI check 3: NDJSON duplicate `meta` key MUST exit 1 (Rejected).
-    let dup_meta_ndjson = b"{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"version\":\"4.36.0\"}}}\n";
+    let dup_meta_ndjson =
+        b"{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"version\":\"4.36.0\"}}}\n";
     let dup_out = run_stdin(&[], dup_meta_ndjson);
     assert_eq!(
         dup_out.status.code(),
@@ -7707,7 +7747,10 @@ fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonic
     let assert_pin_err = |arena: &GlobalArena, label: &str| {
         let err = verify_builtins(arena)
             .expect_err(&format!("expected BUILTIN_PIN_VIOLATION for: {label}"));
-        assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "case={label}, err={err:?}");
+        assert_eq!(
+            err.code, "BUILTIN_PIN_VIOLATION",
+            "case={label}, err={err:?}"
+        );
     };
 
     // 1. Canonical `Nat` + authentic Peano `Nat.add` + `Bool` + `Eq` + `Quot` + `outParam` -> ACCEPTED!
@@ -8210,7 +8253,10 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
         &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
         b.app(is_zero, &[b.bvar(1)]),
     );
-    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n2, eq_0_2_c]);
+    let evil_val = b.app(
+        eq_rec_01,
+        &[nc, nat_zero_c, eq_motive, true_intro_c, n2, eq_0_2_c],
+    );
     let _ = type0;
     b.push_decl(Decl::Theorem {
         name: evil_n,
@@ -8344,7 +8390,10 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
                                                                                 &[
                                                                                     b.bvar(0),
                                                                                     n0,
-                                                                                    b.lam(&[nc], n1),
+                                                                                    b.lam(
+                                                                                        &[nc],
+                                                                                        n1,
+                                                                                    ),
                                                                                 ],
                                                                             ),
                                                                         ),
@@ -8504,7 +8553,10 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
         &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
         b.app(is_zero, &[b.bvar(1)]),
     );
-    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n1, eq_0_1_c]);
+    let evil_val = b.app(
+        eq_rec_01,
+        &[nc, nat_zero_c, eq_motive, true_intro_c, n1, eq_0_1_c],
+    );
     b.push_decl(Decl::Theorem {
         name: evil_n,
         level_params: Box::new([]),
@@ -8716,7 +8768,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: u32_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[u32_motive, u32_minor, u32_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[u32_motive, u32_minor, u32_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([u32_n]),
             num_params: 0,
             num_indices: 0,
@@ -8770,7 +8825,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: char_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[char_motive, char_minor, char_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[char_motive, char_minor, char_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([char_n]),
             num_params: 0,
             num_indices: 0,
@@ -8844,7 +8902,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: str_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[str_motive, str_minor, str_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[str_motive, str_minor, str_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([str_n]),
             num_params: 0,
             num_indices: 0,
@@ -8949,8 +9010,14 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
         });
         let r_c = b.cnst(r_n, &[]);
         let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
-        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
-        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[bool_c], bool_c)]);
+        let lhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[bool_c], bool_c)],
+        );
         let h_n = b.name(&["h1"]);
         b.push_decl(Decl::Axiom {
             name: h_n,
@@ -8958,7 +9025,13 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
             ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
             is_unsafe: false,
         });
-        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
         let bad = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
@@ -9003,7 +9076,10 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
         let r_c = b.cnst(r_n, &[]);
         let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
         let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.prop()]);
-        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
         let h_n = b.name(&["h2"]);
         b.push_decl(Decl::Axiom {
             name: h_n,
@@ -9011,7 +9087,13 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
             ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
             is_unsafe: false,
         });
-        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
         let bad = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
@@ -9056,10 +9138,22 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
         });
         let r_c = b.cnst(r_n, &[]);
         let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
-        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[nat_c], nat_c)]);
-        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.pi(&[bool_c], bool_c)]);
+        let lhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[bool_c], bool_c)],
+        );
         let eq_lr = b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]);
-        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], nat_c);
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            nat_c,
+        );
         let rec_app = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[quot_t, lhs, mot, n1, rhs, b.bvar(0)],
@@ -9092,7 +9186,13 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
         let n0 = b.0.borrow_mut().intern_nat_u64(0);
         let n1 = b.0.borrow_mut().intern_nat_u64(1);
         let eq_nb = b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, bool_c]);
-        let mot = b.lam(&[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, b.bvar(0)])], nat_c);
+        let mot = b.lam(
+            &[
+                type0,
+                b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, b.bvar(0)]),
+            ],
+            nat_c,
+        );
         let rec_app = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[type0, nat_c, mot, n1, bool_c, b.bvar(0)],
@@ -9204,7 +9304,10 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
             ty: b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, rhs]),
             is_unsafe: false,
         });
-        let mot = b.lam(&[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, b.bvar(0)])], bool_c);
+        let mot = b.lam(
+            &[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, b.bvar(0)])],
+            bool_c,
+        );
         let bad = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[type0, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
@@ -9315,7 +9418,13 @@ fn m4_issue316_compute_k_reduction_soundness_regressions() {
             ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
             is_unsafe: false,
         });
-        let mot = b.lam(&[quot_t, b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)])], bool_c);
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
         let bad = b.app(
             b.cnst(eq_rec_n, &[l1, l2]),
             &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
@@ -9534,7 +9643,10 @@ fn issue327_compute_forged_string_and_lazy_thm_zero_sentinel_soundness() {
         let box_c = b.cnst(box_n, &[]);
         let box_intro_c = b.cnst(box_intro_n, &[]);
         let b_mot = b.pi(&[box_c], sort_u);
-        let b_min = b.pi(&[true_c], b.app(b.bvar(1), &[b.app(box_intro_c, &[b.bvar(0)])]));
+        let b_min = b.pi(
+            &[true_c],
+            b.app(b.bvar(1), &[b.app(box_intro_c, &[b.bvar(0)])]),
+        );
         let b_rec_ty = b.pi(&[b_mot, b_min, box_c], b.app(b.bvar(2), &[b.bvar(0)]));
         let b_rhs = b.lam(&[b_mot, b_min, true_c], b.app(b.bvar(1), &[b.bvar(0)]));
         b.push_inductive_block(

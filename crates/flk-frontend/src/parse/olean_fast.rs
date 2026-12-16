@@ -7,7 +7,10 @@ use super::{
         OleanSearchPath, PropCheck, ResolveCache,
     },
 };
-use crate::{arena::intern::{DeclMeta, GlobalArena}, types::*};
+use crate::{
+    arena::intern::{DeclMeta, GlobalArena},
+    types::*,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
@@ -521,7 +524,11 @@ impl RemapBuf {
         }
     }
 
-    fn remap_into(&mut self, dst: &mut GlobalArena, mut src: GlobalArena) -> Result<(usize, usize)> {
+    fn remap_into(
+        &mut self,
+        dst: &mut GlobalArena,
+        mut src: GlobalArena,
+    ) -> Result<(usize, usize)> {
         let start = dst.num_decls();
         if start
             .checked_add(src.num_decls())
@@ -643,7 +650,8 @@ impl RemapBuf {
 
         // `DeclMeta` is zero-initialized (unused by the v2 kernel); extend in O(n) without name remap.
         let src_meta = std::mem::take(&mut src.decl_meta);
-        dst.decl_meta.resize(dst.decl_meta.len() + src_meta.len(), DeclMeta::default());
+        dst.decl_meta
+            .resize(dst.decl_meta.len() + src_meta.len(), DeclMeta::default());
         let src_decls = std::mem::take(&mut src.decls);
         dst.decls.reserve(src_decls.len());
         for mut d in src_decls {
@@ -1358,13 +1366,15 @@ pub fn load_module_closure_parallel_with_digests(
             let len = bytes.len() as u64;
             if let Some(sink) = digest_sink.as_ref() {
                 let sha256 = crate::receipt::sha256_hex(&bytes);
-                sink.lock().expect("public digest sink").push(LoadedInputDigest {
-                    module: load_order[idx].clone(),
-                    kind: "olean",
-                    ext: "olean",
-                    bytes: len,
-                    sha256,
-                });
+                sink.lock()
+                    .expect("public digest sink")
+                    .push(LoadedInputDigest {
+                        module: load_order[idx].clone(),
+                        kind: "olean",
+                        ext: "olean",
+                        bytes: len,
+                        sha256,
+                    });
             }
             let mut local = GlobalArena::new_uninterned();
             let stats = load_olean_into_arena(&bytes, &mut local)?;
@@ -1420,7 +1430,10 @@ mod tests {
         let b0 = src.intern_bvar(0);
         let fn_ty = src.intern_forall(NameId::ANONYMOUS, prop, prop, BinderInfo::Default);
         src.push_decl(Decl::Axiom {
-            name: target, level_params: Box::new([]), ty: fn_ty, is_unsafe: false,
+            name: target,
+            level_params: Box::new([]),
+            ty: fn_ty,
+            is_unsafe: false,
         });
         let head = src.intern_const(target, &[]);
         let app = src.intern_app(head, b0);
@@ -1429,8 +1442,12 @@ mod tests {
         let identity_val = src.intern_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
         for (name, val) in [(wrapper, wrapper_val), (identity, identity_val)] {
             src.push_decl(Decl::Definition {
-                name, level_params: Box::new([]), ty: fn_ty, val,
-                hints: ReducibilityHints::Regular(1), safety: DefinitionSafety::Safe,
+                name,
+                level_params: Box::new([]),
+                ty: fn_ty,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
                 all: Box::new([name]),
             });
         }
@@ -1439,8 +1456,10 @@ mod tests {
         // name layout at each level and check against the actual destination
         // names, not the source numeric IDs or the remapper's own expectations.
         for stage in 0..3 {
-            let src_wrapper = src.get_decl(src.get_decl_id(
-                src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap()).unwrap());
+            let src_wrapper = src.get_decl(
+                src.get_decl_id(src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap())
+                    .unwrap(),
+            );
             let source_target = src.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
             let Decl::Definition { val: src_val, .. } = *src_wrapper else {
                 panic!("wrapper must be Definition");
@@ -1452,9 +1471,13 @@ mod tests {
             }
             RemapBuf::new().remap_into(&mut dst, src).unwrap();
             let expected = dst.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
-            assert_ne!(source_target, expected, "test must exercise NameId relocation");
-            let wrapper_id = dst.get_decl_id(dst.lookup_name_str(
-                NameId::ANONYMOUS, "wrapper").unwrap()).unwrap();
+            assert_ne!(
+                source_target, expected,
+                "test must exercise NameId relocation"
+            );
+            let wrapper_id = dst
+                .get_decl_id(dst.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap())
+                .unwrap();
             let Decl::Definition { val, .. } = *dst.get_decl(wrapper_id) else {
                 panic!("wrapper must be Definition");
             };
@@ -1467,8 +1490,9 @@ mod tests {
             let head = dst.get_expr(ExprId(app.a));
             assert_eq!(head.tag, ExprTag::Const);
             assert_eq!(NameId(head.a), expected);
-            let identity_id = dst.get_decl_id(dst.lookup_name_str(
-                NameId::ANONYMOUS, "identity").unwrap()).unwrap();
+            let identity_id = dst
+                .get_decl_id(dst.lookup_name_str(NameId::ANONYMOUS, "identity").unwrap())
+                .unwrap();
             assert_eq!(dst.get_decl_meta(identity_id), DeclMeta::default());
             src = dst;
         }
@@ -1551,7 +1575,10 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(panicked) => {
                 handle.join().expect("wrapper thread joined");
-                assert!(panicked, "worker panic must propagate instead of succeeding");
+                assert!(
+                    panicked,
+                    "worker panic must propagate instead of succeeding"
+                );
             }
             Err(_) => {
                 panic!("load_and_merge_ranges deadlocked when a worker thread panicked");

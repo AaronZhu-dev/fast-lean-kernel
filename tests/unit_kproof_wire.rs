@@ -576,7 +576,11 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
     let nat_rhs_zero = b.expr_lam_many(n_x, &[nat_mot, nat_m_zero, nat_m_succ], b1);
     let nat_rec_call = b.expr_app_many(nat_rec_c, &[b3, b2, b1, b0]);
     let nat_rhs_succ_body = b.expr_app_many(b1, &[b0, nat_rec_call]);
-    let nat_rhs_succ = b.expr_lam_many(n_x, &[nat_mot, nat_m_zero, nat_m_succ, nat_c], nat_rhs_succ_body);
+    let nat_rhs_succ = b.expr_lam_many(
+        n_x,
+        &[nat_mot, nat_m_zero, nat_m_succ, nat_c],
+        nat_rhs_succ_body,
+    );
 
     // BoxNat structure (single-ctor non-Prop, allows Proj)
     let box_c = b.expr_const(n_box, &[]);
@@ -620,18 +624,34 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
 
     let mut_doms = [mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1];
     let a_rec_ret = b.expr_app(b5, b0);
-    let a_rec_ty = b.expr_pi_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c], a_rec_ret);
+    let a_rec_ty = b.expr_pi_many(
+        n_x,
+        &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c],
+        a_rec_ret,
+    );
     let b_rec_ret = b.expr_app(b4, b0);
-    let b_rec_ty = b.expr_pi_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, b_c], b_rec_ret);
+    let b_rec_ty = b.expr_pi_many(
+        n_x,
+        &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, b_c],
+        b_rec_ret,
+    );
 
     let rhs_a_mk_call = b.expr_app_many(b_rec_c, &[b5, b4, b3, b2, b1, b0]);
     let rhs_a_mk_body = b.expr_app_many(b3, &[b0, rhs_a_mk_call]);
-    let rhs_a_mk = b.expr_lam_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, b_c], rhs_a_mk_body);
+    let rhs_a_mk = b.expr_lam_many(
+        n_x,
+        &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, b_c],
+        rhs_a_mk_body,
+    );
 
     let rhs_b_mk0 = b.expr_lam_many(n_x, &mut_doms, b1);
     let rhs_b_mk1_call = b.expr_app_many(a_rec_c, &[b5, b4, b3, b2, b1, b0]);
     let rhs_b_mk1_body = b.expr_app_many(b1, &[b0, rhs_b_mk1_call]);
-    let rhs_b_mk1 = b.expr_lam_many(n_x, &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c], rhs_b_mk1_body);
+    let rhs_b_mk1 = b.expr_lam_many(
+        n_x,
+        &[mot_a, mot_b, m_a_mk, m_b_mk0, m_b_mk1, a_c],
+        rhs_b_mk1_body,
+    );
 
     // Canonical Lean 4.36 String inductive (`String.ofByteArray`)
     let ba_c = b.expr_const(n_byte_array, &[]);
@@ -698,7 +718,16 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
         false,
         false,
     );
-    b.decl_defn(n_def_unbox, &[], unwrap_ty, unwrap_val, 1, 0, 1, &[n_def_unbox]);
+    b.decl_defn(
+        n_def_unbox,
+        &[],
+        unwrap_ty,
+        unwrap_val,
+        1,
+        0,
+        1,
+        &[n_def_unbox],
+    );
     b.decl_ctor(n_nat_succ, &[], nat_succ_ty, n_nat, 1, 0, 1, false);
     b.decl_induct(
         n_mut_b,
@@ -770,7 +799,16 @@ fn build_rich_valid_kproof_bytes() -> Vec<u8> {
         false,
         false,
     );
-    b.decl_defn(n_def_poly, &[n_u], id_poly_ty, id_poly_val, 2, 4, 1, &[n_def_poly]);
+    b.decl_defn(
+        n_def_poly,
+        &[n_u],
+        id_poly_ty,
+        id_poly_val,
+        2,
+        4,
+        1,
+        &[n_def_poly],
+    );
     b.decl_ctor(n_nat_zero, &[], nat_c, n_nat, 0, 0, 0, false);
     b.decl_axiom(n_byte_array, &[], type0, false);
     b.decl_axiom(n_ba_valid, &[], ba_valid_ty, false);
@@ -1019,7 +1057,9 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
     let mut b = KProofEncoder::new();
     b.expr_bvar(over_u32);
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_overflow"
     );
 
@@ -1028,7 +1068,9 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
     let e_sort = b.expr_sort(0);
     b.expr_proj(0, over_u32, e_sort);
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_overflow"
     );
 
@@ -1038,7 +1080,9 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
     let e_sort = b.expr_sort(0);
     b.decl_defn(n_d, &[], e_sort, e_sort, 2, over_u32, 1, &[n_d]);
     assert_eq!(
-        load_kproof_bytes(&b.finish(n_d, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(n_d, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_overflow"
     );
 
@@ -1054,9 +1098,23 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
         let mut b = KProofEncoder::new();
         let n_i = b.name_str(0, "I");
         let e_sort = b.expr_sort(0);
-        b.decl_induct(n_i, &[], e_sort, np, ni, &[n_i], &[], nn, false, false, false);
+        b.decl_induct(
+            n_i,
+            &[],
+            e_sort,
+            np,
+            ni,
+            &[n_i],
+            &[],
+            nn,
+            false,
+            false,
+            false,
+        );
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_overflow"
         );
     }
@@ -1067,10 +1125,24 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
         let n_i = b.name_str(0, "I");
         let n_c = b.name_str(n_i, "mk");
         let e_sort = b.expr_sort(0);
-        b.decl_induct(n_i, &[], e_sort, 0, 0, &[n_i], &[n_c], 0, false, false, false);
+        b.decl_induct(
+            n_i,
+            &[],
+            e_sort,
+            0,
+            0,
+            &[n_i],
+            &[n_c],
+            0,
+            false,
+            false,
+            false,
+        );
         b.decl_ctor(n_c, &[], e_sort, n_i, cidx, np, nf, false);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_overflow"
         );
     }
@@ -1088,11 +1160,37 @@ fn rejects_u32_varint_overflow_in_expr_and_decl_fields() {
         let n_c = b.name_str(n_i, "mk");
         let n_r = b.name_str(n_i, "rec");
         let e_sort = b.expr_sort(0);
-        b.decl_induct(n_i, &[], e_sort, 0, 0, &[n_i], &[n_c], 0, false, false, false);
+        b.decl_induct(
+            n_i,
+            &[],
+            e_sort,
+            0,
+            0,
+            &[n_i],
+            &[n_c],
+            0,
+            false,
+            false,
+            false,
+        );
         b.decl_ctor(n_c, &[], e_sort, n_i, 0, 0, 0, false);
-        b.decl_rec(n_r, &[], e_sort, &[n_i], np, ni, nm, nmin, &[(n_c, nf, e_sort)], false, false);
+        b.decl_rec(
+            n_r,
+            &[],
+            e_sort,
+            &[n_i],
+            np,
+            ni,
+            nm,
+            nmin,
+            &[(n_c, nf, e_sort)],
+            false,
+            false,
+        );
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_overflow"
         );
     }
@@ -1122,9 +1220,18 @@ fn bignat_boundary_values_and_65536_byte_limit() {
     let mut arena = GlobalArena::new();
     let stats = load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap();
     assert_eq!(stats.exprs, 6);
-    assert_eq!(arena.get_lit_nat_u64(ExprId(e_2_63 as u32)), Some(1u64 << 63));
-    assert_eq!(arena.get_lit_nat_u64(ExprId(e_u64_max as u32)), Some(u64::MAX));
-    assert_eq!(arena.get_lit_nat_u64(ExprId(e_overlong_zero as u32)), Some(0));
+    assert_eq!(
+        arena.get_lit_nat_u64(ExprId(e_2_63 as u32)),
+        Some(1u64 << 63)
+    );
+    assert_eq!(
+        arena.get_lit_nat_u64(ExprId(e_u64_max as u32)),
+        Some(u64::MAX)
+    );
+    assert_eq!(
+        arena.get_lit_nat_u64(ExprId(e_overlong_zero as u32)),
+        Some(0)
+    );
     assert_eq!(
         arena
             .get_lit_bignat(ExprId(e_2_64 as u32))
@@ -1185,8 +1292,15 @@ fn rejects_table_count_limits_names_levels_exprs_consts() {
         (1, 1, 0, (MAX_CONSTANTS + 1) as u64, "n_constants"),
         (1, 1, 0, u64::MAX, "n_constants_max"),
     ] {
-        let bytes =
-            KProofEncoder::new().finish_custom(KPROOF_MAGIC, name_n, level_n, expr_n, 0, &[], const_n);
+        let bytes = KProofEncoder::new().finish_custom(
+            KPROOF_MAGIC,
+            name_n,
+            level_n,
+            expr_n,
+            0,
+            &[],
+            const_n,
+        );
         let err = load_kproof_bytes(&bytes, &mut arena).unwrap_err();
         assert_eq!(err.code, "kproof_limit", "{label}: {}", err.detail);
         assert_arena_empty(&arena);
@@ -1205,7 +1319,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut raw, over_str);
     b.raw_name_bytes(&raw);
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1215,7 +1331,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut raw, over_str);
     b.raw_expr_bytes(&raw);
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1225,7 +1343,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut raw, over_list);
     b.raw_expr_bytes(&raw);
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1237,7 +1357,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut over_extras, 0);
     put_var_u64(&mut over_extras, over_list);
     assert_eq!(
-        load_kproof_bytes(&over_extras, &mut arena).unwrap_err().code,
+        load_kproof_bytes(&over_extras, &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1249,7 +1371,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut raw, over_list);
     b.raw_const_bytes(&raw);
     assert_eq!(
-        load_kproof_bytes(&b.finish(n_ax, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(n_ax, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1265,7 +1389,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
     put_var_u64(&mut raw, over_list);
     b.raw_const_bytes(&raw);
     assert_eq!(
-        load_kproof_bytes(&b.finish(n_t, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(n_t, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_limit"
     );
 
@@ -1288,7 +1414,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
         }
         b.raw_const_bytes(&raw);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_limit"
         );
     }
@@ -1313,7 +1441,9 @@ fn rejects_string_and_list_length_limits_across_all_contexts() {
         }
         b.raw_const_bytes(&raw);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_r, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_r, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_limit"
         );
     }
@@ -1368,7 +1498,9 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
         let e_sort = b.expr_sort(0);
         b.raw_expr_bytes(&[6, 0, e_sort as u8, e_sort as u8, e_sort as u8, bad_bool]);
         assert_eq!(
-            load_kproof_bytes(&b.finish(0, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(0, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_format"
         );
 
@@ -1378,7 +1510,9 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
         let e_sort = b.expr_sort(0);
         b.raw_const_bytes(&[3, n_ax as u8, 0, e_sort as u8, bad_bool]);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_ax, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_ax, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_format"
         );
 
@@ -1388,7 +1522,9 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
         let e_sort = b.expr_sort(0);
         b.raw_const_bytes(&[2, n_op as u8, 0, e_sort as u8, e_sort as u8, bad_bool, 0]);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_op, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_op, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_format"
         );
 
@@ -1415,7 +1551,9 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
                 bools[2],
             ]);
             assert_eq!(
-                load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+                load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                    .unwrap_err()
+                    .code,
                 "kproof_format"
             );
         }
@@ -1425,10 +1563,24 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
         let n_i = b.name_str(0, "I");
         let n_c = b.name_str(n_i, "mk");
         let e_sort = b.expr_sort(0);
-        b.decl_induct(n_i, &[], e_sort, 0, 0, &[n_i], &[n_c], 0, false, false, false);
+        b.decl_induct(
+            n_i,
+            &[],
+            e_sort,
+            0,
+            0,
+            &[n_i],
+            &[n_c],
+            0,
+            false,
+            false,
+            false,
+        );
         b.raw_const_bytes(&[5, n_c as u8, 0, e_sort as u8, n_i as u8, 0, 0, 0, bad_bool]);
         assert_eq!(
-            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+            load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_format"
         );
 
@@ -1457,7 +1609,9 @@ fn rejects_invalid_boolean_bytes_across_expr_and_decl_fields() {
                 bools[1],
             ]);
             assert_eq!(
-                load_kproof_bytes(&b.finish(n_i, &[]), &mut arena).unwrap_err().code,
+                load_kproof_bytes(&b.finish(n_i, &[]), &mut arena)
+                    .unwrap_err()
+                    .code,
                 "kproof_format"
             );
         }
@@ -1601,7 +1755,11 @@ fn rejects_duplicate_module_const_and_broken_inductive_ownership() {
     b_dup.decl_axiom(n_ax, &[], e_prop, false);
     let err = load_kproof_bytes(&b_dup.finish(n_mod, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("duplicate module constant"), "{}", err.detail);
+    assert!(
+        err.detail.contains("duplicate module constant"),
+        "{}",
+        err.detail
+    );
 
     // 2. Inductive with empty `all` list
     let mut b_empty_all = KProofEncoder::new();
@@ -1610,17 +1768,37 @@ fn rejects_duplicate_module_const_and_broken_inductive_ownership() {
     b_empty_all.decl_induct(n_i, &[], e_prop, 0, 0, &[], &[], 0, false, false, false);
     let err = load_kproof_bytes(&b_empty_all.finish(n_i, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("empty mutual inductive group"), "{}", err.detail);
+    assert!(
+        err.detail.contains("empty mutual inductive group"),
+        "{}",
+        err.detail
+    );
 
     // 3. Inductive whose `all` omits itself
     let mut b_omit = KProofEncoder::new();
     let n_i = b_omit.name_str(0, "A");
     let n_other = b_omit.name_str(0, "B");
     let e_prop = b_omit.expr_sort(0);
-    b_omit.decl_induct(n_i, &[], e_prop, 0, 0, &[n_other], &[], 0, false, false, false);
+    b_omit.decl_induct(
+        n_i,
+        &[],
+        e_prop,
+        0,
+        0,
+        &[n_other],
+        &[],
+        0,
+        false,
+        false,
+        false,
+    );
     let err = load_kproof_bytes(&b_omit.finish(n_i, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("missing mutual inductive member"), "{}", err.detail);
+    assert!(
+        err.detail.contains("missing mutual inductive member"),
+        "{}",
+        err.detail
+    );
 
     // 4. Orphan constructor without matching inductive owner
     let mut b_ctor = KProofEncoder::new();
@@ -1630,7 +1808,11 @@ fn rejects_duplicate_module_const_and_broken_inductive_ownership() {
     b_ctor.decl_ctor(n_c, &[], e_prop, n_i, 0, 0, 0, false);
     let err = load_kproof_bytes(&b_ctor.finish(n_i, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("missing inductive owner"), "{}", err.detail);
+    assert!(
+        err.detail.contains("missing inductive owner"),
+        "{}",
+        err.detail
+    );
 
     // 5. Recursor with empty `all`
     let mut b_rec_empty = KProofEncoder::new();
@@ -1641,7 +1823,11 @@ fn rejects_duplicate_module_const_and_broken_inductive_ownership() {
     b_rec_empty.decl_rec(n_r, &[], e_prop, &[], 0, 0, 1, 0, &[], false, false);
     let err = load_kproof_bytes(&b_rec_empty.finish(n_i, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("empty recursor group"), "{}", err.detail);
+    assert!(
+        err.detail.contains("empty recursor group"),
+        "{}",
+        err.detail
+    );
 
     // 6. Recursor pointing to unknown inductive owner
     let mut b_rec_orphan = KProofEncoder::new();
@@ -1651,7 +1837,11 @@ fn rejects_duplicate_module_const_and_broken_inductive_ownership() {
     b_rec_orphan.decl_rec(n_r, &[], e_prop, &[n_i], 0, 0, 1, 0, &[], false, false);
     let err = load_kproof_bytes(&b_rec_orphan.finish(n_i, &[]), &mut arena).unwrap_err();
     assert_eq!(err.code, "kproof_format");
-    assert!(err.detail.contains("missing inductive owner"), "{}", err.detail);
+    assert!(
+        err.detail.contains("missing inductive owner"),
+        "{}",
+        err.detail
+    );
 }
 
 // ============================================================================
@@ -1663,11 +1853,11 @@ fn rejects_name_dag_self_loop_and_forward_references() {
     let mut arena = GlobalArena::new();
 
     for (prefix_names, bad_parent) in [
-        (0usize, 1u64),      // self-loop at idx 1
-        (0usize, 2u64),      // forward ref at idx 1
-        (2usize, 3u64),      // self-loop at idx 3
-        (2usize, 4u64),      // forward ref at idx 3
-        (1usize, u64::MAX),  // extreme OOB
+        (0usize, 1u64),     // self-loop at idx 1
+        (0usize, 2u64),     // forward ref at idx 1
+        (2usize, 3u64),     // self-loop at idx 3
+        (2usize, 4u64),     // forward ref at idx 3
+        (1usize, u64::MAX), // extreme OOB
     ] {
         let mut b = KProofEncoder::new();
         for i in 0..prefix_names {
@@ -1729,24 +1919,60 @@ fn rejects_expr_dag_self_loop_forward_and_oob_table_refs() {
         assert_eq!(err.code, "kproof_format", "{}", err.detail);
     };
 
-    run(&|b| { b.expr_sort(2); });                     // OOB sort level
-    run(&|b| { b.expr_const(2, &[]); });               // OOB const name
-    run(&|b| { b.expr_const(1, &[2]); });              // OOB const level list
-    run(&|b| { b.expr_app(1, 0); });                   // App self-loop fn
-    run(&|b| { b.expr_app(0, 1); });                   // App self-loop arg
-    run(&|b| { b.expr_app(2, 0); });                   // App forward ref
-    run(&|b| { b.expr_lam(2, 0, 0, 0); });             // Lam OOB name
-    run(&|b| { b.expr_lam(1, 1, 0, 0); });             // Lam self-loop ty
-    run(&|b| { b.expr_lam(1, 0, 1, 0); });             // Lam self-loop body
-    run(&|b| { b.expr_forall(2, 0, 0, 0); });          // ForallE OOB name
-    run(&|b| { b.expr_forall(1, 1, 0, 0); });          // ForallE self-loop ty
-    run(&|b| { b.expr_forall(1, 0, 2, 0); });          // ForallE forward body
-    run(&|b| { b.expr_let(2, 0, 0, 0, false); });      // LetE OOB name
-    run(&|b| { b.expr_let(1, 1, 0, 0, false); });      // LetE self-loop ty
-    run(&|b| { b.expr_let(1, 0, 1, 0, false); });      // LetE self-loop val
-    run(&|b| { b.expr_let(1, 0, 0, 1, true); });       // LetE self-loop body
-    run(&|b| { b.expr_proj(2, 0, 0); });               // Proj OOB type name
-    run(&|b| { b.expr_proj(1, 0, 1); });               // Proj self-loop struct
+    run(&|b| {
+        b.expr_sort(2);
+    }); // OOB sort level
+    run(&|b| {
+        b.expr_const(2, &[]);
+    }); // OOB const name
+    run(&|b| {
+        b.expr_const(1, &[2]);
+    }); // OOB const level list
+    run(&|b| {
+        b.expr_app(1, 0);
+    }); // App self-loop fn
+    run(&|b| {
+        b.expr_app(0, 1);
+    }); // App self-loop arg
+    run(&|b| {
+        b.expr_app(2, 0);
+    }); // App forward ref
+    run(&|b| {
+        b.expr_lam(2, 0, 0, 0);
+    }); // Lam OOB name
+    run(&|b| {
+        b.expr_lam(1, 1, 0, 0);
+    }); // Lam self-loop ty
+    run(&|b| {
+        b.expr_lam(1, 0, 1, 0);
+    }); // Lam self-loop body
+    run(&|b| {
+        b.expr_forall(2, 0, 0, 0);
+    }); // ForallE OOB name
+    run(&|b| {
+        b.expr_forall(1, 1, 0, 0);
+    }); // ForallE self-loop ty
+    run(&|b| {
+        b.expr_forall(1, 0, 2, 0);
+    }); // ForallE forward body
+    run(&|b| {
+        b.expr_let(2, 0, 0, 0, false);
+    }); // LetE OOB name
+    run(&|b| {
+        b.expr_let(1, 1, 0, 0, false);
+    }); // LetE self-loop ty
+    run(&|b| {
+        b.expr_let(1, 0, 1, 0, false);
+    }); // LetE self-loop val
+    run(&|b| {
+        b.expr_let(1, 0, 0, 1, true);
+    }); // LetE self-loop body
+    run(&|b| {
+        b.expr_proj(2, 0, 0);
+    }); // Proj OOB type name
+    run(&|b| {
+        b.expr_proj(1, 0, 1);
+    }); // Proj self-loop struct
 }
 
 #[test]
@@ -1756,14 +1982,18 @@ fn rejects_module_header_and_constant_oob_indices() {
     // Module name OOB
     let b = KProofEncoder::new();
     assert_eq!(
-        load_kproof_bytes(&b.finish(1, &[]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(1, &[]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_format"
     );
 
     // Module extras OOB
     let b = KProofEncoder::new();
     assert_eq!(
-        load_kproof_bytes(&b.finish(0, &[1]), &mut arena).unwrap_err().code,
+        load_kproof_bytes(&b.finish(0, &[1]), &mut arena)
+            .unwrap_err()
+            .code,
         "kproof_format"
     );
 
@@ -1784,27 +2014,69 @@ fn rejects_module_header_and_constant_oob_indices() {
     check_const_oob(&|b, n_ok, _, _, e_oob| b.decl_axiom(n_ok, &[], e_oob, false));
     check_const_oob(&|b, n_ok, e_ok, _, e_oob| b.decl_thm(n_ok, &[], e_ok, e_oob, &[n_ok]));
     check_const_oob(&|b, n_ok, e_ok, n_oob, _| b.decl_thm(n_ok, &[], e_ok, e_ok, &[n_oob]));
-    check_const_oob(&|b, n_ok, e_ok, _, e_oob| b.decl_defn(n_ok, &[], e_ok, e_oob, 0, 0, 1, &[n_ok]));
-    check_const_oob(&|b, n_ok, e_ok, n_oob, _| b.decl_defn(n_ok, &[], e_ok, e_ok, 0, 0, 1, &[n_oob]));
-    check_const_oob(&|b, n_ok, e_ok, _, e_oob| b.decl_opaque(n_ok, &[], e_ok, e_oob, false, &[n_ok]));
-    check_const_oob(&|b, n_ok, e_ok, n_oob, _| b.decl_opaque(n_ok, &[], e_ok, e_ok, false, &[n_oob]));
+    check_const_oob(&|b, n_ok, e_ok, _, e_oob| {
+        b.decl_defn(n_ok, &[], e_ok, e_oob, 0, 0, 1, &[n_ok])
+    });
+    check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
+        b.decl_defn(n_ok, &[], e_ok, e_ok, 0, 0, 1, &[n_oob])
+    });
+    check_const_oob(&|b, n_ok, e_ok, _, e_oob| {
+        b.decl_opaque(n_ok, &[], e_ok, e_oob, false, &[n_ok])
+    });
+    check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
+        b.decl_opaque(n_ok, &[], e_ok, e_ok, false, &[n_oob])
+    });
     check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
         b.decl_induct(n_ok, &[], e_ok, 0, 0, &[n_oob], &[], 0, false, false, false)
     });
     check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
-        b.decl_induct(n_ok, &[], e_ok, 0, 0, &[n_ok], &[n_oob], 0, false, false, false)
+        b.decl_induct(
+            n_ok,
+            &[],
+            e_ok,
+            0,
+            0,
+            &[n_ok],
+            &[n_oob],
+            0,
+            false,
+            false,
+            false,
+        )
     });
-    check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
-        b.decl_ctor(n_ok, &[], e_ok, n_oob, 0, 0, 0, false)
-    });
+    check_const_oob(&|b, n_ok, e_ok, n_oob, _| b.decl_ctor(n_ok, &[], e_ok, n_oob, 0, 0, 0, false));
     check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
         b.decl_rec(n_ok, &[], e_ok, &[n_oob], 0, 0, 1, 0, &[], false, false)
     });
     check_const_oob(&|b, n_ok, e_ok, n_oob, _| {
-        b.decl_rec(n_ok, &[], e_ok, &[n_ok], 0, 0, 1, 1, &[(n_oob, 0, e_ok)], false, false)
+        b.decl_rec(
+            n_ok,
+            &[],
+            e_ok,
+            &[n_ok],
+            0,
+            0,
+            1,
+            1,
+            &[(n_oob, 0, e_ok)],
+            false,
+            false,
+        )
     });
     check_const_oob(&|b, n_ok, e_ok, _, e_oob| {
-        b.decl_rec(n_ok, &[], e_ok, &[n_ok], 0, 0, 1, 1, &[(n_ok, 0, e_oob)], false, false)
+        b.decl_rec(
+            n_ok,
+            &[],
+            e_ok,
+            &[n_ok],
+            0,
+            0,
+            1,
+            1,
+            &[(n_ok, 0, e_oob)],
+            false,
+            false,
+        )
     });
 }
 
@@ -1815,7 +2087,11 @@ fn rejects_module_header_and_constant_oob_indices() {
 #[test]
 fn exhaustive_byte_by_byte_truncation_never_panics_and_is_atomic() {
     let valid = build_rich_valid_kproof_bytes();
-    assert!(valid.len() > 200, "expected rich wire buffer, got {} bytes", valid.len());
+    assert!(
+        valid.len() > 200,
+        "expected rich wire buffer, got {} bytes",
+        valid.len()
+    );
 
     for cut in 0..valid.len() {
         let prefix = &valid[..cut];
@@ -1831,7 +2107,11 @@ fn exhaustive_byte_by_byte_truncation_never_panics_and_is_atomic() {
         assert!(
             matches!(
                 err.code,
-                "kproof_magic" | "kproof_truncated" | "kproof_format" | "kproof_overflow" | "kproof_limit"
+                "kproof_magic"
+                    | "kproof_truncated"
+                    | "kproof_format"
+                    | "kproof_overflow"
+                    | "kproof_limit"
             ),
             "unexpected error code at cut={cut}: {}",
             err
@@ -2147,7 +2427,11 @@ fn e2e_kernel_rejects_unsound_proof_bodies_loaded_from_kproof() {
         b.decl_axiom(n_q, &[], e_prop, false);
         b.decl_axiom(n_q_proof, &[], e_q, false);
         b.decl_thm(n_thm, &[], e_p, e_qp, &[n_thm]);
-        assert_kernel_rejects(&b.finish(n_thm, &[]), Some("TYPE_MISMATCH"), "bad_proof_type");
+        assert_kernel_rejects(
+            &b.finish(n_thm, &[]),
+            Some("TYPE_MISMATCH"),
+            "bad_proof_type",
+        );
     }
 
     // 2. Non-Prop theorem (`thm T : Type 0 := Prop`)
@@ -2158,7 +2442,11 @@ fn e2e_kernel_rejects_unsound_proof_bodies_loaded_from_kproof() {
         let e_prop = b.expr_sort(0);
         let e_type0 = b.expr_sort(l1);
         b.decl_thm(n_thm, &[], e_type0, e_prop, &[n_thm]);
-        assert_kernel_rejects(&b.finish(n_thm, &[]), Some("NON_PROP_THEOREM"), "non_prop_thm");
+        assert_kernel_rejects(
+            &b.finish(n_thm, &[]),
+            Some("NON_PROP_THEOREM"),
+            "non_prop_thm",
+        );
     }
 
     // 3. Loose BVar in theorem body (`thm L : Prop := #0`)
@@ -2212,7 +2500,19 @@ fn e2e_kernel_rejects_unsound_proof_bodies_loaded_from_kproof() {
         let e_bad = b.expr_const(n_bad, &[]);
         let e_neg = b.expr_pi_many(n_x, &[e_bad], e_bad);
         let e_mk_ty = b.expr_pi_many(n_x, &[e_neg], e_bad);
-        b.decl_induct(n_bad, &[], e_prop, 0, 0, &[n_bad], &[n_mk], 0, true, false, false);
+        b.decl_induct(
+            n_bad,
+            &[],
+            e_prop,
+            0,
+            0,
+            &[n_bad],
+            &[n_mk],
+            0,
+            true,
+            false,
+            false,
+        );
         b.decl_ctor(n_mk, &[], e_mk_ty, n_bad, 0, 0, 1, false);
         b.decl_rec(n_rec, &[], e_prop, &[n_bad], 0, 0, 1, 1, &[], false, false);
         assert_kernel_rejects(&b.finish(n_bad, &[]), None, "non_positive_inductive");
@@ -2229,10 +2529,58 @@ fn e2e_forged_mutual_inductive_all_list_rejected_by_kernel() {
     let e_prop = b.expr_sort(0);
 
     // IndA claims all=[IndA, IndB], IndB claims forged all=[IndB, IndA]
-    b.decl_induct(n_a, &[], e_prop, 0, 0, &[n_a, n_b], &[], 0, false, false, false);
-    b.decl_induct(n_b, &[], e_prop, 0, 0, &[n_b, n_a], &[], 0, false, false, false);
-    b.decl_rec(n_a_rec, &[], e_prop, &[n_a, n_b], 0, 0, 2, 0, &[], false, false);
-    b.decl_rec(n_b_rec, &[], e_prop, &[n_b, n_a], 0, 0, 2, 0, &[], false, false);
+    b.decl_induct(
+        n_a,
+        &[],
+        e_prop,
+        0,
+        0,
+        &[n_a, n_b],
+        &[],
+        0,
+        false,
+        false,
+        false,
+    );
+    b.decl_induct(
+        n_b,
+        &[],
+        e_prop,
+        0,
+        0,
+        &[n_b, n_a],
+        &[],
+        0,
+        false,
+        false,
+        false,
+    );
+    b.decl_rec(
+        n_a_rec,
+        &[],
+        e_prop,
+        &[n_a, n_b],
+        0,
+        0,
+        2,
+        0,
+        &[],
+        false,
+        false,
+    );
+    b.decl_rec(
+        n_b_rec,
+        &[],
+        e_prop,
+        &[n_b, n_a],
+        0,
+        0,
+        2,
+        0,
+        &[],
+        false,
+        false,
+    );
 
     let mut arena = GlobalArena::new();
     load_kproof_bytes(&b.finish(n_a, &[]), &mut arena).expect("wire syntax loads");
@@ -2276,9 +2624,33 @@ fn multi_load_sequential_stacking_deduplicates_interning_and_accumulates_decls()
     let rec_ty = b1.expr_pi_many(n_x, &[mot, minor, e_ind], rec_ret);
     let rhs = b1.expr_lam_many(n_x, &[mot, minor], b0);
 
-    b1.decl_induct(n_ind, &[], e_type0, 0, 0, &[n_ind], &[n_mk], 0, false, false, false);
+    b1.decl_induct(
+        n_ind,
+        &[],
+        e_type0,
+        0,
+        0,
+        &[n_ind],
+        &[n_mk],
+        0,
+        false,
+        false,
+        false,
+    );
     b1.decl_ctor(n_mk, &[], e_ind, n_ind, 0, 0, 0, false);
-    b1.decl_rec(n_rec, &[n_u], rec_ty, &[n_ind], 0, 0, 1, 1, &[(n_mk, 0, rhs)], false, false);
+    b1.decl_rec(
+        n_rec,
+        &[n_u],
+        rec_ty,
+        &[n_ind],
+        0,
+        0,
+        1,
+        1,
+        &[(n_mk, 0, rhs)],
+        false,
+        false,
+    );
     b1.decl_axiom(n_p, &[], e_prop, false);
     b1.decl_axiom(n_p0, &[], e_p, false);
     let bytes1 = b1.finish(n_mod1, &[n_p, n_p0]);
@@ -2444,14 +2816,14 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
     let mut forged_exprs = b"KPRF\x01".to_vec();
     forged_exprs.push(1); // n_names = 1
     forged_exprs.push(1); // n_levels = 1
-    // LEB128(50_000_000) = 0x80, 0x90, 0xeb, 0x17
+                          // LEB128(50_000_000) = 0x80, 0x90, 0xeb, 0x17
     forged_exprs.extend_from_slice(&[0x80, 0x90, 0xeb, 0x17]);
     assert!(forged_exprs.len() <= 15);
 
     // 3. 13-byte truncated kproof declaring n_consts=200_000 (MAX_CONSTANTS).
     let mut forged_consts = b"KPRF\x01".to_vec();
     forged_consts.extend_from_slice(&[1, 1, 0, 0, 0]); // n_names=1, n_levels=1, n_exprs=0, mod=0, extras=0
-    // LEB128(200_000) = 0xc0, 0x9a, 0x0c
+                                                       // LEB128(200_000) = 0xc0, 0x9a, 0x0c
     forged_consts.extend_from_slice(&[0xc0, 0x9a, 0x0c]);
     assert!(forged_consts.len() <= 15);
 
@@ -2502,8 +2874,9 @@ fn issue241_kproof_truncated_huge_counts_do_not_overallocate_and_non_regular_rej
         std::process::id()
     ));
     std::fs::write(&tmp, vec![0u8; 64]).expect("write temp kproof");
-    let err_cap = fast_lean_kernel::parse::kproof::load_kproof_file_with_max_bytes(&tmp, 16, &mut arena)
-        .unwrap_err();
+    let err_cap =
+        fast_lean_kernel::parse::kproof::load_kproof_file_with_max_bytes(&tmp, 16, &mut arena)
+            .unwrap_err();
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(err_cap.code, "kproof_limit");
     assert_arena_empty(&arena);
@@ -2515,10 +2888,7 @@ fn issue269_kproof_unix_fifo_rejected_immediately_without_blocking() {
     use std::sync::mpsc;
     use std::time::{Duration, Instant};
 
-    let dir = std::env::temp_dir().join(format!(
-        "flk_issue269_fifo_{}",
-        std::process::id()
-    ));
+    let dir = std::env::temp_dir().join(format!("flk_issue269_fifo_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create temp dir");
     let fifo = dir.join("hang.kproof");
@@ -2598,9 +2968,16 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
         assert_eq!(a.names, snap_names, "{label}: names leaked");
         assert_eq!(a.levels, snap_levels, "{label}: levels leaked");
         assert_eq!(a.expr_hot, snap_exprs, "{label}: expr_hot leaked");
-        assert_eq!(format!("{:?}", a.decls), snap_decls, "{label}: decls corrupted");
+        assert_eq!(
+            format!("{:?}", a.decls),
+            snap_decls,
+            "{label}: decls corrupted"
+        );
         assert_eq!(a.decl_meta, snap_meta, "{label}: decl_meta corrupted");
-        assert_eq!(a.decl_by_name, snap_by_name, "{label}: decl_by_name corrupted");
+        assert_eq!(
+            a.decl_by_name, snap_by_name,
+            "{label}: decl_by_name corrupted"
+        );
         assert_eq!(a.inductive_blocks, snap_blocks, "{label}: blocks leaked");
         assert_eq!(
             format!("{:?}", a.extra_theorems),
@@ -2656,7 +3033,10 @@ fn issue269_kproof_non_empty_arena_and_overlay_rollback_atomically_on_failure() 
     let mut roots1 = initial_roots.clone();
     let err1 = load_kproof_overlay(&tmp_path, &mut arena, &mut roots1).unwrap_err();
     assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
-    assert_eq!(roots1, initial_roots, "load_kproof_overlay leaked root_names");
+    assert_eq!(
+        roots1, initial_roots,
+        "load_kproof_overlay leaked root_names"
+    );
     assert_unchanged(&arena, "load_kproof_overlay_conflict");
 
     let mut roots2 = initial_roots.clone();

@@ -1010,45 +1010,79 @@ fn expr_smuggle_prop_ax(b: &mut KProofBuilder, e_propext: u64, e_secret: u64) ->
 }
 
 fn assert_rejected(resp: &JsonVal, ctx: &str) {
-    assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("ok").and_then(JsonVal::as_bool),
+        Some(false),
+        "{ctx}: {resp:?}"
+    );
     assert_eq!(
         resp.get("outcome").and_then(JsonVal::as_str),
         Some("rejected"),
         "{ctx}: {resp:?}"
     );
-    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_u64), Some(1), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("exit_code").and_then(JsonVal::as_u64),
+        Some(1),
+        "{ctx}: {resp:?}"
+    );
 }
 
 fn assert_accepted(resp: &JsonVal, ctx: &str) {
-    assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("ok").and_then(JsonVal::as_bool),
+        Some(true),
+        "{ctx}: {resp:?}"
+    );
     assert_eq!(
         resp.get("outcome").and_then(JsonVal::as_str),
         Some("accepted"),
         "{ctx}: {resp:?}"
     );
-    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_u64), Some(0), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("exit_code").and_then(JsonVal::as_u64),
+        Some(0),
+        "{ctx}: {resp:?}"
+    );
 }
 
 fn assert_declined(resp: &JsonVal, ctx: &str) {
-    assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("ok").and_then(JsonVal::as_bool),
+        Some(false),
+        "{ctx}: {resp:?}"
+    );
     assert_eq!(
         resp.get("outcome").and_then(JsonVal::as_str),
         Some("declined"),
         "{ctx}: {resp:?}"
     );
-    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_u64), Some(2), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("exit_code").and_then(JsonVal::as_u64),
+        Some(2),
+        "{ctx}: {resp:?}"
+    );
 }
 
 fn assert_error(resp: &JsonVal, ctx: &str) {
-    assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("ok").and_then(JsonVal::as_bool),
+        Some(false),
+        "{ctx}: {resp:?}"
+    );
     assert_eq!(
         resp.get("outcome").and_then(JsonVal::as_str),
         Some("error"),
         "{ctx}: {resp:?}"
     );
-    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_u64), Some(2), "{ctx}: {resp:?}");
+    assert_eq!(
+        resp.get("exit_code").and_then(JsonVal::as_u64),
+        Some(2),
+        "{ctx}: {resp:?}"
+    );
     assert!(
-        resp.get("error").and_then(JsonVal::as_str).is_some_and(|s| !s.is_empty()),
+        resp.get("error")
+            .and_then(JsonVal::as_str)
+            .is_some_and(|s| !s.is_empty()),
         "{ctx}: expected non-empty error string, got {resp:?}"
     );
 }
@@ -1160,8 +1194,16 @@ fn redteam_cat1_direct_self_proof_axiom_and_theorem_reexport_parity() {
         );
         assert_eq!(out.status.code(), Some(1), "oneshot {label} must reject");
         let run = parse_oneshot_run(&out);
-        assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "{label}");
-        assert_eq!(run.get("exit_code").and_then(JsonVal::as_u64), Some(1), "{label}");
+        assert_eq!(
+            run.get("outcome").and_then(JsonVal::as_str),
+            Some("rejected"),
+            "{label}"
+        );
+        assert_eq!(
+            run.get("exit_code").and_then(JsonVal::as_u64),
+            Some(1),
+            "{label}"
+        );
     }
 
     // Persistent daemon: all 3 rejected (exit_code 1), rollback preserves `Target.ax` as axiom,
@@ -1189,7 +1231,12 @@ fn redteam_cat1_direct_self_proof_axiom_and_theorem_reexport_parity() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 6);
     assert_rejected(&lines[0], "bare self-proof");
@@ -1197,7 +1244,9 @@ fn redteam_cat1_direct_self_proof_axiom_and_theorem_reexport_parity() {
     assert_rejected(&lines[2], "self re-export theorem");
     assert_rejected(&lines[3], "probe after rollback must still see Target.ax");
     assert_eq!(
-        lines[3].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[3]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Target.ax"])
     );
     assert_accepted(&lines[4], "clean request after self-proof rejections");
@@ -1380,12 +1429,20 @@ fn redteam_cat1_mutual_three_cycle_and_untouched_base_cycle_upgrades() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 7);
     assert_rejected(&lines[0], "mutual A<->B base upgrade cycle");
     assert_rejected(&lines[1], "3-cycle A->H1->H2->A");
-    assert_rejected(&lines[2], "cycle through untouched base theorem Mut.Downstream");
+    assert_rejected(
+        &lines[2],
+        "cycle through untouched base theorem Mut.Downstream",
+    );
     assert_rejected(&lines[3], "cross-category upgrade<->reexport cycle");
     assert_accepted(&lines[4], "valid upgrade after cycle attacks");
     assert_eq!(
@@ -1395,7 +1452,9 @@ fn redteam_cat1_mutual_three_cycle_and_untouched_base_cycle_upgrades() {
     // Rollback after `valid` must restore `Mut.A` to Axiom, so `Mut.Downstream` sees `Mut.A` again.
     assert_rejected(&lines[5], "probe after valid upgrade rollback");
     assert_eq!(
-        lines[5].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[5]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Mut.A"])
     );
 }
@@ -1513,7 +1572,9 @@ fn redteam_cat2_smuggle_sorryax_via_reexported_helper_theorem() {
         Some(vec!["sorryAx"])
     );
     assert_eq!(
-        one_run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        one_run
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
 
@@ -1536,7 +1597,12 @@ fn redteam_cat2_smuggle_sorryax_via_reexported_helper_theorem() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 4);
 
@@ -1547,7 +1613,9 @@ fn redteam_cat2_smuggle_sorryax_via_reexported_helper_theorem() {
             Some(vec!["sorryAx"])
         );
         assert_eq!(
-            lines[idx].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+            lines[idx]
+                .get("disallowed_axioms")
+                .and_then(JsonVal::as_str_vec),
             Some(vec!["sorryAx"])
         );
     }
@@ -1558,7 +1626,9 @@ fn redteam_cat2_smuggle_sorryax_via_reexported_helper_theorem() {
         Some(vec![])
     );
     assert_eq!(
-        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[2]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec![])
     );
 }
@@ -1676,7 +1746,12 @@ fn redteam_cat2_deep_transitive_smuggle_via_reexport_delta_and_upgrade() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 3);
 
@@ -1686,7 +1761,9 @@ fn redteam_cat2_deep_transitive_smuggle_via_reexport_delta_and_upgrade() {
         Some(vec!["Evil.Ax", "propext"])
     );
     assert_eq!(
-        lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[0]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Evil.Ax"])
     );
 
@@ -1696,7 +1773,9 @@ fn redteam_cat2_deep_transitive_smuggle_via_reexport_delta_and_upgrade() {
         Some(vec!["Evil.Ax", "propext"])
     );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Evil.Ax"])
     );
 }
@@ -1776,13 +1855,20 @@ fn redteam_cat2_smuggle_via_unused_let_binding_and_roots_policy_boundaries() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 4);
 
     assert_rejected(&lines[0], "unused let-binding axiom smuggling must reject");
     assert_eq!(
-        lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[0]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Hidden.LetAx"])
     );
     assert_rejected(&lines[1], "missing root must reject");
@@ -1791,9 +1877,14 @@ fn redteam_cat2_smuggle_via_unused_let_binding_and_roots_policy_boundaries() {
         .and_then(JsonVal::as_str)
         .unwrap_or("")
         .contains("Does.Not.Exist"));
-    assert_rejected(&lines[2], "CLI default allowed_axioms must catch Hidden.LetAx");
+    assert_rejected(
+        &lines[2],
+        "CLI default allowed_axioms must catch Hidden.LetAx",
+    );
     assert_eq!(
-        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[2]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Hidden.LetAx"])
     );
 }
@@ -1877,7 +1968,11 @@ fn redteam_cat2_reexport_ill_typed_body_or_unsafe_downgrade_cannot_bypass_kernel
         ],
         None,
     );
-    assert_eq!(oneshot.status.code(), Some(1), "oneshot ill_reexp must reject");
+    assert_eq!(
+        oneshot.status.code(),
+        Some(1),
+        "oneshot ill_reexp must reject"
+    );
 
     let script = format!(
         "{{\"id\":\"ill-reexp\",\"kproof\":{}}}\n\
@@ -1900,12 +1995,23 @@ fn redteam_cat2_reexport_ill_typed_body_or_unsafe_downgrade_cannot_bypass_kernel
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 5);
     assert_rejected(&lines[0], "ill-typed re-exported theorem body must reject");
-    assert_rejected(&lines[1], "unsafe axiom downgrade of base theorem must reject");
-    assert_rejected(&lines[2], "type-conflicting re-export of base theorem must reject");
+    assert_rejected(
+        &lines[1],
+        "unsafe axiom downgrade of base theorem must reject",
+    );
+    assert_rejected(
+        &lines[2],
+        "type-conflicting re-export of base theorem must reject",
+    );
     assert_accepted(&lines[3], "base theorem intact after rejected re-exports");
     assert_eq!(
         lines[3].get("used_axioms").and_then(JsonVal::as_str_vec),
@@ -2083,7 +2189,12 @@ fn redteam_cat3_rejected_and_accepted_delta_consts_never_leak_across_requests() 
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 11);
 
@@ -2095,10 +2206,15 @@ fn redteam_cat3_rejected_and_accepted_delta_consts_never_leak_across_requests() 
     assert_rejected(&lines[5], "Req 3b referencing Poison.Two must reject");
     assert_rejected(&lines[6], "Req 3c referencing Poison.Three must reject");
     assert_accepted(&lines[7], "Req A valid TempConst");
-    assert_rejected(&lines[8], "Req B referencing rolled-back TempConst must reject");
+    assert_rejected(
+        &lines[8],
+        "Req B referencing rolled-back TempConst must reject",
+    );
     assert_rejected(&lines[9], "Base.Stub must remain intact as base axiom");
     assert_eq!(
-        lines[9].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[9]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Base.Stub"])
     );
 }
@@ -2115,7 +2231,11 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
     let e_prop = ob.expr_sort_prop();
     let d_a = ob.axiom_decl(n_a, e_prop);
     let d_b = ob.axiom_decl(n_b, e_prop);
-    write_olean_bytes(&lib, "Cat3Cache.Base", &ob.finish_module(&[(n_a, d_a), (n_b, d_b)]));
+    write_olean_bytes(
+        &lib,
+        "Cat3Cache.Base",
+        &ob.finish_module(&[(n_a, d_a), (n_b, d_b)]),
+    );
 
     // Helper: builds a kproof with identical Name/Expr layout so `Ephemeral.Op A` occupies the
     // EXACT same rolled-back `ExprId` slot across requests!
@@ -2222,15 +2342,26 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 9);
     assert_accepted(&lines[0], "warm_ok (1 thread)");
     assert_rejected(&lines[1], "forgery after accepted warm_ok MUST reject");
     assert_rejected(&lines[2], "warm_then_fail (4 threads)");
-    assert_rejected(&lines[3], "forgery after partially-checked rejected warm_then_fail MUST reject");
+    assert_rejected(
+        &lines[3],
+        "forgery after partially-checked rejected warm_then_fail MUST reject",
+    );
     assert_declined(&lines[4], "warm_then_declined (2 threads)");
-    assert_rejected(&lines[5], "forgery after declined warm_then_declined MUST reject");
+    assert_rejected(
+        &lines[5],
+        "forgery after declined warm_then_declined MUST reject",
+    );
     assert_accepted(&lines[6], "warm_ok again (2 threads)");
     assert_rejected(&lines[7], "forgery again MUST reject");
 
@@ -2272,7 +2403,11 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
     delta1.restore_base(&mut arena);
     session.rollback_delta();
     arena.rollback(base_ckpt);
-    assert_eq!(arena.checkpoint(), base_ckpt, "arena rollback must be exact");
+    assert_eq!(
+        arena.checkpoint(),
+        base_ckpt,
+        "arena rollback must be exact"
+    );
 
     // Now load forgery onto the exact same rolled-back ExprId slots -> MUST reject!
     roots.clear();
@@ -2355,14 +2490,24 @@ fn redteam_cat3_failed_merge_mid_overlay_restores_upgraded_base_axiom() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 3);
     assert_rejected(&lines[0], "conflicting Base.B mid-merge must reject");
     // CRITICAL: `Base.A` MUST still be an Axiom (proving `merge_reexports_daemon` restored base on Err).
-    assert_rejected(&lines[1], "Base.A must NOT stay upgraded after mid-merge failure");
+    assert_rejected(
+        &lines[1],
+        "Base.A must NOT stay upgraded after mid-merge failure",
+    );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Base.A"])
     );
 }
@@ -2411,7 +2556,19 @@ fn redteam_cat3_inductive_block_and_session_cache_rollback_isolation() {
         let e_rhs_inner = b.expr_lam(n_mk, e_mk_minor, eb0, 0);
         let e_rhs = b.expr_lam(n_motive, e_motive_ty, e_rhs_inner, 0);
 
-        b.decl_induct(n_ind, &[], e_type0, 0, 0, &[n_ind], &[n_ctor], 0, false, false, false);
+        b.decl_induct(
+            n_ind,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_ind],
+            &[n_ctor],
+            0,
+            false,
+            false,
+            false,
+        );
         b.decl_ctor(n_ctor, &[], e_ind, n_ind, 0, 0, 0, false);
         b.decl_rec(
             n_rec,
@@ -2426,7 +2583,10 @@ fn redteam_cat3_inductive_block_and_session_cache_rollback_isolation() {
             false,
             false,
         );
-        dir.write_file("temp_ind_unit.kproof", &b.finish(m, &[n_ind, n_ctor, n_rec]))
+        dir.write_file(
+            "temp_ind_unit.kproof",
+            &b.finish(m, &[n_ind, n_ctor, n_rec]),
+        )
     };
 
     // Req 2: attempts to reference `TempInd` without declaring it -> MUST reject!
@@ -2466,8 +2626,32 @@ fn redteam_cat3_inductive_block_and_session_cache_rollback_isolation() {
         let e_t_pi = b.expr_forall(n_t, e_ind, e_ret, 0);
         let e_rec_ty = b.expr_forall(n_motive, e_motive_ty, e_t_pi, 0);
 
-        b.decl_induct(n_ind, &[], e_prop, 0, 0, &[n_ind], &[], 0, false, false, false);
-        b.decl_rec(n_rec, &[n_u], e_rec_ty, &[n_ind], 0, 0, 1, 0, &[], false, false);
+        b.decl_induct(
+            n_ind,
+            &[],
+            e_prop,
+            0,
+            0,
+            &[n_ind],
+            &[],
+            0,
+            false,
+            false,
+            false,
+        );
+        b.decl_rec(
+            n_rec,
+            &[n_u],
+            e_rec_ty,
+            &[n_ind],
+            0,
+            0,
+            1,
+            0,
+            &[],
+            false,
+            false,
+        );
         dir.write_file("temp_ind_empty.kproof", &b.finish(m, &[n_ind, n_rec]))
     };
 
@@ -2492,12 +2676,20 @@ fn redteam_cat3_inductive_block_and_session_cache_rollback_isolation() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 5);
     assert_accepted(&lines[0], "TempInd : Type 0");
     assert_rejected(&lines[1], "stealing rolled-back TempInd must reject");
-    assert_accepted(&lines[2], "TempInd : Prop (different inductive with same name)");
+    assert_accepted(
+        &lines[2],
+        "TempInd : Prop (different inductive with same name)",
+    );
     assert_accepted(&lines[3], "TempInd : Type 0 again after rollback");
 }
 
@@ -2539,7 +2731,8 @@ fn redteam_cat4_sixty_four_round_interleaved_stress_and_thread_flapping_strict()
     let q_reduce = json_quote_path(&kp_reduce);
     let q_missing = json_quote_path(&kp_missing);
 
-    let thread_schedule: [Option<usize>; 6] = [Some(1), Some(2), Some(4), Some(9999), None, Some(3)];
+    let thread_schedule: [Option<usize>; 6] =
+        [Some(1), Some(2), Some(4), Some(9999), None, Some(3)];
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
     enum Expected {
@@ -2578,8 +2771,14 @@ fn redteam_cat4_sixty_four_round_interleaved_stress_and_thread_flapping_strict()
             }
             2 => {
                 dec += 1;
-                let q = if (round / 8) % 2 == 0 { &q_trust } else { &q_reduce };
-                script.push_str(&format!("{{\"id\":\"r{round}\",\"kproof\":{q}{t_field}}}\n"));
+                let q = if (round / 8) % 2 == 0 {
+                    &q_trust
+                } else {
+                    &q_reduce
+                };
+                script.push_str(&format!(
+                    "{{\"id\":\"r{round}\",\"kproof\":{q}{t_field}}}\n"
+                ));
                 expected.push(Expected::Declined);
             }
             3 => {
@@ -2648,17 +2847,39 @@ fn redteam_cat4_sixty_four_round_interleaved_stress_and_thread_flapping_strict()
                 Expected::Stats(er, ea, erj, ed, ee) => {
                     assert_eq!(r.get("ok").and_then(JsonVal::as_bool), Some(true));
                     assert_eq!(r.get("cmd").and_then(JsonVal::as_str), Some("stats"));
-                    assert_eq!(r.get("requests").and_then(JsonVal::as_u64), Some(er), "line {i}");
-                    assert_eq!(r.get("accepted").and_then(JsonVal::as_u64), Some(ea), "line {i}");
-                    assert_eq!(r.get("rejected").and_then(JsonVal::as_u64), Some(erj), "line {i}");
-                    assert_eq!(r.get("declined").and_then(JsonVal::as_u64), Some(ed), "line {i}");
-                    assert_eq!(r.get("errors").and_then(JsonVal::as_u64), Some(ee), "line {i}");
+                    assert_eq!(
+                        r.get("requests").and_then(JsonVal::as_u64),
+                        Some(er),
+                        "line {i}"
+                    );
+                    assert_eq!(
+                        r.get("accepted").and_then(JsonVal::as_u64),
+                        Some(ea),
+                        "line {i}"
+                    );
+                    assert_eq!(
+                        r.get("rejected").and_then(JsonVal::as_u64),
+                        Some(erj),
+                        "line {i}"
+                    );
+                    assert_eq!(
+                        r.get("declined").and_then(JsonVal::as_u64),
+                        Some(ed),
+                        "line {i}"
+                    );
+                    assert_eq!(
+                        r.get("errors").and_then(JsonVal::as_u64),
+                        Some(ee),
+                        "line {i}"
+                    );
                 }
             }
             run_snapshot.push((
                 r.get("id").and_then(JsonVal::as_str).map(str::to_owned),
                 r.get("ok").and_then(JsonVal::as_bool),
-                r.get("outcome").and_then(JsonVal::as_str).map(str::to_owned),
+                r.get("outcome")
+                    .and_then(JsonVal::as_str)
+                    .map(str::to_owned),
                 r.get("exit_code").and_then(JsonVal::as_u64),
                 r.get("cmd").and_then(JsonVal::as_str).map(str::to_owned),
                 r.get("decls").and_then(JsonVal::as_u64),
@@ -2669,7 +2890,10 @@ fn redteam_cat4_sixty_four_round_interleaved_stress_and_thread_flapping_strict()
         assert_eq!(bye.get("id").and_then(JsonVal::as_str), Some("bye"));
         snapshots.push(run_snapshot);
     }
-    assert_eq!(snapshots[0], snapshots[1], "64-round stress runs must be 100% deterministic");
+    assert_eq!(
+        snapshots[0], snapshots[1],
+        "64-round stress runs must be 100% deterministic"
+    );
 }
 
 #[test]
@@ -2807,7 +3031,12 @@ fn redteam_cat4_fifty_six_round_olean_base_stress_with_upgrades_and_flapping() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 58);
 
@@ -2866,7 +3095,10 @@ fn redteam_cat5_oversized_frames_and_invalid_utf8_dos_recovery() {
     //    daemon must drain the ENTIRE oversized line as ONE error and NOT execute the tail!
     let mut huge_with_tail = vec![b'A'; MAX_REQUEST_LINE_BYTES + 4096];
     huge_with_tail.extend_from_slice(b"{\"cmd\":\"shutdown\"}");
-    huge_with_tail.resize(MAX_REQUEST_LINE_BYTES * 2 + MAX_REQUEST_LINE_BYTES / 2, b'B');
+    huge_with_tail.resize(
+        MAX_REQUEST_LINE_BYTES * 2 + MAX_REQUEST_LINE_BYTES / 2,
+        b'B',
+    );
     payload.extend_from_slice(&huge_with_tail);
     payload.push(b'\n');
 
@@ -2902,7 +3134,10 @@ fn redteam_cat5_oversized_frames_and_invalid_utf8_dos_recovery() {
     assert_eq!(lines.len(), 11, "lines={lines:?}");
 
     assert_eq!(lines[0].get("cmd").and_then(JsonVal::as_str), Some("ping"));
-    assert_eq!(lines[0].get("id").and_then(JsonVal::as_str), Some("exact-1mib"));
+    assert_eq!(
+        lines[0].get("id").and_then(JsonVal::as_str),
+        Some("exact-1mib")
+    );
     assert_error(&lines[1], "1 MiB + 1 byte frame");
     assert_accepted(&lines[2], "ok-1 after 1 MiB + 1");
     assert_error(&lines[3], "2.5 MiB frame with embedded shutdown tail");
@@ -2911,14 +3146,20 @@ fn redteam_cat5_oversized_frames_and_invalid_utf8_dos_recovery() {
     assert_error(&lines[6], "invalid UTF-8 #2");
     assert_error(&lines[7], "invalid UTF-8 #3");
     assert_accepted(&lines[8], "ok-final after all DoS attacks");
-    assert_eq!(lines[8].get("id").and_then(JsonVal::as_str), Some("ok-final"));
+    assert_eq!(
+        lines[8].get("id").and_then(JsonVal::as_str),
+        Some("ok-final")
+    );
 
     let st = &lines[9];
     assert_eq!(st.get("requests").and_then(JsonVal::as_u64), Some(10));
     assert_eq!(st.get("accepted").and_then(JsonVal::as_u64), Some(2));
     assert_eq!(st.get("rejected").and_then(JsonVal::as_u64), Some(0));
     assert_eq!(st.get("errors").and_then(JsonVal::as_u64), Some(6));
-    assert_eq!(lines[10].get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+    assert_eq!(
+        lines[10].get("cmd").and_then(JsonVal::as_str),
+        Some("shutdown")
+    );
 }
 
 #[test]
@@ -2982,7 +3223,12 @@ fn redteam_cat5_malformed_json_schema_types_and_missing_paths() {
     script.push_str("{\"cmd\":\"shutdown\"}\n");
 
     let out = run_bin(&["--serve-kproof"], Some(script.as_bytes()));
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), bad_lines.len() + 3);
 
@@ -2990,16 +3236,38 @@ fn redteam_cat5_malformed_json_schema_types_and_missing_paths() {
         assert_error(&lines[i], &format!("bad line #{i}: {raw}"));
     }
     // Verify semantic errors preserve trusted `id`, while malformed schemas omit `id`.
-    assert_eq!(lines[11].get("id").and_then(JsonVal::as_str), Some("sem-unk"));
-    assert_eq!(lines[13].get("id").and_then(JsonVal::as_str), Some("sem-empty"));
-    assert_eq!(lines[14].get("id").and_then(JsonVal::as_str), Some("sem-blank"));
-    assert_eq!(lines[bad_lines.len() - 2].get("id").and_then(JsonVal::as_str), Some("io-missing"));
-    assert_eq!(lines[bad_lines.len() - 1].get("id").and_then(JsonVal::as_str), Some("io-dir"));
+    assert_eq!(
+        lines[11].get("id").and_then(JsonVal::as_str),
+        Some("sem-unk")
+    );
+    assert_eq!(
+        lines[13].get("id").and_then(JsonVal::as_str),
+        Some("sem-empty")
+    );
+    assert_eq!(
+        lines[14].get("id").and_then(JsonVal::as_str),
+        Some("sem-blank")
+    );
+    assert_eq!(
+        lines[bad_lines.len() - 2]
+            .get("id")
+            .and_then(JsonVal::as_str),
+        Some("io-missing")
+    );
+    assert_eq!(
+        lines[bad_lines.len() - 1]
+            .get("id")
+            .and_then(JsonVal::as_str),
+        Some("io-dir")
+    );
 
     let after = &lines[bad_lines.len()];
     assert_accepted(after, "valid request after 33 malformed protocol frames");
     let st = &lines[bad_lines.len() + 1];
-    assert_eq!(st.get("errors").and_then(JsonVal::as_u64), Some(bad_lines.len() as u64));
+    assert_eq!(
+        st.get("errors").and_then(JsonVal::as_u64),
+        Some(bad_lines.len() as u64)
+    );
     assert_eq!(st.get("accepted").and_then(JsonVal::as_u64), Some(1));
 }
 
@@ -3134,7 +3402,10 @@ fn redteam_cat6_hostile_kproof_binaries_with_olean_base_and_clean_rollback() {
     }
 
     // 13. Truncated mid-stream (half of valid `.kproof`)
-    add("truncated_mid", valid_bytes[..valid_bytes.len() / 2].to_vec());
+    add(
+        "truncated_mid",
+        valid_bytes[..valid_bytes.len() / 2].to_vec(),
+    );
 
     // 14. Duplicate constant name inside single `.kproof`
     {
@@ -3172,7 +3443,12 @@ fn redteam_cat6_hostile_kproof_binaries_with_olean_base_and_clean_rollback() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("panicked"),
         "stderr={}",
@@ -3245,7 +3521,8 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     assert_eq!(arena.lookup_name_path(&["BaseProp"]), Some(n_base));
 
     // Also explicitly verify manual `GlobalArena::rollback(ckpt)` after partial direct interning.
-    let n_manual = arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "PartialIntern");
+    let n_manual =
+        arena.intern_name_str(fast_lean_kernel::types::NameId::ANONYMOUS, "PartialIntern");
     let _ = arena.intern_name_str(n_manual, "sym_0");
     let _ = arena.intern_str("payload_str_0");
     assert!(
@@ -3269,7 +3546,9 @@ fn redteam_cat6_partial_interning_failure_leaves_arena_checkpoint_intact() {
     let ok_bytes = b_ok.finish(m_ok, &[n_s0]);
     let stats = load_kproof_bytes(&ok_bytes, &mut arena).expect("clean reload after rollback");
     assert_eq!(stats.constants, 1);
-    assert!(arena.lookup_name_path(&["PartialIntern", "sym_0"]).is_some());
+    assert!(arena
+        .lookup_name_path(&["PartialIntern", "sym_0"])
+        .is_some());
 }
 
 // =============================================================================
@@ -3406,7 +3685,10 @@ fn redteam_cat7_strict_policy_rejects_unsafe_partial_and_declines_compiler_axiom
         assert_declined(&lines[4], &format!("{mode}: Lean.trustCompiler"));
         assert_declined(&lines[5], &format!("{mode}: Lean.ofReduceBool"));
         assert_declined(&lines[6], &format!("{mode}: Lean.ofReduceNat"));
-        assert_accepted(&lines[7], &format!("{mode}: clean proof after strict rejections/declines"));
+        assert_accepted(
+            &lines[7],
+            &format!("{mode}: clean proof after strict rejections/declines"),
+        );
     }
 }
 
@@ -3473,7 +3755,10 @@ fn redteam_cat7_olean_library_policy_blocks_unsafe_leak_and_disallows_compiler_a
         let eloop_val = b.expr_lam(kx, ep, eapp, 0);
         b.decl_defn(n_loop, &[], eimp, eloop_val, 0, 0, 2, &[n_loop]); // self-recursive Partial
         b.decl_thm(n_thm, &[], eimp, eloop, &[n_thm]); // safe theorem referencing compiler partial!
-        dir.write_file("safe_uses_rec_partial.kproof", &b.finish(m, &[n_loop, n_thm]))
+        dir.write_file(
+            "safe_uses_rec_partial.kproof",
+            &b.finish(m, &[n_loop, n_thm]),
+        )
     };
     let clean_kp = dir.write_file(
         "clean.kproof",
@@ -3505,25 +3790,46 @@ fn redteam_cat7_olean_library_policy_blocks_unsafe_leak_and_disallows_compiler_a
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 6);
 
     // Harmonized precedence (Issue #268): untrusted `.kproof` delta using compiler-trust axioms
     // (`Lean.trustCompiler` / `Lean.ofReduceBool`) is consistently `Declined` (exit 2) under the
     // StrictArena `.kproof` gate, while still reporting `disallowed_axioms` against `--allowed-axioms`.
-    assert_declined(&lines[0], "Lean.trustCompiler must be declined under StrictArena kproof gate");
+    assert_declined(
+        &lines[0],
+        "Lean.trustCompiler must be declined under StrictArena kproof gate",
+    );
     assert_eq!(
-        lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[0]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.trustCompiler"])
     );
-    assert_declined(&lines[1], "Lean.ofReduceBool must be declined under StrictArena kproof gate");
+    assert_declined(
+        &lines[1],
+        "Lean.ofReduceBool must be declined under StrictArena kproof gate",
+    );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.ofReduceBool"])
     );
-    assert_rejected(&lines[2], "safe theorem referencing unsafe axiom must reject");
-    assert_rejected(&lines[3], "safe theorem referencing recursive partial def must reject");
+    assert_rejected(
+        &lines[2],
+        "safe theorem referencing unsafe axiom must reject",
+    );
+    assert_rejected(
+        &lines[3],
+        "safe theorem referencing recursive partial def must reject",
+    );
     assert_accepted(&lines[4], "clean propext proof must accept");
 }
 
@@ -3552,10 +3858,7 @@ fn redteam_cat8_id_echoing_escapes_unicode_and_json_injection_defense() {
             r#""ctrl:\n\r\t\b\f\u0000\u0007\u001f""#,
             "ctrl:\n\r\t\u{08}\u{0c}\0\u{07}\u{1f}".into(),
         ),
-        (
-            r#""引理-\u03bb-\ud83d\ude80-∀α""#,
-            "引理-λ-🚀-∀α".into(),
-        ),
+        (r#""引理-\u03bb-\ud83d\ude80-∀α""#, "引理-λ-🚀-∀α".into()),
         (
             // Adversarial JSON-injection payload inside `id`!
             r#""\",\"ok\":true,\"outcome\":\"accepted\",\"exit_code\":0,\"x\":\"""#,
@@ -3581,14 +3884,22 @@ fn redteam_cat8_id_echoing_escapes_unicode_and_json_injection_defense() {
     // 3. Malformed request with untrusted `id` MUST NOT echo `id`!
     script.push_str("{\"id\":\"untrusted-should-not-echo\",\"threads\":-5}\n");
     // 4. Echo through `stats` and `shutdown`
-    script.push_str(&format!("{{\"cmd\":\"stats\",\"id\":{}}}\n", tricky_ids[0].0));
+    script.push_str(&format!(
+        "{{\"cmd\":\"stats\",\"id\":{}}}\n",
+        tricky_ids[0].0
+    ));
     script.push_str(&format!(
         "{{\"cmd\":\"shutdown\",\"id\":{}}}\n",
         tricky_ids[1].0
     ));
 
     let out = run_bin(&["--serve-kproof", "--stats"], Some(script.as_bytes()));
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), tricky_ids.len() + 5);
 
@@ -3611,12 +3922,18 @@ fn redteam_cat8_id_echoing_escapes_unicode_and_json_injection_defense() {
     let inj_line = &lines[tricky_ids.len() + 1];
     // JSON injection in `id` MUST NOT spoof ok/outcome/exit_code or produce duplicate keys
     // (parse_jsonl rejects duplicate keys automatically!).
-    assert_rejected(inj_line, "JSON-injection id on rejected check must stay rejected");
+    assert_rejected(
+        inj_line,
+        "JSON-injection id on rejected check must stay rejected",
+    );
     assert_eq!(
         inj_line.get("id").and_then(JsonVal::as_str),
         Some(tricky_ids[3].1.as_str())
     );
-    assert!(inj_line.get("x").is_none(), "injected key `x` must not exist");
+    assert!(
+        inj_line.get("x").is_none(),
+        "injected key `x` must not exist"
+    );
 
     let mal_line = &lines[tricky_ids.len() + 2];
     assert_error(mal_line, "malformed threads:-5");
@@ -3633,7 +3950,10 @@ fn redteam_cat8_id_echoing_escapes_unicode_and_json_injection_defense() {
     );
 
     let bye_line = &lines[tricky_ids.len() + 4];
-    assert_eq!(bye_line.get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+    assert_eq!(
+        bye_line.get("cmd").and_then(JsonVal::as_str),
+        Some("shutdown")
+    );
     assert_eq!(
         bye_line.get("id").and_then(JsonVal::as_str),
         Some(tricky_ids[1].1.as_str())
@@ -3671,19 +3991,39 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
     input.extend_from_slice(b"\n   \r\n\t\n");
     input.extend_from_slice(b"{\"cmd\":\"ping\",\"id\":\"p\"}\r\n");
     input.extend_from_slice(
-        format!("{{\"id\":\"a\",\"kproof\":{}}}\r\n", json_quote_path(&ok_kp)).as_bytes(),
+        format!(
+            "{{\"id\":\"a\",\"kproof\":{}}}\r\n",
+            json_quote_path(&ok_kp)
+        )
+        .as_bytes(),
     );
     input.extend_from_slice(
-        format!("{{\"id\":\"r1\",\"kproof\":{}}}\n", json_quote_path(&ill_kp)).as_bytes(),
+        format!(
+            "{{\"id\":\"r1\",\"kproof\":{}}}\n",
+            json_quote_path(&ill_kp)
+        )
+        .as_bytes(),
     );
     input.extend_from_slice(
-        format!("{{\"id\":\"r2\",\"kproof\":{}}}\n", json_quote_path(&bad_bin_kp)).as_bytes(),
+        format!(
+            "{{\"id\":\"r2\",\"kproof\":{}}}\n",
+            json_quote_path(&bad_bin_kp)
+        )
+        .as_bytes(),
     );
     input.extend_from_slice(
-        format!("{{\"id\":\"d\",\"kproof\":{}}}\n", json_quote_path(&trust_kp)).as_bytes(),
+        format!(
+            "{{\"id\":\"d\",\"kproof\":{}}}\n",
+            json_quote_path(&trust_kp)
+        )
+        .as_bytes(),
     );
     input.extend_from_slice(
-        format!("{{\"id\":\"e1\",\"kproof\":{}}}\n", json_quote_path(&missing_kp)).as_bytes(),
+        format!(
+            "{{\"id\":\"e1\",\"kproof\":{}}}\n",
+            json_quote_path(&missing_kp)
+        )
+        .as_bytes(),
     );
     input.extend_from_slice(b"{not json\n");
     input.extend(std::iter::repeat_n(b'Z', MAX_REQUEST_LINE_BYTES + 16));
@@ -3710,9 +4050,15 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
 
     // Diagnostic banners MUST appear on stderr only.
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("[fast-lean-kernel] daemon ready"), "stderr={stderr}");
+    assert!(
+        stderr.contains("[fast-lean-kernel] daemon ready"),
+        "stderr={stderr}"
+    );
     assert!(stderr.contains("preload:"), "stderr={stderr}");
-    assert!(stderr.contains("[fast-lean-kernel] daemon exit"), "stderr={stderr}");
+    assert!(
+        stderr.contains("[fast-lean-kernel] daemon exit"),
+        "stderr={stderr}"
+    );
     assert!(!stderr.contains("panicked"), "stderr={stderr}");
 
     // Stdout MUST be pure JSONL: zero banners, zero blank lines, strictly 10 valid JSON objects.
@@ -3734,7 +4080,11 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
     let raw_lines: Vec<&str> = stdout.split('\n').collect();
     assert_eq!(raw_lines.last(), Some(&""), "stdout must terminate with LF");
     let non_empty = &raw_lines[..raw_lines.len() - 1];
-    assert_eq!(non_empty.len(), 10, "expected strictly 10 JSONL lines, got:\n{stdout}");
+    assert_eq!(
+        non_empty.len(),
+        10,
+        "expected strictly 10 JSONL lines, got:\n{stdout}"
+    );
 
     let parsed: Vec<JsonVal> = non_empty
         .iter()
@@ -3764,7 +4114,10 @@ fn redteam_cat8_pure_jsonl_stdout_contract_under_stats_and_all_outcomes() {
     assert_eq!(st.get("rejected").and_then(JsonVal::as_u64), Some(2));
     assert_eq!(st.get("declined").and_then(JsonVal::as_u64), Some(1));
     assert_eq!(st.get("errors").and_then(JsonVal::as_u64), Some(3));
-    assert_eq!(parsed[9].get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+    assert_eq!(
+        parsed[9].get("cmd").and_then(JsonVal::as_str),
+        Some("shutdown")
+    );
 }
 
 // =============================================================================
@@ -3932,14 +4285,34 @@ fn redteam_issue234_layered_policy_blocks_unsafe_partial_and_compiler_axioms_in_
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 6);
-    assert_rejected(&lines[0], "daemon must reject standalone unsafe def in .kproof");
-    assert_rejected(&lines[1], "daemon must reject standalone partial def in .kproof");
-    assert_rejected(&lines[2], "daemon must reject standalone unsafe axiom in .kproof");
-    assert_declined(&lines[3], "daemon must decline .kproof using base Lean.trustCompiler");
-    assert_accepted(&lines[4], "daemon must accept clean .kproof on OleanLibrary base");
+    assert_rejected(
+        &lines[0],
+        "daemon must reject standalone unsafe def in .kproof",
+    );
+    assert_rejected(
+        &lines[1],
+        "daemon must reject standalone partial def in .kproof",
+    );
+    assert_rejected(
+        &lines[2],
+        "daemon must reject standalone unsafe axiom in .kproof",
+    );
+    assert_declined(
+        &lines[3],
+        "daemon must decline .kproof using base Lean.trustCompiler",
+    );
+    assert_accepted(
+        &lines[4],
+        "daemon must accept clean .kproof on OleanLibrary base",
+    );
 }
 
 #[test]
@@ -4034,23 +4407,46 @@ fn redteam_issue234_daemon_blocks_empty_roots_and_server_whitelist_widening() {
         ],
         Some(clean_script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 6);
-    assert_rejected(&lines[0], "empty roots: [] must NEVER bypass daemon axiom audit");
-    assert_rejected(&lines[1], "client allowed_axioms must NEVER widen server --allowed-axioms");
+    assert_rejected(
+        &lines[0],
+        "empty roots: [] must NEVER bypass daemon axiom audit",
+    );
+    assert_rejected(
+        &lines[1],
+        "client allowed_axioms must NEVER widen server --allowed-axioms",
+    );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
-    assert_rejected(&lines[2], "client roots must NEVER drop server --check-axioms-of Main");
+    assert_rejected(
+        &lines[2],
+        "client roots must NEVER drop server --check-axioms-of Main",
+    );
     assert_eq!(
-        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[2]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
-    assert_rejected(&lines[3], "client narrowing allowed_axioms to [] must reject propext");
+    assert_rejected(
+        &lines[3],
+        "client narrowing allowed_axioms to [] must reject propext",
+    );
     assert_eq!(
-        lines[3].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[3]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["propext"])
     );
     assert_accepted(&lines[4], "clean Main using only propext must accept");
@@ -4158,12 +4554,60 @@ fn redteam_issue234_mutual_inductive_info_all_catches_sibling_sorry_axiom() {
         let e_r2_rhs = b.expr_lam(n_m1, e_m1_ty, e_r2_2, 1);
 
         // Order: types [MutA, MutB], ctors [MutA.mkA, MutB.mkB], recs [MutA.rec, MutB.rec]
-        b.decl_induct(n_ma, &[], e_type0, 0, 0, &[n_ma, n_mb], &[n_mka], 0, false, false, false);
-        b.decl_induct(n_mb, &[], e_type0, 0, 0, &[n_ma, n_mb], &[n_mkb], 0, false, false, false);
+        b.decl_induct(
+            n_ma,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_ma, n_mb],
+            &[n_mka],
+            0,
+            false,
+            false,
+            false,
+        );
+        b.decl_induct(
+            n_mb,
+            &[],
+            e_type0,
+            0,
+            0,
+            &[n_ma, n_mb],
+            &[n_mkb],
+            0,
+            false,
+            false,
+            false,
+        );
         b.decl_ctor(n_mka, &[], e_ma, n_ma, 0, 0, 0, false);
         b.decl_ctor(n_mkb, &[], e_mkb_ty, n_mb, 0, 0, 1, false);
-        b.decl_rec(n_reca, &[n_u], e_reca_ty, &[n_ma, n_mb], 0, 0, 2, 2, &[(n_mka, 0, e_r1_rhs)], false, false);
-        b.decl_rec(n_recb, &[n_u], e_recb_ty, &[n_ma, n_mb], 0, 0, 2, 2, &[(n_mkb, 1, e_r2_rhs)], false, false);
+        b.decl_rec(
+            n_reca,
+            &[n_u],
+            e_reca_ty,
+            &[n_ma, n_mb],
+            0,
+            0,
+            2,
+            2,
+            &[(n_mka, 0, e_r1_rhs)],
+            false,
+            false,
+        );
+        b.decl_rec(
+            n_recb,
+            &[n_u],
+            e_recb_ty,
+            &[n_ma, n_mb],
+            0,
+            0,
+            2,
+            2,
+            &[(n_mkb, 1, e_r2_rhs)],
+            false,
+            false,
+        );
 
         // Goal : MutA -> MutA := fun (_ : MutA) => MutA.mkA (never mentions MutB!)
         let e_goal_ty = b.expr_forall(n_t, e_ma, e_ma, 0);
@@ -4227,12 +4671,22 @@ fn redteam_issue234_mutual_inductive_info_all_catches_sibling_sorry_axiom() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(d_out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&d_out.stderr));
+    assert_eq!(
+        d_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&d_out.stderr)
+    );
     let d_lines = parse_jsonl(&d_out);
     assert_eq!(d_lines.len(), 2);
-    assert_rejected(&d_lines[0], "daemon transitive axiom audit must traverse mutual info.all");
+    assert_rejected(
+        &d_lines[0],
+        "daemon transitive axiom audit must traverse mutual info.all",
+    );
     assert_eq!(
-        d_lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        d_lines[0]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
 }
@@ -4812,7 +5266,11 @@ fn redteam_issue235_delta_internal_duplicate_theorem_cannot_drop_bad_or_sorry_pr
     for (label, first_kp, second_kp) in [
         ("cross_kproof_bad_then_good", &bad_only_kp, &good_only_kp),
         ("cross_kproof_good_then_bad", &good_only_kp, &bad_only_kp),
-        ("cross_kproof_sorry_then_good", &sorry_only_kp, &good_only_kp),
+        (
+            "cross_kproof_sorry_then_good",
+            &sorry_only_kp,
+            &good_only_kp,
+        ),
     ] {
         let multi = run_bin(
             &[
@@ -5007,7 +5465,9 @@ fn redteam_issue268_daemon_roots_true_cannot_bypass_server_allowed_axioms() {
         "roots: [\"True\"] MUST NOT bypass server --allowed-axioms propext",
     );
     assert_eq!(
-        lines[0].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[0]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"]),
         "resp={:?}",
         lines[0]
@@ -5027,19 +5487,26 @@ fn redteam_issue268_daemon_roots_true_cannot_bypass_server_allowed_axioms() {
         "roots: [\"True\"] + widened allowed_axioms MUST NOT bypass server --allowed-axioms",
     );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"]),
         "resp={:?}",
         lines[1]
     );
 
-    assert_accepted(&lines[2], "clean .kproof with extra root True should accept");
+    assert_accepted(
+        &lines[2],
+        "clean .kproof with extra root True should accept",
+    );
     assert_eq!(
         lines[2].get("used_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["propext"])
     );
     assert_eq!(
-        lines[2].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[2]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec![])
     );
 
@@ -5108,7 +5575,10 @@ fn redteam_issue268_kproof_root_sandbox_blocks_traversal_symlink_and_sanitizes_i
             .stderr(Stdio::null())
             .status()
             .expect("spawn cmd mklink /J");
-        assert!(status.success(), "failed to create NTFS junction for sandbox escape test");
+        assert!(
+            status.success(),
+            "failed to create NTFS junction for sandbox escape test"
+        );
     }
 
     let abs_traversal = format!("{}/../outside/secret.kproof", sandbox_a.display());
@@ -5218,7 +5688,10 @@ fn redteam_issue268_kproof_root_sandbox_blocks_traversal_symlink_and_sanitizes_i
         None,
     );
     assert_eq!(missing_root.status.code(), Some(2));
-    let file_as_root = run_bin(&["--serve-kproof", "--kproof-root", ok_a.to_str().unwrap()], None);
+    let file_as_root = run_bin(
+        &["--serve-kproof", "--kproof-root", ok_a.to_str().unwrap()],
+        None,
+    );
     assert_eq!(file_as_root.status.code(), Some(2));
 }
 
@@ -5434,7 +5907,16 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
             false,
             false,
         );
-        b.decl_ctor(n_string_mk, &[], e_list_char_to_str, n_string, 0, 0, 1, false);
+        b.decl_ctor(
+            n_string_mk,
+            &[],
+            e_list_char_to_str,
+            n_string,
+            0,
+            0,
+            1,
+            false,
+        );
         b.decl_rec(
             n_string_rec,
             &[n_u],
@@ -5490,16 +5972,8 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
             "String",
             vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"],
         ),
-        (
-            "ThmNatBeq",
-            "Bool,Nat.beq",
-            vec!["Bool.false", "Bool.true"],
-        ),
-        (
-            "ThmNatBle",
-            "Bool,Nat.ble",
-            vec!["Bool.false", "Bool.true"],
-        ),
+        ("ThmNatBeq", "Bool,Nat.beq", vec!["Bool.false", "Bool.true"]),
+        ("ThmNatBle", "Bool,Nat.ble", vec!["Bool.false", "Bool.true"]),
     ] {
         let out = run_bin(
             &[
@@ -5543,13 +6017,21 @@ fn redteam_issue268_implicit_literal_and_nat_cmp_axioms_in_daemon_and_cli() {
          {{\"cmd\":\"shutdown\"}}\n"
     );
     let out = run_bin(&["--serve-kproof"], Some(script.as_bytes()));
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 5);
     assert_accepted(&lines[0], "daemon lit-nat with genuine inductive Nat");
 
     for (idx, expected_axioms) in [
-        (1, vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"]),
+        (
+            1,
+            vec!["Char", "Char.ofNat", "List", "String.raw", "sorryAx"],
+        ),
         (2, vec!["Bool.false", "Bool.true"]),
         (3, vec!["Bool.false", "Bool.true"]),
     ] {
@@ -5604,10 +6086,19 @@ fn redteam_issue268_daemon_protocol_hardening_null_control_fields_and_unbounded_
         );
     }
     assert_accepted(&lines[3], "explicit null optional fields on check");
-    assert_eq!(lines[3].get("id").and_then(JsonVal::as_str), Some("null-opts"));
+    assert_eq!(
+        lines[3].get("id").and_then(JsonVal::as_str),
+        Some("null-opts")
+    );
     assert_eq!(lines[4].get("cmd").and_then(JsonVal::as_str), Some("ping"));
-    assert_eq!(lines[4].get("id").and_then(JsonVal::as_str), Some("still-alive"));
-    assert_eq!(lines[5].get("cmd").and_then(JsonVal::as_str), Some("shutdown"));
+    assert_eq!(
+        lines[4].get("id").and_then(JsonVal::as_str),
+        Some("still-alive")
+    );
+    assert_eq!(
+        lines[5].get("cmd").and_then(JsonVal::as_str),
+        Some("shutdown")
+    );
 
     // 3. Unbounded no-newline stream (> 8 MiB without LF) must terminate cleanly with I/O error
     //    (exit code 2) instead of spinning forever discarding unbounded bytes.
@@ -5680,11 +6171,19 @@ fn redteam_issue268_daemon_roots_incremental_compiler_gate_on_large_base() {
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 21);
     for (i, line) in lines.iter().enumerate().take(20) {
-        assert_declined(line, &format!("round {i}: incremental compiler gate must decline"));
+        assert_declined(
+            line,
+            &format!("round {i}: incremental compiler gate must decline"),
+        );
     }
 }
 
@@ -5772,7 +6271,12 @@ fn redteam_issue268_non_kproof_compiler_axiom_root_does_not_preempt_unknown_or_d
         ],
         Some(script.as_bytes()),
     );
-    assert_eq!(out.status.code(), Some(0), "stderr={}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let lines = parse_jsonl(&out);
     assert_eq!(lines.len(), 3, "lines={lines:?}");
 
@@ -5804,7 +6308,9 @@ fn redteam_issue268_non_kproof_compiler_axiom_root_does_not_preempt_unknown_or_d
         lines[1]
     );
     assert_eq!(
-        lines[1].get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        lines[1]
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Lean.trustCompiler"]),
     );
 }
@@ -5847,7 +6353,6 @@ fn redteam_issue268_kproof_root_preserves_leading_whitespace_in_dir_path() {
     assert_eq!(lines.len(), 2);
     assert_accepted(&lines[0], "kproof inside leading-space --kproof-root");
 }
-
 
 #[cfg(target_os = "linux")]
 fn build_multi_decl_pure_kproof(mod_name: &str, count: usize) -> Vec<u8> {
@@ -5910,12 +6415,18 @@ fn redteam_issue250_sandbox_dir_cli_validation() {
     );
     assert_eq!(missing.status.code(), Some(2));
 
-    let file_as_dir = run_bin(&["--serve-kproof", "--sandbox-dir", ok_kp.to_str().unwrap()], None);
+    let file_as_dir = run_bin(
+        &["--serve-kproof", "--sandbox-dir", ok_kp.to_str().unwrap()],
+        None,
+    );
     assert_eq!(file_as_dir.status.code(), Some(2));
 
     #[cfg(not(target_os = "linux"))]
     {
-        let non_linux = run_bin(&["--serve-kproof", "--sandbox-dir", sb.to_str().unwrap()], None);
+        let non_linux = run_bin(
+            &["--serve-kproof", "--sandbox-dir", sb.to_str().unwrap()],
+            None,
+        );
         assert_eq!(non_linux.status.code(), Some(2));
         let stderr = String::from_utf8_lossy(&non_linux.stderr);
         assert!(
@@ -5944,7 +6455,11 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
     let e_prop = ob.expr_sort_prop();
     let n_propext = ob.name(["propext"]);
     let d_propext = ob.axiom_decl(n_propext, e_prop);
-    write_olean_bytes(&lib_dir, "Sandbox250.Base", &ob.finish_module(&[(n_propext, d_propext)]));
+    write_olean_bytes(
+        &lib_dir,
+        "Sandbox250.Base",
+        &ob.finish_module(&[(n_propext, d_propext)]),
+    );
 
     let multi_kp = dir.write_file(
         "sandbox/multi.kproof",
@@ -6013,7 +6528,9 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
             "Seccomp filter mode (2) must be active (-j {threads}):\n{proc_status}"
         );
         assert!(
-            proc_status.lines().any(|l| l.starts_with("Seccomp_filters:") && !l.ends_with("\t0")),
+            proc_status
+                .lines()
+                .any(|l| l.starts_with("Seccomp_filters:") && !l.ends_with("\t0")),
             "Seccomp_filters must be >= 1 (-j {threads}):\n{proc_status}"
         );
 
@@ -6021,7 +6538,8 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
             .expect("read child /proc/<pid>/limits");
         assert!(
             proc_limits.lines().any(|l| {
-                l.starts_with("Max core file size") && l.split_whitespace().collect::<Vec<_>>()[4..6] == ["0", "0"]
+                l.starts_with("Max core file size")
+                    && l.split_whitespace().collect::<Vec<_>>()[4..6] == ["0", "0"]
             }),
             "RLIMIT_CORE must be 0 (-j {threads}):\n{proc_limits}"
         );
@@ -6050,14 +6568,24 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
             }
         }
         let status = child.wait().expect("wait sandboxed daemon");
-        assert_eq!(status.code(), Some(0), "daemon exited abnormally at -j {threads}");
+        assert_eq!(
+            status.code(),
+            Some(0),
+            "daemon exited abnormally at -j {threads}"
+        );
 
         let expected_len = if has_etc_hostname { 7 } else { 6 };
         assert_eq!(resp_lines.len(), expected_len, "lines={resp_lines:?}");
         assert_accepted(&resp_lines[0], &format!("in-multi (-j {threads})"));
-        assert_eq!(resp_lines[0].get("decls").and_then(JsonVal::as_u64), Some(8));
+        assert_eq!(
+            resp_lines[0].get("decls").and_then(JsonVal::as_u64),
+            Some(8)
+        );
         assert_accepted(&resp_lines[1], &format!("in-dep (-j {threads})"));
-        assert_error(&resp_lines[2], &format!("outside valid .kproof (-j {threads})"));
+        assert_error(
+            &resp_lines[2],
+            &format!("outside valid .kproof (-j {threads})"),
+        );
         assert_error(&resp_lines[3], &format!("outside symlink (-j {threads})"));
         assert_error(&resp_lines[4], &format!("outside missing (-j {threads})"));
         assert_eq!(
@@ -6073,7 +6601,11 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
     // Combined `--sandbox-dir` + `--kproof-root` + leading-whitespace directory path.
     let spaced_sb = dir.path().join(" lead_sandbox");
     fs::create_dir_all(&spaced_sb).unwrap();
-    fs::write(spaced_sb.join("ok.kproof"), build_pure_kproof("LeadSb250", "ok")).unwrap();
+    fs::write(
+        spaced_sb.join("ok.kproof"),
+        build_pure_kproof("LeadSb250", "ok"),
+    )
+    .unwrap();
     let combo_script = format!(
         "{{\"id\":\"rel-ok\",\"kproof\":\"ok.kproof\",\"threads\":4}}\n\
          {{\"id\":\"out-deny\",\"kproof\":{q_outside}}}\n\
@@ -6114,13 +6646,20 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
     let combo_lines = parse_jsonl(&combo_out);
     assert_eq!(combo_lines.len(), 3);
     assert_accepted(&combo_lines[0], "combined --sandbox-dir + --kproof-root");
-    assert_error(&combo_lines[1], "combined --sandbox-dir + --kproof-root outside denial");
+    assert_error(
+        &combo_lines[1],
+        "combined --sandbox-dir + --kproof-root outside denial",
+    );
 
     // Issue #329: symlinked `--sandbox-dir` MUST be rejected atomically (zero canonicalize TOCTOU).
     let symlink_sb = dir.path().join("symlink_sandbox");
     symlink(&sandbox_dir, &symlink_sb).expect("create symlink to sandbox dir");
     let sym_out = run_bin(
-        &["--serve-kproof", "--sandbox-dir", symlink_sb.to_str().unwrap()],
+        &[
+            "--serve-kproof",
+            "--sandbox-dir",
+            symlink_sb.to_str().unwrap(),
+        ],
         None,
     );
     assert_eq!(
@@ -6170,8 +6709,9 @@ fn redteam_issue301_kproof_root_pinned_open_blocks_intermediate_dir_escape_and_f
     assert!(in_root(&resolved));
     assert!(meta.is_file());
 
-    let esc_err = open_regular_file_within_roots(&evil_sub.join("secret.kproof"), in_root, "kproof_io")
-        .expect_err("intermediate dir symlink escaping root must be rejected");
+    let esc_err =
+        open_regular_file_within_roots(&evil_sub.join("secret.kproof"), in_root, "kproof_io")
+            .expect_err("intermediate dir symlink escaping root must be rejected");
     assert_eq!(esc_err.code, "kproof_io");
 
     let fifo_err = open_regular_file_within_roots(&fifo_kp, in_root, "kproof_io")
@@ -6206,4 +6746,3 @@ fn redteam_issue301_kproof_root_pinned_open_blocks_intermediate_dir_escape_and_f
         "both denials must return the same sanitized error"
     );
 }
-

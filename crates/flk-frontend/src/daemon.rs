@@ -658,7 +658,8 @@ mod tests {
     #[test]
     fn issue322_memchr_string_parsing_and_response_escaping() {
         // UTF-8 + escapes + surrogate pair in `id` and `kproof`, plus escaped response fields.
-        let input = "{\"id\":\"req\\n\\\"1\\u0007\\uD83D\\uDE00\",\"kproof\":\"dir/测试\\\\a.kproof\"}\n";
+        let input =
+            "{\"id\":\"req\\n\\\"1\\u0007\\uD83D\\uDE00\",\"kproof\":\"dir/测试\\\\a.kproof\"}\n";
         let mut out = Vec::new();
         struct EscBackend;
         impl DaemonBackend for EscBackend {
@@ -680,13 +681,28 @@ mod tests {
         let mut backend = EscBackend;
         let summary =
             serve_stdio(Cursor::new(input.as_bytes()), &mut out, &mut backend).expect("serve");
-        assert_eq!((summary.requests, summary.rejected, summary.errors), (1, 1, 0));
+        assert_eq!(
+            (summary.requests, summary.rejected, summary.errors),
+            (1, 1, 0)
+        );
         let text = String::from_utf8(out).unwrap();
         assert!(text.ends_with('\n'));
-        assert!(text.contains("\"used_axioms\":[\"propext\",\"bad\\\"ax\\\\n\"]"), "{text}");
-        assert!(text.contains("\"disallowed_axioms\":[\"ax\\b\\f\\u0001\"]"), "{text}");
-        assert!(text.contains("\"error\":\"line1\\n\\\"quoted\\\"\\t\\\\end\""), "{text}");
-        assert!(text.contains("\"id\":\"req\\n\\\"1\\u0007\u{1F600}\""), "{text}");
+        assert!(
+            text.contains("\"used_axioms\":[\"propext\",\"bad\\\"ax\\\\n\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"disallowed_axioms\":[\"ax\\b\\f\\u0001\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"error\":\"line1\\n\\\"quoted\\\"\\t\\\\end\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"id\":\"req\\n\\\"1\\u0007\u{1F600}\""),
+            "{text}"
+        );
 
         // Unescaped control character inside string must still be rejected.
         let mut out_bad = Vec::new();

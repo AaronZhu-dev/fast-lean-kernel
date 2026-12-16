@@ -168,7 +168,14 @@ impl Check<'_> {
         Ok(yes)
     }
 
-    fn eq_binders(&mut self, mut d: V, mut s: Scope, mut e: V, mut t: Scope, is_pi: bool) -> R<bool> {
+    fn eq_binders(
+        &mut self,
+        mut d: V,
+        mut s: Scope,
+        mut e: V,
+        mut t: Scope,
+        is_pi: bool,
+    ) -> R<bool> {
         loop {
             if !self.eq(d, e)? {
                 return Ok(false);
@@ -405,9 +412,7 @@ impl Check<'_> {
         }
         match (self.node(self.head(x)), self.node(self.head(y))) {
             (Val::Const(nx, _), Val::Const(ny, _))
-                if nx != ny
-                    && self.p.ctor(nx).is_some()
-                    && self.p.ctor(ny).is_some() =>
+                if nx != ny && self.p.ctor(nx).is_some() && self.p.ctor(ny).is_some() =>
             {
                 return 0;
             }
@@ -571,7 +576,12 @@ impl Check<'_> {
         let mut prev_b: V = 0;
 
         loop {
-            if a == b || path_buf[..path_len].iter().rev().any(|&(l, r)| l == b || r == a) {
+            if a == b
+                || path_buf[..path_len]
+                    .iter()
+                    .rev()
+                    .any(|&(l, r)| l == b || r == a)
+            {
                 return Ok(true);
             }
             match (self.node(a), self.node(b)) {
@@ -762,7 +772,10 @@ impl Check<'_> {
                         true
                     } else if ha.is_some()
                         && hb.is_some()
-                        && matches!((self.node(a), self.node(b)), (Val::Const(_, 0), Val::Const(_, 0)))
+                        && matches!(
+                            (self.node(a), self.node(b)),
+                            (Val::Const(_, 0), Val::Const(_, 0))
+                        )
                     {
                         let t = self.known_type(a)?;
                         matches!(self.node(self.head(t)), Val::Const(k, _) if self.structure(k).is_some())
@@ -1105,7 +1118,12 @@ impl Check<'_> {
 
         loop {
             if matches!(stage, SpecStage::Start) {
-                if a == b || path_buf[..path_len].iter().rev().any(|&(l, r)| l == b || r == a) {
+                if a == b
+                    || path_buf[..path_len]
+                        .iter()
+                        .rev()
+                        .any(|&(l, r)| l == b || r == a)
+                {
                     return Ok(EqDrive::Deliver(true));
                 }
                 match (self.node(a), self.node(b)) {
@@ -1906,11 +1924,11 @@ mod tests {
     use crate::compute::SharedNaturals;
     use crate::nat::Primitives;
     use crate::source::OwnedProgram;
-    use crate::CheckPolicy;
     use crate::types::{
         BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
         RecursorRule,
     };
+    use crate::CheckPolicy;
 
     fn mk_wrap_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId, NameId) {
         let mut a = GlobalArena::new();
@@ -1990,7 +2008,11 @@ mod tests {
                 num_indices: 0,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nmk, nfields: 1, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: nmk,
+                    nfields: 1,
+                    rhs,
+                }]),
                 k: false,
                 is_unsafe: false,
             }],
@@ -2003,10 +2025,30 @@ mod tests {
         let eb = a.intern_const(nb, &[]);
         let ty_wa = a.intern_app(cw, ea);
         let ty_wb = a.intern_app(cw, eb);
-        a.push_decl(Decl::Axiom { name: na, level_params: Box::new([]), ty: type0, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nb, level_params: Box::new([]), ty: type0, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nwa, level_params: Box::new([]), ty: ty_wa, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nwb, level_params: Box::new([]), ty: ty_wb, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: na,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nb,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nwa,
+            level_params: Box::new([]),
+            ty: ty_wa,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nwb,
+            level_params: Box::new([]),
+            ty: ty_wb,
+            is_unsafe: false,
+        });
         a.finalize_readonly();
         (a, nw, nmk, na, nb, nwa, nwb)
     }

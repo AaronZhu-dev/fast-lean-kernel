@@ -338,11 +338,13 @@ fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_
         .unwrap();
 
         let search = OleanSearchPath::new([&d.0]);
-        let (a_serial, _) = load_module_closure(&search, &["ModB"], LoadOptions::default()).unwrap();
+        let (a_serial, _) =
+            load_module_closure(&search, &["ModB"], LoadOptions::default()).unwrap();
         let (a_par, _) =
             load_module_closure_parallel(&search, &["ModB"], LoadOptions::default(), 4).unwrap();
         let (a_priv, _) =
-            load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 4).unwrap();
+            load_module_closure_with_private(&search, &["ModB"], LoadOptions::default(), 4)
+                .unwrap();
 
         for (loader, arena) in [
             ("serial", &a_serial),
@@ -392,7 +394,9 @@ fn issue235_duplicate_theorem_with_distinct_proof_body_must_be_rejected_in_both_
 
         let search = OleanSearchPath::new([&d.0]);
         for arena in [
-            load_module_closure(&search, &["ModB"], LoadOptions::default()).unwrap().0,
+            load_module_closure(&search, &["ModB"], LoadOptions::default())
+                .unwrap()
+                .0,
             load_module_closure_parallel(&search, &["ModB"], LoadOptions::default(), 4)
                 .unwrap()
                 .0,
@@ -448,8 +452,14 @@ fn issue269_load_olean_into_arena_preserves_arena_id_and_rolls_back() {
     let snap_decls = format!("{:?}", arena.decls);
     let err = load_olean_into_arena(&dup_mod.0, &mut arena).unwrap_err();
     assert_eq!(err.code, "olean_format", "{err:?}");
-    assert_eq!(arena.names, snap_names, "failed load_olean_into_arena leaked names");
-    assert_eq!(arena.expr_hot, snap_exprs, "failed load_olean_into_arena leaked exprs");
+    assert_eq!(
+        arena.names, snap_names,
+        "failed load_olean_into_arena leaked names"
+    );
+    assert_eq!(
+        arena.expr_hot, snap_exprs,
+        "failed load_olean_into_arena leaked exprs"
+    );
     assert_eq!(
         format!("{:?}", arena.decls),
         snap_decls,
@@ -474,7 +484,10 @@ fn issue269_deep_module_component_name_no_stack_overflow() {
             )
         })
         .expect("spawn thread");
-    let err = handle.join().expect("thread must not overflow stack").unwrap_err();
+    let err = handle
+        .join()
+        .expect("thread must not overflow stack")
+        .unwrap_err();
     assert_eq!(err.code, "olean_missing_module", "{err:?}");
 }
 

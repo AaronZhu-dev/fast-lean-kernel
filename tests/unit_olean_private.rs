@@ -526,11 +526,13 @@ fn directory_cache_still_blocks_leaf_and_subdir_symlink_escapes() {
     // Escaping `.olean.private` sidecar inside an already-cached valid parent directory.
     let outside_priv = outside.0.join("evil.olean.private");
     fs::write(&outside_priv, empty(2, 0x40000).0).unwrap();
-    std::os::unix::fs::symlink(&outside_priv, root2.0.join("Sub").join("GoodC.olean.private"))
-        .unwrap();
-    let err =
-        load_module_closure_with_private(&search, &["Sub.GoodC"], LoadOptions::default(), 4)
-            .unwrap_err();
+    std::os::unix::fs::symlink(
+        &outside_priv,
+        root2.0.join("Sub").join("GoodC.olean.private"),
+    )
+    .unwrap();
+    let err = load_module_closure_with_private(&search, &["Sub.GoodC"], LoadOptions::default(), 4)
+        .unwrap_err();
     assert_eq!(err.code, "olean_path_escape", "{err}");
 }
 
@@ -828,12 +830,7 @@ fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
     // PubDep: `axiom PubDep.P : Prop`
     write_module_file(&dir.0, "PubDep", "olean", &simple_module(&[], "PubDep.P"));
     // PrivDep: `axiom PrivDep.Q : Prop` (imported ONLY via `private import`!)
-    write_module_file(
-        &dir.0,
-        "PrivDep",
-        "olean",
-        &simple_module(&[], "PrivDep.Q"),
-    );
+    write_module_file(&dir.0, "PrivDep", "olean", &simple_module(&[], "PrivDep.Q"));
 
     // Main.olean (public): imports ["PubDep"], declares stub `axiom Main.thm : PubDep.P -> PubDep.P`.
     let (pub_bytes, n_thm_pub, ty_imp_pub, ax_thm_pub, n_pub_p_pub) = {
@@ -920,9 +917,7 @@ fn issue235_private_import_with_cross_region_pointers_to_public_and_server() {
     let (_, lazy_sum) =
         load_closure_lazy_with_two_phase_hooks(&search, &["Main"], &opts, 2, |a, stage| {
             let out = match stage {
-                LazyWaveStage::Durable(d) => {
-                    session.verify_wave_durable(a, d.wave_decl_start)
-                }
+                LazyWaveStage::Durable(d) => session.verify_wave_durable(a, d.wave_decl_start),
                 LazyWaveStage::Theorems(t) => session.verify_wave_theorems_with_extras(
                     a,
                     t.wave_decl_start,
@@ -1209,7 +1204,9 @@ fn issue269_lazy_demoted_theorem_all_preserved_and_same_wave_axiom_stubs_order_i
         assert_eq!(err1.code, "olean_duplicate_constant", "{err1:?}");
         let err2 =
             load_closure_lazy_with_two_phase_hooks(&search, &["ModB"], &opts, 1, |_, _| Ok(()))
-                .expect_err("two-phase axiom matching demoted theorem with all != [name] must reject");
+                .expect_err(
+                    "two-phase axiom matching demoted theorem with all != [name] must reject",
+                );
         assert_eq!(err2.code, "olean_duplicate_constant", "{err2:?}");
     }
 
@@ -1404,7 +1401,10 @@ fn issue269_private_sidecar_toctou_rejected_instead_of_silent_downgrade() {
                 },
             )
             .expect_err("deleting .olean.private after discovery must not silently downgrade");
-            assert_eq!(err.code, "olean_changed_since_discovery", "t={threads}: {err:?}");
+            assert_eq!(
+                err.code, "olean_changed_since_discovery",
+                "t={threads}: {err:?}"
+            );
         }
     }
 
@@ -1539,13 +1539,9 @@ fn issue301_oversized_sidecars_rejected_with_olean_format() {
         f.set_len(DEFAULT_MAX_OLEAN_FILE_BYTES + 1).unwrap();
         drop(f);
 
-        let eager_err = load_module_closure_with_private(
-            &search,
-            &["BigSidecar"],
-            LoadOptions::default(),
-            1,
-        )
-        .expect_err("oversized sidecar must be rejected by eager loader");
+        let eager_err =
+            load_module_closure_with_private(&search, &["BigSidecar"], LoadOptions::default(), 1)
+                .expect_err("oversized sidecar must be rejected by eager loader");
         assert_eq!(
             eager_err.code, "olean_format",
             "expected olean_format for oversized {ext}, got {eager_err:?}"
@@ -1634,9 +1630,9 @@ fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
     assert!(priv_digests
         .iter()
         .any(|d| d.kind == "olean" && d.sha256 == pub_sha && d.bytes == pub_bytes.len() as u64));
-    assert!(priv_digests.iter().any(
-        |d| d.kind == "olean_private" && d.sha256 == priv_sha && d.bytes == priv_bytes.len() as u64
-    ));
+    assert!(priv_digests.iter().any(|d| d.kind == "olean_private"
+        && d.sha256 == priv_sha
+        && d.bytes == priv_bytes.len() as u64));
 
     // 3. Lazy loader with digests + wrap-around thread count (usize::MAX / 4 + 1).
     let wrap_threads = usize::MAX / 4 + 1;
@@ -1669,4 +1665,3 @@ fn issue301_zero_toctou_digests_and_extreme_threads_in_olean_loaders() {
         .iter()
         .any(|d| d.kind == "olean_private" && d.sha256 == priv_sha));
 }
-

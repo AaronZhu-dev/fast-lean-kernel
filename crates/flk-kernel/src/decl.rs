@@ -3,11 +3,11 @@
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
 use crate::readback::format_name;
 use crate::source::is_compiler_partial;
-use crate::{check_arena_v2, CheckPolicy, V2Session};
 use crate::types::{
     expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome,
     NameId, QuotKind,
 };
+use crate::{check_arena_v2, CheckPolicy, V2Session};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -856,7 +856,14 @@ pub fn topo_sort_arena_range_with_upgrades(
                         Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
                         Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
                         Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+                        Decl::Axiom { .. }
+                        | Decl::Definition { .. }
+                        | Decl::Theorem { .. }
+                        | Decl::Opaque { .. }
+                        | Decl::Quot { .. }
+                        | Decl::Inductive(_)
+                        | Decl::Constructor(_)
+                        | Decl::Recursor(_) => {}
                     }
                 }
                 if !any_unsafe {
@@ -868,7 +875,11 @@ pub fn topo_sort_arena_range_with_upgrades(
                                 stack.push(r.ty);
                                 stack.extend(r.rules.iter().map(|rule| rule.rhs));
                             }
-                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
+                            Decl::Axiom { .. }
+                            | Decl::Definition { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. }
+                            | Decl::Quot { .. } => {}
                         }
                     }
                 }
@@ -1028,8 +1039,12 @@ pub fn topo_sort_arena_range_with_upgrades(
             UnitSpan::Single(old_idx) => {
                 let new_id = DeclId(arena.decls.len() as u32);
                 let rel = old_idx as usize - base_decl_len;
-                let decl = decl_slots[rel].take().expect("single delta decl emitted once");
-                let meta = meta_slots[rel].take().expect("single delta meta emitted once");
+                let decl = decl_slots[rel]
+                    .take()
+                    .expect("single delta decl emitted once");
+                let meta = meta_slots[rel]
+                    .take()
+                    .expect("single delta meta emitted once");
                 arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                 arena.decls.push(decl);
                 arena.decl_meta.push(meta);
@@ -1042,8 +1057,12 @@ pub fn topo_sort_arena_range_with_upgrades(
                 for old_idx in span.types_start..span.recs_end {
                     let new_id = DeclId(arena.decls.len() as u32);
                     let rel = old_idx as usize - base_decl_len;
-                    let decl = decl_slots[rel].take().expect("block delta decl emitted once");
-                    let meta = meta_slots[rel].take().expect("block delta meta emitted once");
+                    let decl = decl_slots[rel]
+                        .take()
+                        .expect("block delta decl emitted once");
+                    let meta = meta_slots[rel]
+                        .take()
+                        .expect("block delta meta emitted once");
                     arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                     arena.decls.push(decl);
                     arena.decl_meta.push(meta);
@@ -2026,7 +2045,12 @@ fn collect_decl_unit_deps(
     }
 }
 
-fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_ind_block: bool) -> bool {
+fn unit_is_unsafe_block(
+    arena: &GlobalArena,
+    u_start: usize,
+    u_end: usize,
+    is_ind_block: bool,
+) -> bool {
     if !is_ind_block {
         return false;
     }
@@ -2034,7 +2058,11 @@ fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_in
         Decl::Inductive(i) => i.is_unsafe,
         Decl::Constructor(c) => c.is_unsafe,
         Decl::Recursor(r) => r.is_unsafe,
-        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
+        Decl::Axiom { .. }
+        | Decl::Definition { .. }
+        | Decl::Theorem { .. }
+        | Decl::Opaque { .. }
+        | Decl::Quot { .. } => false,
     })
 }
 
@@ -2131,7 +2159,6 @@ fn collect_delta_deps_through_base(
 
     Vec::new()
 }
-
 
 pub(crate) fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
@@ -2307,7 +2334,13 @@ pub(crate) fn validate_extra_theorems_against_arena(
                 ty: main_ty,
                 is_unsafe: false,
             } => (*main_name, main_lps.as_ref(), *main_ty),
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. }
+            | Decl::Inductive(_)
+            | Decl::Constructor(_)
+            | Decl::Recursor(_) => {
                 let nm = format_name(arena, *name);
                 let mut err = KernelError::new(
                     "INVALID_EXTRA_THEOREM",
@@ -2340,7 +2373,6 @@ pub(crate) fn validate_extra_theorems_against_arena(
     Ok(())
 }
 
-
 #[inline]
 pub(crate) fn map_kernel_outcome(
     arena: &GlobalArena,
@@ -2364,7 +2396,6 @@ pub(crate) fn prefix_decl_name(err: &mut KernelError, name: &str) {
         err.detail = format!("{tag}{}", err.detail);
     }
 }
-
 
 /// Exact iterative closedness check for expressions whose `u16` `loose_bvar_range`
 /// saturated at `u16::MAX` (65,535+ nested binders). Returns `true` iff any `BVar(idx)`
@@ -2397,11 +2428,7 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
                     return true;
                 }
             }
-            ExprTag::Sort
-            | ExprTag::Const
-            | ExprTag::LitNat
-            | ExprTag::LitStr
-            | ExprTag::FVar => {}
+            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
             ExprTag::App => {
                 stack.push((ExprId(hot.a), depth));
                 stack.push((ExprId(hot.b), depth));
@@ -2507,4 +2534,3 @@ pub(crate) fn check_header_without_dup(
     }
     Ok(())
 }
-

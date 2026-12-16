@@ -216,7 +216,13 @@ impl CompactBuilder {
         self.ctor(1, &[head, tail], &[])
     }
 
-    fn mpz_gmp(&mut self, alloc: u32, size_signed: i32, data_ptr: Option<u64>, limbs: &[u64]) -> u64 {
+    fn mpz_gmp(
+        &mut self,
+        alloc: u32,
+        size_signed: i32,
+        data_ptr: Option<u64>,
+        limbs: &[u64],
+    ) -> u64 {
         let addr = self.here();
         let sz = (24 + limbs.len() * 8) as u16;
         let mut body = Vec::with_capacity(16 + limbs.len() * 8);
@@ -229,7 +235,13 @@ impl CompactBuilder {
         self.raw_object(0, sz, 0, 250, &body)
     }
 
-    fn mpz_nongmp(&mut self, sign: u8, limb_count: u32, data_ptr: Option<u64>, limbs: &[u32]) -> u64 {
+    fn mpz_nongmp(
+        &mut self,
+        sign: u8,
+        limb_count: u32,
+        data_ptr: Option<u64>,
+        limbs: &[u32],
+    ) -> u64 {
         let addr = self.here();
         let sz = (24 + limbs.len() * 4) as u16;
         let mut body = Vec::with_capacity(16 + limbs.len() * 4);
@@ -705,15 +717,36 @@ fn malformed_invalid_ctor_tags_and_layouts() {
         (2, 1, vec![0; 8], "Expr::MVar tag 2 rejected"),
         (12, 1, vec![0; 8], "unknown Expr tag 12"),
         (5, 1, vec![0; 8], "Expr::App wrong arity 1"),
-        (6, 3, vec![0, 0, 0, 0, 0, 0, 0, 0, 4], "Expr::Lam invalid BinderInfo 4"),
-        (7, 3, vec![0, 0, 0, 0, 0, 0, 0, 0, 99], "Expr::ForallE invalid BinderInfo 99"),
-        (8, 4, vec![0, 0, 0, 0, 0, 0, 0, 0, 2], "Expr::LetE invalid non_dep bool 2"),
+        (
+            6,
+            3,
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 4],
+            "Expr::Lam invalid BinderInfo 4",
+        ),
+        (
+            7,
+            3,
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 99],
+            "Expr::ForallE invalid BinderInfo 99",
+        ),
+        (
+            8,
+            4,
+            vec![0, 0, 0, 0, 0, 0, 0, 0, 2],
+            "Expr::LetE invalid non_dep bool 2",
+        ),
     ] {
         let mut b = CompactBuilder::new(2, 1);
         let n = b.name_str(1, "BadExpr");
         let s = b.expr_sort(1);
         let f: Vec<u64> = (0..arity)
-            .map(|i| if i == 0 && (6..=8).contains(&bad_tag) { n } else { s })
+            .map(|i| {
+                if i == 0 && (6..=8).contains(&bad_tag) {
+                    n
+                } else {
+                    s
+                }
+            })
             .collect();
         let bad_e = b.ctor(bad_tag, &f, &scalars);
         let ax = b.axiom_info(n, 1, bad_e, 0);
@@ -744,7 +777,10 @@ fn malformed_invalid_ctor_tags_and_layouts() {
         let common = b.ctor(0, &[n, 1, ty], &[]);
         let val = b.ctor(0, &[common], &[0]);
         let info = b.ctor(cinfo_tag, &[val], &[]);
-        assert_format_err(&b.finish_with_consts(&[(n, info)]), &format!("ConstantInfo tag {cinfo_tag}"));
+        assert_format_err(
+            &b.finish_with_consts(&[(n, info)]),
+            &format!("ConstantInfo tag {cinfo_tag}"),
+        );
     }
     {
         let mut b = CompactBuilder::new(2, 1);
@@ -754,7 +790,10 @@ fn malformed_invalid_ctor_tags_and_layouts() {
         let all = b.cons(n, 1);
         let val = b.ctor(0, &[common, ty, 3, all], &[3]); // safety=3 invalid
         let info = b.ctor(1, &[val], &[]);
-        assert_format_err(&b.finish_with_consts(&[(n, info)]), "invalid DefinitionSafety 3");
+        assert_format_err(
+            &b.finish_with_consts(&[(n, info)]),
+            "invalid DefinitionSafety 3",
+        );
     }
     {
         let mut b = CompactBuilder::new(2, 1);
@@ -788,7 +827,7 @@ fn deeply_nested_objects_no_stack_overflow() {
         let mut deep_expr = b0;
         for i in 0..DEPTH {
             deep_expr = match i % 4 {
-                0 => b.ctor(5, &[deep_expr, b0], &[0; 8]),                   // App
+                0 => b.ctor(5, &[deep_expr, b0], &[0; 8]), // App
                 1 => b.ctor(6, &[1, ty, deep_expr], &[0, 0, 0, 0, 0, 0, 0, 0, 0]), // Lam
                 2 => b.ctor(7, &[1, ty, deep_expr], &[0, 0, 0, 0, 0, 0, 0, 0, 1]), // ForallE
                 _ => b.ctor(8, &[1, ty, b0, deep_expr], &[0, 0, 0, 0, 0, 0, 0, 0, 0]), // LetE
@@ -863,7 +902,10 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let mpz = b.mpz_gmp(1, -1, None, &[42]);
         let lit = b.expr_lit_nat(mpz);
         let ax = b.axiom_info(n, 1, lit, 0);
-        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "negative GMP mpz in LitNat");
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "negative GMP mpz in LitNat",
+        );
     }
     // 2. Negative non-GMP MPZ in Expr::Lit(Nat).
     {
@@ -872,7 +914,10 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let mpz = b.mpz_nongmp(1, 1, None, &[42]);
         let lit = b.expr_lit_nat(mpz);
         let ax = b.axiom_info(n, 1, lit, 0);
-        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "negative non-GMP mpz in LitNat");
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "negative non-GMP mpz in LitNat",
+        );
     }
     // 3. Negative MPZ in Name::Num and Expr::BVar.
     {
@@ -881,7 +926,10 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let n = b.ctor(2, &[1, mpz], &[0; 8]);
         let ty = b.expr_sort(1);
         let ax = b.axiom_info(n, 1, ty, 0);
-        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "negative mpz in Name::Num");
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "negative mpz in Name::Num",
+        );
     }
     {
         let mut b = CompactBuilder::new(2, 1);
@@ -937,7 +985,10 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let n = b.ctor(2, &[1, mpz], &[0; 8]);
         let ty = b.expr_sort(1);
         let ax = b.axiom_info(n, 1, ty, 0);
-        assert_format_err(&b.finish_with_consts(&[(n, ax)]), "MPZ > u64::MAX in Name::Num");
+        assert_format_err(
+            &b.finish_with_consts(&[(n, ax)]),
+            "MPZ > u64::MAX in Name::Num",
+        );
     }
     {
         let mut b = CompactBuilder::new(2, 1);
@@ -963,8 +1014,11 @@ fn malformed_bignat_mpz_and_valid_bignat() {
         let ax1 = b.axiom_info(n_big, 1, e_big, 0);
         let ax2 = b.axiom_info(n_u64, 1, e_u64, 0);
         let mut arena = GlobalArena::new();
-        load_olean_into_arena(&b.finish_with_consts(&[(n_big, ax1), (n_u64, ax2)]), &mut arena)
-            .unwrap();
+        load_olean_into_arena(
+            &b.finish_with_consts(&[(n_big, ax1), (n_u64, ax2)]),
+            &mut arena,
+        )
+        .unwrap();
         let Decl::Axiom { ty: ty1, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0)) else {
             panic!("expected axiom 0");
         };
@@ -1005,7 +1059,11 @@ fn malformed_invalid_utf8_and_string_layouts() {
         (&[0xf4, 0x90, 0x80, 0x80, 0][..], 1, "codepoint > U+10FFFF"),
         (&b"abc\0"[..], 2, "ASCII utf8_len too small"),
         (&b"abc\0"[..], 4, "ASCII utf8_len too large"),
-        (&[0xc3, 0xa9, 0][..], 2, "multi-byte utf8_len equals byte len"),
+        (
+            &[0xc3, 0xa9, 0][..],
+            2,
+            "multi-byte utf8_len equals byte len",
+        ),
         (&[0xc3, 0xa9, 0][..], 0, "multi-byte utf8_len zero"),
     ] {
         let mut b = CompactBuilder::new(2, 1);
@@ -1048,7 +1106,8 @@ fn malformed_invalid_utf8_and_string_layouts() {
         let ax = b.axiom_info(n, 1, lit, 0);
         let mut arena = GlobalArena::new();
         load_olean_into_arena(&b.finish_with_consts(&[(n, ax)]), &mut arena).unwrap();
-        let Decl::Axiom { name, ty, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0)) else {
+        let Decl::Axiom { name, ty, .. } = arena.get_decl(fast_lean_kernel::types::DeclId(0))
+        else {
             panic!("expected axiom");
         };
         assert!(matches!(arena.get_name(*name), NameNode::Str { s, .. } if s.as_ref() == sample));
@@ -1059,7 +1118,9 @@ fn malformed_invalid_utf8_and_string_layouts() {
 
 #[test]
 fn issue249_olean_v3_closure_header_explicitly_rejected_in_parser_and_loader() {
-    use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
+    use fast_lean_kernel::parse::olean_loader::{
+        load_module_closure, LoadOptions, OleanSearchPath,
+    };
 
     // Craft a full-sized v2 fixture and flip format_version byte to `3` (`b"olean\x03"`).
     let (mut v3_bytes, _) = fixture(2);
@@ -1087,10 +1148,7 @@ fn issue249_olean_v3_closure_header_explicitly_rejected_in_parser_and_loader() {
 
     // 2. Module discovery loader (`load_module_closure`) must ALSO explicitly reject `b"olean\x03"`
     //    at header discovery time with `olean_format`.
-    let tmp = std::env::temp_dir().join(format!(
-        "flk_issue249_olean_v3_{}",
-        std::process::id()
-    ));
+    let tmp = std::env::temp_dir().join(format!("flk_issue249_olean_v3_{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).expect("create temp dir");
     std::fs::write(tmp.join("V3Mod.olean"), &v3_bytes).expect("write V3Mod.olean");
@@ -1168,7 +1226,10 @@ fn issue249_bounded_ndjson_file_reader_enforces_size_limit_and_regular_file() {
     assert_eq!(err_lim.code, "NDJSON_LIMIT", "got {err_lim:?}");
     let err_lim_stream =
         parse_ndjson_file_bounded(&file, 64, true).expect_err("oversized stream must be rejected");
-    assert_eq!(err_lim_stream.code, "NDJSON_LIMIT", "got {err_lim_stream:?}");
+    assert_eq!(
+        err_lim_stream.code, "NDJSON_LIMIT",
+        "got {err_lim_stream:?}"
+    );
 
     // 3. Regular file within bound succeeds (both buffered and streaming).
     let len = valid_doc.len() as u64;

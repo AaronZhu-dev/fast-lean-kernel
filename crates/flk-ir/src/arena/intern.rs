@@ -15,7 +15,10 @@ static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_arena_id() -> u64 {
     let id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
-    assert!(id != 0 && id != u64::MAX, "GlobalArena identity counter exhausted");
+    assert!(
+        id != 0 && id != u64::MAX,
+        "GlobalArena identity counter exhausted"
+    );
     id
 }
 
@@ -210,7 +213,9 @@ impl InternTable {
             // No arena-node reads or rehashing are needed for this conversion.
             let keep = self.id_mask | !new_mask;
             for slot in &mut self.slots {
-                if *slot != EMPTY_SLOT { *slot &= keep; }
+                if *slot != EMPTY_SLOT {
+                    *slot &= keep;
+                }
             }
         }
         self.id_mask = new_mask;
@@ -986,22 +991,34 @@ impl GlobalArena {
             ));
         }
         let base_expr = self.expr_hot.len() as u32;
-        let base_binder = u32::try_from(self.cold_binders.len()).map_err(|_| {
-            crate::types::KernelError::new("olean_format", "cold_binders overflow")
-        })?;
-        let base_level = u32::try_from(self.cold_levels.len()).map_err(|_| {
-            crate::types::KernelError::new("olean_format", "cold_levels overflow")
-        })?;
-        let base_bignat = u32::try_from(self.cold_bignats.len()).map_err(|_| {
-            crate::types::KernelError::new("olean_format", "cold_bignats overflow")
-        })?;
-        let base_str = u32::try_from(self.cold_strings.len()).map_err(|_| {
-            crate::types::KernelError::new("olean_format", "cold_strings overflow")
-        })?;
-        if self.cold_binders.len().checked_add(src.cold_binders.len()).is_none_or(|n| n > u32::MAX as usize)
-            || self.cold_levels.len().checked_add(src.cold_levels.len()).is_none_or(|n| n > u32::MAX as usize)
-            || self.cold_bignats.len().checked_add(src.cold_bignats.len()).is_none_or(|n| n >= u32::MAX as usize)
-            || self.cold_strings.len().checked_add(src.cold_strings.len()).is_none_or(|n| n > u32::MAX as usize)
+        let base_binder = u32::try_from(self.cold_binders.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_binders overflow"))?;
+        let base_level = u32::try_from(self.cold_levels.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_levels overflow"))?;
+        let base_bignat = u32::try_from(self.cold_bignats.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_bignats overflow"))?;
+        let base_str = u32::try_from(self.cold_strings.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_strings overflow"))?;
+        if self
+            .cold_binders
+            .len()
+            .checked_add(src.cold_binders.len())
+            .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_levels
+                .len()
+                .checked_add(src.cold_levels.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_bignats
+                .len()
+                .checked_add(src.cold_bignats.len())
+                .is_none_or(|n| n >= u32::MAX as usize)
+            || self
+                .cold_strings
+                .len()
+                .checked_add(src.cold_strings.len())
+                .is_none_or(|n| n > u32::MAX as usize)
         {
             return Err(crate::types::KernelError::new(
                 "olean_format",
@@ -1075,7 +1092,9 @@ impl GlobalArena {
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
     /// verifying all internal table bounds and rebuilding `name_table`, `level_table`,
     /// `level_has_param`, and `decl_by_name` in linear time.
-    pub fn from_snapshot_parts(parts: SnapshotArenaParts) -> Result<Self, crate::types::KernelError> {
+    pub fn from_snapshot_parts(
+        parts: SnapshotArenaParts,
+    ) -> Result<Self, crate::types::KernelError> {
         use crate::types::KernelError;
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
 
@@ -1118,11 +1137,11 @@ impl GlobalArena {
                     }
                     let h = hash_name_node(n);
                     let names = &parts.names;
-                    let empty_idx = match name_table.find_or_slot(h, |slot| &names[slot as usize] == n)
-                    {
-                        Ok(_) => return Err(bad("duplicate name entry in snapshot")),
-                        Err(idx) => idx,
-                    };
+                    let empty_idx =
+                        match name_table.find_or_slot(h, |slot| &names[slot as usize] == n) {
+                            Ok(_) => return Err(bad("duplicate name entry in snapshot")),
+                            Err(idx) => idx,
+                        };
                     name_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
                         hash_name_node(&names[slot as usize])
                     });
@@ -1164,11 +1183,11 @@ impl GlobalArena {
             if i > 0 {
                 let h = hash_level_node(lv);
                 let levels = &parts.levels;
-                let empty_idx = match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv)
-                {
-                    Ok(_) => return Err(bad("duplicate level entry in snapshot")),
-                    Err(idx) => idx,
-                };
+                let empty_idx =
+                    match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv) {
+                        Ok(_) => return Err(bad("duplicate level entry in snapshot")),
+                        Err(idx) => idx,
+                    };
                 level_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
                     hash_level_node(levels[slot as usize])
                 });
@@ -1210,7 +1229,11 @@ impl GlobalArena {
                     }
                     let has_param = level_has_param[e.a as usize];
                     (
-                        if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                        if has_param {
+                            expr_flags::HAS_LEVEL_PARAM
+                        } else {
+                            0
+                        },
                         0u16,
                         if has_param { expr_uses::OPEN_LEVELS } else { 0 },
                     )
@@ -1230,7 +1253,11 @@ impl GlobalArena {
                         .iter()
                         .any(|lv| level_has_param[lv.0 as usize]);
                     (
-                        if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                        if has_param {
+                            expr_flags::HAS_LEVEL_PARAM
+                        } else {
+                            0
+                        },
                         0u16,
                         if has_param { expr_uses::OPEN_LEVELS } else { 0 },
                     )
@@ -1467,7 +1494,9 @@ impl GlobalArena {
                 || span.recs_start > span.recs_end
                 || span.recs_end > n_decls_u32
             {
-                return Err(bad("invalid or non-monotonic inductive_blocks span in snapshot"));
+                return Err(bad(
+                    "invalid or non-monotonic inductive_blocks span in snapshot",
+                ));
             }
             for idx in span.types_start..span.types_end {
                 if !matches!(parts.decls[idx as usize], Decl::Inductive(_)) {
@@ -1773,8 +1802,9 @@ impl GlobalArena {
             s: s.into(),
         });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1794,8 +1824,9 @@ impl GlobalArena {
         let id = self.names.len() as u32;
         self.names.push(NameNode::Str { parent, s });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1816,8 +1847,9 @@ impl GlobalArena {
         let id = self.names.len() as u32;
         self.names.push(NameNode::Num { parent, n });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1907,7 +1939,9 @@ impl GlobalArena {
         self.level_has_param.push(has_param);
         let levels = &self.levels;
         self.level_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_level_node(levels[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| {
+                hash_level_node(levels[slot as usize])
+            });
         LevelId(id)
     }
 
@@ -1981,9 +2015,10 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
-        self.expr_table.insert_at_or_grow(empty_idx, hash, id, |slot| {
-            Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
-        });
+        self.expr_table
+            .insert_at_or_grow(empty_idx, hash, id, |slot| {
+                Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+            });
         ExprId(id)
     }
 
@@ -2063,16 +2098,9 @@ impl GlobalArena {
                     id,
                 )
             }) {
-                self.expr_table
-                    .insert_at_or_grow(empty_idx, h, id, |slot| {
-                        Self::rehash_expr_slot(
-                            expr_hot,
-                            cold_levels,
-                            cold_bignats,
-                            cold_strings,
-                            slot,
-                        )
-                    });
+                self.expr_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                });
             }
         }
         self.has_uninterned_exprs = false;
@@ -2194,7 +2222,11 @@ impl GlobalArena {
     pub fn push_uninterned_sort(&mut self, level: LevelId) -> ExprId {
         debug_assert!((level.0 as usize) < self.levels.len());
         let has_param = self.level_has_param[level.0 as usize];
-        let flags = if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 };
+        let flags = if has_param {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
         let id = self.push_raw_expr(
             ExprHot {
@@ -2246,7 +2278,11 @@ impl GlobalArena {
         let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Const,
-                flags: if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                flags: if has_param {
+                    expr_flags::HAS_LEVEL_PARAM
+                } else {
+                    0
+                },
                 loose_bvar_range: 0,
                 a: name.0,
                 b: start,
@@ -2654,8 +2690,7 @@ impl GlobalArena {
             },
             uses,
         );
-        if (level.0 as usize) < self.sort_expr.len()
-            && self.sort_expr[level.0 as usize] == u32::MAX
+        if (level.0 as usize) < self.sort_expr.len() && self.sort_expr[level.0 as usize] == u32::MAX
         {
             self.sort_expr[level.0 as usize] = id.0;
         }
@@ -2701,7 +2736,11 @@ impl GlobalArena {
         let start = self.cold_levels.len() as u32;
         let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
-        let uses = if flags != 0 { expr_uses::OPEN_LEVELS } else { 0 };
+        let uses = if flags != 0 {
+            expr_uses::OPEN_LEVELS
+        } else {
+            0
+        };
         let id = self.push_new_expr_at(
             empty_idx,
             h,
@@ -2722,7 +2761,13 @@ impl GlobalArena {
     }
 
     #[inline]
-    fn adjacent_pair(&self, index: usize, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
+    fn adjacent_pair(
+        &self,
+        index: usize,
+        tag: ExprTag,
+        left: ExprId,
+        right: ExprId,
+    ) -> Option<ExprId> {
         if self.adjacent_pairs.get(index / 64)? & (1 << (index % 64)) == 0 {
             return None;
         }
@@ -2774,7 +2819,10 @@ impl GlobalArena {
         if let Some((idx, h)) = probe {
             return self.push_new_expr_at(idx, h, hot, uses);
         }
-        assert!(next < MAX_GLOBAL_EXPR_ID, "GlobalArena ExprId space exhausted (>= 2^31)");
+        assert!(
+            next < MAX_GLOBAL_EXPR_ID,
+            "GlobalArena ExprId space exhausted (>= 2^31)"
+        );
         if next / 64 >= self.adjacent_pairs.len() {
             self.adjacent_pairs.resize(next / 64 + 1, 0);
         }
@@ -2797,7 +2845,10 @@ impl GlobalArena {
         binder_info: BinderInfo,
     ) -> ExprId {
         self.intern_pair(
-            BinaryExpr::Lam(ColdBinder { name: binder_name, info: binder_info }),
+            BinaryExpr::Lam(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
             domain_ty,
             body,
         )
@@ -2812,7 +2863,10 @@ impl GlobalArena {
         binder_info: BinderInfo,
     ) -> ExprId {
         self.intern_pair(
-            BinaryExpr::Forall(ColdBinder { name: binder_name, info: binder_info }),
+            BinaryExpr::Forall(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
             domain_ty,
             body,
         )
@@ -2971,7 +3025,12 @@ impl GlobalArena {
         )
     }
 
-    pub fn intern_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+    pub fn intern_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> ExprId {
         if self.has_uninterned_exprs {
             self.ensure_expr_table_indexed();
         }
@@ -2979,7 +3038,10 @@ impl GlobalArena {
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
-            e.tag == ExprTag::Proj && e.a == struct_name.0 && e.b == field_idx && e.c == struct_expr.0
+            e.tag == ExprTag::Proj
+                && e.a == struct_name.0
+                && e.b == field_idx
+                && e.c == struct_expr.0
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
@@ -3339,7 +3401,16 @@ impl GlobalArena {
         let hot = self.expr_hot[id.0 as usize];
         match hot.tag {
             ExprTag::Lam | ExprTag::ForallE => Some(self.cold_binders[hot.c as usize]),
-            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => None,
+            ExprTag::BVar
+            | ExprTag::Sort
+            | ExprTag::Const
+            | ExprTag::App
+            | ExprTag::LetE
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::Proj
+            | ExprTag::MData
+            | ExprTag::FVar => None,
         }
     }
 
@@ -3568,17 +3639,23 @@ impl GlobalArena {
 
         let old_names_len = self.names.len();
         let names = &self.names;
-        self.name_table
-            .rollback_range(1, ckpt.names_len, old_names_len, |_| true, |slot| {
-                hash_name_node(&names[slot as usize])
-            });
+        self.name_table.rollback_range(
+            1,
+            ckpt.names_len,
+            old_names_len,
+            |_| true,
+            |slot| hash_name_node(&names[slot as usize]),
+        );
 
         let old_levels_len = self.levels.len();
         let levels = &self.levels;
-        self.level_table
-            .rollback_range(1, ckpt.levels_len, old_levels_len, |_| true, |slot| {
-                hash_level_node(levels[slot as usize])
-            });
+        self.level_table.rollback_range(
+            1,
+            ckpt.levels_len,
+            old_levels_len,
+            |_| true,
+            |slot| hash_level_node(levels[slot as usize]),
+        );
 
         let old_exprs_len = self.expr_hot.len();
         if self.skip_expr_side_caches
@@ -3598,8 +3675,14 @@ impl GlobalArena {
                 0,
                 ckpt.exprs_len,
                 old_exprs_len,
-                |id| !adjacent.get(id / 64).is_some_and(|word| word & (1 << (id % 64)) != 0),
-                |slot| Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot),
+                |id| {
+                    !adjacent
+                        .get(id / 64)
+                        .is_some_and(|word| word & (1 << (id % 64)) != 0)
+                },
+                |slot| {
+                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                },
             );
             adjacent.truncate(ckpt.exprs_len.div_ceil(64));
             if let Some(word) = adjacent.get_mut(ckpt.exprs_len / 64) {
@@ -3779,7 +3862,10 @@ mod tests {
             assert_eq!(arena.intern_lam(y, dom, b, BinderInfo::Implicit), lam);
             assert_eq!(arena.intern_forall(x, dom, b, BinderInfo::Default), pi);
             assert_eq!(arena.get_expr_binder(lam).unwrap().name, x);
-            assert_eq!(arena.get_expr_binder(pi).unwrap().info, BinderInfo::Implicit);
+            assert_eq!(
+                arena.get_expr_binder(pi).unwrap().info,
+                BinderInfo::Implicit
+            );
         }
         assert_eq!(arena.checkpoint(), mark);
     }
@@ -3830,17 +3916,31 @@ mod tests {
         // same full hash. Fingerprints must never be treated as equality.
         let hash = |id: u32| ((id as u64 % 4) << 56) | 63;
         let mut table = InternTable::default();
-        for id in 0..32 { table.insert_unique(hash(id), id, hash); }
+        for id in 0..32 {
+            table.insert_unique(hash(id), id, hash);
+        }
         let mut comparisons = 0;
-        assert_eq!(table.find((9u64 << 56) | 63, |_| { comparisons += 1; false }), None);
-        assert_eq!(comparisons, 0, "different fingerprints must not read arena nodes");
+        assert_eq!(
+            table.find((9u64 << 56) | 63, |_| {
+                comparisons += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(
+            comparisons, 0,
+            "different fingerprints must not read arena nodes"
+        );
         for id in 0..32 {
             assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
         }
         assert!(table.remove(hash(16), 16, hash));
         table.grow(256, hash);
         for id in 0..32 {
-            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id != 16).then_some(id));
+            assert_eq!(
+                table.find(hash(id), |candidate| candidate == id),
+                (id != 16).then_some(id)
+            );
         }
     }
 
@@ -3848,19 +3948,35 @@ mod tests {
     fn packed_table_widens_without_truncation_and_recompacts_after_rollback() {
         let hash = |id: u32| (0xffu64 << 56) | ((id as u64) << 6) | 63;
         let mut table = InternTable::default();
-        let ids = [0, 1, 2, PACKED_ID_MASK - 1, PACKED_ID_MASK, PACKED_ID_MASK + 1,
-            0x7fff_fffe, 0x7fff_ffff, 0x8000_0012, u32::MAX - 1];
-        for &id in &ids[..4] { table.insert_unique(hash(id), id, hash); }
+        let ids = [
+            0,
+            1,
+            2,
+            PACKED_ID_MASK - 1,
+            PACKED_ID_MASK,
+            PACKED_ID_MASK + 1,
+            0x7fff_fffe,
+            0x7fff_ffff,
+            0x8000_0012,
+            u32::MAX - 1,
+        ];
+        for &id in &ids[..4] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, PACKED_ID_MASK);
         assert!(table.slots.contains(&0xffff_fffe)); // Valid, not the empty sentinel.
-        for &id in &ids[4..6] { table.insert_unique(hash(id), id, hash); }
+        for &id in &ids[4..6] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, 0x01ff_ffff); // Seven fingerprint bits remain.
         for &id in &ids[..6] {
             assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
         }
         table.insert_unique(hash(ids[6]), ids[6], hash);
         assert_eq!(table.id_mask, 0x7fff_ffff); // One fingerprint bit remains.
-        for &id in &ids[7..] { table.insert_unique(hash(id), id, hash); }
+        for &id in &ids[7..] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, u32::MAX);
         table.grow(128, hash);
         for &id in &ids {
@@ -3872,7 +3988,10 @@ mod tests {
         assert_eq!(table.id_mask, PACKED_ID_MASK);
         assert_eq!(table.len, 3);
         for &id in &ids {
-            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id < 3).then_some(id));
+            assert_eq!(
+                table.find(hash(id), |candidate| candidate == id),
+                (id < 3).then_some(id)
+            );
         }
     }
 
@@ -4291,7 +4410,9 @@ mod tests {
             assert_eq!(arena.get_decl_id(n_tmp_num), Some(d_tmp));
             assert_eq!(arena.get_decl_id(n_add), Some(base_decl_id));
 
-            let tuple = (n_trust, n_tmp_num, l_tmp, e_const, e_lam, e_big, e_str, d_tmp);
+            let tuple = (
+                n_trust, n_tmp_num, l_tmp, e_const, e_lam, e_big, e_str, d_tmp,
+            );
             if let Some(expected) = first_round_ids {
                 assert_eq!(tuple, expected, "round {round} must reproduce exact IDs");
             } else {
@@ -4369,7 +4490,10 @@ mod tests {
         assert_eq!(empty_arena.level_table.len, 0);
         assert_eq!(empty_arena.expr_table.len, 0);
         assert_eq!(empty_arena.lookup_bvar(0), None);
-        assert_eq!(empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"), None);
+        assert_eq!(
+            empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"),
+            None
+        );
 
         // 2. Dense base + interleaved probes -> partial O(delta) backward-shift rollback.
         let mut arena = GlobalArena::new();

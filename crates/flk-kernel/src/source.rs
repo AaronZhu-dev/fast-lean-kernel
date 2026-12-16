@@ -18,11 +18,11 @@ use super::readback::format_name;
 use super::{V2Error, R};
 use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
-use crate::CheckPolicy;
 use crate::types::{
     expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, NameNode,
     QuotKind, ReducibilityHints,
 };
+use crate::CheckPolicy;
 
 pub(crate) type E = u32;
 pub(crate) type Name = u32;
@@ -632,7 +632,12 @@ pub(crate) fn is_compiler_partial(arena: &GlobalArena, decl: &Decl) -> bool {
     )
 }
 
-fn compute_uses_fallback(exprs: &[u64], lets: &[(E, E)], levels: &[LevelNode], lists: &Lists) -> Vec<u16> {
+fn compute_uses_fallback(
+    exprs: &[u64],
+    lets: &[(E, E)],
+    levels: &[LevelNode],
+    lists: &Lists,
+) -> Vec<u16> {
     let mut level_open = vec![false; levels.len()];
     for (i, &ln) in levels.iter().enumerate() {
         level_open[i] = match ln {
@@ -706,7 +711,11 @@ fn compute_uses_fallback(exprs: &[u64], lets: &[(E, E)], levels: &[LevelNode], l
                             .get(node.b())
                             .iter()
                             .any(|&u| level_open.get(u as usize).copied().unwrap_or(false));
-                        if open { OPEN_LEVELS } else { 0 }
+                        if open {
+                            OPEN_LEVELS
+                        } else {
+                            0
+                        }
                     }
                     TAG_APP => {
                         uses.get(node.a() as usize).copied().unwrap_or(0)
@@ -975,7 +984,9 @@ impl OwnedProgram {
                                     let Some(&lid) = cold_levels.get(hot.b as usize) else {
                                         return Err(V2Error::invalid(
                                             "INVALID_LEVEL_SLICE",
-                                            format!("Const level slice out of bounds in expr {idx}"),
+                                            format!(
+                                                "Const level slice out of bounds in expr {idx}"
+                                            ),
                                         ));
                                     };
                                     if (lid.0 as usize) >= num_levels {
@@ -1000,7 +1011,9 @@ impl OwnedProgram {
                                     let Some(slice) = cold_levels.get(ls..le) else {
                                         return Err(V2Error::invalid(
                                             "INVALID_LEVEL_SLICE",
-                                            format!("Const level slice out of bounds in expr {idx}"),
+                                            format!(
+                                                "Const level slice out of bounds in expr {idx}"
+                                            ),
                                         ));
                                     };
                                     lvl_buf.clear();
@@ -1118,8 +1131,9 @@ impl OwnedProgram {
             let mut results = Vec::with_capacity(handles.len());
             for h in handles {
                 results.push(
-                    h.join()
-                        .unwrap_or_else(|_| Err(V2Error::declined("ProgramView worker panicked")))?,
+                    h.join().unwrap_or_else(|_| {
+                        Err(V2Error::declined("ProgramView worker panicked"))
+                    })?,
                 );
             }
             Ok(results)
@@ -1223,12 +1237,9 @@ impl OwnedProgram {
                     if patch.nat64_base != 0 {
                         for &off in &chunk.nat64_pos {
                             let cur = SrcExpr::from_raw(out_slice[off as usize]);
-                            out_slice[off as usize] = SrcExpr::new(
-                                TAG_NAT,
-                                NAT_TABLE_U64,
-                                cur.b() + patch.nat64_base,
-                            )
-                            .raw();
+                            out_slice[off as usize] =
+                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, cur.b() + patch.nat64_base)
+                                    .raw();
                         }
                     }
                     for &(off, local_id) in &chunk.const2_pos {
@@ -1670,13 +1681,7 @@ impl OwnedProgram {
                         let d = &arena.decls[raw_idx as usize];
                         let name = d.name();
                         let new_id = self.decls.len() as u32;
-                        register_name(
-                            arena,
-                            &mut self.by_name,
-                            name,
-                            new_id,
-                            &mut by_name_undo,
-                        )?;
+                        register_name(arena, &mut self.by_name, name, new_id, &mut by_name_undo)?;
                         let entry = match d {
                             Decl::Inductive(info) => {
                                 check_dup_level_params(arena, info.name, &info.level_params)?;
@@ -1929,8 +1934,7 @@ impl OwnedProgram {
                                     &mut by_name_undo,
                                 )?;
                                 check_dup_level_params(arena, *name, level_params)?;
-                                let ty_src =
-                                    check_decl_root_expr(arena, *name, level_params, *ty)?;
+                                let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
                                 let val_src =
                                     check_decl_root_expr(arena, *name, level_params, *val)?;
                                 let params =
@@ -1991,8 +1995,7 @@ impl OwnedProgram {
                     register_name(arena, &mut self.by_name, *name, new_id, &mut by_name_undo)?;
                     check_dup_level_params(arena, *name, level_params)?;
                     let ty_src = check_decl_root_expr(arena, *name, level_params, *ty)?;
-                    let kind = if ephemeral_theorem_slots
-                        .is_some_and(|set| set.contains(&decl_idx))
+                    let kind = if ephemeral_theorem_slots.is_some_and(|set| set.contains(&decl_idx))
                     {
                         DeclKind::Axiom
                     } else {
@@ -2118,7 +2121,11 @@ impl OwnedProgram {
         })
     }
 
-    pub(crate) fn translate_theorem_decl(&mut self, arena: &GlobalArena, td: &Decl) -> R<DeclEntry> {
+    pub(crate) fn translate_theorem_decl(
+        &mut self,
+        arena: &GlobalArena,
+        td: &Decl,
+    ) -> R<DeclEntry> {
         let Decl::Theorem {
             name,
             level_params,
@@ -2535,7 +2542,8 @@ impl OwnedProgram {
                     if *is_unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let ty_e =
+                        translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
@@ -2556,8 +2564,10 @@ impl OwnedProgram {
                     if *safety == DefinitionSafety::Unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let ty_e =
+                        translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e =
+                        translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
                     let kind = if *safety == DefinitionSafety::Partial {
                         DeclKind::Opaque(val_e)
@@ -2583,8 +2593,10 @@ impl OwnedProgram {
                     val,
                     ..
                 } => {
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let ty_e =
+                        translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e =
+                        translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
@@ -2604,8 +2616,10 @@ impl OwnedProgram {
                     if *is_unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let ty_e =
+                        translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e =
+                        translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
@@ -2621,7 +2635,8 @@ impl OwnedProgram {
                     kind,
                     ..
                 } => {
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let ty_e =
+                        translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
                     let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
                     DeclEntry {
                         name: name.0,
@@ -2635,8 +2650,15 @@ impl OwnedProgram {
                     if info.is_unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ty_e = translate_expr(
+                        info.ty,
+                        &mut owned,
+                        &mut uses,
+                        &mut expr_map,
+                        &mut lvl_buf,
+                    )?;
+                    let params =
+                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
                     let ind_id = owned.inds.len() as u32;
                     owned.inds.push(IndEntry {
                         params: info.num_params,
@@ -2659,8 +2681,15 @@ impl OwnedProgram {
                     if info.is_unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ty_e = translate_expr(
+                        info.ty,
+                        &mut owned,
+                        &mut uses,
+                        &mut expr_map,
+                        &mut lvl_buf,
+                    )?;
+                    let params =
+                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
                     let ctor_id = owned.ctors.len() as u32;
                     owned.ctors.push(CtorEntry {
                         induct: info.indep_ind.0,
@@ -2680,16 +2709,28 @@ impl OwnedProgram {
                     if info.is_unsafe {
                         continue;
                     }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
-                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ty_e = translate_expr(
+                        info.ty,
+                        &mut owned,
+                        &mut uses,
+                        &mut expr_map,
+                        &mut lvl_buf,
+                    )?;
+                    let params =
+                        intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
                     let n_prefix = info
                         .num_params
                         .saturating_add(info.num_motives)
                         .saturating_add(info.num_minors);
                     let mut rules = Vec::with_capacity(info.rules.len());
                     for r in &info.rules {
-                        let rhs_e =
-                            translate_expr(r.rhs, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                        let rhs_e = translate_expr(
+                            r.rhs,
+                            &mut owned,
+                            &mut uses,
+                            &mut expr_map,
+                            &mut lvl_buf,
+                        )?;
                         let simple_minor =
                             detect_simple_rec_minor(&owned.exprs, rhs_e, n_prefix, r.nfields);
                         rules.push(RecRuleEntry {

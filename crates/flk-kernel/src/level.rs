@@ -432,10 +432,7 @@ impl Levels {
             (_, KLevel::Max(x, y)) if a == x || a == y => true,
             (_, KLevel::IMax(_, y)) if a == y => true,
             (
-                KLevel::Zero
-                | KLevel::Succ(_)
-                | KLevel::IMax(..)
-                | KLevel::Param(_),
+                KLevel::Zero | KLevel::Succ(_) | KLevel::IMax(..) | KLevel::Param(_),
                 KLevel::Zero
                 | KLevel::Succ(_)
                 | KLevel::Max(..)
@@ -726,22 +723,20 @@ impl Levels {
                         stack.push((y, add));
                         a = x;
                     }
-                    KLevel::IMax(x, y) => {
-                        match self.positive(y, known, &mut pos_seen)? {
-                            PosState::Positive => {
-                                stack.push((y, add));
-                                a = x;
-                            }
-                            PosState::Undecided(guard) => {
-                                *need = Some(guard);
-                                break;
-                            }
-                            PosState::Zero => {
-                                out.min = out.min.max(add);
-                                break;
-                            }
+                    KLevel::IMax(x, y) => match self.positive(y, known, &mut pos_seen)? {
+                        PosState::Positive => {
+                            stack.push((y, add));
+                            a = x;
                         }
-                    }
+                        PosState::Undecided(guard) => {
+                            *need = Some(guard);
+                            break;
+                        }
+                        PosState::Zero => {
+                            out.min = out.min.max(add);
+                            break;
+                        }
+                    },
                 }
             }
         }

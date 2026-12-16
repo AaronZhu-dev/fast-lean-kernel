@@ -463,13 +463,9 @@ fn verify_builtins_accepts_real_lean4_prelude_if_present() {
         return;
     }
     let search = OleanSearchPath::new([&lp]);
-    let (mut arena, _) = load_module_closure_with_private(
-        &search,
-        &["Init.Prelude"],
-        LoadOptions::default(),
-        2,
-    )
-    .unwrap();
+    let (mut arena, _) =
+        load_module_closure_with_private(&search, &["Init.Prelude"], LoadOptions::default(), 2)
+            .unwrap();
     topo_sort_olean_arena(&mut arena).unwrap();
     let report = verify_builtins(&arena).expect("real Lean 4 Init.Prelude must pass");
     assert!(report.verified_count >= 30);
@@ -611,7 +607,9 @@ fn issue328_v2_tx_persistent_cache_transparency_modes_and_step_budget() {
     let mut fvars = Vec::with_capacity(50);
     for i in 0..50u32 {
         let fv = FVarId(100 + i);
-        let nm = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, &format!("h_{i}"));
+        let nm = tx
+            .arena_mut()
+            .intern_name_str(NameId::ANONYMOUS, &format!("h_{i}"));
         if i % 5 == 4 {
             let prev_fv = tx.arena_mut().intern_fvar(FVarId(100 + i - 1));
             let rhs = tx.arena_mut().intern_app(e_f, prev_fv);

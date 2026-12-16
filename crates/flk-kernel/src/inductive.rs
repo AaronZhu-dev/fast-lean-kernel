@@ -487,9 +487,10 @@ impl Check<'_> {
     fn constructors(&mut self, b: &mut Block, index: usize, group: Group) -> R<usize> {
         let f = &b.families[index];
         let (n, us, params) = (f.name, f.levels, f.params.clone());
-        let info = self.p.ind(n).ok_or_else(|| {
-            V2Error::invalid("MISSING_IND_META", "family must be inductive")
-        })?;
+        let info = self
+            .p
+            .ind(n)
+            .ok_or_else(|| V2Error::invalid("MISSING_IND_META", "family must be inductive"))?;
         let direct = index < b.count;
         let mut constructors = Vec::with_capacity(info.ctors.len());
 
@@ -497,9 +498,10 @@ impl Check<'_> {
             let Some(c) = self.p.ctor(name) else {
                 return Err(V2Error::invalid("MISSING_CTOR", "missing constructor"));
             };
-            let d = self.p.get(name).ok_or_else(|| {
-                V2Error::invalid("MISSING_CTOR", "ctor declaration missing")
-            })?;
+            let d = self
+                .p
+                .get(name)
+                .ok_or_else(|| V2Error::invalid("MISSING_CTOR", "ctor declaration missing"))?;
             if direct {
                 let cid = self.p.by_name[name as usize];
                 if cid < group.first || cid >= group.end {
@@ -668,10 +670,7 @@ impl Check<'_> {
 
     fn recursors(&mut self, b: Block, ds: &[DeclEntry], block_names: &[Name]) -> R<()> {
         if ds.len() != b.families.len() {
-            return Err(V2Error::invalid(
-                "REC_COUNT",
-                "missing or extra recursor",
-            ));
+            return Err(V2Error::invalid("REC_COUNT", "missing or extra recursor"));
         }
         let params = self.p.lists.get(self.p.decls[b.first as usize].params);
         let large = self.eliminates_into_type(&b)?;
@@ -813,9 +812,10 @@ impl Check<'_> {
         }
         let block_names: Vec<Name> = ds[..count].iter().map(|d| d.name).collect();
         for &d in &ds[..count] {
-            let ind = self.p.ind(d.name).ok_or_else(|| {
-                V2Error::invalid("MISSING_IND_META", "inductive header missing")
-            })?;
+            let ind = self
+                .p
+                .ind(d.name)
+                .ok_or_else(|| V2Error::invalid("MISSING_IND_META", "inductive header missing"))?;
             if ind.all.as_ref() != block_names.as_slice() {
                 return Err(V2Error::invalid(
                     "IND_FORGED_ALL",

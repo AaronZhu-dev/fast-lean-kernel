@@ -307,7 +307,10 @@ impl<'a> StreamingStripeSink<'a> {
         let digests = compute_stripe_digests(&self.batch_buf, self.stripe_size, self.threads);
         self.stripes.extend_from_slice(&digests);
         self.out.write_all(&self.batch_buf).map_err(|e| {
-            KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot payload: {e}"))
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("failed to write snapshot payload: {e}"),
+            )
         })?;
         self.batch_buf.clear();
         Ok(())
@@ -320,7 +323,10 @@ impl<'a> StreamingStripeSink<'a> {
             self.stripes.push(Sha256::new().finalize());
         }
         self.out.flush().map_err(|e| {
-            KernelError::new("SNAPSHOT_IO", format!("failed to flush snapshot payload: {e}"))
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("failed to flush snapshot payload: {e}"),
+            )
         })?;
         Ok(self.stripes)
     }
@@ -649,7 +655,10 @@ impl SnapSource for FileSectionSource<'_> {
             if e.kind() == io::ErrorKind::UnexpectedEof {
                 corrupt("unexpected EOF in snapshot section")
             } else {
-                KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot section: {e}"))
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed reading snapshot section: {e}"),
+                )
             }
         })?;
         self.remaining -= dst.len();
@@ -739,7 +748,9 @@ impl<S: SnapSource> Reader<S> {
             .checked_mul(min_bytes_per_elem)
             .ok_or_else(|| corrupt("snapshot element count overflow"))?;
         if min_total > self.remaining() {
-            return Err(corrupt("snapshot section truncated relative to declared count"));
+            return Err(corrupt(
+                "snapshot section truncated relative to declared count",
+            ));
         }
         let mut v = Vec::new();
         v.try_reserve_exact(count)
@@ -951,7 +962,9 @@ impl<S: SnapSource> Reader<S> {
                     is_unsafe,
                 }))
             }
-            t => Err(corrupt(format!("invalid Decl discriminant {t} in snapshot"))),
+            t => Err(corrupt(format!(
+                "invalid Decl discriminant {t} in snapshot"
+            ))),
         }
     }
 
@@ -1016,7 +1029,9 @@ fn u8_to_binder_info(raw: u8) -> Result<BinderInfo, KernelError> {
         1 => Ok(BinderInfo::Implicit),
         2 => Ok(BinderInfo::StrictImplicit),
         3 => Ok(BinderInfo::InstImplicit),
-        _ => Err(corrupt(format!("invalid BinderInfo byte {raw} in snapshot"))),
+        _ => Err(corrupt(format!(
+            "invalid BinderInfo byte {raw} in snapshot"
+        ))),
     }
 }
 
@@ -1225,10 +1240,14 @@ fn validate_encode_inputs(
         return Err(corrupt("invalid snapshot stripe size"));
     }
     if arena.expr_hot.len() != arena.expr_uses.len() {
-        return Err(corrupt("arena expr_hot/expr_uses mismatch during snapshot encode"));
+        return Err(corrupt(
+            "arena expr_hot/expr_uses mismatch during snapshot encode",
+        ));
     }
     if arena.decls.len() != arena.decl_meta.len() {
-        return Err(corrupt("arena decls/decl_meta mismatch during snapshot encode"));
+        return Err(corrupt(
+            "arena decls/decl_meta mismatch during snapshot encode",
+        ));
     }
     let mut flags = opts.flags & KNOWN_SNAPSHOT_FLAGS_MASK;
     if arena.is_uninterned_exprs() {
@@ -1351,7 +1370,10 @@ struct ParsedHeader {
     recorded_root: [u8; 32],
 }
 
-fn parse_snapshot_header(hdr: &[u8; HEADER_LEN], total_len: u64) -> Result<ParsedHeader, KernelError> {
+fn parse_snapshot_header(
+    hdr: &[u8; HEADER_LEN],
+    total_len: u64,
+) -> Result<ParsedHeader, KernelError> {
     if total_len > MAX_SNAPSHOT_BYTES {
         return Err(corrupt("snapshot exceeds maximum allowed byte size"));
     }
@@ -1371,7 +1393,9 @@ fn parse_snapshot_header(hdr: &[u8; HEADER_LEN], total_len: u64) -> Result<Parse
     let policy = u32_to_policy(u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]))?;
     let stripe_size = u32::from_le_bytes([hdr[20], hdr[21], hdr[22], hdr[23]]) as usize;
     if stripe_size == 0 || stripe_size > MAX_SNAPSHOT_STRIPE_SIZE {
-        return Err(corrupt(format!("invalid snapshot stripe size {stripe_size}")));
+        return Err(corrupt(format!(
+            "invalid snapshot stripe size {stripe_size}"
+        )));
     }
     let verified_decl_len = u64::from_le_bytes([
         hdr[24], hdr[25], hdr[26], hdr[27], hdr[28], hdr[29], hdr[30], hdr[31],
@@ -1385,8 +1409,8 @@ fn parse_snapshot_header(hdr: &[u8; HEADER_LEN], total_len: u64) -> Result<Parse
     if toc_count == 0 || toc_count > 32 {
         return Err(corrupt(format!("invalid snapshot TOC count {toc_count}")));
     }
-    let payload_len =
-        usize::try_from(payload_len_u64).map_err(|_| corrupt("snapshot payload length overflow"))?;
+    let payload_len = usize::try_from(payload_len_u64)
+        .map_err(|_| corrupt("snapshot payload length overflow"))?;
     let expected_stripes = payload_len.div_ceil(stripe_size).max(1);
     if stripe_count != expected_stripes {
         return Err(corrupt(format!(
@@ -1721,10 +1745,7 @@ fn assemble_loaded_snapshot(
 
 /// Verify the TOC Merkle root and all parallel-striped 16 MiB SHA-256 digests, then
 /// bounds-check and reconstruct a verified `GlobalArena` from a `FLKSNAP\x01` buffer.
-pub fn decode_snapshot_bytes(
-    bytes: &[u8],
-    threads: usize,
-) -> Result<LoadedSnapshot, KernelError> {
+pub fn decode_snapshot_bytes(bytes: &[u8], threads: usize) -> Result<LoadedSnapshot, KernelError> {
     if bytes.len() < HEADER_LEN {
         return Err(corrupt("snapshot truncated before header"));
     }
@@ -1742,7 +1763,9 @@ pub fn decode_snapshot_bytes(
 
     let actual_root = compute_merkle_root(&hdr.header_prefix, toc_slice, &recorded_stripes);
     if actual_root != hdr.recorded_root {
-        return Err(corrupt("snapshot Merkle root verification failed (tampered header/TOC/stripes)"));
+        return Err(corrupt(
+            "snapshot Merkle root verification failed (tampered header/TOC/stripes)",
+        ));
     }
 
     // 2. Verify all 16 MiB payload stripes in parallel BEFORE deserializing any section!
@@ -1762,15 +1785,18 @@ pub fn decode_snapshot_bytes(
         Ok(&payload_slice[off..off + len])
     };
 
-    let (modules, provenance) = decode_sec_metadata(&mut Reader::new(section(SEC_METADATA as usize)?))?;
+    let (modules, provenance) =
+        decode_sec_metadata(&mut Reader::new(section(SEC_METADATA as usize)?))?;
     let names = decode_sec_names(&mut Reader::new(section(SEC_NAMES as usize)?))?;
     let levels = decode_sec_levels(&mut Reader::new(section(SEC_LEVELS as usize)?))?;
     let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::new(section(SEC_EXPRS as usize)?))?;
     let cold = decode_sec_cold(&mut Reader::new(section(SEC_COLD as usize)?))?;
     let (cold_binders, cold_levels, cold_bignats, cold_strings) =
         (cold.binders, cold.levels, cold.bignats, cold.strings);
-    let (decls, decl_meta) =
-        decode_sec_decls(&mut Reader::new(section(SEC_DECLS as usize)?), hdr.verified_decl_len)?;
+    let (decls, decl_meta) = decode_sec_decls(
+        &mut Reader::new(section(SEC_DECLS as usize)?),
+        hdr.verified_decl_len,
+    )?;
     let inductive_blocks =
         decode_sec_ind_blocks(&mut Reader::new(section(SEC_IND_BLOCKS as usize)?))?;
     let extra_theorems =
@@ -1809,7 +1835,10 @@ fn create_atomic_temp_file(path: &Path) -> Result<(PathBuf, File), KernelError> 
     if !parent.is_dir() {
         return Err(KernelError::new(
             "SNAPSHOT_IO",
-            format!("output parent directory does not exist: {}", parent.display()),
+            format!(
+                "output parent directory does not exist: {}",
+                parent.display()
+            ),
         ));
     }
     let file_name = path
@@ -1835,7 +1864,10 @@ fn create_atomic_temp_file(path: &Path) -> Result<(PathBuf, File), KernelError> 
             Err(e) => {
                 return Err(KernelError::new(
                     "SNAPSHOT_IO",
-                    format!("failed to create temporary snapshot {}: {e}", tmp_path.display()),
+                    format!(
+                        "failed to create temporary snapshot {}: {e}",
+                        tmp_path.display()
+                    ),
                 ));
             }
         }
@@ -1885,14 +1917,20 @@ fn save_snapshot_file_with_stripe_size(
             KernelError::new("SNAPSHOT_IO", format!("failed to seek snapshot file: {e}"))
         })?;
         let (toc, actual_payload_len, stripes) = {
-            let mut streaming =
-                Writer::new(StreamingStripeSink::new(&mut file, stripe_size, opts.threads));
+            let mut streaming = Writer::new(StreamingStripeSink::new(
+                &mut file,
+                stripe_size,
+                opts.threads,
+            ));
             let toc = write_snapshot_sections(&mut streaming, arena, opts)?;
             let actual_payload_len = streaming.pos();
             let stripes = streaming.sink.finish()?;
             (toc, actual_payload_len, stripes)
         };
-        if actual_payload_len != payload_len || stripes.len() != expected_stripes || toc != expected_toc {
+        if actual_payload_len != payload_len
+            || stripes.len() != expected_stripes
+            || toc != expected_toc
+        {
             return Err(corrupt("snapshot streaming length mismatch"));
         }
 
@@ -1910,12 +1948,18 @@ fn save_snapshot_file_with_stripe_size(
             &stripes,
         )?;
         file.seek(SeekFrom::Start(0)).map_err(|e| {
-            KernelError::new("SNAPSHOT_IO", format!("failed to rewind snapshot header: {e}"))
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("failed to rewind snapshot header: {e}"),
+            )
         })?;
         {
             let mut hdr_out = BufWriter::with_capacity(prefix_len.min(256 * 1024), &mut file);
             hdr_out.write_all(&header_prefix).map_err(|e| {
-                KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot header: {e}"))
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed to write snapshot header: {e}"),
+                )
             })?;
             hdr_out.write_all(&merkle_root).map_err(|e| {
                 KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot root: {e}"))
@@ -1925,11 +1969,17 @@ fn save_snapshot_file_with_stripe_size(
             })?;
             for d in &stripes {
                 hdr_out.write_all(d).map_err(|e| {
-                    KernelError::new("SNAPSHOT_IO", format!("failed to write snapshot stripes: {e}"))
+                    KernelError::new(
+                        "SNAPSHOT_IO",
+                        format!("failed to write snapshot stripes: {e}"),
+                    )
                 })?;
             }
             hdr_out.flush().map_err(|e| {
-                KernelError::new("SNAPSHOT_IO", format!("failed to flush snapshot header: {e}"))
+                KernelError::new(
+                    "SNAPSHOT_IO",
+                    format!("failed to flush snapshot header: {e}"),
+                )
             })?;
         }
         file.sync_all().map_err(|e| {
@@ -1994,7 +2044,10 @@ fn verify_file_stripes_bounded(
         use std::os::unix::fs::FileExt;
         // Cap concurrent stripe buffers at 8 (<= 128 MiB even on 48C) to keep peak RAM bounded.
         let eff = threads.clamp(1, 8).min(stripe_count);
-        let read_exact_at = |f: &File, mut buf: &mut [u8], mut offset: u64| -> Result<(), KernelError> {
+        let read_exact_at = |f: &File,
+                             mut buf: &mut [u8],
+                             mut offset: u64|
+         -> Result<(), KernelError> {
             while !buf.is_empty() {
                 match f.read_at(buf, offset) {
                     Ok(0) => return Err(corrupt("snapshot truncated during stripe verification")),
@@ -2088,7 +2141,10 @@ fn verify_file_stripes_bounded(
     {
         let _ = threads;
         file.seek(SeekFrom::Start(payload_start)).map_err(|e| {
-            KernelError::new("SNAPSHOT_IO", format!("failed seeking snapshot payload: {e}"))
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("failed seeking snapshot payload: {e}"),
+            )
         })?;
         let mut buf = vec![0u8; stripe_size.min(payload_len)];
         for (idx, expected) in recorded_stripes.iter().enumerate() {
@@ -2098,7 +2154,10 @@ fn verify_file_stripes_bounded(
                 if e.kind() == io::ErrorKind::UnexpectedEof {
                     corrupt("snapshot truncated during stripe verification")
                 } else {
-                    KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot stripe: {e}"))
+                    KernelError::new(
+                        "SNAPSHOT_IO",
+                        format!("failed reading snapshot stripe: {e}"),
+                    )
                 }
             })?;
             let mut h = Sha256::new();
@@ -2130,7 +2189,10 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
         if e.kind() == io::ErrorKind::UnexpectedEof {
             corrupt("snapshot truncated before header")
         } else {
-            KernelError::new("SNAPSHOT_IO", format!("failed reading snapshot header: {e}"))
+            KernelError::new(
+                "SNAPSHOT_IO",
+                format!("failed reading snapshot header: {e}"),
+            )
         }
     })?;
     let hdr = parse_snapshot_header(&hdr_bytes, total_len)?;
@@ -2189,34 +2251,45 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
 
     let mut br = BufReader::with_capacity(8 * 1024 * 1024, file);
     let mut cur_pos = u64::MAX;
-    let seek_section = |br: &mut BufReader<File>, cur: &mut u64, id: usize| -> Result<usize, KernelError> {
-        let (abs_off, len) = span_of(id)?;
-        if *cur != abs_off {
-            br.seek(SeekFrom::Start(abs_off)).map_err(|e| {
-                KernelError::new("SNAPSHOT_IO", format!("failed seeking snapshot section {id}: {e}"))
-            })?;
-        }
-        *cur = abs_off + len as u64;
-        Ok(len)
-    };
+    let seek_section =
+        |br: &mut BufReader<File>, cur: &mut u64, id: usize| -> Result<usize, KernelError> {
+            let (abs_off, len) = span_of(id)?;
+            if *cur != abs_off {
+                br.seek(SeekFrom::Start(abs_off)).map_err(|e| {
+                    KernelError::new(
+                        "SNAPSHOT_IO",
+                        format!("failed seeking snapshot section {id}: {e}"),
+                    )
+                })?;
+            }
+            *cur = abs_off + len as u64;
+            Ok(len)
+        };
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_METADATA as usize)?;
-    let (modules, provenance) =
-        decode_sec_metadata(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let (modules, provenance) = decode_sec_metadata(&mut Reader::from_source(
+        FileSectionSource::new(&mut br, len),
+    ))?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_NAMES as usize)?;
-    let names = decode_sec_names(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let names = decode_sec_names(&mut Reader::from_source(FileSectionSource::new(
+        &mut br, len,
+    )))?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_LEVELS as usize)?;
-    let levels =
-        decode_sec_levels(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let levels = decode_sec_levels(&mut Reader::from_source(FileSectionSource::new(
+        &mut br, len,
+    )))?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_EXPRS as usize)?;
-    let (expr_hot, expr_uses) =
-        decode_sec_exprs(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let (expr_hot, expr_uses) = decode_sec_exprs(&mut Reader::from_source(
+        FileSectionSource::new(&mut br, len),
+    ))?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_COLD as usize)?;
-    let cold = decode_sec_cold(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let cold = decode_sec_cold(&mut Reader::from_source(FileSectionSource::new(
+        &mut br, len,
+    )))?;
     let (cold_binders, cold_levels, cold_bignats, cold_strings) =
         (cold.binders, cold.levels, cold.bignats, cold.strings);
 
@@ -2227,12 +2300,14 @@ pub fn load_snapshot_file(path: &Path, threads: usize) -> Result<LoadedSnapshot,
     )?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_IND_BLOCKS as usize)?;
-    let inductive_blocks =
-        decode_sec_ind_blocks(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let inductive_blocks = decode_sec_ind_blocks(&mut Reader::from_source(
+        FileSectionSource::new(&mut br, len),
+    ))?;
 
     let len = seek_section(&mut br, &mut cur_pos, SEC_EXTRA_THEOREMS as usize)?;
-    let extra_theorems =
-        decode_sec_extra_theorems(&mut Reader::from_source(FileSectionSource::new(&mut br, len)))?;
+    let extra_theorems = decode_sec_extra_theorems(&mut Reader::from_source(
+        FileSectionSource::new(&mut br, len),
+    ))?;
 
     assemble_loaded_snapshot(
         &hdr,
@@ -2385,7 +2460,10 @@ pub fn verify_snapshot_inputs(
             other => {
                 return Err(KernelError::new(
                     "SNAPSHOT_INPUT_DRIFT",
-                    format!("unsupported snapshot provenance ext {other:?} for {}", p.module),
+                    format!(
+                        "unsupported snapshot provenance ext {other:?} for {}",
+                        p.module
+                    ),
                 ));
             }
         };
@@ -2443,10 +2521,10 @@ pub fn verify_snapshot_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(feature = "native-io")]
-    use crate::receipt::sha256_hex;
     use crate::kernel::decl::CheckConfig;
     use crate::kernel::{check_arena_v2, V2Session};
+    #[cfg(feature = "native-io")]
+    use crate::receipt::sha256_hex;
     use crate::types::{FVarId, KernelOutcome};
 
     fn sample_rich_arena(uninterned: bool) -> GlobalArena {
@@ -2562,7 +2640,10 @@ mod tests {
             assert_eq!(loaded.arena.decl_meta, arena.decl_meta);
             assert_eq!(loaded.arena.decl_by_name, arena.decl_by_name);
             assert_eq!(loaded.arena.inductive_blocks, arena.inductive_blocks);
-            assert_eq!(loaded.arena.extra_theorems.len(), arena.extra_theorems.len());
+            assert_eq!(
+                loaded.arena.extra_theorems.len(),
+                arena.extra_theorems.len()
+            );
             assert_eq!(loaded.arena.is_uninterned_exprs(), uninterned);
 
             // Re-verifying the restored arena and restoring a V2Session both succeed!
@@ -2603,13 +2684,13 @@ mod tests {
 
         // 1. Flip 1 bit in magic/header/TOC/stripe table/payload -> EVERY one rejected!
         let probe_positions = [
-            0,                        // magic
-            16,                       // policy in header
-            50,                       // merkle root
-            HEADER_LEN + 2,           // TOC
+            0,                                             // magic
+            16,                                            // policy in header
+            50,                                            // merkle root
+            HEADER_LEN + 2,                                // TOC
             HEADER_LEN + NUM_SECTIONS * TOC_ENTRY_LEN + 5, // stripe table
-            bytes.len() - 1,          // last byte of payload
-            bytes.len() / 2,          // middle of payload
+            bytes.len() - 1,                               // last byte of payload
+            bytes.len() / 2,                               // middle of payload
         ];
         for pos in probe_positions {
             let mut tampered = bytes.clone();
@@ -2650,7 +2731,11 @@ mod tests {
         // Force multiple stripes using a 128-byte stripe size!
         let (b1, m1) = encode_snapshot_bytes_with_stripe_size(&arena, &opts_1t, 128).unwrap();
         let (b4, m4) = encode_snapshot_bytes_with_stripe_size(&arena, &opts_4t, 128).unwrap();
-        assert!(m1.stripe_count >= 4, "expected multiple stripes, got {}", m1.stripe_count);
+        assert!(
+            m1.stripe_count >= 4,
+            "expected multiple stripes, got {}",
+            m1.stripe_count
+        );
         assert_eq!(b1, b4);
         assert_eq!(m1, m4);
 
@@ -2709,7 +2794,10 @@ mod tests {
         assert_eq!(loaded.meta, saved);
 
         let search = OleanSearchPath::new([&tmp]);
-        assert_eq!(verify_snapshot_inputs(&loaded.meta.provenance, &search, 2).unwrap(), 2);
+        assert_eq!(
+            verify_snapshot_inputs(&loaded.meta.provenance, &search, 2).unwrap(),
+            2
+        );
 
         // Mutate 1 byte in `.olean.private` -> MUST reject with SNAPSHOT_INPUT_DRIFT!
         let mut drifted = priv_bytes.to_vec();
@@ -2727,7 +2815,8 @@ mod tests {
     }
 
     #[test]
-    fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_and_bad_ind_blocks() {
+    fn issue320_snapshot_rejects_resigned_semantic_cache_forgeries_duplicate_decls_and_bad_ind_blocks(
+    ) {
         let opts = SnapshotSaveOptions {
             policy: CheckPolicy::StrictArena,
             flags: 0,
@@ -2853,10 +2942,7 @@ mod tests {
             encode_snapshot_bytes_with_stripe_size(&arena, &opts, 128).unwrap();
         assert!(expected_meta.stripe_count >= 4);
 
-        let dir = std::env::temp_dir().join(format!(
-            "flk_snap_stream_test_{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("flk_snap_stream_test_{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("parity.flksnap");
         let saved_meta = save_snapshot_file_with_stripe_size(&path, &arena, &opts, 128).unwrap();

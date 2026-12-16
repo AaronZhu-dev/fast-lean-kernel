@@ -18,8 +18,8 @@
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
 pub(crate) use flk_ir::arena;
-pub(crate) use flk_ir::types;
 pub use flk_ir::nat_fast;
+pub(crate) use flk_ir::types;
 
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
 mod capture;
@@ -88,13 +88,13 @@ use std::time::Instant;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
-use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
     check_wave_theorem_cycles_with_deps, collect_unit_direct_deps, collect_wave_theorem_deps,
     decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
     CacheStats, CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
+use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use crate::types::{
     ConstructorInfo, Decl, DeclId, ExprId, ExprTag, FVarId, InductiveInfo, KernelError,
     KernelOutcome, NameId, RecursorInfo,
@@ -552,10 +552,7 @@ impl Heap {
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > 262_144
-            || self.env.len() > 262_144
-            || self.big_bytes > (16 << 20)
-        {
+        if self.val.len() > 262_144 || self.env.len() > 262_144 || self.big_bytes > (16 << 20) {
             self.clear();
         }
     }
@@ -581,7 +578,11 @@ pub(crate) struct Check<'a> {
 }
 
 impl<'a> Check<'a> {
-    pub(crate) fn new(p: &'a ProgramView<'a>, prim: Primitives, naturals: &'a SharedNaturals) -> Self {
+    pub(crate) fn new(
+        p: &'a ProgramView<'a>,
+        prim: Primitives,
+        naturals: &'a SharedNaturals,
+    ) -> Self {
         Self::with_heap(p, prim, naturals, Heap::new(), None)
     }
 
@@ -618,7 +619,13 @@ impl<'a> Check<'a> {
                 matches!(kind, DeclKind::Def { height, .. } if height > 0)
             }
             TransparencyMode::Reducible => {
-                matches!(kind, DeclKind::Def { height: u32::MAX, .. })
+                matches!(
+                    kind,
+                    DeclKind::Def {
+                        height: u32::MAX,
+                        ..
+                    }
+                )
             }
         }
     }
@@ -766,7 +773,9 @@ impl<'a> Check<'a> {
         }
         assert!(id < ABS as usize, "value ID overlaps abstraction tag");
         let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
-        self.h.args.extend_from_within(span_start..span_start + span_len);
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
         self.h.val.push(Val::App(f, start, n));
         self.h.memo.push(Memo::default());
         self.h.top.push(top);
@@ -811,7 +820,9 @@ impl<'a> Check<'a> {
             let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
             self.h.args.reserve(total);
             self.h.args.extend_from_within(f_s..f_s + f_n);
-            self.h.args.extend_from_within(span_start..span_start + span_len);
+            self.h
+                .args
+                .extend_from_within(span_start..span_start + span_len);
             self.h.val.push(Val::App(g, start, n));
             self.h.memo.push(Memo::default());
             self.h.top.push(top);
@@ -866,10 +877,7 @@ impl<'a> Check<'a> {
             .unique
             .checked_add(1)
             .expect("unique local counter overflow");
-        assert!(
-            next < ABS,
-            "unique local counter exceeded 31-bit tag space"
-        );
+        assert!(next < ABS, "unique local counter exceeded 31-bit tag space");
         self.h.unique = next;
         self.v(Val::Local(ABS | next, ty))
     }
@@ -1568,8 +1576,10 @@ impl<'a> Check<'a> {
                             result = v;
                         }
                         TAG_FVAR => {
-                            if let Some(v) =
-                                self.fvar_vals.as_ref().and_then(|m| m.get(&node.b()).copied())
+                            if let Some(v) = self
+                                .fvar_vals
+                                .as_ref()
+                                .and_then(|m| m.get(&node.b()).copied())
                             {
                                 self.h.eval.put(cur_e, key, v);
                                 result = v;
@@ -1923,7 +1933,11 @@ impl<'a> Check<'a> {
                         result = r;
                     }
                     Frame::Let1 { orig, x, b } => {
-                        stack.push(Frame::Let2 { orig, nd: result, b });
+                        stack.push(Frame::Let2 {
+                            orig,
+                            nd: result,
+                            b,
+                        });
                         cur = x;
                         continue 'dispatch;
                     }
@@ -2395,9 +2409,7 @@ pub fn check_arena_v2_consuming(
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
-        if let Err(outcome) =
-            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
-        {
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
@@ -2457,9 +2469,7 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
-        if let Err(outcome) =
-            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
-        {
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
@@ -3363,8 +3373,7 @@ fn partition_work_levels(arena: &GlobalArena, item_units: &[usize]) -> Vec<Vec<u
     if n == 1 {
         return vec![vec![0]];
     }
-    let mut unit_to_item: Map<usize, usize> =
-        Map::with_capacity_and_hasher(n, Default::default());
+    let mut unit_to_item: Map<usize, usize> = Map::with_capacity_and_hasher(n, Default::default());
     let mut min_unit = usize::MAX;
     for (idx, &u) in item_units.iter().enumerate() {
         unit_to_item.insert(u, idx);
@@ -3898,7 +3907,10 @@ impl V2Session {
             self.failed = true;
             return err.into_outcome();
         }
-        let delta = match self.owned.sync_decls(arena, wave_decl_start, self.config.policy) {
+        let delta = match self
+            .owned
+            .sync_decls(arena, wave_decl_start, self.config.policy)
+        {
             Ok(d) => d,
             Err(err) => {
                 self.stats.dag_time += setup_start.elapsed();
@@ -4389,8 +4401,8 @@ impl V2Session {
         // the caller in Phase D (`arena.rollback(proof_ckpt)`). Sync durable expressions first,
         // checkpoint before syncing ephemeral proof expressions, and unconditionally roll back
         // ephemeral expressions + restore theorem stubs after verification.
-        let reclaim_ephemeral =
-            poison_on_error && (!materialized_theorem_slots.is_empty() || !extra_theorems.is_empty());
+        let reclaim_ephemeral = poison_on_error
+            && (!materialized_theorem_slots.is_empty() || !extra_theorems.is_empty());
         let ephem_set_opt = if wave_materialized_set.is_empty() {
             None
         } else {
@@ -4669,8 +4681,7 @@ impl V2Session {
             if !extra_entries.is_empty() {
                 let program = self.owned.view(arena);
                 let prim = Primitives::new(&program);
-                checked +=
-                    run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)?;
+                checked += run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)?;
             }
             if self.owned.first_decline.is_none()
                 && delta.partials_start < self.owned.compiler_partials.len()
@@ -5114,10 +5125,7 @@ impl<'a> V2Transaction<'a> {
         };
 
         let mut heap = self.query_cache.heap.take().unwrap_or_default();
-        if heap.val.len() > 262_144
-            || heap.env.len() > 262_144
-            || heap.big_bytes > (16 << 20)
-        {
+        if heap.val.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
             heap.clear();
             self.query_cache.local_ctx = None;
         }
@@ -5227,11 +5235,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        let readback = self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
-            let v = checker.eval(expr.0, root_env)?;
-            let ty = checker.infer(v)?;
-            checker.readback_val(ty, level_params, local_to_fvar)
-        })?;
+        let readback =
+            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+                let v = checker.eval(expr.0, root_env)?;
+                let ty = checker.infer(v)?;
+                checker.readback_val(ty, level_params, local_to_fvar)
+            })?;
         Ok(readback.intern_into(self.arena))
     }
 
@@ -5280,11 +5289,12 @@ impl<'a> V2Transaction<'a> {
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        let readback = self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
-            let v = checker.eval(expr.0, root_env)?;
-            let w = checker.whnf(v)?;
-            checker.readback_val(w, level_params, local_to_fvar)
-        })?;
+        let readback =
+            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+                let v = checker.eval(expr.0, root_env)?;
+                let w = checker.whnf(v)?;
+                checker.readback_val(w, level_params, local_to_fvar)
+            })?;
         Ok(readback.intern_into(self.arena))
     }
 
@@ -5364,9 +5374,11 @@ impl<'a> V2Transaction<'a> {
             self.session.naturals.retain_names_below(sub_names_cutoff);
             let mut tail_by_name = self.by_name_undo.split_off(sub_by_name_len);
             let mut empty_upgrades = Vec::new();
-            self.session
-                .owned
-                .rollback_full(sub_owned_ckpt, &mut tail_by_name, &mut empty_upgrades);
+            self.session.owned.rollback_full(
+                sub_owned_ckpt,
+                &mut tail_by_name,
+                &mut empty_upgrades,
+            );
             self.session.stats = sub_stats;
             self.session.verified_decl_len = decl_start;
             self.arena.rollback(sub_arena_ckpt);
@@ -5639,11 +5651,7 @@ pub mod audit_support {
             })
         }
 
-        pub fn with_eval<R>(
-            &self,
-            arena: &GlobalArena,
-            f: impl FnOnce(AuditEval<'_>) -> R,
-        ) -> R {
+        pub fn with_eval<R>(&self, arena: &GlobalArena, f: impl FnOnce(AuditEval<'_>) -> R) -> R {
             let view = self.owned.view_with_uses(arena, &self.uses);
             let mut prim = Primitives::new(&view);
             prim.clear_ops();
@@ -5668,10 +5676,9 @@ pub mod audit_support {
 
     impl AuditEval<'_> {
         pub fn check_quotient_eq(&mut self) -> Result<(), KernelError> {
-            self.c
-                .quotient_eq()
-                .map(|_| ())
-                .map_err(|e| KernelError::new("BUILTINS_PIN_ERROR", format!("{:?}", e.into_outcome())))
+            self.c.quotient_eq().map(|_| ()).map_err(|e| {
+                KernelError::new("BUILTINS_PIN_ERROR", format!("{:?}", e.into_outcome()))
+            })
         }
 
         pub fn check_quot_decl(
@@ -5772,15 +5779,12 @@ pub mod audit_support {
 
         #[inline]
         pub fn inst(&mut self, scope: AuditScope, arg: AuditVal) -> Result<AuditVal, KernelError> {
-            self.c
-                .inst(scope.0, arg.0)
-                .map(AuditVal)
-                .map_err(|e| {
-                    KernelError::new(
-                        "BUILTINS_PIN_ERROR",
-                        format!("instantiation failed: {:?}", e.into_outcome()),
-                    )
-                })
+            self.c.inst(scope.0, arg.0).map(AuditVal).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("instantiation failed: {:?}", e.into_outcome()),
+                )
+            })
         }
 
         #[inline]
@@ -5915,7 +5919,11 @@ mod tests {
         let body = c.app(f, x);
         let scope = Scope(ABS | y, body);
         let replaced = c.replace_scope(scope, x, y).unwrap();
-        assert_ne!(replaced.0, ABS | y, "binder y must be alpha-renamed to avoid capture");
+        assert_ne!(
+            replaced.0,
+            ABS | y,
+            "binder y must be alpha-renamed to avoid capture"
+        );
         let inst = c.inst(replaced, w).unwrap();
         assert_eq!(
             inst,
@@ -6359,9 +6367,9 @@ mod tests {
             let b1 = tx.arena_mut().intern_bvar(1);
             let b3 = tx.arena_mut().intern_bvar(3);
 
-            let motive_ty =
-                tx.arena_mut()
-                    .intern_forall(t_name, mb_c, sort_u, BinderInfo::Default);
+            let motive_ty = tx
+                .arena_mut()
+                .intern_forall(t_name, mb_c, sort_u, BinderInfo::Default);
             // Recursor type: `∀ (motive : MyBool → Sort u) (h_false : motive MyBool.false)
             //   (h_true : motive MyBool.true) (t : MyBool), motive t`
             let m_t = tx.arena_mut().intern_app(b3, b0);
@@ -6376,9 +6384,9 @@ mod tests {
             let pi_hf = tx
                 .arena_mut()
                 .intern_forall(mf_name, m_false, pi_ht, BinderInfo::Default);
-            let rec_ty = tx
-                .arena_mut()
-                .intern_forall(m_name, motive_ty, pi_hf, BinderInfo::Implicit);
+            let rec_ty =
+                tx.arena_mut()
+                    .intern_forall(m_name, motive_ty, pi_hf, BinderInfo::Implicit);
 
             // Rule rhs for `false`: `fun motive h_false h_true => h_false` (b1)
             let rhs_f2 = tx
@@ -6459,7 +6467,15 @@ mod tests {
                 k: false,
                 is_unsafe: false,
             };
-            (mb, mb_f, mb_t, mb_rec, vec![ind], vec![c_false, c_true], vec![rec])
+            (
+                mb,
+                mb_f,
+                mb_t,
+                mb_rec,
+                vec![ind],
+                vec![c_false, c_true],
+                vec![rec],
+            )
         };
 
         // 1. Add inductive block + valid decl + failed decl inside a rolled-back transaction.
@@ -6472,9 +6488,9 @@ mod tests {
             // Add valid definition `my_id : MyBool → MyBool := fun b => b`.
             let mb_c = tx.arena_mut().intern_const(mb, &[]);
             let b_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "b");
-            let mb_to_mb =
-                tx.arena_mut()
-                    .intern_forall(b_name, mb_c, mb_c, BinderInfo::Default);
+            let mb_to_mb = tx
+                .arena_mut()
+                .intern_forall(b_name, mb_c, mb_c, BinderInfo::Default);
             let b0 = tx.arena_mut().intern_bvar(0);
             let id_body = tx
                 .arena_mut()
@@ -6581,7 +6597,9 @@ mod tests {
                 })
                 .unwrap_err();
             assert_eq!(err.code, "TYPE_MISMATCH");
-            let unverified_n = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "Unverified");
+            let unverified_n = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, "Unverified");
             tx.arena_mut().push_decl(Decl::Axiom {
                 name: unverified_n,
                 level_params: Box::new([]),
@@ -6597,7 +6615,9 @@ mod tests {
         // 2. Rejected `verify_delta_with_policy` must immediately roll back `session` and block `commit()`.
         {
             let mut tx = session.begin_tx(&mut arena);
-            let bad_delta = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadDelta");
+            let bad_delta = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, "BadDelta");
             tx.arena_mut().push_decl(Decl::Definition {
                 name: bad_delta,
                 level_params: Box::new([]),
@@ -6612,7 +6632,11 @@ mod tests {
             // Calling `commit()` after rejection MUST NOT commit the rejected decl!
             tx.commit();
         }
-        assert_eq!(arena.decls.len(), 1, "rejected delta must not survive commit()");
+        assert_eq!(
+            arena.decls.len(),
+            1,
+            "rejected delta must not survive commit()"
+        );
         assert_eq!(session.verified_decl_len(), 1);
         assert!(session.pending_delta.is_none());
 

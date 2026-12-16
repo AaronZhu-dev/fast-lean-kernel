@@ -889,7 +889,13 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
     assert_eq!(sidecar.get("threads").and_then(JsonVal::as_f64), Some(1.0));
     assert!(sidecar.get("wall_s").and_then(JsonVal::as_f64).unwrap() > 0.0);
     assert!(sidecar.get("elapsed_ms").and_then(JsonVal::as_f64).unwrap() >= 0.0);
-    assert!(sidecar.get("peak_rss_mib").and_then(JsonVal::as_f64).unwrap() >= 0.0);
+    assert!(
+        sidecar
+            .get("peak_rss_mib")
+            .and_then(JsonVal::as_f64)
+            .unwrap()
+            >= 0.0
+    );
 
     // 2. Determinism: -j 2 produces byte-for-byte identical receipt (zero wall/RSS/thread noise).
     let out2 = run_bin(
@@ -912,8 +918,7 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
         "deterministic receipt must be byte-for-byte identical across -j 1 and -j 2"
     );
 
-    let receipt1_json =
-        JsonParser::parse(std::str::from_utf8(&receipt1_bytes).unwrap()).unwrap();
+    let receipt1_json = JsonParser::parse(std::str::from_utf8(&receipt1_bytes).unwrap()).unwrap();
     assert_eq!(
         receipt1_json.get("verdict").and_then(JsonVal::as_str),
         Some("verified")
@@ -923,7 +928,10 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
         .and_then(JsonVal::as_array)
         .unwrap();
     assert!(!targets.is_empty());
-    let first_sha = targets[0].get("type_sha256").and_then(JsonVal::as_str).unwrap();
+    let first_sha = targets[0]
+        .get("type_sha256")
+        .and_then(JsonVal::as_str)
+        .unwrap();
     assert_eq!(first_sha.len(), 64);
 
     // VALID_NDJSON declares non-standard `axiom myProp`, so even under --strict-arena it is tainted.
@@ -935,7 +943,10 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
     assert_eq!(out_custom_ax.status.code(), Some(0));
     let json_custom_ax =
         JsonParser::parse(std::str::from_utf8(&out_custom_ax.stdout).unwrap()).unwrap();
-    let run_custom_ax = &json_custom_ax.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    let run_custom_ax = &json_custom_ax
+        .get("runs")
+        .and_then(JsonVal::as_array)
+        .unwrap()[0];
     assert_eq!(
         run_custom_ax.get("verdict").and_then(JsonVal::as_str),
         Some("tainted_verified")
@@ -945,7 +956,9 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
         Some(&[JsonVal::Str("myProp".into())][..])
     );
     assert_eq!(
-        run_custom_ax.get("taint_reasons").and_then(JsonVal::as_array),
+        run_custom_ax
+            .get("taint_reasons")
+            .and_then(JsonVal::as_array),
         Some(&[JsonVal::Str("permitted_extra_axioms".into())][..])
     );
 
@@ -962,8 +975,7 @@ fn e2e_receipt_ndjson_strict_vs_tainted_determinism_sidecar_and_preclean() {
         None,
     );
     assert_eq!(out_unsafe.status.code(), Some(0));
-    let json_unsafe =
-        JsonParser::parse(std::str::from_utf8(&out_unsafe.stdout).unwrap()).unwrap();
+    let json_unsafe = JsonParser::parse(std::str::from_utf8(&out_unsafe.stdout).unwrap()).unwrap();
     let run_unsafe = &json_unsafe.get("runs").and_then(JsonVal::as_array).unwrap()[0];
     assert_eq!(
         run_unsafe.get("verdict").and_then(JsonVal::as_str),
@@ -1182,7 +1194,11 @@ fn e2e_receipt_diff_gate_and_corruption_handling() {
     forged_sha.push(flipped_char);
     forged_sha.push_str(&orig_sha[1..]);
     let forged_type_path = dir.path().join("forged_type.json");
-    std::fs::write(&forged_type_path, base_text.replacen(orig_sha, &forged_sha, 1)).unwrap();
+    std::fs::write(
+        &forged_type_path,
+        base_text.replacen(orig_sha, &forged_sha, 1),
+    )
+    .unwrap();
     let diff_forged_type = run_bin(
         &[
             "--diff-receipt",
@@ -1199,7 +1215,11 @@ fn e2e_receipt_diff_gate_and_corruption_handling() {
     let dup_key_path = dir.path().join("dup_key.json");
     std::fs::write(
         &dup_key_path,
-        base_text.replacen("\"schema_version\":", "\"schema_version\": 1, \"schema_version\":", 1),
+        base_text.replacen(
+            "\"schema_version\":",
+            "\"schema_version\": 1, \"schema_version\":",
+            1,
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1221,7 +1241,11 @@ fn e2e_receipt_diff_gate_and_corruption_handling() {
     let unknown_field_path = dir.path().join("unknown_field.json");
     std::fs::write(
         &unknown_field_path,
-        base_text.replacen("\"schema_version\":", "\"rogue_field\": true, \"schema_version\":", 1),
+        base_text.replacen(
+            "\"schema_version\":",
+            "\"rogue_field\": true, \"schema_version\":",
+            1,
+        ),
     )
     .unwrap();
     assert_eq!(
@@ -1594,7 +1618,11 @@ fn e2e_flksnap_save_load_verify_inputs_policy_daemon_and_tamper_rejection() {
     let mid = raw.len() - 7;
     raw[mid] ^= 0x01;
     std::fs::write(&tampered_path, &raw).unwrap();
-    let tamper_out = run_bin(&["--snapshot-in", tampered_path.to_str().unwrap()], &[], None);
+    let tamper_out = run_bin(
+        &["--snapshot-in", tampered_path.to_str().unwrap()],
+        &[],
+        None,
+    );
     assert_eq!(tamper_out.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&tamper_out.stderr).contains("SNAPSHOT_CORRUPT"),
@@ -1643,7 +1671,8 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
         let p_const = a.push_uninterned_const(p_name, &[]);
         let b0 = a.push_uninterned_bvar(0);
         let lam_id = a.push_uninterned_lam(NameId::ANONYMOUS, p_const, b0, BinderInfo::Default);
-        let pi_id = a.push_uninterned_forall(NameId::ANONYMOUS, p_const, p_const, BinderInfo::Default);
+        let pi_id =
+            a.push_uninterned_forall(NameId::ANONYMOUS, p_const, p_const, BinderInfo::Default);
         a.push_decl(Decl::Axiom {
             name: p_name,
             level_params: Box::new([]),
@@ -1675,11 +1704,19 @@ fn e2e_issue320_resigned_forged_flksnap_semantic_caches_duplicates_and_ind_block
     type ArenaMutator = fn(&mut GlobalArena);
     let cases: [(&str, ArenaMutator); 5] = [
         ("bad_expr_uses.flksnap", |a: &mut GlobalArena| {
-            let idx = a.expr_hot.iter().position(|e| e.tag == ExprTag::BVar).unwrap();
+            let idx = a
+                .expr_hot
+                .iter()
+                .position(|e| e.tag == ExprTag::BVar)
+                .unwrap();
             a.expr_uses[idx] = 0;
         }),
         ("bad_loose_bvar.flksnap", |a: &mut GlobalArena| {
-            let idx = a.expr_hot.iter().position(|e| e.tag == ExprTag::BVar).unwrap();
+            let idx = a
+                .expr_hot
+                .iter()
+                .position(|e| e.tag == ExprTag::BVar)
+                .unwrap();
             a.expr_hot[idx].loose_bvar_range = 0;
         }),
         ("bad_decl_meta.flksnap", |a: &mut GlobalArena| {
@@ -1987,6 +2024,3 @@ fn e2e_issue320_snapshot_taint_propagation_flag_chaining_and_lazy_daemon_guard()
         String::from_utf8_lossy(&lazy_kproof.stderr)
     );
 }
-
-
-

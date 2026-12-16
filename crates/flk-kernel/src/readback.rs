@@ -105,7 +105,8 @@ pub fn format_level(arena: &GlobalArena, root: LevelId) -> String {
         let compound = matches!(
             arena.levels.get(base.0 as usize),
             Some(LevelNode::Max(_, _) | LevelNode::IMax(_, _))
-        ) || (off > 0 && matches!(arena.levels.get(base.0 as usize), Some(LevelNode::Param(_))));
+        ) || (off > 0
+            && matches!(arena.levels.get(base.0 as usize), Some(LevelNode::Param(_))));
         if compound {
             out.push('(');
             fmt(arena, id, depth, out);
@@ -194,7 +195,14 @@ impl<'a> PrettyPrinter<'a> {
         let mut out = String::new();
         let mut binders: Vec<String> = Vec::new();
         let mut budget = self.node_budget;
-        self.fmt_expr(root, Prec::Top, self.max_depth, &mut budget, &mut binders, &mut out);
+        self.fmt_expr(
+            root,
+            Prec::Top,
+            self.max_depth,
+            &mut budget,
+            &mut binders,
+            &mut out,
+        );
         out
     }
 
@@ -382,7 +390,9 @@ impl<'a> PrettyPrinter<'a> {
                         .arena
                         .cold_binders
                         .get(ch.c as usize)
-                        .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| (b.name, b.info));
+                        .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| {
+                            (b.name, b.info)
+                        });
                     let name = self.fresh_binder_name(bname, binders);
                     let (open, close) = binder_brackets(binfo);
                     out.push(' ');
@@ -421,7 +431,14 @@ impl<'a> PrettyPrinter<'a> {
                     .map_or(BinderInfo::Default, |b| b.info);
                 let body = ExprId(hot.b);
                 if binfo == BinderInfo::Default && !self.expr_is_dep_body(body) {
-                    self.fmt_expr(ExprId(hot.a), Prec::ArrowLhs, depth - 1, budget, binders, out);
+                    self.fmt_expr(
+                        ExprId(hot.a),
+                        Prec::ArrowLhs,
+                        depth - 1,
+                        budget,
+                        binders,
+                        out,
+                    );
                     out.push_str(" → ");
                     binders.push("_".to_string());
                     self.fmt_expr(body, Prec::Top, depth - 1, budget, binders, out);
@@ -442,7 +459,9 @@ impl<'a> PrettyPrinter<'a> {
                             .arena
                             .cold_binders
                             .get(ch.c as usize)
-                            .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| (b.name, b.info));
+                            .map_or((NameId::ANONYMOUS, BinderInfo::Default), |b| {
+                                (b.name, b.info)
+                            });
                         let cbody = ExprId(ch.b);
                         if steps > 0 && bi == BinderInfo::Default && !self.expr_is_dep_body(cbody) {
                             break;
@@ -715,7 +734,9 @@ impl Check<'_> {
                     }
                     Err(_) => "...".to_string(),
                 };
-                if open == "(" && bname == "_" && !body_str.contains(&format!("_x{}", local_names.len()))
+                if open == "("
+                    && bname == "_"
+                    && !body_str.contains(&format!("_x{}", local_names.len()))
                 {
                     format!("({dom_str} → {body_str})")
                 } else {
@@ -994,7 +1015,8 @@ impl Check<'_> {
                         res_idx = push_expr(&mut graph.exprs, node)?;
                     }
                     RbFrame::Proj { name, idx } => {
-                        res_idx = push_expr(&mut graph.exprs, RbExprNode::Proj(name, idx, res_idx))?;
+                        res_idx =
+                            push_expr(&mut graph.exprs, RbExprNode::Proj(name, idx, res_idx))?;
                     }
                 }
             }
@@ -1150,10 +1172,9 @@ impl ReadbackGraph {
             let lv = match *node {
                 RbLevelNode::Zero => LevelId::ZERO,
                 RbLevelNode::Succ(a) => arena.intern_level(LevelNode::Succ(level_ids[a as usize])),
-                RbLevelNode::Max(a, b) => arena.intern_level(LevelNode::Max(
-                    level_ids[a as usize],
-                    level_ids[b as usize],
-                )),
+                RbLevelNode::Max(a, b) => {
+                    arena.intern_level(LevelNode::Max(level_ids[a as usize], level_ids[b as usize]))
+                }
                 RbLevelNode::IMax(a, b) => arena.intern_level(LevelNode::IMax(
                     level_ids[a as usize],
                     level_ids[b as usize],
@@ -1278,11 +1299,8 @@ impl ReadbackGraph {
 mod tests {
     use super::*;
     use crate::{
-        CheckPolicy, NATIVE_DEPTH_LIMIT,
-        compute::SharedNaturals,
-        nat::Primitives,
-        source::OwnedProgram,
-        types::FVarId,
+        compute::SharedNaturals, nat::Primitives, source::OwnedProgram, types::FVarId, CheckPolicy,
+        NATIVE_DEPTH_LIMIT,
     };
     use num_bigint::BigUint;
 
@@ -1374,8 +1392,7 @@ mod tests {
 
         // Dependent forall with InstImplicit anonymous binder: `∀ {x : Type} [Prop], x`
         let b1_for_pi = a.intern_bvar(1);
-        let inst_pi =
-            a.intern_forall(NameId::ANONYMOUS, prop, b1_for_pi, BinderInfo::InstImplicit);
+        let inst_pi = a.intern_forall(NameId::ANONYMOUS, prop, b1_for_pi, BinderInfo::InstImplicit);
         let dep_pi = a.intern_forall(x_name, type0, inst_pi, BinderInfo::Implicit);
         assert_eq!(pretty_print_expr(&a, dep_pi, 16), "∀ {x : Type} [Prop], x");
 
@@ -1492,6 +1509,8 @@ mod tests {
                 drop(rb_lvl);
             })
             .expect("spawn 1 MiB thread");
-        handle.join().expect("1 MiB readback thread panicked or overflowed");
+        handle
+            .join()
+            .expect("1 MiB readback thread panicked or overflowed");
     }
 }

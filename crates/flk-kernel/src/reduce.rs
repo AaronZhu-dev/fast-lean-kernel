@@ -268,7 +268,11 @@ impl Check<'_> {
                                 if let [_, _, a] = *self.slice(q) {
                                     let fn_arg = self.h.args[xs_start + 3];
                                     let f = self.app(fn_arg, a);
-                                    let r = self.apps_from_span(f, xs_start + pos + 1, xs_len - pos - 1);
+                                    let r = self.apps_from_span(
+                                        f,
+                                        xs_start + pos + 1,
+                                        xs_len - pos - 1,
+                                    );
                                     return Ok(CoreStep::Continue(r));
                                 }
                             }
@@ -293,7 +297,8 @@ impl Check<'_> {
                     match self.node(f) {
                         Val::Lam(_, s) if (s.0 & ABS) == 0 => {
                             let env = self.extend(s.1, x, s.0);
-                            let y = self.apply_source_span(s.0, env, xs_start + i + 1, xs_len - i - 1)?;
+                            let y =
+                                self.apply_source_span(s.0, env, xs_start + i + 1, xs_len - i - 1)?;
                             return Ok(CoreStep::Continue(y));
                         }
                         Val::Lam(_, s) => f = self.inst(s, x)?,
@@ -1025,7 +1030,8 @@ impl Check<'_> {
                         let a = self.expand_literal(result)?;
                         if let Val::Const(k, _) = self.node(self.head(a)) {
                             if let Some(ctor) = self.p.ctor(k) {
-                                let Some(field) = self.arg_at(a, (ctor.params + idx) as usize) else {
+                                let Some(field) = self.arg_at(a, (ctor.params + idx) as usize)
+                                else {
                                     return Err(V2Error::invalid(
                                         "PROJ_MISSING_FIELD",
                                         "constructor field missing",
@@ -1057,7 +1063,11 @@ impl Check<'_> {
                                     let (xs_start, xs_len) = self.arg_span(cur);
                                     let fn_arg = self.h.args[xs_start + 3];
                                     let f = self.app(fn_arg, a);
-                                    let r = self.apps_from_span(f, xs_start + pos + 1, xs_len - pos - 1);
+                                    let r = self.apps_from_span(
+                                        f,
+                                        xs_start + pos + 1,
+                                        xs_len - pos - 1,
+                                    );
                                     self.charge_step()?;
                                     goal = Goal::Core {
                                         root: croot,
@@ -1083,7 +1093,12 @@ impl Check<'_> {
                             Val::Lam(_, s) if (s.0 & ABS) == 0 => {
                                 let arg = self.h.args[xs_start + idx];
                                 let env = self.extend(s.1, arg, s.0);
-                                let y = self.apply_source_span(s.0, env, xs_start + idx + 1, xs_len - idx - 1)?;
+                                let y = self.apply_source_span(
+                                    s.0,
+                                    env,
+                                    xs_start + idx + 1,
+                                    xs_len - idx - 1,
+                                )?;
                                 self.charge_step()?;
                                 goal = Goal::Core {
                                     root: croot,

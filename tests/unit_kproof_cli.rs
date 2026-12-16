@@ -1126,7 +1126,10 @@ fn kproof_theorem_reexports_reconcile_and_keep_axiom_roots() {
     );
     assert_eq!(combo.status.code(), Some(1), "{combo:?}");
     let (_, run) = parse_first_run(&combo);
-    assert_eq!(run.get("checked_axiom_roots").and_then(JsonVal::as_f64), Some(1.0));
+    assert_eq!(
+        run.get("checked_axiom_roots").and_then(JsonVal::as_f64),
+        Some(1.0)
+    );
     assert_eq!(
         run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["witness"])
@@ -1932,7 +1935,12 @@ fn ndjson_check_axioms_of_isolates_target_declaration() {
     );
 }
 
-fn build_base_dep_kproof(mod_name: &str, thm_name: &str, ax_name: &str, ill_typed: bool) -> Vec<u8> {
+fn build_base_dep_kproof(
+    mod_name: &str,
+    thm_name: &str,
+    ax_name: &str,
+    ill_typed: bool,
+) -> Vec<u8> {
     let mut b = KProofBuilder::new();
     let n_mod = b.name_path(&[mod_name]);
     let n_ax = b.name_path(&ax_name.split('.').collect::<Vec<_>>());
@@ -2047,7 +2055,9 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
     }
     script.push_str("{\"cmd\":\"stats\",\"id\":\"st\"}\n");
     script.push_str("{\"cmd\":\"shutdown\",\"id\":\"bye\"}\n");
-    script.push_str(&format!("{{\"id\":\"ignored-after-shutdown\",\"kproof\":{q_valid}}}\n"));
+    script.push_str(&format!(
+        "{{\"id\":\"ignored-after-shutdown\",\"kproof\":{q_valid}}}\n"
+    ));
 
     let out = run_bin(
         &[
@@ -2087,10 +2097,26 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
         let resp = parse_json(lines[1 + i]);
         match i % 7 {
             0 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("accepted"), "i={i}");
-                assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(0.0), "i={i}");
-                assert_eq!(resp.get("decls").and_then(JsonVal::as_f64), Some(1.0), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(true),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("outcome").and_then(JsonVal::as_str),
+                    Some("accepted"),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("exit_code").and_then(JsonVal::as_f64),
+                    Some(0.0),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("decls").and_then(JsonVal::as_f64),
+                    Some(1.0),
+                    "i={i}"
+                );
                 assert_eq!(
                     resp.get("used_axioms").and_then(JsonVal::as_str_vec),
                     Some(vec!["propext"]),
@@ -2103,13 +2129,33 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
                 );
             }
             1 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
-                assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(1.0), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(false),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("outcome").and_then(JsonVal::as_str),
+                    Some("rejected"),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("exit_code").and_then(JsonVal::as_f64),
+                    Some(1.0),
+                    "i={i}"
+                );
             }
             2 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(false),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("outcome").and_then(JsonVal::as_str),
+                    Some("rejected"),
+                    "i={i}"
+                );
                 assert_eq!(
                     resp.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
                     Some(vec!["Base.HiddenAx"]),
@@ -2119,8 +2165,16 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
             3 => {
                 // Client attempting to widen server `--allowed-axioms propext` to allow
                 // `Base.HiddenAx` MUST be rejected (server whitelist is an un-widenable ceiling).
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(false),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("outcome").and_then(JsonVal::as_str),
+                    Some("rejected"),
+                    "i={i}"
+                );
                 assert_eq!(
                     resp.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
                     Some(vec!["Base.HiddenAx"]),
@@ -2128,7 +2182,11 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
                 );
             }
             4 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(true), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(true),
+                    "i={i}"
+                );
                 assert_eq!(
                     resp.get("used_axioms").and_then(JsonVal::as_str_vec),
                     Some(vec![]),
@@ -2136,18 +2194,42 @@ fn serve_kproof_daemon_preloads_olean_and_handles_25_mixed_requests_without_leak
                 );
             }
             5 => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
-                assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(false),
+                    "i={i}"
+                );
+                assert_eq!(
+                    resp.get("outcome").and_then(JsonVal::as_str),
+                    Some("rejected"),
+                    "i={i}"
+                );
                 let err = resp.get("error").and_then(JsonVal::as_str).unwrap_or("");
                 assert!(err.contains("No.Such.Decl"), "i={i} err={err}");
             }
             _ => {
-                assert_eq!(resp.get("ok").and_then(JsonVal::as_bool), Some(false), "i={i}");
+                assert_eq!(
+                    resp.get("ok").and_then(JsonVal::as_bool),
+                    Some(false),
+                    "i={i}"
+                );
                 if i == 6 {
-                    assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("rejected"), "i={i}");
+                    assert_eq!(
+                        resp.get("outcome").and_then(JsonVal::as_str),
+                        Some("rejected"),
+                        "i={i}"
+                    );
                 } else {
-                    assert_eq!(resp.get("outcome").and_then(JsonVal::as_str), Some("error"), "i={i}");
-                    assert_eq!(resp.get("exit_code").and_then(JsonVal::as_f64), Some(2.0), "i={i}");
+                    assert_eq!(
+                        resp.get("outcome").and_then(JsonVal::as_str),
+                        Some("error"),
+                        "i={i}"
+                    );
+                    assert_eq!(
+                        resp.get("exit_code").and_then(JsonVal::as_f64),
+                        Some(2.0),
+                        "i={i}"
+                    );
                 }
             }
         }
@@ -2194,11 +2276,23 @@ fn serve_kproof_standalone_without_olean_rolls_back_cleanly() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 5, "stdout=\n{stdout}");
-    assert_eq!(parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool), Some(true));
-    assert_eq!(parse_json(lines[1]).get("ok").and_then(JsonVal::as_bool), Some(false));
-    assert_eq!(parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool),
+        Some(true)
+    );
+    assert_eq!(
+        parse_json(lines[1]).get("ok").and_then(JsonVal::as_bool),
+        Some(false)
+    );
+    assert_eq!(
+        parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool),
+        Some(true)
+    );
     // Re-running the exact same self-contained kproof succeeds (no DUP_DECL bleed from request 1).
-    assert_eq!(parse_json(lines[3]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        parse_json(lines[3]).get("ok").and_then(JsonVal::as_bool),
+        Some(true)
+    );
 }
 
 #[test]
@@ -2215,10 +2309,7 @@ fn serve_kproof_reexported_theorem_checks_distinct_proof_body_and_preserves_base
     let e_prop = bad_upgrade.expr_sort(0);
     // `propext : Prop := Prop` is ill-typed (`Prop : Type 0`, not `Prop`) and has same ty as axiom.
     bad_upgrade.decl_thm(n_ax, &[], e_prop, e_prop, &[n_ax]);
-    let bad_upgrade_kp = dir.write_file(
-        "bad_upgrade.kproof",
-        &bad_upgrade.finish(n_mod, &[n_ax]),
-    );
+    let bad_upgrade_kp = dir.write_file("bad_upgrade.kproof", &bad_upgrade.finish(n_mod, &[n_ax]));
 
     let ok_kp = dir.write_file(
         "ok_after.kproof",
@@ -2257,11 +2348,17 @@ fn serve_kproof_reexported_theorem_checks_distinct_proof_body_and_preserves_base
 
     let r0 = parse_json(lines[0]);
     assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
-    assert_eq!(r0.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    assert_eq!(
+        r0.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
 
     let r1 = parse_json(lines[1]);
     assert_eq!(r1.get("ok").and_then(JsonVal::as_bool), Some(true));
-    assert_eq!(r1.get("outcome").and_then(JsonVal::as_str), Some("accepted"));
+    assert_eq!(
+        r1.get("outcome").and_then(JsonVal::as_str),
+        Some("accepted")
+    );
     assert_eq!(
         r1.get("used_axioms").and_then(JsonVal::as_str_vec),
         Some(vec!["propext"])
@@ -2379,7 +2476,10 @@ fn serve_kproof_transitive_axiom_audit_includes_reexported_theorem_proof_body() 
 
     kb.decl_thm(k_reexp, &[], ke_imp_p, ke_reexp_val, &[k_reexp]);
     kb.decl_thm(k_upper, &[], ke_imp_p, ke_upper_val, &[k_upper]);
-    let kp_path = dir.write_file("reexp_secret.kproof", &kb.finish(n_mod, &[k_reexp, k_upper]));
+    let kp_path = dir.write_file(
+        "reexp_secret.kproof",
+        &kb.finish(n_mod, &[k_reexp, k_upper]),
+    );
     let q_kp = json_quote_path(&kp_path);
 
     // One-shot CLI parity check for upper theorem root.
@@ -2406,7 +2506,9 @@ fn serve_kproof_transitive_axiom_audit_includes_reexported_theorem_proof_body() 
         Some(vec!["Base.SecretAx", "propext"])
     );
     assert_eq!(
-        run_one.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        run_one
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Base.SecretAx"])
     );
 
@@ -2503,7 +2605,10 @@ fn serve_kproof_valid_axiom_upgrade_with_delta_helper_and_cycle_rejection_match_
         let eproof = b.expr_lam(k_x, ep, eapp, 0);
         b.decl_thm(k_helper, &[], eimp, eid, &[k_helper]);
         b.decl_thm(k_target, &[], eimp, eproof, &[k_target]);
-        dir.write_file("valid_upgrade.kproof", &b.finish(n_mod, &[k_helper, k_target]))
+        dir.write_file(
+            "valid_upgrade.kproof",
+            &b.finish(n_mod, &[k_helper, k_target]),
+        )
     };
 
     // 2. Indirect 2-cycle upgrade: `Cyc.helper` calls `Target.lemma`, `Target.lemma` calls `Cyc.helper`.
@@ -2525,7 +2630,10 @@ fn serve_kproof_valid_axiom_upgrade_with_delta_helper_and_cycle_rejection_match_
         let etarget_val = b.expr_lam(k_x, ep, eapp_h, 0);
         b.decl_thm(k_helper, &[], eimp, ehelper_val, &[k_helper]);
         b.decl_thm(k_target, &[], eimp, etarget_val, &[k_target]);
-        dir.write_file("cyc2_upgrade.kproof", &b.finish(n_mod, &[k_helper, k_target]))
+        dir.write_file(
+            "cyc2_upgrade.kproof",
+            &b.finish(n_mod, &[k_helper, k_target]),
+        )
     };
 
     // 3. Direct self-reference upgrade: `Target.lemma` proves itself using `Target.lemma`.
@@ -2646,11 +2754,17 @@ fn serve_kproof_valid_axiom_upgrade_with_delta_helper_and_cycle_rejection_match_
 
     let r_cyc2 = parse_json(lines[1]);
     assert_eq!(r_cyc2.get("ok").and_then(JsonVal::as_bool), Some(false));
-    assert_eq!(r_cyc2.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    assert_eq!(
+        r_cyc2.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
 
     let r_self = parse_json(lines[2]);
     assert_eq!(r_self.get("ok").and_then(JsonVal::as_bool), Some(false));
-    assert_eq!(r_self.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    assert_eq!(
+        r_self.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
 
     let r_probe = parse_json(lines[3]);
     assert_eq!(r_probe.get("ok").and_then(JsonVal::as_bool), Some(false));
@@ -2659,7 +2773,9 @@ fn serve_kproof_valid_axiom_upgrade_with_delta_helper_and_cycle_rejection_match_
         Some(vec!["Target.lemma", "propext"])
     );
     assert_eq!(
-        r_probe.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        r_probe
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["Target.lemma"])
     );
 }
@@ -2755,11 +2871,16 @@ fn serve_kproof_batch_independent_axiom_upgrades_restore_base_exactly() {
     let lines: Vec<&str> = stdout.lines().collect();
     assert_eq!(lines.len(), 4, "stdout=\n{stdout}");
 
-    assert_eq!(parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        parse_json(lines[0]).get("ok").and_then(JsonVal::as_bool),
+        Some(true)
+    );
     let r_probe = parse_json(lines[1]);
     assert_eq!(r_probe.get("ok").and_then(JsonVal::as_bool), Some(false));
     assert_eq!(
-        r_probe.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        r_probe
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec![
             "Batch.ax0",
             "Batch.ax1",
@@ -2769,7 +2890,10 @@ fn serve_kproof_batch_independent_axiom_upgrades_restore_base_exactly() {
             "Batch.ax5",
         ])
     );
-    assert_eq!(parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(
+        parse_json(lines[2]).get("ok").and_then(JsonVal::as_bool),
+        Some(true)
+    );
 }
 
 #[test]
@@ -2836,7 +2960,10 @@ fn serve_kproof_rejects_mutual_reexported_theorem_cycle() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     let r0 = parse_json(stdout.lines().next().unwrap());
     assert_eq!(r0.get("ok").and_then(JsonVal::as_bool), Some(false));
-    assert_eq!(r0.get("outcome").and_then(JsonVal::as_str), Some("rejected"));
+    assert_eq!(
+        r0.get("outcome").and_then(JsonVal::as_str),
+        Some("rejected")
+    );
     let err = r0.get("error").and_then(JsonVal::as_str).unwrap_or("");
     assert!(err.contains("CYCLIC_DECL"), "err={err}");
 }
@@ -3149,7 +3276,10 @@ fn e2e_kproof_receipt_standard_vs_extra_vs_sorry_axioms_and_determinism() {
         String::from_utf8_lossy(&out1.stderr)
     );
     let (_root1, run1) = parse_first_run(&out1);
-    assert_eq!(run1.get("verdict").and_then(JsonVal::as_str), Some("verified"));
+    assert_eq!(
+        run1.get("verdict").and_then(JsonVal::as_str),
+        Some("verified")
+    );
     assert_eq!(run1.get("tainted").and_then(JsonVal::as_bool), Some(false));
     assert_eq!(
         run1.get("taint_reasons").and_then(JsonVal::as_str_vec),
@@ -3240,7 +3370,10 @@ fn e2e_kproof_receipt_standard_vs_extra_vs_sorry_axioms_and_determinism() {
         .get("taint_reasons")
         .and_then(JsonVal::as_str_vec)
         .unwrap();
-    assert!(reasons.contains(&"sorry_axioms_present"), "reasons={reasons:?}");
+    assert!(
+        reasons.contains(&"sorry_axioms_present"),
+        "reasons={reasons:?}"
+    );
     assert!(
         reasons.contains(&"permitted_extra_axioms"),
         "reasons={reasons:?}"
@@ -3355,7 +3488,11 @@ fn e2e_olean_policy_public_only_lazy_proofs_taint_monoid_and_diff_gates() {
     let e_poly_id_val = ob.expr_lam0(n_q, e_prop, e_lam_x);
     let n_thm = ob.name(["ReceiptMod", "CleanThm"]);
     let d_thm = ob.thm_decl(n_thm, e_poly_id_ty, e_poly_id_val);
-    write_olean_bytes(&lib, "ReceiptMod.Clean", &ob.finish_module(&[(n_thm, d_thm)]));
+    write_olean_bytes(
+        &lib,
+        "ReceiptMod.Clean",
+        &ob.finish_module(&[(n_thm, d_thm)]),
+    );
 
     // 1. Default --olean uses OleanLibrary -> tainted_verified(olean_library_unsafe_skipped).
     let out_def = run_bin(
@@ -3398,7 +3535,9 @@ fn e2e_olean_policy_public_only_lazy_proofs_taint_monoid_and_diff_gates() {
         Some("verified")
     );
     assert_eq!(
-        run_strict.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        run_strict
+            .get("taint_reasons")
+            .and_then(JsonVal::as_str_vec),
         Some(vec![])
     );
 
@@ -3447,7 +3586,9 @@ fn e2e_olean_policy_public_only_lazy_proofs_taint_monoid_and_diff_gates() {
         Some("tainted_verified")
     );
     assert_eq!(
-        run_lazy_plain.get("taint_reasons").and_then(JsonVal::as_str_vec),
+        run_lazy_plain
+            .get("taint_reasons")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["lazy_proofs_partial"])
     );
     let lazy_plain_receipt = root_lazy_plain.get("receipt").unwrap();
@@ -3722,7 +3863,10 @@ fn stdin_io_error_exits_two_cleanly_without_abort() {
         if extra_args.contains(&"--json") {
             let (_root, run) = parse_first_run(&out);
             assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(false));
-            assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+            assert_eq!(
+                run.get("outcome").and_then(JsonVal::as_str),
+                Some("declined")
+            );
             assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
         }
     }
@@ -3732,7 +3876,12 @@ fn stdin_io_error_exits_two_cleanly_without_abort() {
 fn io_error_exit_codes_and_compiler_axiom_precedence_harmonized_across_cli_modes() {
     let dir = TempDir::new("issue268-harmonize");
     let lib = dir.path().join("lib");
-    write_olean_axioms(&lib, "Harm268.Base", &[], &["propext", "Lean.trustCompiler"]);
+    write_olean_axioms(
+        &lib,
+        "Harm268.Base",
+        &[],
+        &["propext", "Lean.trustCompiler"],
+    );
 
     let missing_kp = dir.path().join("missing_268.kproof");
     let missing_s = missing_kp.to_str().unwrap();
@@ -3770,7 +3919,10 @@ fn io_error_exit_codes_and_compiler_axiom_precedence_harmonized_across_cli_modes
             String::from_utf8_lossy(&out.stderr),
         );
         let (_root, run) = parse_first_run(&out);
-        assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+        assert_eq!(
+            run.get("outcome").and_then(JsonVal::as_str),
+            Some("declined")
+        );
         assert_eq!(run.get("exit_code").and_then(JsonVal::as_f64), Some(2.0));
     }
 
@@ -3831,7 +3983,10 @@ fn io_error_exit_codes_and_compiler_axiom_precedence_harmonized_across_cli_modes
             String::from_utf8_lossy(&out.stderr),
         );
         let (_root, run) = parse_first_run(&out);
-        assert_eq!(run.get("outcome").and_then(JsonVal::as_str), Some("declined"));
+        assert_eq!(
+            run.get("outcome").and_then(JsonVal::as_str),
+            Some("declined")
+        );
         assert_eq!(
             run.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
             Some(vec!["Lean.trustCompiler"]),
@@ -3900,7 +4055,11 @@ fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
     let e_list_char = ob.ctor(5, &[e_list0, e_char], &[0; 8]); // Expr.app (List.{0}) Char
     let e_list_char_to_str = ob.expr_forall0(n_xs, e_list_char, e_str);
     let e_raw_xs = ob.ctor(5, &[e_raw, eb1], &[0; 8]);
-    let e_let_sorry = ob.ctor(8, &[n_tmp, e_prop, e_sorry, e_raw_xs], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let e_let_sorry = ob.ctor(
+        8,
+        &[n_tmp, e_prop, e_sorry, e_raw_xs],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 1],
+    );
     let e_of_list_val = ob.expr_lam0(n_xs, e_list_char, e_let_sorry);
 
     // Genuine `String.rec.{u}`
@@ -3924,7 +4083,11 @@ fn lazy_proofs_implicit_literal_axiom_closure_catches_lit_str_before_strip() {
     let s_hi = ob.string("hi");
     let lit_hi = ob.ctor(1, &[s_hi], &[]); // Literal.strVal
     let e_lit_hi = ob.ctor(9, &[lit_hi], &[0; 8]); // Expr.lit
-    let e_thm_val = ob.ctor(8, &[n_tmp, e_str, e_lit_hi, e_poly_id_val], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let e_thm_val = ob.ctor(
+        8,
+        &[n_tmp, e_str, e_lit_hi, e_poly_id_val],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 1],
+    );
 
     // DefnVal (tag 1 of ConstantInfo): common, value, hints=abbrev(scalar 3), safety=safe(byte 1), all
     let d_of_list = {
@@ -4063,7 +4226,11 @@ fn e2e_lazy_proofs_receipt_catches_lit_str_to_sorry_declarations() {
     let e_list_char = ob.ctor(5, &[e_list0, e_char], &[0; 8]);
     let e_list_char_to_str = ob.expr_forall0(n_xs, e_list_char, e_str);
     let e_raw_xs = ob.ctor(5, &[e_raw, eb1], &[0; 8]);
-    let e_let_sorry = ob.ctor(8, &[n_tmp, e_prop, e_sorry, e_raw_xs], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let e_let_sorry = ob.ctor(
+        8,
+        &[n_tmp, e_prop, e_sorry, e_raw_xs],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 1],
+    );
     let e_of_list_val = ob.expr_lam0(n_xs, e_list_char, e_let_sorry);
 
     let str_motive_ty = ob.expr_forall0(n_t, e_str, e_sort_u);
@@ -4086,7 +4253,11 @@ fn e2e_lazy_proofs_receipt_catches_lit_str_to_sorry_declarations() {
     let s_hi = ob.string("hi");
     let lit_hi = ob.ctor(1, &[s_hi], &[]);
     let e_lit_hi = ob.ctor(9, &[lit_hi], &[0; 8]);
-    let e_thm_val = ob.ctor(8, &[n_tmp, e_str, e_lit_hi, e_poly_id_val], &[0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    let e_thm_val = ob.ctor(
+        8,
+        &[n_tmp, e_str, e_lit_hi, e_poly_id_val],
+        &[0, 0, 0, 0, 0, 0, 0, 0, 1],
+    );
 
     let d_of_list = {
         let common = ob.ctor(0, &[n_of_list, 1, e_list_char_to_str], &[]);
@@ -4163,7 +4334,9 @@ fn e2e_lazy_proofs_receipt_catches_lit_str_to_sorry_declarations() {
     );
     let (_root_rej, run_rej) = parse_first_run(&out_rej);
     assert_eq!(
-        run_rej.get("disallowed_axioms").and_then(JsonVal::as_str_vec),
+        run_rej
+            .get("disallowed_axioms")
+            .and_then(JsonVal::as_str_vec),
         Some(vec!["sorryAx"])
     );
     let rej_receipt = parse_json(&fs::read_to_string(&receipt_rej_path).expect("read rej receipt"));
@@ -4464,13 +4637,11 @@ fn e2e_olean_and_kproof_subset_or_empty_root_names_cannot_bypass_audit() {
         receipt_rej.get("verdict").and_then(JsonVal::as_str),
         Some("rejected")
     );
-    assert!(
-        receipt_rej
-            .get("axioms")
-            .and_then(JsonVal::as_str_vec)
-            .unwrap()
-            .contains(&"sorryAx")
-    );
+    assert!(receipt_rej
+        .get("axioms")
+        .and_then(JsonVal::as_str_vec)
+        .unwrap()
+        .contains(&"sorryAx"));
     assert_eq!(
         receipt_rej
             .get("sorry_declarations")
@@ -4562,13 +4733,11 @@ fn e2e_olean_and_kproof_subset_or_empty_root_names_cannot_bypass_audit() {
         receipt_empty.get("verdict").and_then(JsonVal::as_str),
         Some("rejected")
     );
-    assert!(
-        receipt_empty
-            .get("axioms")
-            .and_then(JsonVal::as_str_vec)
-            .unwrap()
-            .contains(&"sorryAx")
-    );
+    assert!(receipt_empty
+        .get("axioms")
+        .and_then(JsonVal::as_str_vec)
+        .unwrap()
+        .contains(&"sorryAx"));
     assert_eq!(
         receipt_empty
             .get("sorry_declarations")
@@ -4584,4 +4753,3 @@ fn e2e_olean_and_kproof_subset_or_empty_root_names_cannot_bypass_audit() {
         .collect();
     assert!(empty_targets.contains(&"Delta.EmptyRootSorry"));
 }
-

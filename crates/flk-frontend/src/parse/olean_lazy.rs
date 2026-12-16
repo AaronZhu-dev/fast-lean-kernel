@@ -202,8 +202,7 @@ fn inspect_module_metadata(
         let server_bytes = srv_sidecar.as_ref().map_or(0, |&(_, len)| len);
         let pub_reader = (BufReader::with_capacity(8192, pub_file), public_bytes);
         let meta = if let Some((priv_f, priv_len)) = priv_sidecar {
-            let mut srv_slot =
-                srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
+            let mut srv_slot = srv_sidecar.map(|(f, len)| (BufReader::with_capacity(8192, f), len));
             metadata_with_private_reader(
                 pub_reader,
                 Some((BufReader::with_capacity(8192, priv_f), priv_len)),
@@ -220,7 +219,8 @@ fn inspect_module_metadata(
         };
         (meta, has_private, has_server, private_bytes, server_bytes)
     } else {
-        let meta = super::olean_loader::metadata(BufReader::with_capacity(8192, pub_file), public_bytes)?;
+        let meta =
+            super::olean_loader::metadata(BufReader::with_capacity(8192, pub_file), public_bytes)?;
         (meta, false, false, 0, 0)
     };
     let entry = LazyModuleEntry {
@@ -438,9 +438,7 @@ pub fn plan_lazy_closure(
     let mut total_private_bytes = 0u64;
     let mut load_order = Vec::with_capacity(order_names.len());
     for name in order_names {
-        let dm = discovered
-            .remove(&name)
-            .expect("ordered module present")?;
+        let dm = discovered.remove(&name).expect("ordered module present")?;
         total_public_bytes = total_public_bytes.saturating_add(dm.entry.public_bytes);
         total_private_bytes = total_private_bytes
             .saturating_add(dm.entry.private_bytes)
@@ -457,7 +455,10 @@ pub fn plan_lazy_closure(
 }
 
 /// Partition topological module order into contiguous byte-budgeted waves (≥ 1 module per wave).
-pub fn partition_into_waves(entries: &[LazyModuleEntry], wave_budget_bytes: u64) -> Vec<std::ops::Range<usize>> {
+pub fn partition_into_waves(
+    entries: &[LazyModuleEntry],
+    wave_budget_bytes: u64,
+) -> Vec<std::ops::Range<usize>> {
     let budget = wave_budget_bytes.max(1);
     let mut waves = Vec::new();
     let mut start = 0usize;
@@ -697,7 +698,12 @@ impl SelectiveRemap {
         ExprId(self.exprs[root.0 as usize])
     }
 
-    fn copy_names(&mut self, src: &GlobalArena, dst: &mut GlobalArena, xs: &[NameId]) -> Box<[NameId]> {
+    fn copy_names(
+        &mut self,
+        src: &GlobalArena,
+        dst: &mut GlobalArena,
+        xs: &[NameId],
+    ) -> Box<[NameId]> {
         xs.iter().map(|&n| self.copy_name(src, dst, n)).collect()
     }
 }
@@ -714,8 +720,11 @@ fn decode_lazy_module(
     include_private: bool,
     collect_digests: bool,
 ) -> Result<DecodedLazyModule> {
-    let (resolved, pub_file, pub_len) =
-        open_regular_contained_file(&entry.public_path, &entry.canonical_root, &entry.public_path)?;
+    let (resolved, pub_file, pub_len) = open_regular_contained_file(
+        &entry.public_path,
+        &entry.canonical_root,
+        &entry.public_path,
+    )?;
     if resolved != entry.public_path {
         return Err(KernelError::new(
             "olean_changed_since_discovery",
@@ -1253,11 +1262,8 @@ fn materialize_wave_proofs(
                     arena.format_name(pt.name),
                 ));
             }
-            let r_val = remaps[pt.shard_idx].copy_expr(
-                &shards[pt.shard_idx].arena,
-                arena,
-                pt.src_val,
-            );
+            let r_val =
+                remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, arena, pt.src_val);
             let orig_all = pt.all.clone();
             let thm_decl = Decl::Theorem {
                 name: pt.name,
@@ -1310,7 +1316,13 @@ fn materialize_wave_proofs(
                         && cur_lps.as_ref() == pt.level_params.as_ref()
                         && lazy_expr_eq(arena, *cur_ty, pt.ty)
                 }
-                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => false,
+                Decl::Axiom { .. }
+                | Decl::Definition { .. }
+                | Decl::Opaque { .. }
+                | Decl::Quot { .. }
+                | Decl::Inductive(_)
+                | Decl::Constructor(_)
+                | Decl::Recursor(_) => false,
             };
             if !sig_and_all_ok {
                 return Err(KernelError::new(
@@ -1318,11 +1330,8 @@ fn materialize_wave_proofs(
                     arena.format_name(pt.name),
                 ));
             }
-            let r_val = remaps[pt.shard_idx].copy_expr(
-                &shards[pt.shard_idx].arena,
-                arena,
-                pt.src_val,
-            );
+            let r_val =
+                remaps[pt.shard_idx].copy_expr(&shards[pt.shard_idx].arena, arena, pt.src_val);
             let same_as_materialized = matches!(
                 &arena.decls[slot],
                 Decl::Theorem {
@@ -1432,8 +1441,10 @@ where
             let wave_block_start = arena.inductive_blocks.len();
 
             // 2. Phase A: Selective-copy ONLY persistent declarations & theorem signatures (NO theorem `val`s!).
-            let mut remaps: Vec<SelectiveRemap> =
-                shards.iter().map(|s| SelectiveRemap::new(&s.arena)).collect();
+            let mut remaps: Vec<SelectiveRemap> = shards
+                .iter()
+                .map(|s| SelectiveRemap::new(&s.arena))
+                .collect();
             let pending_proofs =
                 stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
 
@@ -1658,8 +1669,10 @@ where
             let wave_block_start = arena.inductive_blocks.len();
 
             // 2. Phase A: Selective-copy ONLY persistent declarations & theorem stubs (NO theorem `val`s!).
-            let mut remaps: Vec<SelectiveRemap> =
-                shards.iter().map(|s| SelectiveRemap::new(&s.arena)).collect();
+            let mut remaps: Vec<SelectiveRemap> = shards
+                .iter()
+                .map(|s| SelectiveRemap::new(&s.arena))
+                .collect();
             let pending_proofs =
                 stage_wave_persistent(&shards, &mut remaps, &mut arena, &verified_theorem_all)?;
 

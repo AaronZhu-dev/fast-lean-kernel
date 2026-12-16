@@ -658,7 +658,12 @@ impl Builder {
 
     /// Nested inductive: `Rose : Type 0 | leaf : Nat → Rose | node : Box.{0} Rose → Rose`
     /// Exercises nested expansion, `persist_level`, `get_ind_meta`, `get_external_view`, `get_ctor`.
-    fn add_nested_rose(&mut self, nat_n: NameId, box_n: NameId, box_mk: NameId) -> (NameId, NameId, NameId, NameId) {
+    fn add_nested_rose(
+        &mut self,
+        nat_n: NameId,
+        box_n: NameId,
+        box_mk: NameId,
+    ) -> (NameId, NameId, NameId, NameId) {
         let rose_n = self.name(&["Rose"]);
         let leaf_n = self.name(&["Rose", "leaf"]);
         let node_n = self.name(&["Rose", "node"]);
@@ -731,7 +736,10 @@ impl Builder {
         // vars: mot1=#5, mot2=#4, m_leaf=#3, m_node=#2, m_bmk=#1, a=#0
         let rec1_call = self.app(rec1_c, &[b5, b4, b3, b2, b1, b0]);
         let rhs_node_body = self.app(b2, &[b0, rec1_call]);
-        let rhs_node = self.lam(&[mot1, mot2, m_leaf, m_node, m_bmk, box_rose], rhs_node_body);
+        let rhs_node = self.lam(
+            &[mot1, mot2, m_leaf, m_node, m_bmk, box_rose],
+            rhs_node_body,
+        );
 
         // Rose.rec_1 type & rule:
         // under [mot1(#4), mot2(#3), m_leaf(#2), m_node(#1), m_bmk(#0), t:Box Rose(#0)] -> mot2(#4) #0
@@ -825,7 +833,10 @@ impl Builder {
         (rose_n, leaf_n, node_n, rec_n)
     }
 
-    fn add_string_prereqs(&mut self, nat_n: NameId) -> (NameId, NameId, NameId, NameId, NameId, NameId) {
+    fn add_string_prereqs(
+        &mut self,
+        nat_n: NameId,
+    ) -> (NameId, NameId, NameId, NameId, NameId, NameId) {
         let type0 = self.type0();
         let nat_c = self.cnst(nat_n, &[]);
 
@@ -2423,13 +2434,21 @@ fn wave1_p6_prop_proj_mdata_preceding_dataty_rejected_end_to_end() {
     let md_eq = b.arena.intern_mdata(eq_0_0);
     let md_true = b.arena.intern_mdata(true_c);
 
-    let f3 = b.arena.intern_forall(NameId::ANONYMOUS, md_true, ps_c, BinderInfo::Default);
+    let f3 = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_true, ps_c, BinderInfo::Default);
     let f3_m = b.arena.intern_mdata(f3);
-    let f2 = b.arena.intern_forall(NameId::ANONYMOUS, md_eq, f3_m, BinderInfo::Default);
+    let f2 = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_eq, f3_m, BinderInfo::Default);
     let f2_m = b.arena.intern_mdata(f2);
-    let f1 = b.arena.intern_forall(NameId::ANONYMOUS, md_nat, f2_m, BinderInfo::Default);
+    let f1 = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_nat, f2_m, BinderInfo::Default);
     let f1_m = b.arena.intern_mdata(f1);
-    let mk_ty = b.arena.intern_forall(NameId::ANONYMOUS, md_nat, f1_m, BinderInfo::Default);
+    let mk_ty = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_nat, f1_m, BinderInfo::Default);
 
     // `PropStruct.rec` (Prop-only elimination: motive : PropStruct -> Prop)
     let mot = b.pi(&[ps_c], prop);
@@ -2491,11 +2510,17 @@ fn wave1_p6_prop_proj_mdata_preceding_dataty_rejected_end_to_end() {
     let psg_rec = b.name(&["PropStructGood", "rec"]);
     let psg_c = b.cnst(psg_n, &[]);
     let psg_mk_c = b.cnst(psg_mk, &[]);
-    let gf2 = b.arena.intern_forall(NameId::ANONYMOUS, md_true, psg_c, BinderInfo::Default);
+    let gf2 = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_true, psg_c, BinderInfo::Default);
     let gf2_m = b.arena.intern_mdata(gf2);
-    let gf1 = b.arena.intern_forall(NameId::ANONYMOUS, md_true, gf2_m, BinderInfo::Default);
+    let gf1 = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_true, gf2_m, BinderInfo::Default);
     let gf1_m = b.arena.intern_mdata(gf1);
-    let g_mk_ty = b.arena.intern_forall(NameId::ANONYMOUS, md_nat, gf1_m, BinderInfo::Default);
+    let g_mk_ty = b
+        .arena
+        .intern_forall(NameId::ANONYMOUS, md_nat, gf1_m, BinderInfo::Default);
     let g_mot = b.pi(&[psg_c], prop);
     let g_mk_app = b.app(psg_mk_c, &[b2, b1, b0]);
     let g_minor_ret = b.app(b3, &[g_mk_app]);
@@ -2638,7 +2663,10 @@ fn wave1_fix_ofnat_lit_add_accept_and_bad_reject() {
     let minor_ty = b.pi(&[b2], minor_ret);
     let ofnat_b3_b2 = b.app(ofnat_u, &[b3, b2]);
     let rec_ret = b.app(b2, &[b0]);
-    let rec_ty = b.pi(&[sort_type_u, nat_c, mot_ty, minor_ty, ofnat_b3_b2], rec_ret);
+    let rec_ty = b.pi(
+        &[sort_type_u, nat_c, mot_ty, minor_ty, ofnat_b3_b2],
+        rec_ret,
+    );
     let rhs_body = b.app(b1, &[b0]);
     let rhs = b.lam(&[sort_type_u, nat_c, mot_ty, minor_ty, b3], rhs_body);
 
@@ -2867,9 +2895,15 @@ fn wave1_fix_proj_lazy_struct_and_applied_struct() {
     let minor_ty = b.pi(&[b2, b2], minor_ret);
     let prod_b3_b2_rec = b.app(prod_uv, &[b3, b2]);
     let rec_ret = b.app(b2, &[b0]);
-    let rec_ty = b.pi(&[sort_type_u, sort_type_v, mot_ty, minor_ty, prod_b3_b2_rec], rec_ret);
+    let rec_ty = b.pi(
+        &[sort_type_u, sort_type_v, mot_ty, minor_ty, prod_b3_b2_rec],
+        rec_ret,
+    );
     let rhs_body = b.app(b2, &[b1, b0]);
-    let rhs = b.lam(&[sort_type_u, sort_type_v, mot_ty, minor_ty, b3, b3], rhs_body);
+    let rhs = b.lam(
+        &[sort_type_u, sort_type_v, mot_ty, minor_ty, b3, b3],
+        rhs_body,
+    );
 
     b.arena.push_inductive_block(
         vec![InductiveInfo {
@@ -3192,7 +3226,10 @@ fn wave1_fix_let_fold_hadd_vs_nat_add_without_brecon_explosion() {
         let minor_ty = b.pi(&[b2], minor_ret);
         let ofnat_b3_b2 = b.app(ofnat_u, &[b3, b2]);
         let rec_ret = b.app(b2, &[b0]);
-        let rec_ty = b.pi(&[sort_type_u, nat_c, mot_ty, minor_ty, ofnat_b3_b2], rec_ret);
+        let rec_ty = b.pi(
+            &[sort_type_u, nat_c, mot_ty, minor_ty, ofnat_b3_b2],
+            rec_ret,
+        );
         let rhs_body = b.app(b1, &[b0]);
         let rhs = b.lam(&[sort_type_u, nat_c, mot_ty, minor_ty, b3], rhs_body);
         b.arena.push_inductive_block(
@@ -3377,13 +3414,27 @@ fn wave1_fix_let_fold_hadd_vs_nat_add_without_brecon_explosion() {
         let hadd_432 = b.app(hadd_uvw, &[b4, b3, b2]);
         let rec_ret = b.app(b2, &[b0]);
         let rec_ty = b.pi(
-            &[sort_type_u, sort_type_v, sort_type_w, mot_ty, minor_ty, hadd_432],
+            &[
+                sort_type_u,
+                sort_type_v,
+                sort_type_w,
+                mot_ty,
+                minor_ty,
+                hadd_432,
+            ],
             rec_ret,
         );
         let fn_abc_at4 = b.pi(&[b4, b4], b4);
         let rhs_body = b.app(b1, &[b0]);
         let rhs = b.lam(
-            &[sort_type_u, sort_type_v, sort_type_w, mot_ty, minor_ty, fn_abc_at4],
+            &[
+                sort_type_u,
+                sort_type_v,
+                sort_type_w,
+                mot_ty,
+                minor_ty,
+                fn_abc_at4,
+            ],
             rhs_body,
         );
         b.arena.push_inductive_block(
@@ -3428,9 +3479,15 @@ fn wave1_fix_let_fold_hadd_vs_nat_add_without_brecon_explosion() {
                 is_unsafe: false,
             }],
         );
-        let proj_ty = b.pi(&[sort_type_u, sort_type_v, sort_type_w, hadd_210], fn_abc_at3);
+        let proj_ty = b.pi(
+            &[sort_type_u, sort_type_v, sort_type_w, hadd_210],
+            fn_abc_at3,
+        );
         let proj_self = b.arena.intern_proj(hadd_cls, 0, b0);
-        let proj_val = b.lam(&[sort_type_u, sort_type_v, sort_type_w, hadd_210], proj_self);
+        let proj_val = b.lam(
+            &[sort_type_u, sort_type_v, sort_type_w, hadd_210],
+            proj_self,
+        );
         b.arena.push_decl(Decl::Definition {
             name: hadd_hadd,
             level_params: Box::new([u, v, w]),
@@ -3527,7 +3584,10 @@ fn wave1_fix_let_fold_hadd_vs_nat_add_without_brecon_explosion() {
     let inst_hadd_0 = b.cnst(inst_hadd, &[LevelId::ZERO]);
     let inst_add_c = b.cnst(inst_add_nat, &[]);
     let inst_hadd_nat = b.app(inst_hadd_0, &[nat_c, inst_add_c]);
-    let lhs_in = b.app(hadd_fn_0, &[nat_c, nat_c, nat_c, inst_hadd_nat, b0, ofnat_0]);
+    let lhs_in = b.app(
+        hadd_fn_0,
+        &[nat_c, nat_c, nat_c, inst_hadd_nat, b0, ofnat_0],
+    );
     let rhs_in = b.app(nat_add_c, &[b0, ofnat_0]);
     let rhs_bad_in = b.app(nat_add_c, &[b0, ofnat_1]);
 
@@ -3796,10 +3856,18 @@ fn issue158_pending_spine_sub_and_partial_nat_memo() {
                 // Good 2: partially-applied `let` thunk + `Sub.sub` thunk
                 let let_eq = b.app(eq1, &[nat_c, app_partial, lit_big]);
                 let let_refl = b.app(refl1, &[nat_c, lit_big]);
-                let inner_let_ty = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
-                let inner_let_val = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
-                let outer_let_ty = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_ty, false);
-                let outer_let_val = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_val, false);
+                let inner_let_ty =
+                    b.arena
+                        .intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
+                let inner_let_val =
+                    b.arena
+                        .intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
+                let outer_let_ty =
+                    b.arena
+                        .intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_ty, false);
+                let outer_let_val =
+                    b.arena
+                        .intern_let(sub_name, fn_nat2, proj_sub_nat, inner_let_val, false);
                 let closed_thm = b.name(&["pending_spine_sub_closed_good"]);
                 b.arena.push_decl(Decl::Theorem {
                     name: closed_thm,
@@ -3817,8 +3885,12 @@ fn issue158_pending_spine_sub_and_partial_nat_memo() {
                 for i in (0..1500u32).rev() {
                     let cname = b.name(&[&format!("s{i}")]);
                     let step_val = b.app(succ_c, &[b0]);
-                    f_eq_inner = b.arena.intern_let(cname, nat_c, step_val, f_eq_inner, false);
-                    f_refl_inner = b.arena.intern_let(cname, nat_c, step_val, f_refl_inner, false);
+                    f_eq_inner = b
+                        .arena
+                        .intern_let(cname, nat_c, step_val, f_eq_inner, false);
+                    f_refl_inner = b
+                        .arena
+                        .intern_let(cname, nat_c, step_val, f_refl_inner, false);
                 }
                 let chain_thm = b.name(&["nat_succ_let_chain_good"]);
                 let chain_ty = b.pi(&[nat_c], f_eq_inner);
@@ -3856,10 +3928,18 @@ fn issue158_pending_spine_sub_and_partial_nat_memo() {
                 // Bad 2: `(4_294_967_296 - 32) = 4_294_967_263`
                 let let_eq = b.app(eq1, &[nat_c, app_partial, lit_big_m1]);
                 let let_refl = b.app(refl1, &[nat_c, lit_big_m1]);
-                let inner_bad_ty = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
-                let inner_bad_val = b.arena.intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
-                let outer_bad_ty = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_ty, false);
-                let outer_bad_val = b.arena.intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_val, false);
+                let inner_bad_ty =
+                    b.arena
+                        .intern_let(partial_name, fn_nat1, partial_rhs, let_eq, false);
+                let inner_bad_val =
+                    b.arena
+                        .intern_let(partial_name, fn_nat1, partial_rhs, let_refl, false);
+                let outer_bad_ty =
+                    b.arena
+                        .intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_ty, false);
+                let outer_bad_val =
+                    b.arena
+                        .intern_let(sub_name, fn_nat2, proj_sub_nat, inner_bad_val, false);
                 let bad_thm2 = b.name(&["pending_spine_sub_closed_bad"]);
                 b.arena.push_decl(Decl::Theorem {
                     name: bad_thm2,
@@ -4259,14 +4339,27 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let impl_m_node_ih = b.app(b4, &[b0]);
         let impl_node_args = b.app(impl_node_c, &[b7, b6, b3, b2, b1]);
         let impl_m_node_ret = b.app(b5, &[impl_node_args]);
-        let impl_m_node = b.pi(&[b3, impl_m_node_v_ty, impl_54, impl_m_node_ih], impl_m_node_ret);
+        let impl_m_node = b.pi(
+            &[b3, impl_m_node_v_ty, impl_54, impl_m_node_ih],
+            impl_m_node_ret,
+        );
         // major at depth (α=#4, β=#3, mot=#2, leaf=#1, node=#0)
         let impl_rec_ret = b.app(b3, &[b0]);
         let impl_rec_ty = b.pi(
-            &[type0, alpha_to_type, impl_mot, impl_m_leaf, impl_m_node, impl_43],
+            &[
+                type0,
+                alpha_to_type,
+                impl_mot,
+                impl_m_leaf,
+                impl_m_node,
+                impl_43,
+            ],
             impl_rec_ret,
         );
-        let impl_rhs_leaf = b.lam(&[type0, alpha_to_type, impl_mot, impl_m_leaf, impl_m_node], b1);
+        let impl_rhs_leaf = b.lam(
+            &[type0, alpha_to_type, impl_mot, impl_m_leaf, impl_m_node],
+            b1,
+        );
         let impl_rhs_v_ty = b.app(b4, &[b0]);
         let impl_65 = b.app(impl_c, &[b6, b5]);
         let impl_rec_call = b.app(impl_rec_c, &[b7, b6, b5, b4, b3, b0]);
@@ -4373,7 +4466,11 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let wrap_10 = b.app(wrap_c, &[b1, b0]);
         let wrap_mot = b.pi(&[wrap_10], sort_u1);
         // under (α=#2, β=#1, mot=#0) -> inner_ty uses α=#2, β=#1
-        let lam_body_at_mot = if negative_wrapper { b.pi(&[b2], nat_c) } else { b2 };
+        let lam_body_at_mot = if negative_wrapper {
+            b.pi(&[b2], nat_c)
+        } else {
+            b2
+        };
         let lam_at_mot = b.lam(&[b2], lam_body_at_mot);
         let wrap_inner_at_mot = b.app(impl_c, &[b2, lam_at_mot]);
         let wrap_mk_320 = b.app(wrap_mk_c, &[b3, b2, b0]);
@@ -4381,15 +4478,19 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let wrap_m_mk = b.pi(&[wrap_inner_at_mot], wrap_m_mk_ret);
         let wrap_32 = b.app(wrap_c, &[b3, b2]);
         let wrap_rec_ret = b.app(b2, &[b0]);
-        let wrap_rec_ty = b.pi(
-            &[type0, type0, wrap_mot, wrap_m_mk, wrap_32],
-            wrap_rec_ret,
-        );
-        let wrap_rhs_lam_body = if negative_wrapper { b.pi(&[b3], nat_c) } else { b3 };
+        let wrap_rec_ty = b.pi(&[type0, type0, wrap_mot, wrap_m_mk, wrap_32], wrap_rec_ret);
+        let wrap_rhs_lam_body = if negative_wrapper {
+            b.pi(&[b3], nat_c)
+        } else {
+            b3
+        };
         let wrap_rhs_lam = b.lam(&[b3], wrap_rhs_lam_body);
         let wrap_inner_at_rhs = b.app(impl_c, &[b3, wrap_rhs_lam]);
         let wrap_rhs_body = b.app(b1, &[b0]);
-        let wrap_rhs = b.lam(&[type0, type0, wrap_mot, wrap_m_mk, wrap_inner_at_rhs], wrap_rhs_body);
+        let wrap_rhs = b.lam(
+            &[type0, type0, wrap_mot, wrap_m_mk, wrap_inner_at_rhs],
+            wrap_rhs_body,
+        );
 
         b.arena.push_inductive_block(
             vec![InductiveInfo {
@@ -4521,9 +4622,40 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let rec0_ret = b.app(b7, &[b0]);
         let rec1_ret = b.app(b6, &[b0]);
         let rec2_ret = b.app(b5, &[b0]);
-        let rec0_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, pnode_87], rec0_ret);
-        let rec1_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, wrap_pnode_87], rec1_ret);
-        let rec2_ty = b.pi(&[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, impl_pnode_87], rec2_ret);
+        let rec0_ty = b.pi(
+            &[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, pnode_87],
+            rec0_ret,
+        );
+        let rec1_ty = b.pi(
+            &[
+                type0,
+                type0,
+                mot1,
+                mot2,
+                mot3,
+                m0,
+                m1,
+                m2,
+                m3,
+                wrap_pnode_87,
+            ],
+            rec1_ret,
+        );
+        let rec2_ty = b.pi(
+            &[
+                type0,
+                type0,
+                mot1,
+                mot2,
+                mot3,
+                m0,
+                m1,
+                m2,
+                m3,
+                impl_pnode_87,
+            ],
+            rec2_ret,
+        );
 
         // Rules:
         // rec0 (`PrefixNode.node`): fun α β mot1 mot2 mot3 m0 m1 m2 m3 m => m0 m (PrefixNode.rec_1 ...)
@@ -4532,7 +4664,18 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let rec1_call = b.app(pnode_rec1_c, &[b9, b8, b7, b6, b5, b4, b3, b2, b1, b0]);
         let rhs0_body = b.app(b4, &[b0, rec1_call]);
         let rhs0 = b.lam(
-            &[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, wrap_pnode_87],
+            &[
+                type0,
+                type0,
+                mot1,
+                mot2,
+                mot3,
+                m0,
+                m1,
+                m2,
+                m3,
+                wrap_pnode_87,
+            ],
             rhs0_body,
         );
 
@@ -4541,7 +4684,18 @@ fn issue203_nested_wrapper_constant_lambda_positive_and_negative_end_to_end() {
         let rec2_call_1 = b.app(pnode_rec2_c, &[b9, b8, b7, b6, b5, b4, b3, b2, b1, b0]);
         let rhs1_body = b.app(b3, &[b0, rec2_call_1]);
         let rhs1 = b.lam(
-            &[type0, type0, mot1, mot2, mot3, m0, m1, m2, m3, impl_pnode_87],
+            &[
+                type0,
+                type0,
+                mot1,
+                mot2,
+                mot3,
+                m0,
+                m1,
+                m2,
+                m3,
+                impl_pnode_87,
+            ],
             rhs1_body,
         );
 
@@ -5264,10 +5418,7 @@ fn incremental_upgraded_base_theorem_unfolded_by_delta_and_ordering_parity() {
         delta_dep_n,
         "delta_dep must be ordered before delta_use through wrap_h -> h_base"
     );
-    assert_eq!(
-        b.arena.decls[base_ckpt.decls_len + 1].name(),
-        delta_use_n
-    );
+    assert_eq!(b.arena.decls[base_ckpt.decls_len + 1].name(), delta_use_n);
 
     let (inc_out, _) = session.check_delta(&b.arena, 2, &[], &[h_base_idx]);
     assert!(
@@ -5439,8 +5590,16 @@ fn repro_int32_min_value_div_neg_one() {
                 num_motives: 1,
                 num_minors: 2,
                 rules: Box::new([
-                    RecursorRule { ctor: bool_false, nfields: 0, rhs: rhs_f },
-                    RecursorRule { ctor: bool_true, nfields: 0, rhs: rhs_t },
+                    RecursorRule {
+                        ctor: bool_false,
+                        nfields: 0,
+                        rhs: rhs_f,
+                    },
+                    RecursorRule {
+                        ctor: bool_true,
+                        nfields: 0,
+                        rhs: rhs_t,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -5665,7 +5824,11 @@ fn repro_int32_min_value_div_neg_one() {
                 num_indices: 0,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: fin_mk, nfields: 2, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: fin_mk,
+                    nfields: 2,
+                    rhs,
+                }]),
                 k: false,
                 is_unsafe: false,
             }],
@@ -5751,7 +5914,11 @@ fn repro_int32_min_value_div_neg_one() {
                 num_indices: 0,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: bv_mk, nfields: 1, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: bv_mk,
+                    nfields: 1,
+                    rhs,
+                }]),
                 k: false,
                 is_unsafe: false,
             }],
@@ -5933,8 +6100,16 @@ fn repro_int32_min_value_div_neg_one() {
                 num_motives: 1,
                 num_minors: 2,
                 rules: Box::new([
-                    RecursorRule { ctor: int_ofnat, nfields: 1, rhs: rhs0 },
-                    RecursorRule { ctor: int_negsucc, nfields: 1, rhs: rhs1 },
+                    RecursorRule {
+                        ctor: int_ofnat,
+                        nfields: 1,
+                        rhs: rhs0,
+                    },
+                    RecursorRule {
+                        ctor: int_negsucc,
+                        nfields: 1,
+                        rhs: rhs1,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -5993,7 +6168,11 @@ fn repro_int32_min_value_div_neg_one() {
                 num_indices: 0,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: i32_mk, nfields: 1, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: i32_mk,
+                    nfields: 1,
+                    rhs,
+                }]),
                 k: false,
                 is_unsafe: false,
             }],
@@ -6513,11 +6692,22 @@ fn issue270_theorem_opacity_proof_irrelevance_and_k_like_end_to_end_parallel() {
             all: Box::new([ok_thm_n]),
         });
 
-        (b, box_rec_1, mot_box_nat, minor_42, t_opq_c, eq_1, refl_1, nat_c, lit42)
+        (
+            b,
+            box_rec_1,
+            mot_box_nat,
+            minor_42,
+            t_opq_c,
+            eq_1,
+            refl_1,
+            nat_c,
+            lit42,
+        )
     };
 
     // Valid arena (Definition unfold + Proof Irrelevance + K-like on Theorem + non-K rec on Theorem) passes across 1 & 4 threads.
-    let (mut b, box_rec_1, mot_box_nat, minor_42, t_opq_c, eq_1, refl_1, nat_c, lit42) = build_base();
+    let (mut b, box_rec_1, mot_box_nat, minor_42, t_opq_c, eq_1, refl_1, nat_c, lit42) =
+        build_base();
     for threads in [1usize, 4] {
         let out = check_arena_parallel(&b.arena, threads);
         assert!(

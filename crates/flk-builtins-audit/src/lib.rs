@@ -364,7 +364,11 @@ impl BuiltinsPinWatchlist {
                         expr_stack.push(ExprId(hot.c));
                     }
                     ExprTag::MData => expr_stack.push(ExprId(hot.a)),
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {}
                 }
             }
         }
@@ -1311,7 +1315,9 @@ fn check_eq_and_quot_family(
         || eq_ind.ctors.len() != 1
         || !name_matches_str_path(arena, eq_ind.ctors[0], &["Eq", "refl"])
     {
-        return Err(pin_err("`Eq` inductive metadata does not match canonical Eq"));
+        return Err(pin_err(
+            "`Eq` inductive metadata does not match canonical Eq",
+        ));
     }
     let (_, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
     let Decl::Constructor(refl_info) = refl_d else {
@@ -1329,49 +1335,51 @@ fn check_eq_and_quot_family(
     }
 
     let pin_prog = PinProgram::from_arena(arena)?;
-    pin_prog.program.with_eval(arena, |mut ev| -> Result<(), KernelError> {
-        ev.check_quotient_eq()
-            .map_err(|e| pin_err(format!("`Eq` failed pin check: {}", e.detail)))?;
+    pin_prog
+        .program
+        .with_eval(arena, |mut ev| -> Result<(), KernelError> {
+            ev.check_quotient_eq()
+                .map_err(|e| pin_err(format!("`Eq` failed pin check: {}", e.detail)))?;
 
-        if !has_any_quot {
-            return Ok(());
-        }
-
-        for (expected_kind, label, slot) in [
-            (QuotKind::Type, "Quot", q_type),
-            (QuotKind::Ctor, "Quot.mk", q_ctor),
-            (QuotKind::Lift, "Quot.lift", q_lift),
-            (QuotKind::Ind, "Quot.ind", q_ind),
-        ] {
-            let Some((name, _, decl)) = slot else {
-                continue;
-            };
-            let Decl::Quot {
-                level_params,
-                kind,
-                ..
-            } = decl
-            else {
-                return Err(pin_err(format!(
-                    "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
-                )));
-            };
-            if *kind != expected_kind {
-                return Err(pin_err(format!(
-                    "`{label}` has wrong QuotKind {:?}, expected {expected_kind:?}",
-                    kind
-                )));
+            if !has_any_quot {
+                return Ok(());
             }
-            for i in 0..level_params.len() {
-                if level_params[i + 1..].contains(&level_params[i]) {
-                    return Err(pin_err(format!("`{label}` has duplicate universe parameters")));
+
+            for (expected_kind, label, slot) in [
+                (QuotKind::Type, "Quot", q_type),
+                (QuotKind::Ctor, "Quot.mk", q_ctor),
+                (QuotKind::Lift, "Quot.lift", q_lift),
+                (QuotKind::Ind, "Quot.ind", q_ind),
+            ] {
+                let Some((name, _, decl)) = slot else {
+                    continue;
+                };
+                let Decl::Quot {
+                    level_params, kind, ..
+                } = decl
+                else {
+                    return Err(pin_err(format!(
+                        "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
+                    )));
+                };
+                if *kind != expected_kind {
+                    return Err(pin_err(format!(
+                        "`{label}` has wrong QuotKind {:?}, expected {expected_kind:?}",
+                        kind
+                    )));
                 }
+                for i in 0..level_params.len() {
+                    if level_params[i + 1..].contains(&level_params[i]) {
+                        return Err(pin_err(format!(
+                            "`{label}` has duplicate universe parameters"
+                        )));
+                    }
+                }
+                ev.check_quot_decl(name, *kind, label)
+                    .map_err(|e| pin_err(e.detail))?;
             }
-            ev.check_quot_decl(name, *kind, label)
-                .map_err(|e| pin_err(e.detail))?;
-        }
-        Ok(())
-    })?;
+            Ok(())
+        })?;
 
     Ok(Some(eq_n))
 }
@@ -2061,8 +2069,12 @@ impl PinProgram {
             }
         }
         ordered_decls.sort_unstable_by_key(|d| d.0);
-        let program = AuditProgram::from_arena_subset(arena, &ordered_decls)
-            .map_err(|e| pin_err(format!("failed to build builtins audit subset: {}", e.detail)))?;
+        let program = AuditProgram::from_arena_subset(arena, &ordered_decls).map_err(|e| {
+            pin_err(format!(
+                "failed to build builtins audit subset: {}",
+                e.detail
+            ))
+        })?;
         Ok(Self { program })
     }
 }
@@ -2879,12 +2891,7 @@ enum PairRecHarness {
 
 impl PairRecHarness {
     /// Evaluate the step body at symbolic pair `(m, n)`.
-    fn eval_step<'a>(
-        &self,
-        tc: &mut PinTc<'a>,
-        m: V,
-        n: V,
-    ) -> Result<Option<V>, KernelError> {
+    fn eval_step<'a>(&self, tc: &mut PinTc<'a>, m: V, n: V) -> Result<Option<V>, KernelError> {
         match *self {
             PairRecHarness::PSigma {
                 step_prefix,
@@ -3047,26 +3054,24 @@ fn extract_pair_rec_harness<'a>(
     };
 
     // Helper: check if `arg` equals `PSigma.mk.{1,1} Nat (fun _ => Nat) var_a var_b` (after pinning `PSigma`).
-    let check_psigma_pair = |pool: &mut LevelPool<'_>,
-                             tc: &mut PinTc<'a>,
-                             arg: V|
-     -> Result<Option<V>, KernelError> {
-        let Ok((_, ps_mk_n)) = check_psigma_canonical(arena, idx, pool) else {
-            return Ok(None);
+    let check_psigma_pair =
+        |pool: &mut LevelPool<'_>, tc: &mut PinTc<'a>, arg: V| -> Result<Option<V>, KernelError> {
+            let Ok((_, ps_mk_n)) = check_psigma_canonical(arena, idx, pool) else {
+                return Ok(None);
+            };
+            let l1 = tc.level_one();
+            let mk_c = tc.mk_const(ps_mk_n, &[l1, l1]);
+            let const_nat = tc.mk_const_lam(nat_c, nat_c);
+            let mk_nat = tc.mk_app(mk_c, nat_c);
+            let psigma_mk = tc.mk_app(mk_nat, const_nat);
+            let p_a = tc.mk_app(psigma_mk, var_a);
+            let expected_pair = tc.mk_app(p_a, var_b);
+            if tc.def_eq_ok(arg, expected_pair) {
+                Ok(Some(psigma_mk))
+            } else {
+                Ok(None)
+            }
         };
-        let l1 = tc.level_one();
-        let mk_c = tc.mk_const(ps_mk_n, &[l1, l1]);
-        let const_nat = tc.mk_const_lam(nat_c, nat_c);
-        let mk_nat = tc.mk_app(mk_c, nat_c);
-        let psigma_mk = tc.mk_app(mk_nat, const_nat);
-        let p_a = tc.mk_app(psigma_mk, var_a);
-        let expected_pair = tc.mk_app(p_a, var_b);
-        if tc.def_eq_ok(arg, expected_pair) {
-            Ok(Some(psigma_mk))
-        } else {
-            Ok(None)
-        }
-    };
 
     // Case 1: `Nat.rec` fuel recursion (`WellFounded.Nat.fix` style).
     if nat.rec == Some(head_n) && spine.len() >= 5 {
@@ -3190,10 +3195,7 @@ fn extract_pair_rec_harness<'a>(
                     is_acc: true,
                 }));
             }
-        } else if spine.len() == 7
-            && tc.def_eq_ok(index, var_a)
-            && tc.def_eq_ok(spine[6], var_b)
-        {
+        } else if spine.len() == 7 && tc.def_eq_ok(index, var_a) && tc.def_eq_ok(spine[6], var_b) {
             let fv_ih_placeholder = vq;
             return Ok(Some(PairRecHarness::Curried {
                 step_prefix: minor,
@@ -3259,9 +3261,8 @@ fn verify_gcd_symbolic<'a>(
     let succ_a = tc.mk_app(succ_c, var_a);
 
     let call = call2(tc, gcd_n, var_a, var_b);
-    let Some(harness) = extract_pair_rec_harness(
-        arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b,
-    )?
+    let Some(harness) =
+        extract_pair_rec_harness(arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b)?
     else {
         return Err(pin_err(
             "`Nat.gcd` does not match a symbolically verifiable fuel-recursive or canonical `Acc.rec` Euclidean recursion",
@@ -3446,21 +3447,19 @@ fn verify_bitwise_symbolic<'a>(
             && tc.def_eq_ok(br.false_branch, zero_c)
             && tc.def_eq_ok(br.true_branch, succ_a))
     };
-    let check_eq3 =
-        |tc: &mut PinTc<'a>, res: V, r_rec: V| -> Result<bool, KernelError> {
-            let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
-                return Ok(false);
-            };
-            let cond_ok =
-                tc.def_eq_ok(br.major, cond_aa) || tc.def_eq_ok(br.major, cond_bb);
-            let r_plus_r = call2(tc, add_n, r_rec, r_rec);
-            let r_plus_r_plus_1 = call2(tc, add_n, r_plus_r, one_c);
-            let succ_2r = tc.mk_app(succ_c, r_plus_r);
-            let false_ok = tc.def_eq_ok(br.false_branch, r_plus_r);
-            let true_ok = tc.def_eq_ok(br.true_branch, r_plus_r_plus_1)
-                || tc.def_eq_ok(br.true_branch, succ_2r);
-            Ok(cond_ok && false_ok && true_ok)
+    let check_eq3 = |tc: &mut PinTc<'a>, res: V, r_rec: V| -> Result<bool, KernelError> {
+        let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
+            return Ok(false);
         };
+        let cond_ok = tc.def_eq_ok(br.major, cond_aa) || tc.def_eq_ok(br.major, cond_bb);
+        let r_plus_r = call2(tc, add_n, r_rec, r_rec);
+        let r_plus_r_plus_1 = call2(tc, add_n, r_plus_r, one_c);
+        let succ_2r = tc.mk_app(succ_c, r_plus_r);
+        let false_ok = tc.def_eq_ok(br.false_branch, r_plus_r);
+        let true_ok =
+            tc.def_eq_ok(br.true_branch, r_plus_r_plus_1) || tc.def_eq_ok(br.true_branch, succ_2r);
+        Ok(cond_ok && false_ok && true_ok)
+    };
 
     let ok = match harness {
         PairRecHarness::PSigma {
@@ -4065,8 +4064,7 @@ fn check_nat_ops<'a>(
                 }
                 if !bitwise_verified {
                     verify_bitwise_symbolic(
-                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n,
-                        bw_n,
+                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n, bw_n,
                     )?;
                     bitwise_verified = true;
                 }
@@ -4600,19 +4598,17 @@ fn check_char_family_strict<'a>(
         let expected_cond = call2(tc, or_b_n, cond_lo, cond_hi);
         let cond_ok = tc.def_eq_ok(br.major, expected_cond);
 
-        let check_char_codepoint = |tc: &mut PinTc<'a>,
-                                    char_expr: V,
-                                    expected_cp: V|
-         -> Result<bool, KernelError> {
-            let w = tc.whnf(char_expr)?;
-            let mut sp = Vec::new();
-            let h = tc.unwrap_spine(w, &mut sp);
-            if tc.head_const_name(h) != Some(ctor_n) || sp.len() != 2 {
-                return Ok(false);
-            }
-            let cp_nat = u32_r.project_to_nat(tc, sp[0]);
-            Ok(tc.def_eq_ok(cp_nat, expected_cp))
-        };
+        let check_char_codepoint =
+            |tc: &mut PinTc<'a>, char_expr: V, expected_cp: V| -> Result<bool, KernelError> {
+                let w = tc.whnf(char_expr)?;
+                let mut sp = Vec::new();
+                let h = tc.unwrap_spine(w, &mut sp);
+                if tc.head_const_name(h) != Some(ctor_n) || sp.len() != 2 {
+                    return Ok(false);
+                }
+                let cp_nat = u32_r.project_to_nat(tc, sp[0]);
+                Ok(tc.def_eq_ok(cp_nat, expected_cp))
+            };
 
         let true_ok = check_char_codepoint(tc, br.true_branch, vn)?;
         let false_ok = check_char_codepoint(tc, br.false_branch, zero_c)?;
@@ -4970,9 +4966,7 @@ fn verify_utf8_encode_chain<'a>(
         let expected_mod_pow = call2(tc, mod_n, vn, pow2_8);
         let c256 = tc.mk_nat_u64(256);
         let expected_mod_256 = call2(tc, mod_n, vn, c256);
-        if !(tc.def_eq_ok(proj_nat, expected_mod_pow)
-            || tc.def_eq_ok(proj_nat, expected_mod_256))
-        {
+        if !(tc.def_eq_ok(proj_nat, expected_mod_pow) || tc.def_eq_ok(proj_nat, expected_mod_256)) {
             return Err(pin_err("`UInt8.ofNat` body violates `n % 256` semantics"));
         }
     }
@@ -5016,11 +5010,7 @@ fn verify_utf8_encode_chain<'a>(
         let c_f0 = tc.mk_nat_u64(0xf0);
 
         // Byte helper: `UInt8.ofNat (Nat.add (Nat.mod (Nat.div v shift_div) mask) tag)`
-        let byte_div = |tc: &mut PinTc<'_>,
-                        div_c: Option<V>,
-                        mask_c: V,
-                        tag_c: V|
-         -> V {
+        let byte_div = |tc: &mut PinTc<'_>, div_c: Option<V>, mask_c: V, tag_c: V| -> V {
             let shifted = match div_c {
                 Some(dc) => call2(tc, div_n, v, dc),
                 None => v,
@@ -5034,9 +5024,7 @@ fn verify_utf8_encode_chain<'a>(
         let r1_cond = call2(tc, ble_n, v, c_7f);
         let b1_0 = call1(tc, u8_of_nat_n, v);
         let r1_expected = mk_u8_list(tc, &[b1_0]);
-        if !tc.def_eq_ok(br1.major, r1_cond)
-            || !tc.def_eq_ok(br1.true_branch, r1_expected)
-        {
+        if !tc.def_eq_ok(br1.major, r1_cond) || !tc.def_eq_ok(br1.true_branch, r1_expected) {
             return Err(pin_err(
                 "`String.utf8EncodeChar` 1-byte UTF-8 branch mismatch",
             ));
@@ -5052,9 +5040,7 @@ fn verify_utf8_encode_chain<'a>(
         let b2_0 = byte_div(tc, Some(c_64), c_20, c_c0);
         let b2_1 = byte_div(tc, None, c_40, c_80);
         let r2_expected = mk_u8_list(tc, &[b2_0, b2_1]);
-        if !tc.def_eq_ok(br2.major, r2_cond)
-            || !tc.def_eq_ok(br2.true_branch, r2_expected)
-        {
+        if !tc.def_eq_ok(br2.major, r2_cond) || !tc.def_eq_ok(br2.true_branch, r2_expected) {
             return Err(pin_err(
                 "`String.utf8EncodeChar` 2-byte UTF-8 branch mismatch",
             ));
@@ -5511,73 +5497,69 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
 
     if need_symbolic_env {
         let pin_prog = PinProgram::from_arena(arena)?;
-        pin_prog.program.with_eval(arena, |ev| -> Result<(), KernelError> {
-            let mut tc = PinTc::new(ev);
+        pin_prog
+            .program
+            .with_eval(arena, |ev| -> Result<(), KernelError> {
+                let mut tc = PinTc::new(ev);
 
-            let verified_nat = check_nat_ops(
-                arena,
-                &idx,
-                &mut pool,
-                &mut tc,
-                nat_family,
-                bool_family,
-            )?;
+                let verified_nat =
+                    check_nat_ops(arena, &idx, &mut pool, &mut tc, nat_family, bool_family)?;
 
-            tc.enable_verified_nat_ops(&verified_nat);
+                tc.enable_verified_nat_ops(&verified_nat);
 
-            let u32_repr = check_uint32_strict(
-                arena,
-                &idx,
-                &mut pool,
-                &mut tc,
-                nat_family,
-                &verified_nat,
-            )?;
-            let char_info = check_char_family_strict(
-                arena,
-                &idx,
-                &mut pool,
-                &mut tc,
-                nat_family,
-                bool_family,
-                &verified_nat,
-                u32_repr,
-            )?;
-            let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
-                check_uint8_array_bytearray_strict(
+                let u32_repr = check_uint32_strict(
                     arena,
                     &idx,
                     &mut pool,
                     &mut tc,
-                    nat,
-                    lf,
+                    nat_family,
                     &verified_nat,
-                    char_info.map(|c| c.0),
-                    eq_n,
-                )?
-            } else if idx.get_path(arena, &["ByteArray"]).is_some()
-                || idx.get_path(arena, &["ByteArray", "IsValidUTF8"]).is_some()
-            {
-                return Err(pin_err(
-                    "`ByteArray` requires pinned built-ins `Nat` and `List`",
-                ));
-            } else {
-                None
-            };
-            check_string_family_strict(
-                arena,
-                &idx,
-                &mut pool,
-                &mut tc,
-                nat_family,
-                bool_family,
-                list_family,
-                &verified_nat,
-                u32_repr,
-                char_info,
-                ba_info,
-            )
-        })?;
+                )?;
+                let char_info = check_char_family_strict(
+                    arena,
+                    &idx,
+                    &mut pool,
+                    &mut tc,
+                    nat_family,
+                    bool_family,
+                    &verified_nat,
+                    u32_repr,
+                )?;
+                let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
+                    check_uint8_array_bytearray_strict(
+                        arena,
+                        &idx,
+                        &mut pool,
+                        &mut tc,
+                        nat,
+                        lf,
+                        &verified_nat,
+                        char_info.map(|c| c.0),
+                        eq_n,
+                    )?
+                } else if idx.get_path(arena, &["ByteArray"]).is_some()
+                    || idx.get_path(arena, &["ByteArray", "IsValidUTF8"]).is_some()
+                {
+                    return Err(pin_err(
+                        "`ByteArray` requires pinned built-ins `Nat` and `List`",
+                    ));
+                } else {
+                    None
+                };
+                check_string_family_strict(
+                    arena,
+                    &idx,
+                    &mut pool,
+                    &mut tc,
+                    nat_family,
+                    bool_family,
+                    list_family,
+                    &verified_nat,
+                    u32_repr,
+                    char_info,
+                    ba_info,
+                )
+            })?;
     }
 
     let mut verified_names = Vec::new();
