@@ -22,6 +22,45 @@ fn alloc_arena_id() -> u64 {
 // Re-verify frozen 16-byte cache-line layout invariant.
 const _: () = assert!(std::mem::size_of::<ExprHot>() == 16);
 
+/// Compact 16-bit free de Bruijn variable bitmask + open universe-level bit,
+/// stored parallel to `GlobalArena::expr_hot`.
+///
+/// - Bits `0..14`: exact presence of free `BVar(0..14)`.
+/// - Bit `14` (`HIGH`): presence of any free `BVar(k)` with `k >= 14` (sticky under binders).
+/// - Bit `15` (`OPEN_LEVELS`): expression transitively references a `LevelNode::Param`.
+pub mod expr_uses {
+    pub const HIGH: u16 = 1 << 14;
+    pub const OPEN_LEVELS: u16 = 1 << 15;
+    pub const LOW_MASK: u16 = (1 << 14) - 1;
+    pub const UNKNOWN: u16 = u16::MAX;
+
+    #[inline(always)]
+    pub const fn bvar(idx: u32) -> u16 {
+        if idx < 14 {
+            1u16 << idx
+        } else {
+            HIGH
+        }
+    }
+
+    #[inline(always)]
+    pub const fn under_binder(body_uses: u16) -> u16 {
+        let high = body_uses & HIGH;
+        ((body_uses & LOW_MASK) >> 1) | (high >> 1) | high | (body_uses & OPEN_LEVELS)
+    }
+
+    /// Exact `loose_bvar_range` when `uses & HIGH == 0` (all free `BVar` indices `< 14`).
+    #[inline(always)]
+    pub const fn exact_loose_range(uses: u16) -> u16 {
+        let low = uses & LOW_MASK;
+        if low == 0 {
+            0
+        } else {
+            16 - (low.leading_zeros() as u16)
+        }
+    }
+}
+
 const EMPTY_SLOT: u32 = u32::MAX;
 // Reserve the all-ones index so a packed entry can never equal EMPTY_SLOT.
 const PACKED_ID_MASK: u32 = 0x00ff_ffff;
@@ -730,6 +769,8 @@ pub struct GlobalArena {
     pub names: Vec<NameNode>,
     pub levels: Vec<LevelNode>,
     pub expr_hot: Vec<ExprHot>,
+    /// Parallel 16-bit free-bvar & open-level bitmask (`expr_uses::*`) per expression.
+    pub expr_uses: Vec<u16>,
     pub cold_binders: Vec<ColdBinder>,
     pub cold_levels: Vec<LevelId>,
     pub cold_bignats: Vec<BigUint>,
@@ -779,6 +820,27 @@ impl GlobalArena {
         exprs_cap: usize,
         decls_cap: usize,
     ) -> Self {
+        Self::with_capacity_inner(names_cap, levels_cap, exprs_cap, decls_cap, true)
+    }
+
+    /// Allocate a `GlobalArena` whose expression storage skips global `expr_table` pre-allocation
+    /// (for NDJSON exports that already DAG-share expressions by `ie` ID).
+    pub fn with_capacity_uninterned_exprs(
+        names_cap: usize,
+        levels_cap: usize,
+        exprs_cap: usize,
+        decls_cap: usize,
+    ) -> Self {
+        Self::with_capacity_inner(names_cap, levels_cap, exprs_cap, decls_cap, false)
+    }
+
+    fn with_capacity_inner(
+        names_cap: usize,
+        levels_cap: usize,
+        exprs_cap: usize,
+        decls_cap: usize,
+        reserve_expr_table: bool,
+    ) -> Self {
         let mut names = Vec::with_capacity(names_cap.max(1));
         names.push(NameNode::Anonymous);
 
@@ -792,8 +854,9 @@ impl GlobalArena {
             names,
             levels,
             expr_hot: Vec::with_capacity(exprs_cap),
-            cold_binders: Vec::with_capacity(exprs_cap / 4),
-            cold_levels: Vec::with_capacity(exprs_cap / 8),
+            expr_uses: Vec::with_capacity(exprs_cap),
+            cold_binders: Vec::with_capacity(exprs_cap / 6),
+            cold_levels: Vec::with_capacity(exprs_cap / 12),
             cold_bignats: Vec::new(),
             cold_strings: Vec::new(),
             decls: Vec::with_capacity(decls_cap),
@@ -807,7 +870,11 @@ impl GlobalArena {
             level_table: InternTable::with_capacity(levels_cap),
             // Most application and binder nodes in topological exports
             // use their implicit slot. This is only a reservation hint.
-            expr_table: InternTable::with_capacity(exprs_cap / 5),
+            expr_table: if reserve_expr_table {
+                InternTable::with_capacity(exprs_cap / 5)
+            } else {
+                InternTable::default()
+            },
             adjacent_pairs: Vec::new(),
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
@@ -1062,13 +1129,14 @@ impl GlobalArena {
     }
 
     #[inline]
-    fn push_new_expr_at(&mut self, empty_idx: usize, hash: u64, hot: ExprHot) -> ExprId {
+    fn push_new_expr_at(&mut self, empty_idx: usize, hash: u64, hot: ExprHot, uses: u16) -> ExprId {
         assert!(
             self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
             "GlobalArena ExprId space exhausted (>= 2^31)"
         );
         let id = self.expr_hot.len() as u32;
         self.expr_hot.push(hot);
+        self.expr_uses.push(uses);
         let expr_hot = &self.expr_hot;
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
@@ -1076,6 +1144,18 @@ impl GlobalArena {
         self.expr_table.insert_at_or_grow(empty_idx, hash, id, |slot| {
             Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
         });
+        ExprId(id)
+    }
+
+    #[inline(always)]
+    fn push_raw_expr(&mut self, hot: ExprHot, uses: u16) -> ExprId {
+        assert!(
+            self.expr_hot.len() < MAX_GLOBAL_EXPR_ID,
+            "GlobalArena ExprId space exhausted (>= 2^31)"
+        );
+        let id = self.expr_hot.len() as u32;
+        self.expr_hot.push(hot);
+        self.expr_uses.push(uses);
         ExprId(id)
     }
 
@@ -1090,6 +1170,7 @@ impl GlobalArena {
             }
         }
         shrink_vec(&mut self.expr_hot);
+        shrink_vec(&mut self.expr_uses);
         shrink_vec(&mut self.cold_binders);
         shrink_vec(&mut self.cold_levels);
         shrink_vec(&mut self.names);
@@ -1104,6 +1185,356 @@ impl GlobalArena {
     pub fn finalize_readonly(&mut self) {
         self.shrink_excess_capacity();
         self.level_table.drop_storage();
+    }
+
+    /// Free-bvar & open-level bitmask (`expr_uses::*`) for `id`, with conservative fallback
+    /// (`expr_uses::UNKNOWN`) if `id` bypassed `GlobalArena` constructors.
+    #[inline(always)]
+    pub fn get_expr_uses(&self, id: ExprId) -> u16 {
+        self.expr_uses
+            .get(id.0 as usize)
+            .copied()
+            .unwrap_or(expr_uses::UNKNOWN)
+    }
+
+    // -------------------------------------------------------------------------
+    // Direct Uninterned Expression Append (Zero Global Hash-Consing for NDJSON)
+    // -------------------------------------------------------------------------
+
+    #[inline]
+    pub fn push_uninterned_bvar(&mut self, idx: u32) -> ExprId {
+        let loose = idx.saturating_add(1).min(u16::MAX as u32) as u16;
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::BVar,
+                flags: 0,
+                loose_bvar_range: loose,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+            expr_uses::bvar(idx),
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_sort(&mut self, level: LevelId) -> ExprId {
+        debug_assert!((level.0 as usize) < self.levels.len());
+        let has_param = self.level_has_param[level.0 as usize];
+        let flags = if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 };
+        let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::Sort,
+                flags,
+                loose_bvar_range: 0,
+                a: level.0,
+                b: 0,
+                c: 0,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
+        debug_assert!((name.0 as usize) < self.names.len());
+        let mut has_param = false;
+        for &l in levels {
+            if self.level_has_param[l.0 as usize] {
+                has_param = true;
+                break;
+            }
+        }
+        let (start, len) = if levels.is_empty() {
+            (0u32, 0u32)
+        } else {
+            let end = self
+                .cold_levels
+                .len()
+                .checked_add(levels.len())
+                .expect("GlobalArena cold_levels length overflow");
+            assert!(
+                end <= u32::MAX as usize,
+                "GlobalArena cold_levels exceeds u32::MAX ({end})"
+            );
+            let start = self.cold_levels.len() as u32;
+            let len = levels.len() as u32;
+            self.cold_levels.extend_from_slice(levels);
+            (start, len)
+        };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::Const,
+                flags: if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                loose_bvar_range: 0,
+                a: name.0,
+                b: start,
+                c: len,
+            },
+            if has_param { expr_uses::OPEN_LEVELS } else { 0 },
+        )
+    }
+
+    #[inline(always)]
+    pub fn push_uninterned_app(&mut self, fn_id: ExprId, arg_id: ExprId) -> ExprId {
+        // Hot path: derive both `flags` (`HAS_LEVEL_PARAM`) and `loose_bvar_range` purely from
+        // the 2-byte `expr_uses` array (8x smaller than `expr_hot`), avoiding two random DRAM
+        // cache misses per `app` line. Only read `expr_hot` on the rare `BVar >= 14` cold path.
+        let uses = self.expr_uses[fn_id.0 as usize] | self.expr_uses[arg_id.0 as usize];
+        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[fn_id.0 as usize]
+                .loose_bvar_range
+                .max(self.expr_hot[arg_id.0 as usize].loose_bvar_range)
+        };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::App,
+                flags,
+                loose_bvar_range,
+                a: fn_id.0,
+                b: arg_id.0,
+                c: 0,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_lam(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    ) -> ExprId {
+        let uses = self.expr_uses[domain_ty.0 as usize]
+            | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
+        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[domain_ty.0 as usize]
+                .loose_bvar_range
+                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
+        };
+        let idx = self.cold_binders.len() as u32;
+        self.cold_binders.push(ColdBinder {
+            name: binder_name,
+            info: binder_info,
+        });
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::Lam,
+                flags,
+                loose_bvar_range,
+                a: domain_ty.0,
+                b: body.0,
+                c: idx,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_forall(
+        &mut self,
+        binder_name: NameId,
+        domain_ty: ExprId,
+        body: ExprId,
+        binder_info: BinderInfo,
+    ) -> ExprId {
+        let uses = self.expr_uses[domain_ty.0 as usize]
+            | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
+        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[domain_ty.0 as usize]
+                .loose_bvar_range
+                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
+        };
+        let idx = self.cold_binders.len() as u32;
+        self.cold_binders.push(ColdBinder {
+            name: binder_name,
+            info: binder_info,
+        });
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::ForallE,
+                flags,
+                loose_bvar_range,
+                a: domain_ty.0,
+                b: body.0,
+                c: idx,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_let(
+        &mut self,
+        _binder_name: NameId,
+        ty: ExprId,
+        value: ExprId,
+        body: ExprId,
+        non_dep: bool,
+    ) -> ExprId {
+        let uses = self.expr_uses[ty.0 as usize]
+            | self.expr_uses[value.0 as usize]
+            | expr_uses::under_binder(self.expr_uses[body.0 as usize]);
+        let mut flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        if non_dep {
+            flags |= expr_flags::NON_DEP_LET;
+        }
+        let loose = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[ty.0 as usize]
+                .loose_bvar_range
+                .max(self.expr_hot[value.0 as usize].loose_bvar_range)
+                .max(dec_loose(self.expr_hot[body.0 as usize].loose_bvar_range))
+        };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::LetE,
+                flags,
+                loose_bvar_range: loose,
+                a: ty.0,
+                b: value.0,
+                c: body.0,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_nat_u64(&mut self, v: u64) -> ExprId {
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: v as u32,
+                b: (v >> 32) as u32,
+                c: 0,
+            },
+            0,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_nat_big(&mut self, v: &BigUint) -> ExprId {
+        if let Some(small) = v.to_u64() {
+            return self.push_uninterned_nat_u64(small);
+        }
+        let idx = self.cold_bignats.len() as u32;
+        self.cold_bignats.push(v.clone());
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::LitNat,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: 0,
+                b: 0,
+                c: idx + 1,
+            },
+            0,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_str(&mut self, s: &str) -> ExprId {
+        let idx = self.cold_strings.len() as u32;
+        self.cold_strings.push(s.into());
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::LitStr,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: idx,
+                b: 0,
+                c: 0,
+            },
+            0,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> ExprId {
+        let uses = self.expr_uses[struct_expr.0 as usize];
+        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[struct_expr.0 as usize].loose_bvar_range
+        };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::Proj,
+                flags,
+                loose_bvar_range,
+                a: struct_name.0,
+                b: field_idx,
+                c: struct_expr.0,
+            },
+            uses,
+        )
+    }
+
+    #[inline]
+    pub fn push_uninterned_mdata(&mut self, inner: ExprId) -> ExprId {
+        let uses = self.expr_uses[inner.0 as usize];
+        let flags = if (uses & expr_uses::OPEN_LEVELS) != 0 {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
+        let loose_bvar_range = if (uses & expr_uses::HIGH) == 0 {
+            expr_uses::exact_loose_range(uses)
+        } else {
+            self.expr_hot[inner.0 as usize].loose_bvar_range
+        };
+        self.push_raw_expr(
+            ExprHot {
+                tag: ExprTag::MData,
+                flags,
+                loose_bvar_range,
+                a: inner.0,
+                b: 0,
+                c: 0,
+            },
+            uses,
+        )
     }
 
     /// Unified entry point for interning any expression node.
@@ -1167,6 +1598,7 @@ impl GlobalArena {
                 b: 0,
                 c: 0,
             },
+            expr_uses::bvar(idx),
         )
     }
 
@@ -1181,11 +1613,13 @@ impl GlobalArena {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
         };
-        let flags = if self.level_has_param[level.0 as usize] {
+        let has_param = self.level_has_param[level.0 as usize];
+        let flags = if has_param {
             expr_flags::HAS_LEVEL_PARAM
         } else {
             0
         };
+        let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
         self.push_new_expr_at(
             empty_idx,
             h,
@@ -1197,6 +1631,7 @@ impl GlobalArena {
                 b: 0,
                 c: 0,
             },
+            uses,
         )
     }
 
@@ -1236,6 +1671,7 @@ impl GlobalArena {
         let start = self.cold_levels.len() as u32;
         let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
+        let uses = if flags != 0 { expr_uses::OPEN_LEVELS } else { 0 };
         self.push_new_expr_at(
             empty_idx,
             h,
@@ -1247,6 +1683,7 @@ impl GlobalArena {
                 b: start,
                 c: len,
             },
+            uses,
         )
     }
 
@@ -1289,8 +1726,16 @@ impl GlobalArena {
             self.expr_hot[right.0 as usize],
             &mut self.cold_binders,
         );
+        let left_uses = self.get_expr_uses(left);
+        let right_uses = self.get_expr_uses(right);
+        let uses = match kind {
+            BinaryExpr::App => left_uses | right_uses,
+            BinaryExpr::Lam(_) | BinaryExpr::Forall(_) => {
+                left_uses | expr_uses::under_binder(right_uses)
+            }
+        };
         if let Some((idx, h)) = probe {
-            return self.push_new_expr_at(idx, h, hot);
+            return self.push_new_expr_at(idx, h, hot, uses);
         }
         assert!(next < MAX_GLOBAL_EXPR_ID, "GlobalArena ExprId space exhausted (>= 2^31)");
         if next / 64 >= self.adjacent_pairs.len() {
@@ -1298,6 +1743,7 @@ impl GlobalArena {
         }
         self.adjacent_pairs[next / 64] |= 1 << (next % 64);
         self.expr_hot.push(hot);
+        self.expr_uses.push(uses);
         ExprId(next as u32)
     }
 
@@ -1368,6 +1814,9 @@ impl GlobalArena {
             .loose_bvar_range
             .max(v.loose_bvar_range)
             .max(dec_loose(b.loose_bvar_range));
+        let uses = self.get_expr_uses(ty)
+            | self.get_expr_uses(value)
+            | expr_uses::under_binder(self.get_expr_uses(body));
         self.push_new_expr_at(
             empty_idx,
             h,
@@ -1379,6 +1828,7 @@ impl GlobalArena {
                 b: value.0,
                 c: body.0,
             },
+            uses,
         )
     }
 
@@ -1406,6 +1856,7 @@ impl GlobalArena {
                 b: hi,
                 c: 0,
             },
+            0,
         )
     }
 
@@ -1438,6 +1889,7 @@ impl GlobalArena {
                 b: 0,
                 c: idx + 1,
             },
+            0,
         )
     }
 
@@ -1466,6 +1918,7 @@ impl GlobalArena {
                 b: 0,
                 c: 0,
             },
+            0,
         )
     }
 
@@ -1480,6 +1933,7 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let s = self.expr_hot[struct_expr.0 as usize];
+        let uses = self.get_expr_uses(struct_expr);
         self.push_new_expr_at(
             empty_idx,
             h,
@@ -1491,6 +1945,7 @@ impl GlobalArena {
                 b: field_idx,
                 c: struct_expr.0,
             },
+            uses,
         )
     }
 
@@ -1505,6 +1960,7 @@ impl GlobalArena {
             Err(idx) => idx,
         };
         let e = self.expr_hot[inner.0 as usize];
+        let uses = self.get_expr_uses(inner);
         self.push_new_expr_at(
             empty_idx,
             h,
@@ -1516,6 +1972,7 @@ impl GlobalArena {
                 b: 0,
                 c: 0,
             },
+            uses,
         )
     }
 
@@ -1541,6 +1998,7 @@ impl GlobalArena {
                 b: 0,
                 c: 0,
             },
+            0,
         )
     }
 
@@ -2219,6 +2677,7 @@ impl GlobalArena {
         self.levels.truncate(ckpt.levels_len);
         self.level_has_param.truncate(ckpt.levels_len);
         self.expr_hot.truncate(ckpt.exprs_len);
+        self.expr_uses.truncate(ckpt.exprs_len);
         self.cold_binders.truncate(ckpt.cold_binders_len);
         self.cold_levels.truncate(ckpt.cold_levels_len);
         self.cold_bignats.truncate(ckpt.cold_bignats_len);
@@ -2239,6 +2698,7 @@ impl GlobalArena {
         maybe_shrink_vec(&mut self.levels, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.level_has_param, ckpt.levels_len, 16_384);
         maybe_shrink_vec(&mut self.expr_hot, ckpt.exprs_len, 65_536);
+        maybe_shrink_vec(&mut self.expr_uses, ckpt.exprs_len, 65_536);
         maybe_shrink_vec(&mut self.adjacent_pairs, ckpt.exprs_len.div_ceil(64), 1024);
         maybe_shrink_vec(&mut self.cold_binders, ckpt.cold_binders_len, 16_384);
         maybe_shrink_vec(&mut self.cold_levels, ckpt.cold_levels_len, 16_384);

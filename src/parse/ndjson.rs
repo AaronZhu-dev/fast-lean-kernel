@@ -72,6 +72,13 @@ impl IdMap {
         )
     }
 
+    fn init_dense_identity(&mut self, len: usize) {
+        debug_assert!(self.dense.is_empty() && self.sparse.is_empty());
+        self.dense.reserve(len);
+        self.dense.extend(0..len as u32);
+        self.count = len;
+    }
+
     #[inline]
     fn set(&mut self, ext: u64, internal: u32, line_no: usize) -> Result<(), KernelError> {
         if ext < DENSE_ID_LIMIT as u64 {
@@ -112,6 +119,52 @@ impl IdMap {
         }
         self.count += 1;
         Ok(())
+    }
+}
+
+struct ExprIdMap {
+    /// When `Some(n)`, external `ie` IDs `0..n` map identically to `ExprId(0..n)` with
+    /// zero backing table allocation. Falls back lazily to `IdMap` on any gap/sparse ID.
+    direct_len: Option<u32>,
+    fallback: IdMap,
+}
+
+impl ExprIdMap {
+    fn new() -> Self {
+        Self {
+            direct_len: Some(0),
+            fallback: IdMap::new("expr", 0, None),
+        }
+    }
+
+    #[inline(always)]
+    fn get(&self, ext: u64, line_no: usize) -> Result<u32, KernelError> {
+        if let Some(n) = self.direct_len {
+            if ext < u64::from(n) {
+                return Ok(ext as u32);
+            }
+            return Err(KernelError::new(
+                "PARSE_ERROR",
+                format!("line {line_no}: undefined expr id {ext}"),
+            ));
+        }
+        self.fallback.get(ext, line_no)
+    }
+
+    #[inline(always)]
+    fn set(&mut self, ext: u64, internal: u32, line_no: usize) -> Result<(), KernelError> {
+        if let Some(n) = self.direct_len {
+            if ext == u64::from(n) && internal == n {
+                self.direct_len = Some(n + 1);
+                return Ok(());
+            }
+            if ext < u64::from(n) {
+                return Err(self.fallback.duplicate_err(ext, line_no));
+            }
+            self.fallback.init_dense_identity(n as usize);
+            self.direct_len = None;
+        }
+        self.fallback.set(ext, internal, line_no)
     }
 }
 
@@ -775,47 +828,66 @@ impl<'a> Compact<'a> {
         Some(s)
     }
 
-    #[inline]
+    #[inline(always)]
     fn number(&mut self) -> Option<u64> {
-        let (&first, rest) = self.0.split_first()?;
+        let s = self.0;
+        if s.len() >= 8 {
+            // SWAR 8-digit decimal parser: checks and converts 1..=8 ASCII digits in one word.
+            let x = u64::from_le_bytes([s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]]);
+            let bad = (x.wrapping_sub(0x3030_3030_3030_3030)
+                | x.wrapping_add(0x4646_4646_4646_4646))
+                & 0x8080_8080_8080_8080;
+            let n = (bad.trailing_zeros() >> 3) as usize;
+            if n == 0 || (n > 1 && s[0] == b'0') {
+                return None;
+            }
+            let v = (x & 0x0f0f_0f0f_0f0f_0f0f) << ((8 - n) * 8);
+            let v = (v.wrapping_mul(10) + (v >> 8)) & 0x00ff_00ff_00ff_00ff;
+            let v = (v.wrapping_mul(100) + (v >> 16)) & 0x0000_ffff_0000_ffff;
+            let mut value = u64::from(v as u32) * 10_000 + (v >> 32);
+            let mut rest = &s[n..];
+            if n == 8 && rest.first().is_some_and(u8::is_ascii_digit) {
+                // Up to 19 total decimal digits always fit in u64; a 20th digit falls back
+                // to `JsonCursor` for exact u64::MAX / overflow handling.
+                let mut extra = 0usize;
+                for &b in rest.iter().take(11) {
+                    let d = b.wrapping_sub(b'0');
+                    if d > 9 {
+                        break;
+                    }
+                    value = value * 10 + u64::from(d);
+                    extra += 1;
+                }
+                rest = &rest[extra..];
+                if rest.first().is_some_and(u8::is_ascii_digit) {
+                    return None;
+                }
+            }
+            self.0 = rest;
+            return Some(value);
+        }
+        let (&first, rest) = s.split_first()?;
         let mut value = u64::from(first.checked_sub(b'0')?);
         if value > 9 {
             return None;
         }
         self.0 = rest;
-        // Leave a second digit after zero unmatched. The delimiter check then
-        // sends the line through the general parser for a leading-zero error.
-        if value != 0 {
-            // Most expression IDs have four to six digits. Decode the first
-            // four together when available, with a range check in each byte.
-            let mut used = 1;
-            if let [a @ b'0'..=b'9', b @ b'0'..=b'9', c @ b'0'..=b'9', tail @ ..] = rest {
-                value = value * 1000
-                    + u64::from(a - b'0') * 100
-                    + u64::from(b - b'0') * 10
-                    + u64::from(c - b'0');
-                self.0 = tail;
-                used = 4;
+        if value == 0 {
+            if rest.first().is_some_and(u8::is_ascii_digit) {
+                return None;
             }
-            // Nineteen decimal digits always fit in a u64. A twentieth digit
-            // cannot match the delimiter and falls back to checked parsing.
-            let mut digits = 0;
-            for &b in self.0.iter().take(19 - used) {
-                let d = b.wrapping_sub(b'0');
-                if d > 9 {
-                    break;
-                }
-                value = value * 10 + u64::from(d);
-                digits += 1;
+            return Some(0);
+        }
+        let mut digits = 0usize;
+        for &b in rest {
+            let d = b.wrapping_sub(b'0');
+            if d > 9 {
+                break;
             }
-            self.0 = &self.0[digits..];
+            value = value * 10 + u64::from(d);
+            digits += 1;
         }
-        // Reject trailing ASCII digits (e.g. a 20th digit of a valid u64 ID or a
-        // leading-zero sequence) immediately so callers that look up the parsed ID
-        // before matching a delimiter fall back to `JsonCursor` cleanly.
-        if self.0.first().is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
+        self.0 = &rest[digits..];
         Some(value)
     }
 
@@ -865,7 +937,7 @@ struct NdjsonParser {
     arena: GlobalArena,
     name_map: IdMap,
     level_map: IdMap,
-    expr_map: IdMap,
+    expr_map: ExprIdMap,
     key_scratch: String,
     val_scratch: String,
     levels_scratch: Vec<LevelId>,
@@ -874,22 +946,49 @@ struct NdjsonParser {
 
 impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
-        // Heuristic pre-sizing: average `app` line is ~35-50 bytes; ~75% of lines are exprs.
-        let est_exprs = (byte_len / 32).min(1 << 22);
+        // Heuristic pre-sizing: lean4export NDJSON averages ~52-55 bytes per expression line.
+        let est_exprs = (byte_len / 55).min(1 << 26);
         let est_names = (est_exprs / 8).min(1 << 20);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 19);
 
         Self {
-            arena: GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls),
+            arena: GlobalArena::with_capacity_uninterned_exprs(
+                est_names,
+                est_levels,
+                est_exprs,
+                est_decls,
+            ),
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
-            expr_map: IdMap::new("expr", est_exprs, None),
+            expr_map: ExprIdMap::new(),
             key_scratch: String::with_capacity(64),
             val_scratch: String::with_capacity(256),
             levels_scratch: Vec::with_capacity(16),
             names_scratch: Vec::with_capacity(16),
         }
+    }
+
+    #[inline(always)]
+    fn fast_app<'a>(&mut self, input: &'a [u8]) -> Option<&'a [u8]> {
+        let cur = self.expr_map.direct_len?;
+        let mut c = Compact(input.strip_prefix(br#"{"app":{"arg":"#)?);
+        let arg = c.number()?;
+        c.take(br#","fn":"#)?;
+        let fun = c.number()?;
+        c.take(br#"},"ie":"#)?;
+        let id = c.number()?;
+        c.take(b"}\n")?;
+        let cur64 = u64::from(cur);
+        if id != cur64 || fun >= cur64 || arg >= cur64 {
+            return None;
+        }
+        let pushed = self
+            .arena
+            .push_uninterned_app(ExprId(fun as u32), ExprId(arg as u32));
+        debug_assert_eq!(pushed.0, cur);
+        self.expr_map.direct_len = Some(cur + 1);
+        Some(c.0)
     }
 
     #[inline]
@@ -927,7 +1026,7 @@ impl NdjsonParser {
                 c.end()?;
                 let expr = self.get_expr(fun, line).and_then(|f| {
                     let a = self.get_expr(arg, line)?;
-                    Ok(self.arena.intern_app(f, a))
+                    Ok(self.arena.push_uninterned_app(f, a))
                 });
                 (id, expr)
             }
@@ -960,7 +1059,7 @@ impl NdjsonParser {
                 (
                     id,
                     self.get_name(name, line)
-                        .map(|n| self.arena.intern_const(n, &self.levels_scratch)),
+                        .map(|n| self.arena.push_uninterned_const(n, &self.levels_scratch)),
                 )
             }
             b't' => {
@@ -1208,7 +1307,7 @@ impl NdjsonParser {
                             let t = self.get_expr(ty, line)?;
                             let v = self.get_expr(value, line)?;
                             let b = self.get_expr(body, line)?;
-                            Ok(self.arena.intern_let(n, t, v, b, non_dep))
+                            Ok(self.arena.push_uninterned_let(n, t, v, b, non_dep))
                         })();
                         (id, expr)
                     }
@@ -1224,7 +1323,7 @@ impl NdjsonParser {
                         let expr = (|| {
                             let tn = self.get_name(type_name, line)?;
                             let se = self.get_expr(struct_expr, line)?;
-                            Ok(self.arena.intern_proj(tn, field_idx, se))
+                            Ok(self.arena.push_uninterned_proj(tn, field_idx, se))
                         })();
                         (id, expr)
                     }
@@ -1233,12 +1332,12 @@ impl NdjsonParser {
                         let v = c.number()?;
                         c.take(b"\"")?;
                         c.end()?;
-                        (id, Ok(self.arena.intern_nat_u64(v)))
+                        (id, Ok(self.arena.push_uninterned_nat_u64(v)))
                     }
                     b's' if c.take(br#"strVal":""#).is_some() => {
                         let s = c.unescaped_str()?;
                         c.end()?;
-                        (id, Ok(self.arena.intern_str(s)))
+                        (id, Ok(self.arena.push_uninterned_str(s)))
                     }
                     b's' => {
                         c.take(br#"sort":"#)?;
@@ -1247,7 +1346,7 @@ impl NdjsonParser {
                         (
                             id,
                             self.get_level(u, line)
-                                .map(|l| self.arena.intern_sort(l)),
+                                .map(|l| self.arena.push_uninterned_sort(l)),
                         )
                     }
                     _ => return None,
@@ -1259,7 +1358,7 @@ impl NdjsonParser {
                 c.take(br#","ie":"#)?;
                 let id = c.number()?;
                 c.end()?;
-                (id, Ok(self.arena.intern_bvar(index)))
+                (id, Ok(self.arena.push_uninterned_bvar(index)))
             }
             b'i' if input.starts_with(br#"{"il":"#) => {
                 c.take(br#"{"il":"#)?;
@@ -1358,9 +1457,9 @@ impl NdjsonParser {
         let ty = self.get_expr(ty, line)?;
         let body = self.get_expr(body, line)?;
         Ok(if lam {
-            self.arena.intern_lam(name, ty, body, info)
+            self.arena.push_uninterned_lam(name, ty, body, info)
         } else {
-            self.arena.intern_forall(name, ty, body, info)
+            self.arena.push_uninterned_forall(name, ty, body, info)
         })
     }
 
@@ -1483,12 +1582,12 @@ impl NdjsonParser {
                 TopKey::ExprBVar => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let idx = cursor.parse_u32()?;
-                    payload = TopPayload::Expr(self.arena.intern_bvar(idx));
+                    payload = TopPayload::Expr(self.arena.push_uninterned_bvar(idx));
                 }
                 TopKey::ExprSort => {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let u = self.get_level(cursor.parse_u64()?, line_no)?;
-                    payload = TopPayload::Expr(self.arena.intern_sort(u));
+                    payload = TopPayload::Expr(self.arena.push_uninterned_sort(u));
                 }
                 TopKey::ExprConst => {
                     Self::ensure_no_payload(&payload, &cursor)?;
@@ -1522,7 +1621,7 @@ impl NdjsonParser {
                     Self::ensure_no_payload(&payload, &cursor)?;
                     let s_ref = cursor.parse_str_into(&mut self.val_scratch)?;
                     let s = s_ref.as_str(&self.val_scratch);
-                    payload = TopPayload::Expr(self.arena.intern_str(s));
+                    payload = TopPayload::Expr(self.arena.push_uninterned_str(s));
                 }
                 TopKey::ExprMData => {
                     Self::ensure_no_payload(&payload, &cursor)?;
@@ -1701,7 +1800,7 @@ impl NdjsonParser {
             return Err(cursor.err("missing required field 'us'"));
         }
         let name = self.get_name(require(name_ext, "name", cursor)?, line_no)?;
-        Ok(self.arena.intern_const(name, &self.levels_scratch))
+        Ok(self.arena.push_uninterned_const(name, &self.levels_scratch))
     }
 
     fn parse_expr_app(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1714,7 +1813,7 @@ impl NdjsonParser {
         })?;
         let fn_id = self.get_expr(require(fn_ext, "fn", cursor)?, cursor.line_no)?;
         let arg_id = self.get_expr(require(arg_ext, "arg", cursor)?, cursor.line_no)?;
-        Ok(self.arena.intern_app(fn_id, arg_id))
+        Ok(self.arena.push_uninterned_app(fn_id, arg_id))
     }
 
     fn parse_binder_info(s: &str, cursor: &JsonCursor<'_>) -> Result<BinderInfo, KernelError> {
@@ -1758,11 +1857,11 @@ impl NdjsonParser {
         if is_lam {
             Ok(self
                 .arena
-                .intern_lam(binder_name, domain_ty, body, binder_info))
+                .push_uninterned_lam(binder_name, domain_ty, body, binder_info))
         } else {
             Ok(self
                 .arena
-                .intern_forall(binder_name, domain_ty, body, binder_info))
+                .push_uninterned_forall(binder_name, domain_ty, body, binder_info))
         }
     }
 
@@ -1788,7 +1887,9 @@ impl NdjsonParser {
         let value = self.get_expr(require(val_ext, "value", cursor)?, line_no)?;
         let body = self.get_expr(require(body_ext, "body", cursor)?, line_no)?;
         let non_dep = require(nondep, "nondep", cursor)?;
-        Ok(self.arena.intern_let(binder_name, ty, value, body, non_dep))
+        Ok(self
+            .arena
+            .push_uninterned_let(binder_name, ty, value, body, non_dep))
     }
 
     fn parse_expr_proj(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1807,7 +1908,9 @@ impl NdjsonParser {
         let struct_name = self.get_name(require(type_name_ext, "typeName", cursor)?, line_no)?;
         let field_idx = require(idx, "idx", cursor)?;
         let struct_expr = self.get_expr(require(struct_ext, "struct", cursor)?, line_no)?;
-        Ok(self.arena.intern_proj(struct_name, field_idx, struct_expr))
+        Ok(self
+            .arena
+            .push_uninterned_proj(struct_name, field_idx, struct_expr))
     }
 
     fn parse_expr_nat_val(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1836,16 +1939,16 @@ impl NdjsonParser {
             for &b in s.as_bytes() {
                 v = v * 10 + (b - b'0') as u64;
             }
-            return Ok(self.arena.intern_nat_u64(v));
+            return Ok(self.arena.push_uninterned_nat_u64(v));
         }
         if s.len() == 20 {
             if let Ok(v) = s.parse::<u64>() {
-                return Ok(self.arena.intern_nat_u64(v));
+                return Ok(self.arena.push_uninterned_nat_u64(v));
             }
         }
         let big = BigUint::parse_bytes(s.as_bytes(), 10)
             .ok_or_else(|| cursor.err("failed to parse BigUint natVal"))?;
-        Ok(self.arena.intern_nat_big(&big))
+        Ok(self.arena.push_uninterned_nat_big(&big))
     }
 
     fn parse_expr_mdata(&mut self, cursor: &mut JsonCursor<'_>) -> Result<ExprId, KernelError> {
@@ -1869,7 +1972,7 @@ impl NdjsonParser {
             return Err(cursor.err("missing required field 'data' in expr.mdata"));
         }
         let inner = self.get_expr(require(expr_ext, "expr", cursor)?, cursor.line_no)?;
-        Ok(self.arena.intern_mdata(inner))
+        Ok(self.arena.push_uninterned_mdata(inner))
     }
 
     // -------------------------------------------------------------------------
@@ -2243,7 +2346,7 @@ impl NdjsonParser {
 
     fn parse_induct_info(
         name_map: &IdMap,
-        expr_map: &IdMap,
+        expr_map: &ExprIdMap,
         names_scratch: &mut Vec<NameId>,
         key_scratch: &mut String,
         cursor: &mut JsonCursor<'_>,
@@ -2302,7 +2405,7 @@ impl NdjsonParser {
 
     fn parse_ctor_info(
         name_map: &IdMap,
-        expr_map: &IdMap,
+        expr_map: &ExprIdMap,
         names_scratch: &mut Vec<NameId>,
         key_scratch: &mut String,
         cursor: &mut JsonCursor<'_>,
@@ -2346,7 +2449,7 @@ impl NdjsonParser {
 
     fn parse_rec_info(
         name_map: &IdMap,
-        expr_map: &IdMap,
+        expr_map: &ExprIdMap,
         names_scratch: &mut Vec<NameId>,
         key_scratch: &mut String,
         rule_key_scratch: &mut String,
@@ -2411,7 +2514,7 @@ impl NdjsonParser {
 
     fn parse_rec_rule(
         name_map: &IdMap,
-        expr_map: &IdMap,
+        expr_map: &ExprIdMap,
         key_scratch: &mut String,
         cursor: &mut JsonCursor<'_>,
     ) -> Result<RecursorRule, KernelError> {
@@ -2451,8 +2554,14 @@ fn parse_complete_slice(
 ) -> Result<(), KernelError> {
     let mut offset = 0usize;
     while offset < slice.len() {
-        *line_no += 1;
         let rest = &slice[offset..];
+        if let Some(after) = parser.fast_app(rest) {
+            *line_no += 1;
+            *saw_non_ws = true;
+            offset = slice.len() - after.len();
+            continue;
+        }
+        *line_no += 1;
         if let Some(result) = parser.compact_line(rest, *line_no) {
             *saw_non_ws = true;
             offset = slice.len() - result?.len();
@@ -3148,10 +3257,60 @@ mod tests {
         )
         .unwrap();
         let arena = result.unwrap();
-        assert_eq!(arena.num_exprs(), 2);
+        // Direct uninterned NDJSON indexing preserves 1:1 `ie` -> `ExprId` mapping without
+        // global `expr_table` hash-consing during parse.
+        assert_eq!(arena.num_exprs(), 3);
+        assert_eq!(arena.get_expr(ExprId(0)), arena.get_expr(ExprId(2)));
         assert_eq!(arena.get_lit_str(ExprId(1)), payload);
         assert_eq!(summary.bytes_read, raw.len() as u64);
         assert_eq!(summary.sha256, Some(crate::receipt::sha256_hex(raw)));
+    }
+
+    #[test]
+    fn p1_expr_uses_bitmask_and_swar_number_edges() {
+        use crate::arena::intern::expr_uses;
+        let doc = concat!(
+            "{\"in\":1,\"str\":{\"pre\":0,\"str\":\"u\"}}\n",
+            "{\"in\":2,\"str\":{\"pre\":0,\"str\":\"x\"}}\n",
+            "{\"il\":1,\"param\":1}\n",
+            "{\"ie\":0,\"sort\":0}\n",
+            "{\"ie\":1,\"sort\":1}\n",
+            "{\"bvar\":0,\"ie\":2}\n",
+            "{\"bvar\":3,\"ie\":3}\n",
+            "{\"bvar\":14,\"ie\":4}\n",
+            "{\"app\":{\"arg\":3,\"fn\":2},\"ie\":5}\n",
+            "{\"ie\":6,\"lam\":{\"binderInfo\":\"default\",\"body\":5,\"name\":2,\"type\":0}}\n",
+            "{\"ie\":7,\"lam\":{\"binderInfo\":\"default\",\"body\":4,\"name\":2,\"type\":1}}\n",
+        );
+        let arena = parse_ndjson(doc.as_bytes()).unwrap();
+        assert_eq!(arena.get_expr_uses(ExprId(0)), 0);
+        assert_eq!(arena.get_expr_uses(ExprId(1)), expr_uses::OPEN_LEVELS);
+        assert_eq!(arena.get_expr_uses(ExprId(2)), 1 << 0);
+        assert_eq!(arena.get_expr_uses(ExprId(3)), 1 << 3);
+        assert_eq!(arena.get_expr_uses(ExprId(4)), expr_uses::HIGH);
+        assert_eq!(arena.get_expr_uses(ExprId(5)), (1 << 0) | (1 << 3));
+        // Under one binder: BVar(0) is bound, BVar(3) becomes BVar(2).
+        assert_eq!(arena.get_expr_uses(ExprId(6)), 1 << 2);
+        // Under one binder: HIGH shifts down to set bit 13 AND stays sticky; domain sets OPEN_LEVELS.
+        assert_eq!(
+            arena.get_expr_uses(ExprId(7)),
+            (1 << 13) | expr_uses::HIGH | expr_uses::OPEN_LEVELS
+        );
+
+        // SWAR number parser boundary cases (0..=19 digits, leading zeros, <8 bytes).
+        for (raw, expected) in [
+            (b"0,12345678".as_slice(), Some(0u64)),
+            (b"7}".as_slice(), Some(7)),
+            (b"12345678,".as_slice(), Some(12_345_678)),
+            (b"123456789,".as_slice(), Some(123_456_789)),
+            (b"9999999999999999999,".as_slice(), Some(9_999_999_999_999_999_999)),
+            (b"01,12345678".as_slice(), None),
+            (b"01}".as_slice(), None),
+            (b"18446744073709551615,".as_slice(), None),
+        ] {
+            let mut c = Compact(raw);
+            assert_eq!(c.number(), expected, "raw={:?}", std::str::from_utf8(raw));
+        }
     }
 
     #[test]

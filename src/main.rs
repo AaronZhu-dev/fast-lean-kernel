@@ -2874,6 +2874,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             return (outcome, stats, audit, receipt_data, total_wall);
         }
 
+        arena.finalize_readonly();
         let config = CheckConfig {
             num_threads: eff_threads,
             policy,
