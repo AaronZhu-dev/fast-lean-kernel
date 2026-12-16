@@ -38,6 +38,10 @@ use flk_frontend::receipt::{
     sha256_hex, write_atomic, CanonicalExprHasher, FailureKind, ReceiptInput, ReceiptTarget,
     ReceiptV1, TaintSet, TimingSidecarV1, VerificationTaint, Verdict, VerifierInfo,
 };
+use flk_frontend::snapshot::{
+    load_snapshot_file, save_snapshot_file, verify_snapshot_inputs, SnapshotInputProvenance,
+    SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
+};
 use flk_ir::types::{
     Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
 };
@@ -71,6 +75,9 @@ struct CliArgs {
     wave_budget_mib: Option<u64>,
     receipt_out: Option<String>,
     timing_sidecar_out: Option<String>,
+    snapshot_out: Option<String>,
+    snapshot_in: Option<String>,
+    verify_snapshot_inputs: bool,
     diff_receipt: Option<(String, String)>,
     no_regressions: bool,
     verify_builtins: bool,
@@ -123,6 +130,9 @@ fn print_usage() {
          \x20 --check-axioms-of <Decl> Audit transitive axioms of target declaration(s) only (repeatable)\n\
          \x20 --receipt-out <Path>     Write deterministic Receipt v1 JSON (no timing noise; pre-cleaned & atomic)\n\
          \x20 --timing-sidecar-out <P> Write timing/RSS telemetry JSON sidecar separately from receipt\n\
+         \x20 --snapshot-out <Path>    Write verified binary .flksnap snapshot (16 MiB striped SHA-256 + Merkle root)\n\
+         \x20 --snapshot-in <Path>     Load verified .flksnap base environment (combinable with --kproof / --serve-kproof)\n\
+         \x20 --verify-snapshot-inputs Re-hash recorded .olean provenance files against --lean-path before trusting --snapshot-in\n\
          \x20 --no-regressions         With --diff-receipt, exit 1 on any TierA trust regression\n\
          \x20 --verify-builtins        Verify canonical signatures & semantics of kernel-accelerated built-in primitives\n\
          \x20 --kernel-v2              Compatibility no-op (unified value-domain kernel is the sole engine)\n\
@@ -189,6 +199,9 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
         wave_budget_mib: None,
         receipt_out: None,
         timing_sidecar_out: None,
+        snapshot_out: None,
+        snapshot_in: None,
+        verify_snapshot_inputs: false,
         diff_receipt: None,
         no_regressions: false,
         verify_builtins: false,
@@ -264,6 +277,27 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                     return Err("--timing-sidecar-out path must be non-empty".to_string());
                 }
                 cli.timing_sidecar_out = Some(val);
+            }
+            "--snapshot-out" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--snapshot-out requires a file path".to_string())?;
+                if val.is_empty() {
+                    return Err("--snapshot-out path must be non-empty".to_string());
+                }
+                cli.snapshot_out = Some(val);
+            }
+            "--snapshot-in" => {
+                let val = it
+                    .next()
+                    .ok_or_else(|| "--snapshot-in requires a file path".to_string())?;
+                if val.is_empty() {
+                    return Err("--snapshot-in path must be non-empty".to_string());
+                }
+                cli.snapshot_in = Some(val);
+            }
+            "--verify-snapshot-inputs" => {
+                cli.verify_snapshot_inputs = true;
             }
             "--wave-budget-mib" => {
                 let val = it.next().ok_or_else(|| {
@@ -398,6 +432,20 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
                 }
                 cli.timing_sidecar_out = Some(val.to_string());
             }
+            s if s.starts_with("--snapshot-out=") => {
+                let val = &s["--snapshot-out=".len()..];
+                if val.is_empty() {
+                    return Err("--snapshot-out path must be non-empty".to_string());
+                }
+                cli.snapshot_out = Some(val.to_string());
+            }
+            s if s.starts_with("--snapshot-in=") => {
+                let val = &s["--snapshot-in=".len()..];
+                if val.is_empty() {
+                    return Err("--snapshot-in path must be non-empty".to_string());
+                }
+                cli.snapshot_in = Some(val.to_string());
+            }
             s if s.starts_with('-') && s.len() > 1 => {
                 return Err(format!("unknown option: {s}"));
             }
@@ -427,9 +475,40 @@ fn parse_args_from<I: Iterator<Item = String>>(mut it: I) -> Result<CliArgs, Str
             || cli.allowed_axioms.is_some()
             || !cli.check_axioms_of.is_empty()
             || cli.receipt_out.is_some()
-            || cli.timing_sidecar_out.is_some())
+            || cli.timing_sidecar_out.is_some()
+            || cli.snapshot_out.is_some()
+            || cli.snapshot_in.is_some()
+            || cli.verify_snapshot_inputs)
     {
         return Err("--diff-receipt cannot be combined with verification options".to_string());
+    }
+    if cli.verify_snapshot_inputs && cli.snapshot_in.is_none() {
+        return Err("--verify-snapshot-inputs requires --snapshot-in".to_string());
+    }
+    if cli.snapshot_in.is_some() {
+        if !cli.olean_modules.is_empty() {
+            return Err("cannot combine --snapshot-in with --olean".to_string());
+        }
+        if cli.lazy_proofs {
+            return Err("cannot combine --snapshot-in with --lazy-proofs".to_string());
+        }
+        if cli.public_only {
+            return Err("cannot combine --snapshot-in with --public-only".to_string());
+        }
+        if cli.input_file.is_some() {
+            return Err("cannot combine --snapshot-in with a positional NDJSON file".to_string());
+        }
+    }
+    if cli.snapshot_out.is_some() {
+        if cli.serve_kproof {
+            return Err("--snapshot-out is not supported in --serve-kproof mode".to_string());
+        }
+        if cli.input_file.is_some() {
+            return Err("cannot combine --snapshot-out with a positional NDJSON file".to_string());
+        }
+        if !cli.help && cli.olean_modules.is_empty() && cli.snapshot_in.is_none() {
+            return Err("--snapshot-out requires --olean (or --snapshot-in)".to_string());
+        }
     }
     if cli.serve_kproof && (cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some()) {
         return Err(
@@ -667,6 +746,12 @@ fn build_verifier_flags(cli: &CliArgs, mode: RunMode) -> Vec<String> {
     }
     if cli.lazy_proofs {
         flags.push("--lazy-proofs".to_string());
+    }
+    if cli.snapshot_in.is_some() {
+        flags.push("--snapshot-in".to_string());
+    }
+    if cli.verify_snapshot_inputs {
+        flags.push("--verify-snapshot-inputs".to_string());
     }
     if cli.verify_builtins {
         flags.push("--verify-builtins".to_string());
@@ -2374,20 +2459,22 @@ fn fail_loaded_arena(
 }
 
 fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
-    let mode = match (cli.olean_modules.is_empty(), cli.kproof_files.is_empty()) {
-        (false, true) => RunMode::Olean,
-        (true, false) => RunMode::KProof,
-        (false, false) => RunMode::OleanAndKProof,
-        (true, true) => unreachable!("NDJSON mode handled separately"),
+    let has_base_env = !cli.olean_modules.is_empty() || cli.snapshot_in.is_some();
+    let mode = match (has_base_env, !cli.kproof_files.is_empty()) {
+        (true, false) => RunMode::Olean,
+        (false, true) => RunMode::KProof,
+        (true, true) => RunMode::OleanAndKProof,
+        (false, false) => unreachable!("NDJSON mode handled separately"),
     };
     let req_threads = cli.threads.unwrap_or(0);
     let eff_threads = effective_thread_count(req_threads);
-    let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
+    let mut policy = cli.policy.unwrap_or(if !has_base_env {
         CheckPolicy::StrictArena
     } else {
         CheckPolicy::OleanLibrary
     });
     let full_receipt = cli.receipt_out.is_some();
+    let capture_olean_digests = full_receipt || cli.snapshot_out.is_some();
     let receipt_summary_needed = full_receipt || cli.json;
     let target_hashing_needed = full_receipt || !cli.check_axioms_of.is_empty();
     let track_theorem_val_deps =
@@ -2407,8 +2494,104 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut receipt_inputs: Vec<ReceiptInput> = Vec::new();
     let olean_search = (!cli.olean_modules.is_empty()).then(|| build_search_path(&cli.lean_paths));
     let mut olean_digests: Vec<LoadedInputDigest> = Vec::new();
+    let mut effective_modules: Vec<String> = cli.olean_modules.clone();
+    let mut snapshot_provenance: Vec<SnapshotInputProvenance> = Vec::new();
+    let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
 
-    let (outcome, stats, audit, receipt_data, total_wall) = (|| {
+    let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
+        if let Some(snap_path) = cli.snapshot_in.as_deref() {
+            let loaded_snap = match load_snapshot_file(Path::new(snap_path), eff_threads) {
+                Ok(s) => s,
+                Err(err) => {
+                    let total_wall = wall_start.elapsed();
+                    return (
+                        KernelOutcome::Rejected(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
+                    );
+                }
+            };
+            if cli.policy == Some(CheckPolicy::StrictArena)
+                && loaded_snap.meta.policy == CheckPolicy::OleanLibrary
+            {
+                let total_wall = wall_start.elapsed();
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "SNAPSHOT_POLICY_MISMATCH",
+                        "cannot load an OleanLibrary .flksnap under --strict-arena",
+                    )),
+                    CheckStats::default(),
+                    empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    ReceiptData::default(),
+                    total_wall,
+                );
+            }
+            if cli.verify_snapshot_inputs {
+                let search = build_search_path(&cli.lean_paths);
+                if let Err(err) = verify_snapshot_inputs(
+                    &loaded_snap.meta.provenance,
+                    &search,
+                    eff_threads,
+                ) {
+                    let total_wall = wall_start.elapsed();
+                    return (
+                        KernelOutcome::Rejected(err),
+                        CheckStats::default(),
+                        empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                        ReceiptData::default(),
+                        total_wall,
+                    );
+                }
+            }
+            policy = cli.policy.unwrap_or(loaded_snap.meta.policy);
+            loaded_snapshot_policy = Some(loaded_snap.meta.policy);
+            effective_modules = loaded_snap.meta.modules;
+            snapshot_provenance = loaded_snap.meta.provenance;
+            arena = loaded_snap.arena;
+
+            if cli.kproof_files.is_empty() {
+                let base_config = CheckConfig {
+                    num_threads: eff_threads,
+                    policy,
+                    ..CheckConfig::default()
+                };
+                let (session_res, stats) = V2Session::from_verified_snapshot(&arena, base_config);
+                let mut outcome = match session_res {
+                    Ok(_) => KernelOutcome::Accepted,
+                    Err(out) => out,
+                };
+                enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+                let audit = audit_axioms(
+                    &arena,
+                    mode,
+                    &[],
+                    cli.allowed_axioms.as_deref(),
+                    &cli.check_axioms_of,
+                    &mut outcome,
+                );
+                let total_wall = wall_start.elapsed();
+                let receipt_data = if receipt_summary_needed {
+                    collect_receipt_data(
+                        &arena,
+                        mode,
+                        &[],
+                        None,
+                        &[],
+                        &cli.check_axioms_of,
+                        None,
+                        &[],
+                        audit.as_ref(),
+                        receipt_opts,
+                    )
+                } else {
+                    ReceiptData::default()
+                };
+                return (outcome, stats, audit, receipt_data, total_wall);
+            }
+        }
+
         if cli.lazy_proofs {
             let search = olean_search
                 .as_ref()
@@ -2443,7 +2626,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                 &cli.olean_modules,
                 &lazy_opts,
                 eff_threads,
-                full_receipt.then_some(&mut olean_digests),
+                capture_olean_digests.then_some(&mut olean_digests),
                 |wave_arena, stage| match stage {
                     LazyWaveStage::Durable(dctx) => {
                         partial_waves = dctx.wave_index + 1;
@@ -2655,7 +2838,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &cli.olean_modules,
                         LoadOptions::default(),
                         eff_threads,
-                        full_receipt.then_some(&mut olean_digests),
+                        capture_olean_digests.then_some(&mut olean_digests),
                     )
                 } else {
                     load_module_closure_with_private_with_digests(
@@ -2663,7 +2846,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         &cli.olean_modules,
                         LoadOptions::default(),
                         eff_threads,
-                        full_receipt.then_some(&mut olean_digests),
+                        capture_olean_digests.then_some(&mut olean_digests),
                     )
                     .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
                 };
@@ -2687,32 +2870,67 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
 
         let mut kproof_root_names = Vec::new();
         if mode == RunMode::OleanAndKProof {
-            // Layered policy: verify base `.olean` closure under `policy` (default `OleanLibrary`),
+            // Layered policy: verify base `.olean` closure under `policy` (default `OleanLibrary`)
+            // OR restore pre-verified `.flksnap` snapshot directly without re-checking base decls,
             // then strictly verify every untrusted `.kproof` delta declaration and upgraded base
             // theorem under `CheckPolicy::StrictArena`.
-            if let Err(err) = topo_sort_olean_arena(&mut arena) {
-                let total_wall = wall_start.elapsed();
-                let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
-                    &arena,
-                    mode,
-                    &kproof_root_names,
-                    None,
-                    &[],
-                    cli.allowed_axioms.as_deref(),
-                    &cli.check_axioms_of,
-                    &[],
-                    receipt_summary_needed,
-                    receipt_opts,
-                    err,
-                );
-                return (outcome, stats, audit, receipt_data, total_wall);
-            }
             let base_config = CheckConfig {
                 num_threads: eff_threads,
                 policy,
                 ..CheckConfig::default()
             };
-            let mut session = {
+            let mut session = if loaded_snapshot_policy.is_some() {
+                let (session_res, base_stats) =
+                    V2Session::from_verified_snapshot(&arena, base_config);
+                match session_res {
+                    Ok(v2) => v2,
+                    Err(mut base_outcome) => {
+                        let audit = audit_axioms(
+                            &arena,
+                            mode,
+                            &kproof_root_names,
+                            cli.allowed_axioms.as_deref(),
+                            &cli.check_axioms_of,
+                            &mut base_outcome,
+                        );
+                        let total_wall = wall_start.elapsed();
+                        let receipt_data = if receipt_summary_needed {
+                            collect_receipt_data(
+                                &arena,
+                                mode,
+                                &kproof_root_names,
+                                None,
+                                &[],
+                                &cli.check_axioms_of,
+                                None,
+                                &[],
+                                audit.as_ref(),
+                                receipt_opts,
+                            )
+                        } else {
+                            ReceiptData::default()
+                        };
+                        return (base_outcome, base_stats, audit, receipt_data, total_wall);
+                    }
+                }
+            } else {
+                if let Err(err) = topo_sort_olean_arena(&mut arena) {
+                    let total_wall = wall_start.elapsed();
+                    let (outcome, stats, audit, receipt_data) = fail_loaded_arena(
+                        &arena,
+                        mode,
+                        &kproof_root_names,
+                        None,
+                        &[],
+                        cli.allowed_axioms.as_deref(),
+                        &cli.check_axioms_of,
+                        &[],
+                        receipt_summary_needed,
+                        receipt_opts,
+                        err,
+                    );
+                    return (outcome, stats, audit, receipt_data, total_wall);
+                }
                 let mut v2 = StreamingV2Session::new(base_config);
                 let base_outcome = v2.verify_wave_with_extras_and_policy(
                     &arena,
@@ -2963,15 +3181,45 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         (outcome, stats, audit, receipt_data, total_wall)
     })();
 
+    if let Some(out_path) = cli.snapshot_out.as_deref() {
+        if matches!(outcome, KernelOutcome::Accepted) {
+            let prov: Vec<SnapshotInputProvenance> = if !snapshot_provenance.is_empty() {
+                snapshot_provenance
+            } else {
+                olean_digests
+                    .iter()
+                    .map(SnapshotInputProvenance::from)
+                    .collect()
+            };
+            let mut snap_flags = 0u32;
+            if cli.lazy_proofs {
+                snap_flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
+            }
+            if cli.public_only {
+                snap_flags |= SNAPSHOT_FLAG_PUBLIC_ONLY;
+            }
+            let save_opts = SnapshotSaveOptions {
+                policy,
+                flags: snap_flags,
+                modules: &effective_modules,
+                provenance: &prov,
+                threads: eff_threads,
+            };
+            if let Err(err) = save_snapshot_file(Path::new(out_path), &arena, &save_opts) {
+                outcome = KernelOutcome::Rejected(err);
+            }
+        }
+    }
+
     if full_receipt {
         append_olean_digests_to_receipt(olean_digests, &mut receipt_inputs);
     }
 
-    let label = build_run_label(mode, &cli.olean_modules, &cli.kproof_files, &kproof_modules);
+    let label = build_run_label(mode, &effective_modules, &cli.kproof_files, &kproof_modules);
     let report = RunReport {
         mode,
         label: &label,
-        modules: &cli.olean_modules,
+        modules: &effective_modules,
         kproof_files: &cli.kproof_files,
         kproof_modules: &kproof_modules,
         kproof_parse_ms,
@@ -3859,7 +4107,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     };
     let hw_threads = effective_thread_count(0).max(1);
     let eff_threads = effective_thread_count(cli.threads.unwrap_or(0)).clamp(1, hw_threads);
-    let policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() {
+    let mut policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() && cli.snapshot_in.is_none() {
         CheckPolicy::StrictArena
     } else {
         CheckPolicy::OleanLibrary
@@ -3868,49 +4116,88 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
 
     let mut arena = GlobalArena::new();
     let mut load_summary: Option<ModuleClosureSummary> = None;
-    if !cli.olean_modules.is_empty() {
-        let search = build_search_path(&cli.lean_paths);
-        let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> = if cli.public_only
-        {
-            load_module_closure_parallel(
-                &search,
-                &cli.olean_modules,
-                LoadOptions::default(),
-                eff_threads,
-            )
-        } else {
-            load_module_closure_with_private(
-                &search,
-                &cli.olean_modules,
-                LoadOptions::default(),
-                eff_threads,
-            )
-            .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
+    let mut base_modules_label: Vec<String> = cli.olean_modules.clone();
+    let (session, base_stats) = if let Some(snap_path) = cli.snapshot_in.as_deref() {
+        let loaded_snap = match load_snapshot_file(Path::new(snap_path), eff_threads) {
+            Ok(s) => s,
+            Err(err) => exit_for_outcome(&KernelOutcome::Rejected(err)),
         };
-        match load_res {
-            Ok((loaded, summary)) => {
-                arena = loaded;
-                load_summary = Some(summary);
-            }
-            Err(err) => {
-                exit_for_outcome(&loader_error_outcome(err));
+        if cli.policy == Some(CheckPolicy::StrictArena)
+            && loaded_snap.meta.policy == CheckPolicy::OleanLibrary
+        {
+            exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
+                "SNAPSHOT_POLICY_MISMATCH",
+                "cannot load an OleanLibrary .flksnap under --strict-arena",
+            )));
+        }
+        if cli.verify_snapshot_inputs {
+            let search = build_search_path(&cli.lean_paths);
+            if let Err(err) =
+                verify_snapshot_inputs(&loaded_snap.meta.provenance, &search, eff_threads)
+            {
+                exit_for_outcome(&KernelOutcome::Rejected(err));
             }
         }
-    }
+        policy = cli.policy.unwrap_or(loaded_snap.meta.policy);
+        base_modules_label = loaded_snap.meta.modules;
+        arena = loaded_snap.arena;
+        let config = CheckConfig {
+            num_threads: eff_threads,
+            policy,
+            ..CheckConfig::default()
+        };
+        let (session_res, base_stats) = V2Session::from_verified_snapshot(&arena, config);
+        let session = match session_res {
+            Ok(s) => s,
+            Err(outcome) => exit_for_outcome(&outcome),
+        };
+        (session, base_stats)
+    } else {
+        if !cli.olean_modules.is_empty() {
+            let search = build_search_path(&cli.lean_paths);
+            let load_res: Result<(GlobalArena, ModuleClosureSummary), KernelError> =
+                if cli.public_only {
+                    load_module_closure_parallel(
+                        &search,
+                        &cli.olean_modules,
+                        LoadOptions::default(),
+                        eff_threads,
+                    )
+                } else {
+                    load_module_closure_with_private(
+                        &search,
+                        &cli.olean_modules,
+                        LoadOptions::default(),
+                        eff_threads,
+                    )
+                    .map(|(loaded, priv_summary)| (loaded, priv_summary.base))
+                };
+            match load_res {
+                Ok((loaded, summary)) => {
+                    arena = loaded;
+                    load_summary = Some(summary);
+                }
+                Err(err) => {
+                    exit_for_outcome(&loader_error_outcome(err));
+                }
+            }
+        }
 
-    if let Err(err) = topo_sort_olean_arena(&mut arena) {
-        exit_for_outcome(&KernelOutcome::Rejected(err));
-    }
+        if let Err(err) = topo_sort_olean_arena(&mut arena) {
+            exit_for_outcome(&KernelOutcome::Rejected(err));
+        }
 
-    let config = CheckConfig {
-        num_threads: eff_threads,
-        policy,
-        ..CheckConfig::default()
-    };
-    let (session_res, base_stats) = V2Session::from_arena(&arena, config);
-    let session = match session_res {
-        Ok(s) => s,
-        Err(outcome) => exit_for_outcome(&outcome),
+        let config = CheckConfig {
+            num_threads: eff_threads,
+            policy,
+            ..CheckConfig::default()
+        };
+        let (session_res, base_stats) = V2Session::from_arena(&arena, config);
+        let session = match session_res {
+            Ok(s) => s,
+            Err(outcome) => exit_for_outcome(&outcome),
+        };
+        (session, base_stats)
     };
     if cli.verify_builtins {
         if let Err(err) = verify_builtins(&arena) {
@@ -3940,7 +4227,7 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     if cli.stats {
         eprintln!(
             "[fast-lean-kernel] daemon ready | base_modules=[{}] base_decls={} policy={:?} threads={} preload={:.3}s rss={:.1}MiB",
-            cli.olean_modules.join(","),
+            base_modules_label.join(","),
             base_stats.total_decls,
             policy,
             eff_threads,
@@ -4224,12 +4511,18 @@ pub fn run_cli() {
             process::exit(2);
         }
     }
+    if let Some(path) = cli.snapshot_out.as_deref() {
+        if let Err(e) = pre_clean_output_path(std::path::Path::new(path)) {
+            eprintln!("error: cannot prepare --snapshot-out `{path}`: {e}");
+            process::exit(2);
+        }
+    }
 
     if cli.serve_kproof {
         run_serve_kproof_mode(&cli);
     }
 
-    if !cli.olean_modules.is_empty() || !cli.kproof_files.is_empty() {
+    if !cli.olean_modules.is_empty() || !cli.kproof_files.is_empty() || cli.snapshot_in.is_some() {
         run_module_or_kproof_mode(&cli);
     }
 

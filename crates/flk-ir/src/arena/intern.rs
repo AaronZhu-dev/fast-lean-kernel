@@ -863,6 +863,25 @@ pub struct ArenaCheckpoint {
     pub extra_theorems_len: usize,
 }
 
+/// Owned persistent tables extracted from a binary `.flksnap` snapshot for
+/// bounds-checked reconstruction via `GlobalArena::from_snapshot_parts`.
+#[derive(Debug)]
+pub struct SnapshotArenaParts {
+    pub names: Vec<NameNode>,
+    pub levels: Vec<LevelNode>,
+    pub expr_hot: Vec<ExprHot>,
+    pub expr_uses: Vec<u16>,
+    pub cold_binders: Vec<ColdBinder>,
+    pub cold_levels: Vec<LevelId>,
+    pub cold_bignats: Vec<BigUint>,
+    pub cold_strings: Vec<Box<str>>,
+    pub decls: Vec<Decl>,
+    pub decl_meta: Vec<DeclMeta>,
+    pub inductive_blocks: Vec<InductiveBlockSpan>,
+    pub extra_theorems: Vec<Decl>,
+    pub uninterned_exprs: bool,
+}
+
 /// Global immutable environment tables populated by `EnvSource` (NDJSON or `.olean`).
 #[derive(Debug)]
 pub struct GlobalArena {
@@ -941,6 +960,353 @@ impl GlobalArena {
     #[inline]
     pub fn is_uninterned_exprs(&self) -> bool {
         self.skip_expr_side_caches
+    }
+
+    /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
+    /// verifying all internal table bounds and rebuilding `name_table`, `level_table`,
+    /// `level_has_param`, and `decl_by_name` in linear time.
+    pub fn from_snapshot_parts(parts: SnapshotArenaParts) -> Result<Self, crate::types::KernelError> {
+        use crate::types::KernelError;
+        let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
+
+        if parts.names.is_empty() || !matches!(parts.names[0], NameNode::Anonymous) {
+            return Err(bad("snapshot names table missing root Anonymous entry"));
+        }
+        if parts.levels.is_empty() || parts.levels[0] != LevelNode::Zero {
+            return Err(bad("snapshot levels table missing root Zero entry"));
+        }
+        if parts.names.len() > u32::MAX as usize
+            || parts.levels.len() > u32::MAX as usize
+            || parts.expr_hot.len() >= MAX_GLOBAL_EXPR_ID
+            || parts.decls.len() > u32::MAX as usize
+            || parts.cold_binders.len() > u32::MAX as usize
+            || parts.cold_levels.len() > u32::MAX as usize
+            || parts.cold_bignats.len() >= u32::MAX as usize
+            || parts.cold_strings.len() > u32::MAX as usize
+        {
+            return Err(bad("snapshot table exceeds u32 index capacity"));
+        }
+        if parts.expr_hot.len() != parts.expr_uses.len() {
+            return Err(bad("snapshot expr_hot/expr_uses length mismatch"));
+        }
+        if parts.decls.len() != parts.decl_meta.len() {
+            return Err(bad("snapshot decls/decl_meta length mismatch"));
+        }
+
+        // Validate & index names (`parent < i` guarantees acyclic names).
+        let mut name_table = InternTable::with_capacity(parts.names.len());
+        for (i, n) in parts.names.iter().enumerate() {
+            match n {
+                NameNode::Anonymous => {
+                    if i != 0 {
+                        return Err(bad("duplicate Anonymous name in snapshot"));
+                    }
+                }
+                NameNode::Str { parent, .. } | NameNode::Num { parent, .. } => {
+                    if (parent.0 as usize) >= i {
+                        return Err(bad("out-of-order or out-of-bounds name parent in snapshot"));
+                    }
+                    let h = hash_name_node(n);
+                    let names = &parts.names;
+                    let empty_idx = match name_table.find_or_slot(h, |slot| &names[slot as usize] == n)
+                    {
+                        Ok(_) => return Err(bad("duplicate name entry in snapshot")),
+                        Err(idx) => idx,
+                    };
+                    name_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
+                        hash_name_node(&names[slot as usize])
+                    });
+                }
+            }
+        }
+
+        // Validate & index levels (`child < i` guarantees acyclic levels).
+        let mut level_table = InternTable::with_capacity(parts.levels.len());
+        let mut level_has_param = Vec::with_capacity(parts.levels.len());
+        for (i, &lv) in parts.levels.iter().enumerate() {
+            let has_param = match lv {
+                LevelNode::Zero => {
+                    if i != 0 {
+                        return Err(bad("duplicate Zero level in snapshot"));
+                    }
+                    false
+                }
+                LevelNode::Succ(u) => {
+                    if (u.0 as usize) >= i {
+                        return Err(bad("invalid Succ level index in snapshot"));
+                    }
+                    level_has_param[u.0 as usize]
+                }
+                LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
+                    if (u.0 as usize) >= i || (v.0 as usize) >= i {
+                        return Err(bad("invalid Max/IMax level index in snapshot"));
+                    }
+                    level_has_param[u.0 as usize] || level_has_param[v.0 as usize]
+                }
+                LevelNode::Param(n) => {
+                    if (n.0 as usize) >= parts.names.len() {
+                        return Err(bad("invalid level param name index in snapshot"));
+                    }
+                    true
+                }
+            };
+            level_has_param.push(has_param);
+            if i > 0 {
+                let h = hash_level_node(lv);
+                let levels = &parts.levels;
+                let empty_idx = match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv)
+                {
+                    Ok(_) => return Err(bad("duplicate level entry in snapshot")),
+                    Err(idx) => idx,
+                };
+                level_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
+                    hash_level_node(levels[slot as usize])
+                });
+            }
+        }
+
+        // Validate cold_binders and cold_levels references.
+        for b in &parts.cold_binders {
+            if (b.name.0 as usize) >= parts.names.len() {
+                return Err(bad("invalid cold_binder name index in snapshot"));
+            }
+        }
+        for &lv in &parts.cold_levels {
+            if (lv.0 as usize) >= parts.levels.len() {
+                return Err(bad("invalid cold_levels entry in snapshot"));
+            }
+        }
+
+        // Validate expr_hot child/table indices.
+        let n_names = parts.names.len();
+        let n_levels = parts.levels.len();
+        let n_binders = parts.cold_binders.len();
+        let n_clevels = parts.cold_levels.len();
+        let n_bignats = parts.cold_bignats.len();
+        let n_strings = parts.cold_strings.len();
+        for (i, &e) in parts.expr_hot.iter().enumerate() {
+            match e.tag {
+                ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::Sort => {
+                    if (e.a as usize) >= n_levels {
+                        return Err(bad("invalid Sort level index in snapshot"));
+                    }
+                }
+                ExprTag::Const => {
+                    if (e.a as usize) >= n_names {
+                        return Err(bad("invalid Const name index in snapshot"));
+                    }
+                    let end = (e.b as usize)
+                        .checked_add(e.c as usize)
+                        .ok_or_else(|| bad("Const cold_levels span overflow in snapshot"))?;
+                    if end > n_clevels {
+                        return Err(bad("invalid Const cold_levels span in snapshot"));
+                    }
+                }
+                ExprTag::App => {
+                    if (e.a as usize) >= i || (e.b as usize) >= i {
+                        return Err(bad("invalid App child index in snapshot"));
+                    }
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= n_binders {
+                        return Err(bad("invalid Lam/ForallE index in snapshot"));
+                    }
+                }
+                ExprTag::LetE => {
+                    if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= i {
+                        return Err(bad("invalid LetE child index in snapshot"));
+                    }
+                }
+                ExprTag::LitNat => {
+                    if e.c > 0 && ((e.c - 1) as usize) >= n_bignats {
+                        return Err(bad("invalid LitNat bignat index in snapshot"));
+                    }
+                }
+                ExprTag::LitStr => {
+                    if (e.a as usize) >= n_strings {
+                        return Err(bad("invalid LitStr string index in snapshot"));
+                    }
+                }
+                ExprTag::MData => {
+                    if (e.a as usize) >= i {
+                        return Err(bad("invalid MData child index in snapshot"));
+                    }
+                }
+                ExprTag::Proj => {
+                    if (e.a as usize) >= n_names || (e.c as usize) >= i {
+                        return Err(bad("invalid Proj index in snapshot"));
+                    }
+                }
+            }
+        }
+
+        // Validate declarations & rebuild `decl_by_name`.
+        let n_exprs = parts.expr_hot.len();
+        let validate_decl = |d: &Decl| -> Result<(), KernelError> {
+            let check_name = |n: NameId| {
+                if (n.0 as usize) >= n_names {
+                    Err(bad("invalid Decl name index in snapshot"))
+                } else {
+                    Ok(())
+                }
+            };
+            let check_expr = |e: ExprId| {
+                if (e.0 as usize) >= n_exprs {
+                    Err(bad("invalid Decl expr index in snapshot"))
+                } else {
+                    Ok(())
+                }
+            };
+            match d {
+                Decl::Axiom {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                }
+                | Decl::Quot {
+                    name,
+                    level_params,
+                    ty,
+                    ..
+                } => {
+                    check_name(*name)?;
+                    for &p in level_params.iter() {
+                        check_name(p)?;
+                    }
+                    check_expr(*ty)?;
+                }
+                Decl::Definition {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                }
+                | Decl::Theorem {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                }
+                | Decl::Opaque {
+                    name,
+                    level_params,
+                    ty,
+                    val,
+                    all,
+                    ..
+                } => {
+                    check_name(*name)?;
+                    for &p in level_params.iter() {
+                        check_name(p)?;
+                    }
+                    check_expr(*ty)?;
+                    check_expr(*val)?;
+                    for &a in all.iter() {
+                        check_name(a)?;
+                    }
+                }
+                Decl::Inductive(info) => {
+                    check_name(info.name)?;
+                    for &p in info.level_params.iter() {
+                        check_name(p)?;
+                    }
+                    check_expr(info.ty)?;
+                    for &a in info.all.iter() {
+                        check_name(a)?;
+                    }
+                    for &c in info.ctors.iter() {
+                        check_name(c)?;
+                    }
+                }
+                Decl::Constructor(info) => {
+                    check_name(info.name)?;
+                    for &p in info.level_params.iter() {
+                        check_name(p)?;
+                    }
+                    check_expr(info.ty)?;
+                    check_name(info.indep_ind)?;
+                }
+                Decl::Recursor(info) => {
+                    check_name(info.name)?;
+                    for &p in info.level_params.iter() {
+                        check_name(p)?;
+                    }
+                    check_expr(info.ty)?;
+                    for &a in info.all.iter() {
+                        check_name(a)?;
+                    }
+                    for r in info.rules.iter() {
+                        check_name(r.ctor)?;
+                        check_expr(r.rhs)?;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+        let mut decl_by_name =
+            FxHashMap::with_capacity_and_hasher(parts.decls.len(), Default::default());
+        for (i, d) in parts.decls.iter().enumerate() {
+            validate_decl(d)?;
+            if (parts.decl_meta[i].body_head.0 as usize) >= n_names {
+                return Err(bad("invalid decl_meta body_head index in snapshot"));
+            }
+            decl_by_name.entry(d.name()).or_insert(DeclId(i as u32));
+        }
+        for d in &parts.extra_theorems {
+            validate_decl(d)?;
+        }
+
+        // Validate monotonic inductive blocks.
+        let mut prev_end = 0u32;
+        let n_decls_u32 = parts.decls.len() as u32;
+        for span in &parts.inductive_blocks {
+            if span.types_start < prev_end
+                || span.types_start >= span.types_end
+                || span.types_end != span.ctors_start
+                || span.ctors_start > span.ctors_end
+                || span.ctors_end != span.recs_start
+                || span.recs_start > span.recs_end
+                || span.recs_end > n_decls_u32
+            {
+                return Err(bad("invalid or non-monotonic inductive_blocks span in snapshot"));
+            }
+            prev_end = span.recs_end;
+        }
+
+        Ok(Self {
+            names: parts.names,
+            levels: parts.levels,
+            expr_hot: parts.expr_hot,
+            expr_uses: parts.expr_uses,
+            cold_binders: parts.cold_binders,
+            cold_levels: parts.cold_levels,
+            cold_bignats: parts.cold_bignats,
+            cold_strings: parts.cold_strings,
+            decls: parts.decls,
+            decl_by_name,
+            level_has_param,
+            decl_meta: parts.decl_meta,
+            inductive_blocks: parts.inductive_blocks,
+            extra_theorems: parts.extra_theorems,
+            format_version: None,
+            name_table,
+            level_table,
+            expr_table: InternTable::default(),
+            adjacent_pairs: Vec::new(),
+            const0_expr: Vec::new(),
+            sort_expr: [u32::MAX; 8],
+            bvar_expr: [u32::MAX; 32],
+            arena_id: alloc_arena_id(),
+            mutation_epoch: 0,
+            has_uninterned_exprs: true,
+            skip_expr_side_caches: parts.uninterned_exprs,
+        })
     }
 
     /// Release `expr_hot` and all expression lookup tables once expressions have been lowered

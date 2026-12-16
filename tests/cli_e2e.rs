@@ -1494,5 +1494,138 @@ fn issue301_extreme_threads_flag_clamped_without_abort() {
     }
 }
 
+#[test]
+fn e2e_flksnap_save_load_verify_inputs_policy_daemon_and_tamper_rejection() {
+    let dir = TempDir::new("flksnap-e2e");
+    let root = dir.path().join("lib");
+    write_olean(&root, "Shared", &[], "Shared.ax");
+    write_olean(&root, "ModOne", &["Shared"], "ModOne.ax");
+    let snap_path = dir.path().join("base.flksnap");
+
+    // 1. Save verified .flksnap from --olean closure (default OleanLibrary policy).
+    let save_out = run_bin(
+        &[
+            "--olean",
+            "ModOne",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--snapshot-out",
+            snap_path.to_str().unwrap(),
+            "-j",
+            "2",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        save_out.status.code(),
+        Some(0),
+        "save snapshot failed: stderr={}",
+        String::from_utf8_lossy(&save_out.stderr)
+    );
+    assert!(snap_path.exists());
+
+    // 2. Load snapshot + verify recorded .olean input provenance digests + --json.
+    let load_out = run_bin(
+        &[
+            "--snapshot-in",
+            snap_path.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--json",
+            "-j",
+            "2",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(
+        load_out.status.code(),
+        Some(0),
+        "load snapshot failed: stderr={}",
+        String::from_utf8_lossy(&load_out.stderr)
+    );
+    let json = JsonParser::parse(std::str::from_utf8(&load_out.stdout).unwrap()).unwrap();
+    let run = &json.get("runs").and_then(JsonVal::as_array).unwrap()[0];
+    assert_eq!(run.get("ok").and_then(JsonVal::as_bool), Some(true));
+    assert_eq!(run.get("module").and_then(JsonVal::as_str), Some("ModOne"));
+
+    // 3. Loading an OleanLibrary snapshot under --strict-arena must fail closed.
+    let policy_mismatch = run_bin(
+        &[
+            "--snapshot-in",
+            snap_path.to_str().unwrap(),
+            "--strict-arena",
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(policy_mismatch.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&policy_mismatch.stderr).contains("SNAPSHOT_POLICY_MISMATCH"),
+        "stderr={}",
+        String::from_utf8_lossy(&policy_mismatch.stderr)
+    );
+
+    // 4. Instant cold-start --serve-kproof from --snapshot-in succeeds cleanly on EOF.
+    let daemon_out = run_bin(
+        &[
+            "--snapshot-in",
+            snap_path.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+            "--serve-kproof",
+        ],
+        &[],
+        Some(b""),
+    );
+    assert_eq!(
+        daemon_out.status.code(),
+        Some(0),
+        "daemon from snapshot failed: stderr={}",
+        String::from_utf8_lossy(&daemon_out.stderr)
+    );
+
+    // 5. Flip 1 bit in the snapshot file -> rejected with SNAPSHOT_CORRUPT (exit 1).
+    let tampered_path = dir.path().join("tampered.flksnap");
+    let mut raw = std::fs::read(&snap_path).unwrap();
+    let mid = raw.len() - 7;
+    raw[mid] ^= 0x01;
+    std::fs::write(&tampered_path, &raw).unwrap();
+    let tamper_out = run_bin(&["--snapshot-in", tampered_path.to_str().unwrap()], &[], None);
+    assert_eq!(tamper_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&tamper_out.stderr).contains("SNAPSHOT_CORRUPT"),
+        "stderr={}",
+        String::from_utf8_lossy(&tamper_out.stderr)
+    );
+
+    // 6. Drift 1 byte in Shared.olean -> --verify-snapshot-inputs rejects with SNAPSHOT_INPUT_DRIFT.
+    let shared_olean = root.join("Shared.olean");
+    let mut shared_bytes = std::fs::read(&shared_olean).unwrap();
+    let last = shared_bytes.len() - 1;
+    shared_bytes[last] ^= 0x80;
+    std::fs::write(&shared_olean, &shared_bytes).unwrap();
+    let drift_out = run_bin(
+        &[
+            "--snapshot-in",
+            snap_path.to_str().unwrap(),
+            "--verify-snapshot-inputs",
+            "--lean-path",
+            root.to_str().unwrap(),
+        ],
+        &[],
+        None,
+    );
+    assert_eq!(drift_out.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&drift_out.stderr).contains("SNAPSHOT_INPUT_DRIFT"),
+        "stderr={}",
+        String::from_utf8_lossy(&drift_out.stderr)
+    );
+}
+
 
 

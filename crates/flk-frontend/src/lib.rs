@@ -7,6 +7,7 @@ pub(crate) use flk_kernel as kernel;
 
 pub mod parse;
 pub mod receipt;
+pub mod snapshot;
 #[cfg(feature = "native-io")]
 pub mod io;
 #[cfg(feature = "native-io")]

@@ -3282,6 +3282,55 @@ impl V2Session {
         }
     }
 
+    /// Restore a `V2Session` from a pre-verified `.flksnap` snapshot arena without re-running
+    /// type checking over the already-verified base declarations. Subsequent `.kproof` deltas,
+    /// `--serve-kproof` requests, and `V2Transaction` queries are freshly type-checked against
+    /// this restored environment.
+    pub fn from_verified_snapshot(
+        arena: &GlobalArena,
+        config: CheckConfig,
+    ) -> (Result<Self, KernelOutcome>, CheckStats) {
+        let mut stats = CheckStats {
+            total_decls: arena.decls.len(),
+            ..CheckStats::default()
+        };
+        let setup_start = Timer::now();
+        let workers = resolve_threads(config.num_threads);
+        let owned = match OwnedProgram::from_arena_unfrozen(arena, config.policy, workers) {
+            Ok(p) => p,
+            Err(err) => {
+                stats.dag_time = setup_start.elapsed();
+                return (Err(err.into_outcome()), stats);
+            }
+        };
+        stats.dag_time = setup_start.elapsed();
+        stats.unsafe_skipped = owned.unsafe_skipped;
+        stats.trust_axioms = owned.trust_axioms;
+        stats.inductive_blocks = owned.inductive_block_count;
+        if let Some(decline_name) = owned.first_decline {
+            return (
+                Err(KernelOutcome::Declined(format!(
+                    "unsupported compiler axiom: {}",
+                    format_name(arena, decline_name)
+                ))),
+                stats,
+            );
+        }
+        let session = Self {
+            config,
+            owned,
+            naturals: SharedNaturals::default(),
+            elided_proof_deps: ElidedProofDepGraph::default(),
+            arena_id: Some(arena.arena_id()),
+            verified_decl_len: arena.decls.len(),
+            waves_verified: 0,
+            stats,
+            failed: false,
+            pending_delta: None,
+        };
+        (Ok(session), stats)
+    }
+
     #[inline]
     pub fn cache_stats(&self) -> CacheStats {
         CacheStats::default()
