@@ -248,6 +248,62 @@ fn arena_index_preserves_collisions_threshold_hits_and_recycled_handles() {
 }
 
 #[test]
+fn consecutive_spines_share_without_indexing_each_link() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(5));
+    let other = tc.nbe.alloc_val(NbeVal::LitNatSmall(7));
+    let mut tail = EMPTY_SPINE;
+    let mut chain = Vec::new();
+    for _ in 0..4096 {
+        tail = intern_spine(&mut tc, arg, tail);
+        assert!(tc.scratch.nbe_intern.is_spine_interned(tail));
+        chain.push(tail);
+    }
+    assert_eq!(tc.scratch.nbe_intern.spine_intern.len, 1);
+    assert_eq!(tc.scratch.nbe_intern.spine_intern.slots.len(), 64);
+    let mut tail = EMPTY_SPINE;
+    for &expected in &chain {
+        tail = intern_spine(&mut tc, arg, tail);
+        assert_eq!(tail, expected);
+    }
+    let branch = intern_spine(&mut tc, other, chain[1]);
+    assert_ne!(branch, chain[2]);
+    assert_eq!(intern_spine(&mut tc, other, chain[1]), branch);
+    assert_eq!(intern_spine(&mut tc, arg, chain[1]), chain[2]);
+
+    // Same bits at the adjacent address after a generation change
+    // must not bring back a weak handle.
+    tc.scratch.nbe_intern.clear_o1();
+    let fresh = intern_spine(&mut tc, arg, chain[1]);
+    assert_ne!(fresh, chain[2]);
+    assert_eq!(intern_spine(&mut tc, arg, chain[1]), fresh);
+}
+
+#[test]
+fn private_and_recycled_spine_slots_do_not_alias_an_interned_link() {
+    let arena = GlobalArena::new();
+    let mut tc = TcState::new(&arena);
+    let arg = tc.nbe.alloc_val(NbeVal::LitNatSmall(1));
+    let prev = intern_spine(&mut tc, arg, EMPTY_SPINE);
+    let private = tc.nbe.alloc_spine(NbeSpine { arg, prev });
+    let public = intern_spine(&mut tc, arg, prev);
+    assert_ne!(public, private);
+    assert_eq!(intern_spine(&mut tc, arg, prev), public);
+
+    // Recycle the lower private slot for the first extension of the
+    // newest tail. It must be indexed even though the tail is at the end.
+    tc.nbe.reuse_slots().spines.push_word(private.0 as usize, 1);
+    let recycled = intern_spine(&mut tc, arg, public);
+    assert_eq!(recycled, private);
+    assert_eq!(intern_spine(&mut tc, arg, public), recycled);
+    assert_eq!(intern_spine(&mut tc, arg, prev), public);
+    let after = intern_spine(&mut tc, arg, recycled);
+    assert_ne!(after, public);
+    assert_eq!(intern_spine(&mut tc, arg, recycled), after);
+}
+
+#[test]
 fn forced_thunk_keys_survive_growth_and_tag_collisions() {
     let arena = GlobalArena::new();
     let mut tc = TcState::new(&arena);

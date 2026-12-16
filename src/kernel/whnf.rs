@@ -829,6 +829,7 @@ pub(crate) struct NbeInternTables {
     pub(crate) enabled: bool,
     env_intern: ArenaIndex<EnvId>,
     spine_intern: ArenaIndex<SpineId>,
+    newest_spine: SpineId,
     thunk_intern: ArenaIndex<(ExprId, EnvId, LevelSubstId, ValId)>,
     lam_intern: ArenaIndex<ValId>,
     pi_intern: ArenaIndex<ValId>,
@@ -854,6 +855,7 @@ impl NbeInternTables {
             enabled: true,
             env_intern: ArenaIndex::new(64, 1 << 16),
             spine_intern: ArenaIndex::new(64, 1 << 16),
+            newest_spine: EMPTY_SPINE,
             thunk_intern: ArenaIndex::new(64, 1 << 16),
             lam_intern: ArenaIndex::new(64, 1 << 15),
             pi_intern: ArenaIndex::new(64, 1 << 15),
@@ -916,6 +918,7 @@ impl NbeInternTables {
         self.stuck_chains.clear_o1();
         self.env_intern.clear_o1();
         self.spine_intern.clear_o1();
+        self.newest_spine = EMPTY_SPINE;
         self.thunk_intern.clear_o1();
         self.lam_intern.clear_o1();
         self.pi_intern.clear_o1();
@@ -2046,6 +2049,31 @@ fn alloc_spine_mode<const INTERN: bool>(tc: &mut TcState<'_>, sp: NbeSpine) -> S
 #[inline]
 pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> SpineId {
     let tables = &mut tc.scratch.nbe_intern;
+    // The first extension of a freshly allocated tail cannot already
+    // exist. If it lands directly after the tail, its position serves
+    // as the index. A recycled cell may be anywhere, so use the normal
+    // table when a free list is active.
+    if prev != EMPTY_SPINE {
+        let next = prev.0 + 1;
+        let end = tc.nbe.spines.len();
+        if prev == tables.newest_spine
+            && next as usize == end
+            && tc.nbe.reuse_slots().spines.top_word().is_none()
+        {
+            let id = tc.nbe.alloc_spine(NbeSpine { arg, prev });
+            debug_assert_eq!(id.0, next);
+            tables.newest_spine = id;
+            tables.mark_spine_interned(id);
+            return id;
+        }
+        if (next as usize) < end {
+            let id = SpineId(next);
+            let node = tc.nbe.get_spine(id);
+            if node.arg == arg && node.prev == prev && tables.is_spine_interned(id) {
+                return id;
+            }
+        }
+    }
     let (id, fresh) = tables.spine_intern.intern(
         &mut tc.nbe,
         pair_tag(arg.0, prev.0),
@@ -2056,6 +2084,7 @@ pub(crate) fn intern_spine(tc: &mut TcState<'_>, arg: ValId, prev: SpineId) -> S
         |arena| arena.alloc_spine(NbeSpine { arg, prev }),
     );
     if fresh {
+        tables.newest_spine = id;
         tables.mark_spine_interned(id);
     }
     id
