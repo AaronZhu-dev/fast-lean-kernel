@@ -2,7 +2,6 @@
 
 use fast_lean_kernel::arena::intern::GlobalArena;
 use fast_lean_kernel::parse::olean_loader::{load_module_closure, LoadOptions, OleanSearchPath};
-use fast_lean_kernel::sched::{DeclDag, WeightedSchedule};
 use fast_lean_kernel::types::{Decl, DefinitionSafety, ExprId, LevelId, NameId, ReducibilityHints};
 use std::collections::HashSet;
 use std::env;
@@ -186,136 +185,13 @@ fn theorem_expression_shared_with_definition_is_not_exclusive() {
 }
 
 #[test]
-fn wide_dag_has_parallel_roots_and_finite_schedule() {
-    let mut arena = GlobalArena::new();
-    for i in 0..32 {
-        empty_decl(&mut arena, i);
-    }
-    let dag = DeclDag::from_arena(&arena);
-    let stats = dag.stats();
-    let schedule = WeightedSchedule::from_arena(&arena, &dag).stats();
-    assert_eq!(stats.nodes, 32);
-    assert_eq!(stats.max_width, 32);
-    assert_eq!(stats.critical_path, 1);
-    assert_eq!(schedule.total_weight, 32);
-    assert_eq!(schedule.max_node_weight, 1);
-    assert_eq!(schedule.weighted_critical_path, 1);
-    assert_eq!(schedule.ideal_weighted_speedup, 32.0);
-}
-
-#[test]
-fn chain_dag_critical_path_equals_node_count() {
-    let mut arena = GlobalArena::new();
-    let ty = arena.intern_sort(LevelId::ZERO);
-    let mut previous = None;
-    for i in 0..12 {
-        let name = arena.intern_name_str(NameId::ANONYMOUS, &format!("c{i}"));
-        let val = if let Some(dep) = previous {
-            arena.intern_const(dep, &[])
-        } else {
-            arena.intern_bvar(i)
-        };
-        let id = arena.push_decl(Decl::Definition {
-            name,
-            level_params: Box::new([]),
-            ty,
-            val,
-            hints: ReducibilityHints::Opaque,
-            safety: DefinitionSafety::Safe,
-            all: Box::new([]),
-        });
-        previous = Some(arena.get_decl(id).name());
-    }
-    let dag = DeclDag::from_arena(&arena);
-    assert_eq!(dag.stats().critical_path, dag.stats().nodes);
-    assert_eq!(dag.stats().max_width, 1);
-    let schedule = WeightedSchedule::from_arena(&arena, &dag).stats();
-    assert_eq!(schedule.total_weight, 24);
-    assert_eq!(schedule.max_node_weight, 2);
-    assert_eq!(schedule.weighted_critical_path, schedule.total_weight);
-    assert_eq!(schedule.ideal_weighted_speedup, 1.0);
-}
-
-#[test]
-fn inductive_block_is_one_atomic_dag_node() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo};
-    let mut arena = GlobalArena::new();
-    let base = arena.intern_name_str(NameId::ANONYMOUS, "Base");
-    let ind = arena.intern_name_str(NameId::ANONYMOUS, "Choice");
-    let ctor = arena.intern_name_str(ind, "left");
-    let ty = arena.intern_sort(LevelId::ZERO);
-    arena.push_decl(Decl::Axiom {
-        name: base,
-        level_params: Box::new([]),
-        ty,
-        is_unsafe: false,
-    });
-    let ind_ty = arena.intern_const(base, &[]);
-    let ctor_ty = arena.intern_const(ind, &[]);
-    arena.push_inductive_block(
-        vec![InductiveInfo {
-            name: ind,
-            level_params: Box::new([]),
-            ty: ind_ty,
-            num_params: 0,
-            num_indices: 0,
-            all: vec![ind].into(),
-            ctors: vec![ctor].into(),
-            num_nested: 0,
-            is_rec: false,
-            is_unsafe: false,
-            is_reflexive: false,
-        }],
-        vec![ConstructorInfo {
-            name: ctor,
-            level_params: Box::new([]),
-            ty: ctor_ty,
-            indep_ind: ind,
-            cidx: 0,
-            num_params: 0,
-            num_fields: 0,
-            is_unsafe: false,
-        }],
-        vec![],
-    );
-    empty_decl(&mut arena, 99);
-    let dag = DeclDag::from_arena(&arena);
-    assert_eq!(dag.stats().nodes, 3);
-    assert_eq!(dag.nodes()[1].declarations, 1..3);
-    assert_eq!(dag.nodes()[1].predecessors, vec![0]);
-    assert_eq!(dag.stats().edges, 1);
-    assert_eq!(dag.stats().max_width, 2);
-    assert_eq!(dag.stats().critical_path, 2);
-    let schedule = WeightedSchedule::from_arena(&arena, &dag);
-    assert_eq!(schedule.weights(), &[1, 2, 1]);
-    let stats = schedule.stats();
-    assert_eq!(stats.total_weight, 4);
-    assert_eq!(stats.max_node_weight, 2);
-    assert_eq!(stats.weighted_critical_path, 3);
-    assert_eq!(stats.ideal_weighted_speedup, 4.0 / 3.0);
-}
-
-#[test]
-fn empty_dag_schedule_has_finite_zero_speedup() {
-    let arena = GlobalArena::new();
-    let dag = DeclDag::from_arena(&arena);
-    let stats = WeightedSchedule::from_arena(&arena, &dag).stats();
-    assert_eq!(stats.total_weight, 0);
-    assert_eq!(stats.weighted_critical_path, 0);
-    assert_eq!(stats.max_node_weight, 0);
-    assert_eq!(stats.ideal_weighted_speedup, 0.0);
-    assert!(stats.ideal_weighted_speedup.is_finite());
-}
-
-#[test]
 fn json_report_contains_complete_finite_empty_profile() {
     let arena = GlobalArena::new();
     assert_eq!(
         report_json(&arena, 0),
         concat!(
             r#"{"modules":0,"declarations":0,"declaration_kinds":{"theorem_or_opaque":0,"definition":0,"axiom":0,"inductive":0,"ctor":0,"rec":0},"#,
-            r#""expr_ids":0,"theorem_reachable_expr_ids":0,"theorem_only_expr_ids":0,"theorem_only_expr_ratio":0,"#,
-            r#""dag":{"nodes":0,"edges":0,"max_width":0,"critical_path":0,"ideal_weighted_speedup":0},"top_heavy":[]}"#,
+            r#""expr_ids":0,"theorem_reachable_expr_ids":0,"theorem_only_expr_ids":0,"theorem_only_expr_ratio":0}"#,
         ),
     );
 }
@@ -338,9 +214,7 @@ fn json_report_contains_complete_finite_nonempty_profile() {
         report_json(&arena, 3),
         concat!(
             r#"{"modules":3,"declarations":2,"declaration_kinds":{"theorem_or_opaque":1,"definition":0,"axiom":1,"inductive":0,"ctor":0,"rec":0},"#,
-            r#""expr_ids":2,"theorem_reachable_expr_ids":1,"theorem_only_expr_ids":1,"theorem_only_expr_ratio":0.5,"#,
-            r#""dag":{"nodes":2,"edges":0,"max_width":2,"critical_path":1,"ideal_weighted_speedup":1.5},"#,
-            r#""top_heavy":[{"weight":2,"decl_start":1,"decl_end":2},{"weight":1,"decl_start":0,"decl_end":1}]}"#,
+            r#""expr_ids":2,"theorem_reachable_expr_ids":1,"theorem_only_expr_ids":1,"theorem_only_expr_ratio":0.5}"#,
         ),
     );
 }
@@ -386,8 +260,6 @@ fn profile_local_mathlib_corpus() {
 }
 
 fn report_json(arena: &GlobalArena, modules: usize) -> String {
-    let dag = DeclDag::from_arena(arena);
-    let sched = WeightedSchedule::from_arena(arena, &dag).stats();
     let p = profile(arena);
     let mut kinds = [0usize; 6];
     for decl in &arena.decls {
@@ -401,18 +273,5 @@ fn report_json(arena: &GlobalArena, modules: usize) -> String {
         };
         kinds[slot] += 1;
     }
-    let mut heavy: Vec<_> = dag
-        .nodes()
-        .iter()
-        .enumerate()
-        .map(|(i, n)| (dag.weights()[i], n.declarations.start, n.declarations.end))
-        .collect();
-    heavy.sort_by_key(|x| std::cmp::Reverse(x.0));
-    let heavy_json = heavy
-        .iter()
-        .take(20)
-        .map(|(w, s, e)| format!("{{\"weight\":{w},\"decl_start\":{s},\"decl_end\":{e}}}"))
-        .collect::<Vec<_>>()
-        .join(",");
-    format!("{{\"modules\":{},\"declarations\":{},\"declaration_kinds\":{{\"theorem_or_opaque\":{},\"definition\":{},\"axiom\":{},\"inductive\":{},\"ctor\":{},\"rec\":{}}},\"expr_ids\":{},\"theorem_reachable_expr_ids\":{},\"theorem_only_expr_ids\":{},\"theorem_only_expr_ratio\":{},\"dag\":{{\"nodes\":{},\"edges\":{},\"max_width\":{},\"critical_path\":{},\"ideal_weighted_speedup\":{}}},\"top_heavy\":[{}]}}", modules, arena.num_decls(), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], arena.num_exprs(), p.theorem_reachable, p.theorem_only, p.theorem_only_ratio(), dag.stats().nodes, dag.stats().edges, dag.stats().max_width, dag.stats().critical_path, sched.ideal_weighted_speedup, heavy_json)
+    format!("{{\"modules\":{},\"declarations\":{},\"declaration_kinds\":{{\"theorem_or_opaque\":{},\"definition\":{},\"axiom\":{},\"inductive\":{},\"ctor\":{},\"rec\":{}}},\"expr_ids\":{},\"theorem_reachable_expr_ids\":{},\"theorem_only_expr_ids\":{},\"theorem_only_expr_ratio\":{}}}", modules, arena.num_decls(), kinds[0], kinds[1], kinds[2], kinds[3], kinds[4], kinds[5], arena.num_exprs(), p.theorem_reachable, p.theorem_only, p.theorem_only_ratio())
 }

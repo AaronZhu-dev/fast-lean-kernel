@@ -67,10 +67,9 @@ use crate::arena::intern::{ArenaCheckpoint, GlobalArena};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
     collect_unit_direct_deps, decl_unit_span, map_kernel_outcome, prefix_decl_name,
-    validate_extra_theorems_against_arena, CheckConfig, CheckStats, ElidedDepsCheckpoint,
-    ElidedProofDepGraph,
+    validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
+    ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
-use crate::sched::session_cache::CacheStats;
 use crate::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId};
 
 use self::capture::Captures;
@@ -3680,49 +3679,6 @@ impl Drop for V2Transaction<'_> {
             }
             self.arena.rollback(self.arena_ckpt);
         }
-    }
-}
-
-/// Convenience wrapper for verifying an NDJSON file directly with `kernel_v2`.
-#[cfg(feature = "native-io")]
-pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
-    let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_bounded(
-        std::path::Path::new(path),
-        crate::parse::olean_loader::DEFAULT_MAX_NDJSON_FILE_BYTES,
-        false,
-    ) {
-        Ok(res) => res,
-        Err(e) if e.code == "NDJSON_LIMIT" => {
-            return (KernelOutcome::Rejected(e), CheckStats::default());
-        }
-        Err(e) => {
-            return (
-                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
-                CheckStats::default(),
-            );
-        }
-    };
-    match parse_result {
-        Ok(_) if !summary.has_records => {
-            let msg = if summary.bytes_read == 0 {
-                "empty file"
-            } else {
-                "empty ndjson input"
-            };
-            (
-                KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", msg)),
-                CheckStats::default(),
-            )
-        }
-        Ok(mut arena) => {
-            arena.finalize_readonly();
-            arena.drop_expr_intern_tables();
-            check_arena_v2(&arena, config)
-        }
-        Err(e) if e.code == "UNIMPLEMENTED" => {
-            (KernelOutcome::Declined(e.detail), CheckStats::default())
-        }
-        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
     }
 }
 

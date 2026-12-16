@@ -1463,6 +1463,24 @@ impl OwnedProgram {
         let mut wave_trust_axioms = 0usize;
         let mut wave_inductive_blocks = 0usize;
 
+        let mut prev_block_end = decl_start;
+        for &span in &arena.inductive_blocks[self.synced_blocks..] {
+            if (span.types_start as usize) < prev_block_end
+                || span.types_start >= span.types_end
+                || span.types_end != span.ctors_start
+                || span.ctors_start > span.ctors_end
+                || span.ctors_end != span.recs_start
+                || span.recs_start > span.recs_end
+                || (span.recs_end as usize) > arena.decls.len()
+            {
+                return Err(V2Error::invalid(
+                    "INVALID_IND_BLOCK_SPAN",
+                    "malformed, overlapping, or unsorted inductive block span",
+                ));
+            }
+            prev_block_end = span.recs_end as usize;
+        }
+
         let mut block_idx = self.synced_blocks;
         let mut decl_idx = decl_start;
         while decl_idx < arena.decls.len() {

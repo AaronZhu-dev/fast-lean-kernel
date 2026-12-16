@@ -4,7 +4,6 @@ use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
 use crate::kernel::readback::format_name;
 use crate::kernel::source::is_compiler_partial;
 use crate::kernel::{check_arena_v2, CheckPolicy, V2Session};
-use crate::sched::CacheStats;
 use crate::types::{
     expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome,
     NameId, QuotKind,
@@ -39,6 +38,16 @@ impl Default for CheckConfig {
     }
 }
 
+/// Summary cache statistics retained for `--json` and `CheckStats` API compatibility.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    /// New resident entries, including reinsertions after eviction.
+    pub inserts: u64,
+    pub evictions: u64,
+}
+
 /// Summary statistics returned by `*_with_config` entry points.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckStats {
@@ -61,33 +70,6 @@ pub struct SlowDeclSample {
     pub decl_id: DeclId,
     pub name: String,
     pub elapsed_ns: u64,
-}
-
-#[cfg(feature = "native-io")]
-pub use crate::io::{check_file, check_file_with_config};
-
-pub fn check_ndjson_bytes(bytes: &[u8]) -> KernelOutcome {
-    check_ndjson_bytes_with_config(bytes, CheckConfig::default()).0
-}
-
-pub fn check_ndjson_bytes_with_config(
-    bytes: &[u8],
-    config: CheckConfig,
-) -> (KernelOutcome, CheckStats) {
-    if bytes
-        .iter()
-        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
-    {
-        return (
-            KernelOutcome::Rejected(KernelError::new("EMPTY_INPUT", "empty ndjson input")),
-            CheckStats::default(),
-        );
-    }
-    match crate::parse::ndjson::parse_ndjson(bytes) {
-        Ok(arena) => check_arena_with_config(&arena, config),
-        Err(e) if e.code == "UNIMPLEMENTED" => (KernelOutcome::Declined(e.detail), CheckStats::default()),
-        Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
-    }
 }
 
 pub fn check_arena(arena: &GlobalArena) -> KernelOutcome {

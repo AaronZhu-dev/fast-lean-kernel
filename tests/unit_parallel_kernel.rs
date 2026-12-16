@@ -6719,11 +6719,10 @@ fn rat_inst_encodable_and_rec_unfolds_theorem_major() {
 #[test]
 fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
     use fast_lean_kernel::arena::intern::InductiveBlockSpan;
-    use fast_lean_kernel::kernel::V2Session;
-    use fast_lean_kernel::sched::dag::DeclDag;
+    use fast_lean_kernel::kernel::{check_arena_v2, V2Session};
 
-    // 1. Out-of-bounds ExprId in declaration must return Err(INVALID_EXPR) from `from_arena_range`
-    //    AND Rejected(INVALID_EXPR) from `IncrementalCheckSession::check_delta` without panic.
+    // 1. Out-of-bounds ExprId in declaration must return Rejected(INVALID_EXPR)
+    //    from `check_arena_v2` AND from `V2Session::check_delta` without panic.
     let mut b1 = Builder::new();
     let (true_n, _) = b1.add_true();
     let _ = true_n;
@@ -6742,27 +6741,31 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
         ty: ExprId(999_999),
         is_unsafe: false,
     });
-    let err1 = DeclDag::from_arena_range(&b1.arena, 0)
-        .expect_err("OOB ExprId must fail from_arena_range");
-    assert_eq!(err1.code, "INVALID_EXPR", "err={err1:?}");
+    let (out1_full, _) = check_arena_v2(&b1.arena, cfg);
+    assert!(
+        matches!(out1_full, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"),
+        "check_arena_v2 with OOB ExprId must return Rejected(INVALID_EXPR), got {out1_full:?}"
+    );
     let (out1, _) = sess1.check_delta(&b1.arena, 2, &[], &[]);
     assert!(
         matches!(out1, KernelOutcome::Rejected(ref e) if e.code == "INVALID_EXPR"),
         "check_delta with OOB ExprId must return Rejected(INVALID_EXPR), got {out1:?}"
     );
 
-    // 2. Unsorted `inductive_blocks` must return Err(INVALID_IND_BLOCK_SPAN) without panic.
+    // 2. Unsorted `inductive_blocks` must return Rejected(INVALID_IND_BLOCK_SPAN) without panic.
     let mut b2 = Builder::new();
     b2.add_false();
     b2.add_true();
     assert_eq!(b2.arena.inductive_blocks.len(), 2);
     b2.arena.inductive_blocks.swap(0, 1);
-    let err2 = DeclDag::from_arena_range(&b2.arena, 0)
-        .expect_err("unsorted inductive_blocks must fail from_arena_range");
-    assert_eq!(err2.code, "INVALID_IND_BLOCK_SPAN", "err={err2:?}");
+    let (out2, _) = check_arena_v2(&b2.arena, cfg);
+    assert!(
+        matches!(out2, KernelOutcome::Rejected(ref e) if e.code == "INVALID_IND_BLOCK_SPAN"),
+        "unsorted inductive_blocks must return Rejected(INVALID_IND_BLOCK_SPAN), got {out2:?}"
+    );
 
     // 3. Out-of-bounds `inductive_blocks` span must return Rejected(INVALID_IND_BLOCK_SPAN)
-    //    both directly and through `IncrementalCheckSession::check_delta`.
+    //    both directly and through `V2Session::check_delta`.
     let mut b3 = Builder::new();
     b3.add_false();
     let (sess3_res, _) = V2Session::from_arena(&b3.arena, cfg);
@@ -6775,9 +6778,11 @@ fn issue270_dag_invalid_expr_and_unsorted_ind_blocks_rejected_end_to_end() {
         recs_start: 51,
         recs_end: 52,
     });
-    let err3 = DeclDag::from_arena_range(&b3.arena, 0)
-        .expect_err("OOB inductive_blocks must fail from_arena_range");
-    assert_eq!(err3.code, "INVALID_IND_BLOCK_SPAN", "err={err3:?}");
+    let (out3_full, _) = check_arena_v2(&b3.arena, cfg);
+    assert!(
+        matches!(out3_full, KernelOutcome::Rejected(ref e) if e.code == "INVALID_IND_BLOCK_SPAN"),
+        "OOB inductive_blocks must return Rejected(INVALID_IND_BLOCK_SPAN), got {out3_full:?}"
+    );
     let (out3, _) = sess3.check_delta(&b3.arena, 2, &[], &[]);
     assert!(
         matches!(out3, KernelOutcome::Rejected(ref e) if e.code == "INVALID_IND_BLOCK_SPAN"),

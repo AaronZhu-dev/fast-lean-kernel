@@ -12,6 +12,11 @@ pub fn check_file(path: &str) -> KernelOutcome {
     check_file_with_config(path, CheckConfig::default()).0
 }
 
+/// Convenience wrapper for verifying an NDJSON file directly with the unified kernel.
+pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
+    check_file_with_config(path, config)
+}
+
 pub fn check_file_with_config(path: &str, config: CheckConfig) -> (KernelOutcome, CheckStats) {
     let (parse_result, summary) = match crate::parse::ndjson::parse_ndjson_file_bounded(
         Path::new(path),

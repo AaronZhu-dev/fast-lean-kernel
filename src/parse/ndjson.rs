@@ -2827,6 +2827,45 @@ pub fn parse_ndjson(bytes: &[u8]) -> Result<GlobalArena, KernelError> {
     Ok(parser.arena)
 }
 
+/// Parse and type-check raw NDJSON bytes with default `CheckConfig`.
+pub fn check_ndjson_bytes(bytes: &[u8]) -> crate::types::KernelOutcome {
+    check_ndjson_bytes_with_config(bytes, crate::kernel::decl::CheckConfig::default()).0
+}
+
+/// Parse and type-check raw NDJSON bytes with explicit `CheckConfig`.
+pub fn check_ndjson_bytes_with_config(
+    bytes: &[u8],
+    config: crate::kernel::decl::CheckConfig,
+) -> (crate::types::KernelOutcome, crate::kernel::decl::CheckStats) {
+    if bytes
+        .iter()
+        .all(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
+    {
+        return (
+            crate::types::KernelOutcome::Rejected(KernelError::new(
+                "EMPTY_INPUT",
+                "empty ndjson input",
+            )),
+            crate::kernel::decl::CheckStats::default(),
+        );
+    }
+    match parse_ndjson(bytes) {
+        Ok(mut arena) => {
+            arena.finalize_readonly();
+            arena.drop_expr_intern_tables();
+            crate::kernel::check_arena_v2(&arena, config)
+        }
+        Err(e) if e.code == "UNIMPLEMENTED" => (
+            crate::types::KernelOutcome::Declined(e.detail),
+            crate::kernel::decl::CheckStats::default(),
+        ),
+        Err(e) => (
+            crate::types::KernelOutcome::Rejected(e),
+            crate::kernel::decl::CheckStats::default(),
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

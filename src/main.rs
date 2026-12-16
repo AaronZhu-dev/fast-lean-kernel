@@ -8,13 +8,12 @@ use fast_lean_kernel::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNam
 use fast_lean_kernel::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
+use fast_lean_kernel::io::check_file_v2;
 use fast_lean_kernel::kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
 use fast_lean_kernel::kernel::decl::{
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
 };
-use fast_lean_kernel::kernel::{
-    check_arena_v2, check_file_v2, CheckPolicy, StreamingV2Session, V2Session,
-};
+use fast_lean_kernel::kernel::{check_arena_v2, CheckPolicy, StreamingV2Session, V2Session};
 use fast_lean_kernel::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
     load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,

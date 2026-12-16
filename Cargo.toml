@@ -6,7 +6,7 @@ description = "High-performance parallel Lean 4 independent proof checker in Rus
 
 [features]
 default = ["native-io", "mimalloc"]
-native-io = ["dep:crossbeam-deque"]
+native-io = []
 mimalloc = ["dep:mimalloc"]
 
 [[bin]]
@@ -19,7 +19,6 @@ memchr = "2.7"
 rustc-hash = "2.0"
 num-bigint = "0.4"
 num-traits = "0.2"
-crossbeam-deque = { version = "0.8", optional = true }
 mimalloc = { version = "0.1", default-features = false, optional = true }
 
 [profile.release]

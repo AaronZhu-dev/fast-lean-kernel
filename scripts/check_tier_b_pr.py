@@ -28,7 +28,6 @@ TIER_S_FORBIDDEN = {
 TIER_S_FORBIDDEN_PREFIXES = (
     "src/kernel/",
     "src/parse/",
-    "src/sched/",
     ".github/workflows/",
 )
 PATH_TOKEN = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)`")
@@ -166,7 +165,6 @@ def self_test():
             "src/daemon.rs",
             "src/kernel/reduce.rs",
             "src/parse/ndjson.rs",
-            "src/sched/dag.rs",
             ".github/workflows/ci.yml",
             "scripts/check_tier_b_pr.py",
         ):

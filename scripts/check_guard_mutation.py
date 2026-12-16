@@ -463,8 +463,6 @@ FAIL_CLOSED_FILES = {
     "src/kernel/locals.rs",
     "src/kernel/nat.rs",
     "src/kernel/readback.rs",
-    "src/sched/session_cache.rs",
-    "src/sched/dag.rs",
 }
 
 TEST_PASS_RE = re.compile(r"test result: ok\. (\d+) passed; (\d+) failed;")
@@ -1738,8 +1736,6 @@ line2\'\'\'
             "src/kernel/compute.rs",
             "src/kernel/decl.rs",
             "src/kernel/nat.rs",
-            "src/sched/session_cache.rs",
-            "src/sched/dag.rs",
         ):
             _check(fc_file in FAIL_CLOSED_FILES, f"missing fail-closed file: {fc_file}")
 

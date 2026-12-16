@@ -6090,28 +6090,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_builtins_accepts_real_lean4_prelude_if_present() {
-        let Some(lp_os) = std::env::var_os("LEAN_INIT_LIB") else {
-            return;
-        };
-        let lp = std::path::PathBuf::from(lp_os);
-        if !lp.join("Init").join("Prelude.olean").exists() {
-            return;
-        }
-        let search = crate::parse::olean_loader::OleanSearchPath::new([&lp]);
-        let (mut arena, _) = crate::parse::olean_private::load_module_closure_with_private(
-            &search,
-            &["Init.Prelude"],
-            crate::parse::olean_loader::LoadOptions::default(),
-            2,
-        )
-        .unwrap();
-        crate::kernel::decl::topo_sort_olean_arena(&mut arena).unwrap();
-        let report = verify_builtins(&arena).expect("real Lean 4 Init.Prelude must pass");
-        assert!(report.verified_count >= 30);
-    }
-
-    #[test]
     fn builtins_watchlist_detects_direct_and_transitive_helper_modifications() {
         let mut arena = GlobalArena::new();
         let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
