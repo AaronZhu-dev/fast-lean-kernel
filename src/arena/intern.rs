@@ -841,6 +841,10 @@ pub struct GlobalArena {
     arena_id: u64,
     /// Monotonically incremented on rollback/replacement so cross-call caches invalidate stale IDs.
     mutation_epoch: u64,
+    /// `true` iff uninterned expressions (`push_raw_expr`) were appended without populating
+    /// `expr_table`. Any subsequent `intern_*` call lazily indexes `expr_table` on demand so
+    /// structural hash-consing holds even on arenas produced by uninterned NDJSON parsing.
+    has_uninterned_exprs: bool,
 }
 
 impl Default for GlobalArena {
@@ -921,6 +925,7 @@ impl GlobalArena {
             bvar_expr: [u32::MAX; 32],
             arena_id: alloc_arena_id(),
             mutation_epoch: 0,
+            has_uninterned_exprs: false,
         }
     }
 
@@ -1190,6 +1195,97 @@ impl GlobalArena {
         ExprId(id)
     }
 
+    #[inline]
+    fn expr_slots_struct_eq(
+        expr_hot: &[ExprHot],
+        cold_levels: &[LevelId],
+        cold_bignats: &[BigUint],
+        cold_strings: &[Box<str>],
+        s1: u32,
+        s2: u32,
+    ) -> bool {
+        let e1 = expr_hot[s1 as usize];
+        let e2 = expr_hot[s2 as usize];
+        if e1.tag != e2.tag {
+            return false;
+        }
+        match e1.tag {
+            ExprTag::BVar | ExprTag::Sort | ExprTag::MData | ExprTag::FVar => e1.a == e2.a,
+            ExprTag::Const => {
+                if e1.a != e2.a || e1.c != e2.c {
+                    return false;
+                }
+                let st1 = e1.b as usize;
+                let st2 = e2.b as usize;
+                let len = e1.c as usize;
+                cold_levels[st1..st1 + len] == cold_levels[st2..st2 + len]
+            }
+            ExprTag::App | ExprTag::Lam | ExprTag::ForallE => e1.a == e2.a && e1.b == e2.b,
+            ExprTag::LetE => {
+                e1.a == e2.a
+                    && e1.b == e2.b
+                    && e1.c == e2.c
+                    && ((e1.flags & expr_flags::NON_DEP_LET) != 0)
+                        == ((e2.flags & expr_flags::NON_DEP_LET) != 0)
+            }
+            ExprTag::LitNat => {
+                if e1.c == 0 && e2.c == 0 {
+                    e1.a == e2.a && e1.b == e2.b
+                } else if e1.c != 0 && e2.c != 0 {
+                    cold_bignats[(e1.c - 1) as usize] == cold_bignats[(e2.c - 1) as usize]
+                } else {
+                    false
+                }
+            }
+            ExprTag::LitStr => cold_strings[e1.a as usize] == cold_strings[e2.a as usize],
+            ExprTag::Proj => e1.a == e2.a && e1.b == e2.b && e1.c == e2.c,
+        }
+    }
+
+    #[cold]
+    fn ensure_expr_table_indexed(&mut self) {
+        if !self.has_uninterned_exprs {
+            return;
+        }
+        let expr_hot = &self.expr_hot;
+        let cold_levels = &self.cold_levels;
+        let cold_bignats = &self.cold_bignats;
+        let cold_strings = &self.cold_strings;
+        for id in 0..expr_hot.len() as u32 {
+            let idx = id as usize;
+            let is_adj = self
+                .adjacent_pairs
+                .get(idx / 64)
+                .is_some_and(|w| (w & (1 << (idx % 64))) != 0);
+            if is_adj {
+                continue;
+            }
+            let h = Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, id);
+            if let Err(empty_idx) = self.expr_table.find_or_slot(h, |slot| {
+                Self::expr_slots_struct_eq(
+                    expr_hot,
+                    cold_levels,
+                    cold_bignats,
+                    cold_strings,
+                    slot,
+                    id,
+                )
+            }) {
+                self.expr_table
+                    .insert_at_or_grow(empty_idx, h, id, |slot| {
+                        Self::rehash_expr_slot(
+                            expr_hot,
+                            cold_levels,
+                            cold_bignats,
+                            cold_strings,
+                            slot,
+                        )
+                    });
+            }
+        }
+        self.has_uninterned_exprs = false;
+    }
+
     #[inline(always)]
     fn push_raw_expr(&mut self, hot: ExprHot, uses: u16) -> ExprId {
         assert!(
@@ -1199,6 +1295,7 @@ impl GlobalArena {
         let id = self.expr_hot.len() as u32;
         self.expr_hot.push(hot);
         self.expr_uses.push(uses);
+        self.has_uninterned_exprs = true;
         ExprId(id)
     }
 
@@ -1664,6 +1761,9 @@ impl GlobalArena {
     }
 
     pub fn intern_bvar(&mut self, idx: u32) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_u32_1(ExprTag::BVar, idx);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
@@ -1695,6 +1795,9 @@ impl GlobalArena {
 
     pub fn intern_sort(&mut self, level: LevelId) -> ExprId {
         debug_assert!((level.0 as usize) < self.levels.len());
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_u32_1(ExprTag::Sort, level.0);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
@@ -1734,6 +1837,9 @@ impl GlobalArena {
 
     pub fn intern_const(&mut self, name: NameId, levels: &[LevelId]) -> ExprId {
         debug_assert!((name.0 as usize) < self.names.len());
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_const(name, levels);
         let expr_hot = &self.expr_hot;
         let cold_levels = &self.cold_levels;
@@ -1799,6 +1905,9 @@ impl GlobalArena {
 
     #[inline]
     fn intern_pair(&mut self, kind: BinaryExpr, left: ExprId, right: ExprId) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         // Child IDs precede every parent. If the newest child is the
         // current tail, this pair cannot already have a parent of this tag.
         // Otherwise check the unique adjacent candidate before hashing.
@@ -1891,6 +2000,9 @@ impl GlobalArena {
         body: ExprId,
         non_dep: bool,
     ) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_let(ty, value, body, non_dep);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
@@ -1935,6 +2047,9 @@ impl GlobalArena {
 
     /// Intern an inline `u64` natural number literal (`c == 0`).
     pub fn intern_nat_u64(&mut self, v: u64) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let lo = v as u32;
         let hi = (v >> 32) as u32;
         let h = hash_expr_nat_u64(v);
@@ -1967,6 +2082,9 @@ impl GlobalArena {
         if let Some(small) = v.to_u64() {
             return self.intern_nat_u64(small);
         }
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_nat_big(v);
         let expr_hot = &self.expr_hot;
         let cold_bignats = &self.cold_bignats;
@@ -1996,6 +2114,9 @@ impl GlobalArena {
 
     /// Zero-allocation-on-hit interning for string literal expressions.
     pub fn intern_str(&mut self, s: &str) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_str(s);
         let expr_hot = &self.expr_hot;
         let cold_strings = &self.cold_strings;
@@ -2024,6 +2145,9 @@ impl GlobalArena {
     }
 
     pub fn intern_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_u32_3(ExprTag::Proj, struct_name.0, field_idx, struct_expr.0);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
@@ -2051,6 +2175,9 @@ impl GlobalArena {
     }
 
     pub fn intern_mdata(&mut self, inner: ExprId) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_u32_1(ExprTag::MData, inner.0);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
@@ -2079,6 +2206,9 @@ impl GlobalArena {
 
     /// Intern a kernel-internal local free variable (`FVarId`).
     pub fn intern_fvar(&mut self, fvar: FVarId) -> ExprId {
+        if self.has_uninterned_exprs {
+            self.ensure_expr_table_indexed();
+        }
         let h = hash_expr_u32_1(ExprTag::FVar, fvar.0);
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
