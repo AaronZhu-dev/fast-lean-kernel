@@ -241,7 +241,7 @@ impl Collector {
         &mut self,
         tc: &mut TcState<'_>,
         state: &EvalState,
-        frames: &[WhnfFrame],
+        frames: &mut [WhnfFrame],
         fvars: &GenMap<DeltaKey, ValId>,
         closed: &GenMap<DeltaKey, ValId>,
     ) {
@@ -255,7 +255,7 @@ impl Collector {
         &mut self,
         tc: &mut TcState<'_>,
         state: &EvalState,
-        frames: &[WhnfFrame],
+        frames: &mut [WhnfFrame],
         fvars: &GenMap<DeltaKey, ValId>,
         closed: &GenMap<DeltaKey, ValId>,
         thunk_delta: Option<&mut GenMap<DeltaKey, ValId>>,
@@ -314,8 +314,15 @@ impl Collector {
             }
             EvalState::ReturnVal(val) => pending.push(Root::Val(*val)),
         }
-        for frame in frames {
+        let mut weak_updates = false;
+        for frame in frames.iter() {
             match frame {
+                WhnfFrame::RestoreDelta(_) => {}
+                // With no pending arguments the result goes straight to the
+                // caller. The target is needed only to update another alias.
+                WhnfFrame::MemoThunk { spine: EMPTY_SPINE, spine_len: 0, .. } => {
+                    weak_updates = true;
+                }
                 WhnfFrame::MemoThunk { thunk_val, spine, .. } => {
                     pending.push(Root::Val(*thunk_val));
                     if *spine != EMPTY_SPINE { pending.push(Root::Spine(*spine)); }
@@ -336,7 +343,11 @@ impl Collector {
                 }
                 WhnfFrame::NatBinOp2 { first_val, .. } => {
                     // The same root keeps both the value and its big limbs live.
-                    pending.push(Root::Val(*first_val));
+                    // Repeated arithmetic often shares one literal across
+                    // an entire run of continuations. Trace that edge once.
+                    if !matches!(pending.last(), Some(Root::Val(last)) if last == first_val) {
+                        pending.push(Root::Val(*first_val));
+                    }
                 }
                 WhnfFrame::QuotReduce { .. }
                 | WhnfFrame::RecursorMajor { .. }
@@ -414,6 +425,24 @@ impl Collector {
                     let li = lam_val.0 as usize;
                     li < floor_vals || bitset_test(vals, li - floor_vals)
                 });
+            }
+        }
+        // Wait for the ephemeron fixed point. A surviving memo entry may
+        // itself reach the target. Detach unreachable handles before any
+        // slot can be assigned to another value, retaining the mode boundary.
+        let mut retired = 0usize;
+        if weak_updates {
+            for frame in frames.iter_mut() {
+                if let WhnfFrame::MemoThunk {
+                    thunk_val, prev_delta, spine: EMPTY_SPINE, spine_len: 0,
+                } = *frame
+                {
+                    let index = thunk_val.0 as usize;
+                    if index >= self.floor.vals && !bitset_test(vals, index - self.floor.vals) {
+                        *frame = WhnfFrame::RestoreDelta(prev_delta);
+                        retired += 1;
+                    }
+                }
             }
         }
         // Rebuild free sets without writing each dead slot. These pools
@@ -495,6 +524,15 @@ impl Collector {
         } else {
             65_536
         };
+        // In a long chain of single-use thunks, detached updates may
+        // outnumber the whole surviving graph. Limit backoff in that case
+        // but allow at least one allocation per frame to amortize scanning.
+        // Keep the usual policy for other reductions.
+        let min_budget = if retired > live {
+            min_budget.min(524_288.max(frames.len() as u64))
+        } else {
+            min_budget
+        };
         let live_u64 = live as u64;
         self.budget = min_budget.max(
             live_u64
@@ -541,6 +579,54 @@ mod tests {
     use crate::arena::intern::GlobalArena;
 
     #[test]
+    fn keep_prefix_applied_and_transitively_reachable_updates() {
+        let arena = GlobalArena::new();
+        let mut tc = TcState::new(&arena);
+        let scope = tc.nbe.begin_reuse_scope();
+        let thunk = NbeVal::Thunk {
+            expr: ExprId(0), env: EMPTY_ENV, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Full,
+        };
+        let prefix = tc.nbe.alloc_val(thunk);
+        let mut gc = Collector::new(&tc);
+        let applied = tc.nbe.alloc_val(thunk);
+        let live = tc.nbe.alloc_val(thunk);
+        let bridge = tc.nbe.alloc_val(thunk);
+        let target = tc.nbe.alloc_val(thunk);
+        let dead = tc.nbe.alloc_val(thunk);
+        let spine = tc.nbe.alloc_spine(NbeSpine { arg: live, prev: EMPTY_SPINE });
+        let update = |thunk_val| WhnfFrame::MemoThunk {
+            thunk_val, spine: EMPTY_SPINE, spine_len: 0, prev_delta: DeltaMode::Off,
+        };
+        let mut frames = [
+            update(prefix), update(target), update(dead),
+            WhnfFrame::MemoThunk {
+                thunk_val: applied, spine, spine_len: 1, prev_delta: DeltaMode::Full,
+            },
+        ];
+        let empty = GenMap::with_capacity_pow2(16);
+        let mut memo = GenMap::with_capacity_pow2(16);
+        memo.insert((live, 1u64), bridge);
+        memo.insert((bridge, 2), target);
+        for _ in 0..2 {
+            gc.collect_with_roots(
+                &mut tc, &EvalState::ReturnVal(live), &mut frames, &empty, &empty,
+                None, None, &[], Some(&mut memo), None,
+            );
+            assert!(matches!(frames[2], WhnfFrame::RestoreDelta(DeltaMode::Off)));
+            for i in [0, 1, 3] {
+                assert!(matches!(frames[i], WhnfFrame::MemoThunk { .. }));
+            }
+            let recycled = &tc.nbe.reuse_slots().vals;
+            assert!(recycled.contains(&dead.0));
+            for id in [prefix, applied, live, bridge, target] {
+                assert!(!recycled.contains(&id.0));
+            }
+            assert!(tc.nbe.reuse_slots().spines.is_empty());
+        }
+        tc.nbe.end_reuse_scope(scope);
+    }
+
+    #[test]
     fn nested_small_nat_lookup_cannot_republish_a_vacant_outer_slot() {
         let arena = GlobalArena::new();
         let mut tc = TcState::new(&arena);
@@ -552,7 +638,7 @@ mod tests {
             tc.nbe.alloc_val(NbeVal::LitNatSmall(n));
         }
         let empty = GenMap::with_capacity_pow2(16);
-        gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &[], &empty, &empty);
+        gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &mut [], &empty, &empty);
         assert!(tc.nbe.reuse_slots().vals.contains(&7));
         let nested = tc.nbe.begin_reuse_scope();
         assert_eq!(tc.nbe.alloc_small_nat(1), ValId(1));
@@ -586,7 +672,7 @@ mod tests {
         };
         let dead = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
         let empty = GenMap::with_capacity_pow2(16);
-        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &mut [], &empty, &empty);
         assert!(tc.nbe.reuse_slots().envs.is_empty());
         assert!(tc.nbe.reuse_slots().spines.is_empty());
         assert!(tc.scratch.big_nat_free.is_empty());
@@ -594,7 +680,7 @@ mod tests {
         assert!(tc.nbe.reuse_slots().vals.is_empty());
 
         // Once unrooted the cycle itself must not keep its nodes alive.
-        gc.collect(&mut tc, &EvalState::ReturnVal(dead), &[], &empty, &empty);
+        gc.collect(&mut tc, &EvalState::ReturnVal(dead), &mut [], &empty, &empty);
         assert_eq!(tc.scratch.big_nat_free.len(), 1);
         for id in [root, fun, leaf] {
             assert!(tc.nbe.reuse_slots().vals.contains(&id.0));
@@ -627,7 +713,7 @@ mod tests {
         gc.collect_with_roots(
             &mut tc,
             &EvalState::ReturnVal(live),
-            &[],
+            &mut [],
             &cache,
             &cache,
             None,
@@ -661,7 +747,7 @@ mod tests {
             expr: ExprId(0), env, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         });
         for _ in 0..2 {
-            gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &[], &empty, &empty);
+            gc.collect(&mut tc, &EvalState::ReturnVal(ValId(1)), &mut [], &empty, &empty);
         }
         let root = tc.nbe.alloc_val(NbeVal::NeutralBVar { idx: 0, spine: EMPTY_SPINE });
         assert_eq!(root, dead);
@@ -669,7 +755,7 @@ mod tests {
         assert_eq!(tc.nbe.alloc_spine(NbeSpine { arg: root, prev: EMPTY_SPINE }), spine);
         assert_eq!(tc.nbe.get_env(env).val, root);
         assert_eq!(tc.nbe.get_spine(spine).arg, root);
-        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &mut [], &empty, &empty);
         assert!(tc.nbe.reuse_slots().vals.contains(&old.0));
         assert!(tc.nbe.reuse_slots().envs.contains(&env.0));
         assert!(tc.nbe.reuse_slots().spines.contains(&spine.0));
@@ -722,7 +808,7 @@ mod tests {
         for _ in 0..4 {
             for _ in 0..65_536 { tc.nbe.alloc_val(NbeVal::LitNatSmall(99)); }
             assert!(gc.due(&tc));
-            gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &cache, &cache);
+            gc.collect(&mut tc, &EvalState::ReturnVal(root), &mut [], &cache, &cache);
             assert!(matches!(tc.nbe.get_val(root), NbeVal::LitNatSmall(7)));
         }
         let samples = take_samples();
@@ -739,7 +825,7 @@ mod tests {
 
     fn collect_from_one_root(gc: &mut Collector, tc: &mut TcState<'_>, root: ValId) {
         let empty = GenMap::with_capacity_pow2(16);
-        gc.collect(tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+        gc.collect(tc, &EvalState::ReturnVal(root), &mut [], &empty, &empty);
     }
 
     fn drain_free_slots(slots: &crate::arena::scratch::FreeSlots) -> Vec<u32> {
@@ -956,11 +1042,11 @@ mod tests {
             expr: ExprId(0), env: frame, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
         };
         let cache = GenMap::with_capacity_pow2(16);
-        inner.collect(&mut tc, &EvalState::ReturnVal(outer_local), &[], &cache, &cache);
+        inner.collect(&mut tc, &EvalState::ReturnVal(outer_local), &mut [], &cache, &cache);
         assert!(!tc.nbe.reuse_slots().vals.contains(&value.0));
         tc.nbe.end_reuse_scope(inner_scope);
         for _ in 0..2 {
-            outer.collect(&mut tc, &EvalState::ReturnVal(outer_local), &[], &cache, &cache);
+            outer.collect(&mut tc, &EvalState::ReturnVal(outer_local), &mut [], &cache, &cache);
             assert!(!tc.nbe.reuse_slots().vals.contains(&value.0));
             assert!(!tc.nbe.reuse_slots().envs.contains(&frame.0));
         }
@@ -993,9 +1079,9 @@ mod tests {
         *tc.nbe.get_val_mut(prefix) = *tc.nbe.get_val(proj);
         let cache = GenMap::with_capacity_pow2(16);
         let state = EvalState::ReturnVal(prefix);
-        inner.collect(&mut tc, &state, &[], &cache, &cache);
+        inner.collect(&mut tc, &state, &mut [], &cache, &cache);
         tc.nbe.end_reuse_scope(inner_scope);
-        outer.collect(&mut tc, &state, &[], &cache, &cache);
+        outer.collect(&mut tc, &state, &mut [], &cache, &cache);
         let NbeVal::NeutralProj { pair, field_idx, struct_name } = *tc.nbe.get_val(prefix) else {
             panic!("expected a projection");
         };
@@ -1035,7 +1121,7 @@ mod tests {
         let dead_env = tc.nbe.alloc_env(NbeEnvFrame { val: dead, prev: EMPTY_ENV, len: 1 });
         let dead_spine = tc.nbe.alloc_spine(NbeSpine { arg: dead, prev: EMPTY_SPINE });
         tc.scratch.val_buf.push(buffered);
-        let frames = vec![WhnfFrame::NatBinOp1 {
+        let mut frames = vec![WhnfFrame::NatBinOp1 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS, const_ls: EMPTY_LEVEL_SLICE,
             other_arg: in_frame, arg1_first: false, trailing: FrameArgs(1), prev_delta: DeltaMode::Off,
         }];
@@ -1044,7 +1130,7 @@ mod tests {
         closed.clear_o1();
         closed.insert(closed_memo_key(ExprId(0), DeltaMode::Off), cached);
         let state = EvalState::ReturnVal(projected);
-        gc.collect(&mut tc, &state, &frames, &GenMap::with_capacity_pow2(16), &closed);
+        gc.collect(&mut tc, &state, &mut frames, &GenMap::with_capacity_pow2(16), &closed);
         let mut free = tc.nbe.reuse_slots().vals.clone();
         assert_eq!(free.pop(), Some(dead.0));
         assert!(free.is_empty());
@@ -1076,13 +1162,13 @@ mod tests {
         let framed = tc.scratch.alloc_big_nat(large.clone() + 2u64);
         let unused = tc.scratch.alloc_big_nat(large.clone() + 3u64);
         let first_val = tc.nbe.alloc_val(NbeVal::LitNatBig(framed));
-        let frames = [WhnfFrame::NatBinOp2 {
+        let mut frames = [WhnfFrame::NatBinOp2 {
             op: NativeNatBinOp::Add, name: NameId::ANONYMOUS,
             const_ls: EMPTY_LEVEL_SLICE,
             first_val, arg1_first: true, trailing: FrameArgs(0),
             prev_delta: DeltaMode::Off,
         }];
-        gc.collect(&mut tc, &EvalState::ReturnVal(value), &frames,
+        gc.collect(&mut tc, &EvalState::ReturnVal(value), &mut frames,
             &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
         assert_eq!(tc.scratch.big_nat_free, vec![unused]);
         assert!(matches!(tc.nbe.get_val(first_val), NbeVal::LitNatBig(id) if *id == framed));
@@ -1109,7 +1195,7 @@ mod tests {
         let mut gc = Collector::new(&tc);
         let root = tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
         let dead = tc.nbe.alloc_val(NbeVal::Sort(LevelId(1)));
-        gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
+        gc.collect(&mut tc, &EvalState::ReturnVal(root), &mut [], &GenMap::with_capacity_pow2(16), &GenMap::with_capacity_pow2(16));
         let mark = tc.nbe.mark();
         let inner = tc.nbe.begin_reuse_scope();
         let inside = tc.nbe.alloc_val(NbeVal::Sort(LevelId(2)));
@@ -1172,7 +1258,7 @@ mod tests {
             spine: root_spine,
             spine_len: 1,
         };
-        let frames = [WhnfFrame::MemoLamNat {
+        let mut frames = [WhnfFrame::MemoLamNat {
             lam_val: frame_lam_val,
             arg_nat: 5u64.to_ne_bytes(),
             prev_expr: ExprId(u32::MAX),
@@ -1181,7 +1267,7 @@ mod tests {
         gc.collect_with_roots(
             &mut tc,
             &state,
-            &frames,
+            &mut frames,
             &empty,
             &empty,
             None,

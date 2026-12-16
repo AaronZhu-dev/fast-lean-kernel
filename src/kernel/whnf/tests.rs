@@ -652,6 +652,36 @@ fn reintern_memo_invalidates_ancestors_when_a_mapped_thunk_is_forced() {
 }
 
 #[test]
+fn detached_update_restores_delta_without_overwriting_a_reused_thunk() {
+    let arena = GlobalArena::new();
+    let (env, mut tc) = setup_env(&arena);
+    let scope = tc.nbe.begin_reuse_scope();
+    let mut collector = gc::Collector::new(&tc);
+    let result = tc.nbe.alloc_val(NbeVal::LitNatSmall(42));
+    let ctx = tc.nbe.alloc_env(NbeEnvFrame { val: result, prev: EMPTY_ENV, len: 1 });
+    let thunk = NbeVal::Thunk {
+        expr: ExprId(0), env: ctx, lsubst: EMPTY_LEVEL_SUBST, alloc_delta: DeltaMode::Off,
+    };
+    let target = tc.nbe.alloc_val(thunk);
+    let mut ws = WhnfEvalScratch::new();
+    ws.stack.push(WhnfFrame::MemoThunk {
+        thunk_val: target, spine: EMPTY_SPINE, spine_len: 0, prev_delta: DeltaMode::Off,
+    });
+    let state = EvalState::ReturnVal(result);
+    let empty = GenMap::with_capacity_pow2(16);
+    collector.collect(&mut tc, &state, &mut ws.stack, &empty, &empty);
+    assert_eq!(tc.nbe.alloc_env(NbeEnvFrame { val: result, prev: EMPTY_ENV, len: 1 }), ctx);
+    assert_eq!(tc.nbe.alloc_val(thunk), target);
+    let got = eval_state_to_val::<true>(
+        &env, &mut tc, DeltaMode::Full, state, false, None, &mut ws, None,
+    ).unwrap();
+    assert_eq!(got, result);
+    assert!(tc.scratch.nbe_intern.enabled);
+    assert_eq!(*tc.nbe.get_val(target), thunk);
+    tc.nbe.end_reuse_scope(scope);
+}
+
+#[test]
 fn reintern_memo_is_not_a_gc_root_and_cannot_alias_recycled_slots() {
     let arena = GlobalArena::new();
     let (_, mut tc) = setup_env(&arena);
@@ -666,7 +696,7 @@ fn reintern_memo_is_not_a_gc_root_and_cannot_alias_recycled_slots() {
     let old = reintern_val_dag(&mut tc, root);
     assert_ne!(root, old);
     let empty = GenMap::with_capacity_pow2(16);
-    gc.collect(&mut tc, &EvalState::ReturnVal(root), &[], &empty, &empty);
+    gc.collect(&mut tc, &EvalState::ReturnVal(root), &mut [], &empty, &empty);
     assert!(tc.nbe.reuse_slots().vals.contains(&old.0));
     while !tc.nbe.reuse_slots().vals.is_empty() {
         tc.nbe.alloc_val(NbeVal::LitNatSmall(99));
@@ -760,7 +790,7 @@ fn small_nat_prefix_is_shared_across_modes_and_never_recycled() {
         tc.nbe.alloc_val(NbeVal::Sort(LevelId::ZERO));
     }
     let empty = GenMap::with_capacity_pow2(16);
-    collector.collect(&mut tc, &EvalState::ReturnVal(ValId(7)), &[], &empty, &empty);
+    collector.collect(&mut tc, &EvalState::ReturnVal(ValId(7)), &mut [], &empty, &empty);
     for id in 0..SMALL_NAT_COUNT as u32 {
         assert!(!tc.nbe.reuse_slots().vals.contains(&id));
     }
@@ -1219,7 +1249,7 @@ fn recycled_beta_preserves_caller_tails_partial_applications_and_interned_ids() 
             expr, env: context, env_len: 2, lsubst: EMPTY_LEVEL_SUBST, spine: tail, spine_len: 1,
         };
         let empty = GenMap::with_capacity_pow2(16);
-        gc.collect(&mut tc, &initial, &[], &empty, &empty);
+        gc.collect(&mut tc, &initial, &mut [], &empty, &empty);
         let mut ws = WhnfEvalScratch::new();
         let result = eval_state_to_val::<true>(
             &env, &mut tc, mode, initial, false, Some(&mut gc), &mut ws, None,

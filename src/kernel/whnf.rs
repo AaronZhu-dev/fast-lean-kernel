@@ -2764,6 +2764,8 @@ const _: () = assert!(std::mem::size_of::<WhnfFrame>() <= 20);
 
 #[derive(Copy, Clone, Debug)]
 enum WhnfFrame {
+    // A collected, unobserved thunk still delimits a change of mode.
+    RestoreDelta(DeltaMode),
     MemoThunk {
         thunk_val: ValId,
         spine: SpineId,
@@ -3188,7 +3190,7 @@ fn pending_spine_args(stack: &[WhnfFrame]) -> u32 {
                     return total;
                 }
             }
-            WhnfFrame::MemoLamNat { .. } => {}
+            WhnfFrame::MemoLamNat { .. } | WhnfFrame::RestoreDelta(_) => {}
             WhnfFrame::ReduceProj { .. } | WhnfFrame::NatSucc { .. } | WhnfFrame::NatBinOp1 { .. } | WhnfFrame::NatBinOp2 { .. } | WhnfFrame::QuotReduce { .. } | WhnfFrame::RecursorMajor { .. } | WhnfFrame::StringExpandRec { .. } | WhnfFrame::StringExpandProj { .. } => break,
         }
     }

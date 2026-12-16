@@ -2406,6 +2406,10 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                 };
 
                 match frame {
+                    WhnfFrame::RestoreDelta(previous) => {
+                        delta = previous;
+                        state = EvalState::ReturnVal(ret_val);
+                    }
                     WhnfFrame::MemoFVar {
                         fvar,
                         delta_used,
