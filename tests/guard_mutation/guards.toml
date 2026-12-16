@@ -1013,7 +1013,7 @@ anchor = '''        guard.1.retain(|&name, val| {
             if name < cutoff {
                 true
             } else {
-                removed_bytes += (val.bits() as usize).div_ceil(8);
+                removed_bytes += (val.bit_len() as usize).div_ceil(8);
                 false
             }
         });'''
