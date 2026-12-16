@@ -74,10 +74,10 @@ pub(crate) type Env = u32;
 pub(crate) const ABS: u32 = 1 << 31;
 
 /// Maximum native Rust recursion depth before switching to heap-backed iteration.
-/// Keeps peak stack usage well under 1 MiB in release (Windows/WASM-safe) and
-/// under 2 MiB in unoptimized debug test threads.
+/// Unoptimized inlined evaluation and inference have much larger stack
+/// frames. Switch earlier on debug builds for callers with a 1 MiB stack.
 #[cfg(debug_assertions)]
-pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 48;
+pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 16;
 #[cfg(not(debug_assertions))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
 
