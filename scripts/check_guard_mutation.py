@@ -460,7 +460,6 @@ FAIL_CLOSED_FILES = {
     "crates/flk-ir/src/nat_fast.rs",
     "crates/flk-kernel/Cargo.toml",
     "crates/flk-kernel/src/lib.rs",
-    "crates/flk-kernel/src/builtins_pin.rs",
     "crates/flk-kernel/src/capture.rs",
     "crates/flk-kernel/src/compute.rs",
     "crates/flk-kernel/src/decl.rs",
@@ -468,6 +467,8 @@ FAIL_CLOSED_FILES = {
     "crates/flk-kernel/src/locals.rs",
     "crates/flk-kernel/src/nat.rs",
     "crates/flk-kernel/src/readback.rs",
+    "crates/flk-builtins-audit/Cargo.toml",
+    "crates/flk-builtins-audit/src/lib.rs",
     "crates/flk-frontend/Cargo.toml",
     "crates/flk-cli/Cargo.toml",
 }
@@ -1931,7 +1932,7 @@ line2\'\'\'
         # 14. Newly added unguarded core workspace kernel files are fail-closed
         for fc_file in (
             "crates/flk-ir/src/arena/intern.rs",
-            "crates/flk-kernel/src/builtins_pin.rs",
+            "crates/flk-builtins-audit/src/lib.rs",
             "crates/flk-kernel/src/compute.rs",
             "crates/flk-kernel/src/decl.rs",
             "crates/flk-kernel/src/nat.rs",

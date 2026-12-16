@@ -5,7 +5,7 @@ use flk_frontend::daemon::{
     serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
 };
 use flk_frontend::io::check_file_v2;
-use flk_kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
+use flk_builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
 use flk_kernel::decl::{
     topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
 };

@@ -180,11 +180,11 @@ impl Fields {
     }
 
     #[inline]
-    fn append(packed: &mut Vec<T>, xs: &[T]) -> Self {
-        let start = u32::try_from(packed.len()).expect("scalar field offset overflow");
-        let len = u32::try_from(xs.len()).expect("scalar field count overflow");
+    fn append(packed: &mut Vec<T>, xs: &[T]) -> Option<Self> {
+        let start = u32::try_from(packed.len()).ok()?;
+        let len = u32::try_from(xs.len()).ok()?;
         packed.extend_from_slice(xs);
-        Self { start, len }
+        Some(Self { start, len })
     }
 }
 
@@ -567,7 +567,7 @@ struct GcState<'a> {
 
 impl GcState<'_> {
     #[inline]
-    fn evacuate(&mut self, mut cur: T) -> T {
+    fn evacuate(&mut self, mut cur: T) -> Option<T> {
         while (cur & KIND) == 0 && cur != 0 {
             if let Cell::Alias(next) = self.old_cells[cur as usize] {
                 cur = next;
@@ -576,16 +576,19 @@ impl GcState<'_> {
             }
         }
         if cur == 0 || (cur & KIND) != 0 {
-            return cur;
+            return Some(cur);
         }
         if let Cell::Moved(dst) = self.old_cells[cur as usize] {
-            return dst;
+            return Some(dst);
         }
-        let dst = self.new_cells.len() as T;
+        let dst = u32::try_from(self.new_cells.len()).ok()?;
+        if dst > ID_MASK {
+            return None;
+        }
         let cell = self.old_cells[cur as usize];
         let copied = match cell {
             Cell::Data(name, fields) => {
-                let f = Fields::append(&mut self.new_packed, fields.slice(self.old_packed));
+                let f = Fields::append(&mut self.new_packed, fields.slice(self.old_packed))?;
                 Cell::Data(name, f)
             }
             Cell::Big(i) => {
@@ -593,7 +596,7 @@ impl GcState<'_> {
                 if let Some(ref big) = b {
                     self.new_big_bytes += (big.bits() as usize).div_ceil(8);
                 }
-                let ni = self.new_bigs.len() as u32;
+                let ni = u32::try_from(self.new_bigs.len()).ok()?;
                 self.new_bigs.push(b);
                 Cell::Big(ni)
             }
@@ -618,7 +621,7 @@ impl GcState<'_> {
         };
         self.old_cells[cur as usize] = Cell::Moved(dst);
         self.new_cells.push(copied);
-        dst
+        Some(dst)
     }
 
     /// Evacuate a `Cell::Slot` lexical environment chain, copying ONLY slots whose bits are
@@ -681,7 +684,7 @@ impl GcState<'_> {
                 },
             );
             if (mask & 1) != 0 {
-                let nx = self.evacuate(x);
+                let nx = self.evacuate(x)?;
                 let Cell::Slot(ref mut v, _) = self.new_cells[idx as usize] else {
                     return None;
                 };
@@ -938,7 +941,7 @@ impl<'a> Machine<'a> {
             let n = self.num(u64::from(ch as u32))?;
             let c_val = self.alloc(Cell::App(SYM_TAG | char_of_nat, n))?;
             // `Cell::Data` stores constructor fields in reverse order: `[tail, head]`.
-            let fields = Fields::append(&mut self.s.packed, &[list, c_val]);
+            let fields = Fields::append(&mut self.s.packed, &[list, c_val])?;
             list = self.alloc(Cell::Data(list_cons, fields))?;
         }
         self.alloc(Cell::App(SYM_TAG | of_list, list))
@@ -995,7 +998,7 @@ impl<'a> Machine<'a> {
             }
             return Some(DATA0_TAG | name);
         }
-        let fields = Fields::append(&mut self.s.packed, reversed_fields);
+        let fields = Fields::append(&mut self.s.packed, reversed_fields)?;
         self.alloc(Cell::Data(name, fields))
     }
 
@@ -2840,7 +2843,7 @@ impl<'a> Machine<'a> {
                     return Some(Control::Atom(DATA0_TAG | name));
                 }
                 let field_start = self.s.args.len() - ctor.fields as usize;
-                let fields = Fields::append(&mut self.s.packed, &self.s.args[field_start..]);
+                let fields = Fields::append(&mut self.s.packed, &self.s.args[field_start..])?;
                 self.s.args.truncate(field_start);
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
@@ -2883,7 +2886,7 @@ impl<'a> Machine<'a> {
                 let top = self.s.args.len();
                 let val = self.s.args[top - 3];
                 self.s.args.truncate(top - 3);
-                let fields = Fields::append(&mut self.s.packed, &[val]);
+                let fields = Fields::append(&mut self.s.packed, &[val])?;
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
             }
@@ -3045,7 +3048,7 @@ impl<'a> Machine<'a> {
         };
 
         let new_ctrl = match ctrl {
-            Control::Atom(t) => Control::Atom(gc.evacuate(t)),
+            Control::Atom(t) => Control::Atom(gc.evacuate(t)?),
             Control::Code(e, env) => {
                 let mask = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
                 let nenv = gc.copy_env(env, mask)?;
@@ -3053,14 +3056,14 @@ impl<'a> Machine<'a> {
             }
         };
         for a in &mut self.s.args {
-            *a = gc.evacuate(*a);
+            *a = gc.evacuate(*a)?;
         }
         for r in &mut self.s.extra_roots {
-            *r = gc.evacuate(*r);
+            *r = gc.evacuate(*r)?;
         }
-        self.update = gc.evacuate(self.update);
+        self.update = gc.evacuate(self.update)?;
         for f in &mut self.s.frames {
-            f.update = gc.evacuate(f.update);
+            f.update = gc.evacuate(f.update)?;
             match &mut f.need {
                 Need::Right(_, lhs)
                 | Need::FieldLeft(lhs)
@@ -3068,7 +3071,7 @@ impl<'a> Machine<'a> {
                 | Need::Length(lhs, _)
                 | Need::GetVal(IndexMode::Inhabited(lhs))
                 | Need::Index(_, IndexMode::Inhabited(lhs)) => {
-                    *lhs = gc.evacuate(*lhs);
+                    *lhs = gc.evacuate(*lhs)?;
                 }
                 Need::Update
                 | Need::Observe(_)
@@ -3088,7 +3091,7 @@ impl<'a> Machine<'a> {
             self.s.closed.clear();
         } else {
             for t in self.s.closed.values_mut() {
-                *t = gc.evacuate(*t);
+                *t = gc.evacuate(*t)?;
             }
         }
 
@@ -3107,20 +3110,20 @@ impl<'a> Machine<'a> {
                     gc.new_cells[scan] = Cell::Lam(e, nenv);
                 }
                 Cell::App(f, x) => {
-                    let nf = gc.evacuate(f);
-                    let nx = gc.evacuate(x);
+                    let nf = gc.evacuate(f)?;
+                    let nx = gc.evacuate(x)?;
                     gc.new_cells[scan] = Cell::App(nf, nx);
                 }
                 Cell::Proj(idx, x) => {
-                    let nx = gc.evacuate(x);
+                    let nx = gc.evacuate(x)?;
                     gc.new_cells[scan] = Cell::Proj(idx, nx);
                 }
                 Cell::Shifted(k, off) => {
-                    let nk = gc.evacuate(k);
+                    let nk = gc.evacuate(k)?;
                     gc.new_cells[scan] = Cell::Shifted(nk, off);
                 }
                 Cell::Inverted(base, w) => {
-                    let nb = gc.evacuate(base);
+                    let nb = gc.evacuate(base)?;
                     gc.new_cells[scan] = Cell::Inverted(nb, w);
                 }
                 Cell::Data(_, fields) => {
@@ -3128,11 +3131,11 @@ impl<'a> Machine<'a> {
                     let end = start + fields.len as usize;
                     for slot_idx in start..end {
                         let old_v = gc.new_packed[slot_idx];
-                        gc.new_packed[slot_idx] = gc.evacuate(old_v);
+                        gc.new_packed[slot_idx] = gc.evacuate(old_v)?;
                     }
                 }
                 Cell::Family(name, arg) => {
-                    let narg = gc.evacuate(arg);
+                    let narg = gc.evacuate(arg)?;
                     gc.new_cells[scan] = Cell::Family(name, narg);
                 }
                 Cell::TypeConst(_)
@@ -4483,6 +4486,9 @@ impl Check<'_> {
     /// Attempt to evaluate a closed (or short-probed numeric) `Val` to a concrete
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
+        if self.transparency != crate::TransparencyMode::All {
+            return Ok(None);
+        }
         let short_probe = self.top(root) != 0;
         let string_canonical = self.has_canonical_string_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
@@ -4609,6 +4615,9 @@ impl Check<'_> {
     ///   symbolic `Power(65536 + i)` if Probe 1 evaluates equal), sound by CIC substitution
     ///   congruence.
     pub(crate) fn separated(&mut self, a: V, b: V) -> bool {
+        if self.transparency != crate::TransparencyMode::All {
+            return false;
+        }
         let is_closed = self.top(a) == 0 && self.top(b) == 0;
         let string_canonical = self.has_canonical_string_for_compute();
         let mut scratch = self.compute.take().unwrap_or_default();
@@ -6010,9 +6019,9 @@ mod tests {
         let mut lhs = m.num(1).unwrap();
         let mut rhs = m.num(1).unwrap();
         for _ in 0..6000 {
-            let fl = Fields::append(&mut m.s.packed, &[lhs]);
+            let fl = Fields::append(&mut m.s.packed, &[lhs]).unwrap();
             lhs = m.alloc(Cell::Data(quot_mk_n.0, fl)).unwrap();
-            let fr = Fields::append(&mut m.s.packed, &[rhs]);
+            let fr = Fields::append(&mut m.s.packed, &[rhs]).unwrap();
             rhs = m.alloc(Cell::Data(quot_mk_n.0, fr)).unwrap();
         }
         assert!(

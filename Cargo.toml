@@ -2,6 +2,7 @@
 members = [
     "crates/flk-ir",
     "crates/flk-kernel",
+    "crates/flk-builtins-audit",
     "crates/flk-frontend",
     "crates/flk-cli",
 ]
@@ -17,6 +18,7 @@ description = "High-performance parallel Lean 4 independent proof checker in Rus
 default = ["native-io", "mimalloc"]
 native-io = ["flk-kernel/native-io", "flk-frontend/native-io", "dep:flk-cli"]
 mimalloc = ["dep:mimalloc"]
+force-iter = ["flk-kernel/force-iter"]
 
 [[bin]]
 name = "fast-lean-kernel"
@@ -26,6 +28,7 @@ required-features = ["native-io"]
 [dependencies]
 flk-ir = { path = "crates/flk-ir" }
 flk-kernel = { path = "crates/flk-kernel", default-features = false }
+flk-builtins-audit = { path = "crates/flk-builtins-audit" }
 flk-frontend = { path = "crates/flk-frontend", default-features = false }
 flk-cli = { path = "crates/flk-cli", optional = true }
 memchr = "2.7"

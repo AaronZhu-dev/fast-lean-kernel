@@ -7,5 +7,6 @@ description = "CLI entrypoint and Linux seccomp/landlock sandbox for fast-lean-k
 [dependencies]
 flk-ir = { path = "../flk-ir" }
 flk-kernel = { path = "../flk-kernel" }
+flk-builtins-audit = { path = "../flk-builtins-audit" }
 flk-frontend = { path = "../flk-frontend" }
 rustc-hash = "2.0"

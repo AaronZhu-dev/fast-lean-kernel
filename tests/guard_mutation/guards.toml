@@ -1045,19 +1045,13 @@ negative_test = "compute::tests::same_endpoint_rejects_zero_sentinel"
 [[guards]]
 id = "v2_builtins_pin_def_eq_gate"
 category = "builtins_pin"
-file = "crates/flk-kernel/src/builtins_pin.rs"
+file = "crates/flk-builtins-audit/src/lib.rs"
 description = "PinTc::def_eq_ok must verify actual symbolic definitional equality to reject forged builtins"
 anchor = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        self.c.eq(lhs, rhs).unwrap_or(false)
+        self.ev.def_eq_ok(lhs, rhs)
     }'''
 replacement = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        let _ = self.c.eq(lhs, rhs);
+        let _ = self.ev.def_eq_ok(lhs, rhs);
         true
     }'''
 target = "redteam_soundness_m4"

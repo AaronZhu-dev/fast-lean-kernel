@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap as Map;
 use super::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
-use super::{Check, V2Error, Val, NATIVE_DEPTH_LIMIT, R, V};
+use super::{Check, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, R, V};
 use crate::nat_fast::{self, NatVal};
 
 /// Matches Lean 4's `LEAN_NAT_MAX_SIZE` (128 MiB = 2^30 bits).
@@ -50,7 +50,7 @@ pub(crate) enum NatStep {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NatOp {
+pub enum NatOp {
     Add,
     Sub,
     Mul,
@@ -588,7 +588,10 @@ impl Check<'_> {
         if let Some(k) = n.to_u64() {
             return Ok(self.v(Val::Small(k)));
         }
-        let idx = u32::try_from(self.h.big.len()).expect("worker big-int table overflow");
+        let idx = u32::try_from(self.h.big.len())
+            .ok()
+            .filter(|&i| i < ABS)
+            .ok_or_else(|| V2Error::declined("worker big-int table overflow"))?;
         self.h.big_bytes += (n.bits() as usize).div_ceil(8);
         self.h.big.push(n);
         Ok(self.v(Val::Big(idx)))
@@ -859,6 +862,9 @@ impl Check<'_> {
     }
 
     pub(crate) fn reduce_nat(&mut self, v: V) -> R<NatStep> {
+        if self.transparency != crate::TransparencyMode::All {
+            return Ok(NatStep::Fallback);
+        }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.reduce_nat_iter(v);
         }

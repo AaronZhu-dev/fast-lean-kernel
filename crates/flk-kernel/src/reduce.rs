@@ -168,7 +168,7 @@ impl Check<'_> {
         if self.steps >= self.budget {
             return Err(V2Error::BudgetExhausted);
         }
-        Ok(())
+        self.check_heap_capacity()
     }
 
     fn core_inner(&mut self, root: V) -> R<V> {
@@ -465,8 +465,14 @@ impl Check<'_> {
         };
         let d = self.p.get(n)?;
         match d.kind {
-            DeclKind::Def { height, .. } => Some(height),
-            DeclKind::Thm(_) => Some(0),
+            DeclKind::Def { height, .. } => match self.transparency {
+                crate::TransparencyMode::All => Some(height),
+                crate::TransparencyMode::Default | crate::TransparencyMode::Instances => {
+                    (height > 0).then_some(height)
+                }
+                crate::TransparencyMode::Reducible => (height == u32::MAX).then_some(height),
+            },
+            DeclKind::Thm(_) => (self.transparency == crate::TransparencyMode::All).then_some(0),
             DeclKind::Axiom
             | DeclKind::Opaque(_)
             | DeclKind::Quot(_)
@@ -485,6 +491,10 @@ impl Check<'_> {
             return Ok(t);
         };
         let d = self.decl(n)?;
+        if !self.can_unfold_kind(d.kind) {
+            self.h.memo[t as usize].delta = t;
+            return Ok(t);
+        }
         match d.kind {
             DeclKind::Def { rhs, .. } | DeclKind::Thm(rhs) => {
                 let root = self.root(d.params, us);

@@ -22,6 +22,7 @@ dependencies = [
 name = "fast-lean-kernel"
 version = "0.1.0"
 dependencies = [
+ "flk-builtins-audit",
  "flk-cli",
  "flk-frontend",
  "flk-ir",
@@ -40,9 +41,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
 
 [[package]]
+name = "flk-builtins-audit"
+version = "0.1.0"
+dependencies = [
+ "flk-ir",
+ "flk-kernel",
+ "rustc-hash",
+]
+
+[[package]]
 name = "flk-cli"
 version = "0.1.0"
 dependencies = [
+ "flk-builtins-audit",
  "flk-frontend",
  "flk-ir",
  "flk-kernel",

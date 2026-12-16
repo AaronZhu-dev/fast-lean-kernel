@@ -11,9 +11,7 @@ use std::borrow::Cow;
 use std::ops::Deref;
 
 use num_bigint::BigUint;
-#[cfg(feature = "native-io")]
-use rustc_hash::FxHashMap;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::index::{fold, mix, Index};
 use super::readback::format_name;
@@ -22,8 +20,8 @@ use crate::arena::intern::{expr_uses, GlobalArena, WellKnownNames};
 use crate::decl::expr_has_loose_bvar_exact;
 use crate::CheckPolicy;
 use crate::types::{
-    expr_flags, Decl, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, NameNode, QuotKind,
-    ReducibilityHints,
+    expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, LevelNode, NameId, NameNode,
+    QuotKind, ReducibilityHints,
 };
 
 pub(crate) type E = u32;
@@ -1433,8 +1431,8 @@ impl OwnedProgram {
                             SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
                         } else {
                             let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                            let idx64 =
-                                u32::try_from(self.nat64s.len()).expect("nat64 table overflow");
+                            let idx64 = u32::try_from(self.nat64s.len())
+                                .map_err(|_| V2Error::declined("nat64 literal table overflow"))?;
                             self.nat64s.push(v);
                             SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
                         }
@@ -2300,6 +2298,452 @@ impl OwnedProgram {
             decls: &self.decls,
             by_name: &self.by_name,
             uses,
+            big: &arena.cold_bignats,
+            strings: &arena.cold_strings,
+            levels: &arena.levels,
+            well_known,
+            type_anns,
+        }
+    }
+
+    /// Translate only the declaration subset `ordered_decls` and their reachable expression
+    /// sub-DAG into a compact self-contained `OwnedProgram` (used by non-TCB `flk-builtins-audit`).
+    pub(crate) fn from_arena_subset(
+        arena: &GlobalArena,
+        ordered_decls: &[DeclId],
+    ) -> R<(Self, Vec<u16>, FxHashMap<u32, E>)> {
+        let mut owned = Self::new();
+        owned.lists = Lists::with_singletons(arena.levels.len());
+        owned.by_name.resize(arena.names.len().max(1), u32::MAX);
+        let mut uses: Vec<u16> = Vec::new();
+        let mut expr_map: FxHashMap<u32, E> = FxHashMap::default();
+        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
+        let has_arena_uses = arena.expr_uses.len() == arena.expr_hot.len();
+
+        let strip_mdata_local = |mut cur: ExprId| -> ExprId {
+            let mut hops = 0usize;
+            while hops < 1024 {
+                let Some(hot) = arena.expr_hot.get(cur.0 as usize) else {
+                    break;
+                };
+                if hot.tag == ExprTag::MData {
+                    cur = ExprId(hot.a);
+                    hops += 1;
+                } else {
+                    break;
+                }
+            }
+            cur
+        };
+
+        let translate_expr = |root: ExprId,
+                              owned: &mut OwnedProgram,
+                              uses: &mut Vec<u16>,
+                              expr_map: &mut FxHashMap<u32, E>,
+                              lvl_buf: &mut Vec<u32>|
+         -> R<E> {
+            let root = strip_mdata_local(root);
+            if let Some(&e) = expr_map.get(&root.0) {
+                return Ok(e);
+            }
+            let mut work: Vec<(ExprId, bool)> = vec![(root, false)];
+            while let Some((raw, done)) = work.pop() {
+                let id = strip_mdata_local(raw);
+                if expr_map.contains_key(&id.0) {
+                    continue;
+                }
+                let Some(&hot) = arena.expr_hot.get(id.0 as usize) else {
+                    return Err(V2Error::invalid(
+                        "INVALID_EXPR",
+                        format!("expression id {} out of bounds", id.0),
+                    ));
+                };
+                if !done {
+                    match hot.tag {
+                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.b), false));
+                            work.push((ExprId(hot.a), false));
+                            continue;
+                        }
+                        ExprTag::LetE => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.c), false));
+                            work.push((ExprId(hot.b), false));
+                            work.push((ExprId(hot.a), false));
+                            continue;
+                        }
+                        ExprTag::Proj => {
+                            work.push((id, true));
+                            work.push((ExprId(hot.c), false));
+                            continue;
+                        }
+                        ExprTag::MData => {
+                            return Err(V2Error::invalid(
+                                "INVALID_MDATA",
+                                "cyclic or over-deep MData wrapper",
+                            ));
+                        }
+                        ExprTag::BVar
+                        | ExprTag::Sort
+                        | ExprTag::Const
+                        | ExprTag::FVar
+                        | ExprTag::LitNat
+                        | ExprTag::LitStr => {}
+                    }
+                }
+                let src = match hot.tag {
+                    ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
+                    ExprTag::Sort => {
+                        if (hot.a as usize) >= arena.levels.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_LEVEL",
+                                format!("Sort level {} out of bounds", hot.a),
+                            ));
+                        }
+                        SrcExpr::new(TAG_SORT, 0, hot.a)
+                    }
+                    ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
+                    ExprTag::Const => {
+                        let lid = if hot.c == 0 {
+                            0
+                        } else {
+                            let ls = hot.b as usize;
+                            let le = ls.saturating_add(hot.c as usize);
+                            let Some(slice) = arena.cold_levels.get(ls..le) else {
+                                return Err(V2Error::invalid(
+                                    "INVALID_LEVEL",
+                                    format!("Const level slice {}..{} out of bounds", ls, le),
+                                ));
+                            };
+                            lvl_buf.clear();
+                            for &l in slice {
+                                if (l.0 as usize) >= arena.levels.len() {
+                                    return Err(V2Error::invalid(
+                                        "INVALID_LEVEL",
+                                        format!("Const level {} out of bounds", l.0),
+                                    ));
+                                }
+                                lvl_buf.push(l.0);
+                            }
+                            owned.lists.intern(lvl_buf)
+                        };
+                        SrcExpr::new(TAG_CONST, hot.a, lid)
+                    }
+                    ExprTag::App => {
+                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_APP, a, b)
+                    }
+                    ExprTag::Lam => {
+                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_LAM, a, b)
+                    }
+                    ExprTag::ForallE => {
+                        let a = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
+                        let b = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
+                        SrcExpr::new(TAG_PI, a, b)
+                    }
+                    ExprTag::LetE => {
+                        let ty = expr_map[&strip_mdata_local(ExprId(hot.a)).0];
+                        let val = expr_map[&strip_mdata_local(ExprId(hot.b)).0];
+                        let body = expr_map[&strip_mdata_local(ExprId(hot.c)).0];
+                        let let_idx = owned.lets.len();
+                        if let_idx >= MAX_28BIT {
+                            return Err(V2Error::declined("Let node count exceeds 28-bit limit"));
+                        }
+                        owned.lets.push((ty, val));
+                        SrcExpr::new(TAG_LET, let_idx as u32, body)
+                    }
+                    ExprTag::Proj => {
+                        let obj = expr_map[&strip_mdata_local(ExprId(hot.c)).0];
+                        let proj_idx = owned.projs.len();
+                        if proj_idx >= MAX_28BIT {
+                            return Err(V2Error::declined("Proj node count exceeds 28-bit limit"));
+                        }
+                        owned.projs.push((hot.a, hot.b));
+                        SrcExpr::new(TAG_PROJ, proj_idx as u32, obj)
+                    }
+                    ExprTag::LitNat => {
+                        if hot.c == 0 {
+                            if hot.b == 0 {
+                                SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
+                            } else {
+                                let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
+                                let idx64 = u32::try_from(owned.nat64s.len()).map_err(|_| {
+                                    V2Error::declined("nat64 literal table overflow")
+                                })?;
+                                owned.nat64s.push(v);
+                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx64)
+                            }
+                        } else {
+                            let big_idx = hot.c - 1;
+                            if (big_idx as usize) >= arena.cold_bignats.len() {
+                                return Err(V2Error::invalid(
+                                    "INVALID_BIGNAT",
+                                    format!("cold_bignats index {big_idx} out of bounds"),
+                                ));
+                            }
+                            SrcExpr::new(TAG_NAT, NAT_COLD_BIG, big_idx)
+                        }
+                    }
+                    ExprTag::LitStr => {
+                        if (hot.a as usize) >= arena.cold_strings.len() {
+                            return Err(V2Error::invalid(
+                                "INVALID_STRING",
+                                format!("cold_strings index {} out of bounds", hot.a),
+                            ));
+                        }
+                        SrcExpr::new(TAG_STR, 0, hot.a)
+                    }
+                    ExprTag::MData => unreachable!(),
+                };
+                if owned.exprs.len() >= MAX_28BIT {
+                    return Err(V2Error::declined("subset expr count exceeds 28-bit limit"));
+                }
+                let e = owned.exprs.len() as E;
+                owned.exprs.push(src.raw());
+                let u = if has_arena_uses {
+                    arena.expr_uses[id.0 as usize]
+                } else {
+                    expr_uses::UNKNOWN
+                };
+                uses.push(u);
+                expr_map.insert(id.0, e);
+            }
+            Ok(expr_map[&root.0])
+        };
+
+        for &did in ordered_decls {
+            let Some(decl) = arena.decls.get(did.0 as usize) else {
+                continue;
+            };
+            let name = decl.name();
+            let ni = name.0 as usize;
+            if ni >= owned.by_name.len() || owned.by_name[ni] != u32::MAX {
+                continue;
+            }
+            let new_id = owned.decls.len() as u32;
+            let entry = match decl {
+                Decl::Axiom {
+                    level_params,
+                    ty,
+                    is_unsafe,
+                    ..
+                } => {
+                    if *is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Axiom,
+                        group: new_id,
+                    }
+                }
+                Decl::Definition {
+                    level_params,
+                    ty,
+                    val,
+                    hints,
+                    safety,
+                    ..
+                } => {
+                    if *safety == DefinitionSafety::Unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    let kind = if *safety == DefinitionSafety::Partial {
+                        DeclKind::Opaque(val_e)
+                    } else {
+                        let height = match *hints {
+                            ReducibilityHints::Opaque => 0,
+                            ReducibilityHints::Abbrev => u32::MAX,
+                            ReducibilityHints::Regular(h) => h,
+                        };
+                        DeclKind::Def { rhs: val_e, height }
+                    };
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind,
+                        group: new_id,
+                    }
+                }
+                Decl::Theorem {
+                    level_params,
+                    ty,
+                    val,
+                    ..
+                } => {
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Thm(val_e),
+                        group: new_id,
+                    }
+                }
+                Decl::Opaque {
+                    level_params,
+                    ty,
+                    val,
+                    is_unsafe,
+                    ..
+                } => {
+                    if *is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Opaque(val_e),
+                        group: new_id,
+                    }
+                }
+                Decl::Quot {
+                    level_params,
+                    ty,
+                    kind,
+                    ..
+                } => {
+                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, level_params);
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Quot(*kind),
+                        group: new_id,
+                    }
+                }
+                Decl::Inductive(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ind_id = owned.inds.len() as u32;
+                    owned.inds.push(IndEntry {
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        nested: info.num_nested,
+                        rec: info.is_rec,
+                        reflexive: info.is_reflexive,
+                        ctors: info.ctors.iter().map(|c| c.0).collect(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Ind(ind_id),
+                        group: new_id,
+                    }
+                }
+                Decl::Constructor(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let ctor_id = owned.ctors.len() as u32;
+                    owned.ctors.push(CtorEntry {
+                        induct: info.indep_ind.0,
+                        idx: info.cidx,
+                        params: info.num_params,
+                        fields: info.num_fields,
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Ctor(ctor_id),
+                        group: new_id,
+                    }
+                }
+                Decl::Recursor(info) => {
+                    if info.is_unsafe {
+                        continue;
+                    }
+                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                    let params = intern_name_list(&mut owned.lists, &mut lvl_buf, &info.level_params);
+                    let n_prefix = info
+                        .num_params
+                        .saturating_add(info.num_motives)
+                        .saturating_add(info.num_minors);
+                    let mut rules = Vec::with_capacity(info.rules.len());
+                    for r in &info.rules {
+                        let rhs_e =
+                            translate_expr(r.rhs, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf)?;
+                        let simple_minor =
+                            detect_simple_rec_minor(&owned.exprs, rhs_e, n_prefix, r.nfields);
+                        rules.push(RecRuleEntry {
+                            ctor: r.ctor.0,
+                            fields: r.nfields,
+                            rhs: rhs_e,
+                            simple_minor,
+                        });
+                    }
+                    let rec_id = owned.recs.len() as u32;
+                    owned.recs.push(RecEntry {
+                        params: info.num_params,
+                        indices: info.num_indices,
+                        motives: info.num_motives,
+                        minors: info.num_minors,
+                        k: info.k,
+                        rules: rules.into_boxed_slice(),
+                        all: info.all.iter().map(|a| a.0).collect(),
+                    });
+                    DeclEntry {
+                        name: name.0,
+                        params,
+                        ty: ty_e,
+                        kind: DeclKind::Rec(rec_id),
+                        group: new_id,
+                    }
+                }
+            };
+            owned.by_name[ni] = new_id;
+            owned.decls.push(entry);
+        }
+
+        Ok((owned, uses, expr_map))
+    }
+
+    pub(crate) fn view_with_uses<'a>(
+        &'a self,
+        arena: &'a GlobalArena,
+        uses: &'a [u16],
+    ) -> ProgramView<'a> {
+        let well_known = WellKnownNames::from_arena(arena);
+        let type_anns = [
+            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
+            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
+        ];
+        ProgramView {
+            owned: self,
+            arena,
+            exprs: &self.exprs,
+            decls: &self.decls,
+            by_name: &self.by_name,
+            uses: Cow::Borrowed(uses),
             big: &arena.cold_bignats,
             strings: &arena.cold_strings,
             levels: &arena.levels,
