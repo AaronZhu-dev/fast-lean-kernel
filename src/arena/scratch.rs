@@ -1262,6 +1262,19 @@ pub struct ScratchArena {
     pub(crate) defeq_local_cache: GenMap<(u32, u32), bool>,
     /// O(1)-clearable persistent closed zero-level-param `is_prop` cache.
     pub(crate) prop_cache: GenMap<u32, bool>,
+    /// O(1)-clearable persistent closed zero-level-param unchecked (`infer_type_only`) cache.
+    /// Strictly isolated from `infer_cache` so unchecked types NEVER satisfy full `infer_type`.
+    pub(crate) infer_only_cache: GenMap<u32, u32>,
+    /// O(1)-clearable level-polymorphic unchecked (`infer_type_only`) cache; cleared on `clear_poly`.
+    pub(crate) infer_only_poly_cache: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration open-FVar unchecked (`infer_type_only`) cache.
+    pub(crate) infer_only_local_cache: GenMap<u32, u32>,
+    /// O(1)-clearable persistent closed zero-level-param checked-binder memo (`expr -> expected_ty`).
+    pub(crate) checked_binders: GenMap<u32, u32>,
+    /// O(1)-clearable level-polymorphic checked-binder memo; cleared on `clear_poly`.
+    pub(crate) checked_binders_poly: GenMap<u32, u32>,
+    /// O(1)-clearable per-declaration open-FVar checked-binder memo.
+    pub(crate) checked_binders_local: GenMap<u32, u32>,
     /// Reusable pair buffer for value-level `defeq` iterative congruence frames.
     pub(crate) defeq_val_pair_buf: Vec<(ValId, ValId)>,
     /// Pool of reusable WHNF evaluation scratch workspaces (re-entrancy safe).
@@ -1309,6 +1322,12 @@ impl ScratchArena {
             whnf_local_cache: GenMap::with_growable_pow2(1 << 9, 1 << 17),
             defeq_local_cache: GenMap::with_growable_pow2(1 << 10, 1 << 18),
             prop_cache: GenMap::with_growable_pow2(1 << 8, 1 << 18),
+            infer_only_cache: GenMap::with_growable_pow2(1 << 11, 1 << 20),
+            infer_only_poly_cache: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            infer_only_local_cache: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            checked_binders: GenMap::with_growable_pow2(1 << 11, 1 << 20),
+            checked_binders_poly: GenMap::with_growable_pow2(1 << 9, 1 << 18),
+            checked_binders_local: GenMap::with_growable_pow2(1 << 9, 1 << 18),
             defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
@@ -1338,6 +1357,12 @@ impl ScratchArena {
             whnf_local_cache: GenMap::with_capacity_pow2(whnf_cap.max(16)),
             defeq_local_cache: GenMap::with_capacity_pow2(defeq_cap.max(16)),
             prop_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_poly_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            infer_only_local_cache: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders_poly: GenMap::with_capacity_pow2(infer_cap.max(16)),
+            checked_binders_local: GenMap::with_capacity_pow2(infer_cap.max(16)),
             defeq_val_pair_buf: Vec::with_capacity(64),
             whnf_eval_pool: Vec::new(),
             rb_pool: Vec::new(),
@@ -1399,6 +1424,12 @@ impl ScratchArena {
         self.whnf_local_cache.clear_o1();
         self.defeq_local_cache.clear_o1();
         self.prop_cache.clear_o1();
+        self.infer_only_cache.clear_o1();
+        self.infer_only_poly_cache.clear_o1();
+        self.infer_only_local_cache.clear_o1();
+        self.checked_binders.clear_o1();
+        self.checked_binders_poly.clear_o1();
+        self.checked_binders_local.clear_o1();
     }
 
     /// Reset transient bump buffers and per-declaration open-FVar caches while retaining
@@ -1417,10 +1448,14 @@ impl ScratchArena {
         self.nbe_intern.clear_o1();
         self.nbe_intern.enabled = true;
         self.infer_local_cache.clear_o1();
+        self.infer_only_local_cache.clear_o1();
+        self.checked_binders_local.clear_o1();
         self.whnf_local_cache.clear_o1();
         self.defeq_local_cache.clear_o1();
         if clear_poly {
             self.infer_poly_cache.clear_o1();
+            self.infer_only_poly_cache.clear_o1();
+            self.checked_binders_poly.clear_o1();
         }
         self.reset_count += 1;
     }
@@ -1484,6 +1519,12 @@ impl ScratchArena {
         self.whnf_local_cache.shrink_to_if_gt(1 << 16, 1 << 9);
         self.defeq_local_cache.shrink_to_if_gt(1 << 16, 1 << 10);
         self.prop_cache.shrink_to_if_gt(1 << 16, 1 << 8);
+        self.infer_only_cache.shrink_to_if_gt(1 << 17, 1 << 11);
+        self.infer_only_poly_cache.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.infer_only_local_cache.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.checked_binders.shrink_to_if_gt(1 << 17, 1 << 11);
+        self.checked_binders_poly.shrink_to_if_gt(1 << 16, 1 << 9);
+        self.checked_binders_local.shrink_to_if_gt(1 << 16, 1 << 9);
         if self.whnf_eval_pool.len() > 2 {
             self.whnf_eval_pool.truncate(2);
         }

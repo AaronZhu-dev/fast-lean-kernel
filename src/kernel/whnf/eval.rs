@@ -945,16 +945,26 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 let sp_node = *tc.nbe.get_spine(spine);
                                 spine = sp_node.prev;
                                 spine_len -= 1;
-                                env_id = alloc_env_mode::<INTERN>(
-                                    tc,
-                                    NbeEnvFrame {
-                                        val: sp_node.arg,
-                                        prev: env_id,
-                                        len: env_len + 1,
-                                    },
-                                );
-                                env_len += 1;
-                                cur = ExprId(cur_hot.b);
+                                let next_body = ExprId(cur_hot.b);
+                                let body_closed = env.arena.get_expr_uses(next_body)
+                                    & (crate::arena::intern::expr_uses::HIGH
+                                        | crate::arena::intern::expr_uses::LOW_MASK)
+                                    == 0;
+                                if body_closed {
+                                    env_id = EMPTY_ENV;
+                                    env_len = 0;
+                                } else {
+                                    env_id = alloc_env_mode::<INTERN>(
+                                        tc,
+                                        NbeEnvFrame {
+                                            val: sp_node.arg,
+                                            prev: env_id,
+                                            len: env_len + 1,
+                                        },
+                                    );
+                                    env_len += 1;
+                                }
+                                cur = next_body;
                                 if spine_len == 0 {
                                     break;
                                 }
@@ -1252,15 +1262,25 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 }
                             }
                         }
-                        let mut c_env_len = compute_env_len(tc, c_env) + 1;
-                        c_env = alloc_env_mode::<INTERN>(
-                            tc,
-                            NbeEnvFrame {
-                                val: first,
-                                prev: c_env,
-                                len: c_env_len,
-                            },
-                        );
+                        let first_closed = env.arena.get_expr_uses(body)
+                            & (crate::arena::intern::expr_uses::HIGH
+                                | crate::arena::intern::expr_uses::LOW_MASK)
+                            == 0;
+                        let mut c_env_len;
+                        if first_closed {
+                            c_env = EMPTY_ENV;
+                            c_env_len = 0;
+                        } else {
+                            c_env_len = compute_env_len(tc, c_env) + 1;
+                            c_env = alloc_env_mode::<INTERN>(
+                                tc,
+                                NbeEnvFrame {
+                                    val: first,
+                                    prev: c_env,
+                                    len: c_env_len,
+                                },
+                            );
+                        }
                         let mut cur = body;
                         while cur_spine_len > 0 {
                             let cur_hot;
@@ -1271,16 +1291,26 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                             let next_sp = *tc.nbe.get_spine(cur_spine);
                             cur_spine = next_sp.prev;
                             cur_spine_len -= 1;
-                            c_env_len += 1;
-                            c_env = alloc_env_mode::<INTERN>(
-                                tc,
-                                NbeEnvFrame {
-                                    val: next_sp.arg,
-                                    prev: c_env,
-                                    len: c_env_len,
-                                },
-                            );
-                            cur = ExprId(cur_hot.b);
+                            let next_body = ExprId(cur_hot.b);
+                            let next_closed = env.arena.get_expr_uses(next_body)
+                                & (crate::arena::intern::expr_uses::HIGH
+                                    | crate::arena::intern::expr_uses::LOW_MASK)
+                                == 0;
+                            if next_closed {
+                                c_env = EMPTY_ENV;
+                                c_env_len = 0;
+                            } else {
+                                c_env_len += 1;
+                                c_env = alloc_env_mode::<INTERN>(
+                                    tc,
+                                    NbeEnvFrame {
+                                        val: next_sp.arg,
+                                        prev: c_env,
+                                        len: c_env_len,
+                                    },
+                                );
+                            }
+                            cur = next_body;
                         }
                         release_consumed(tc, fresh_floor, spine, spine_len - cur_spine_len);
                         state = EvalState::EvalExpr {
@@ -1778,6 +1808,26 @@ pub(super) fn eval_state_to_val<'a, const INTERN: bool>(
                                 try_k_like_rec_step::<INTERN>(
                                     env, tc, rec, const_ls, args, major_idx, major, delta,
                                 )?
+                            } else if delta != DeltaMode::AbbrevStrict
+                                && rec.rules.len() == 1
+                                && !rec.k
+                            {
+                                if let Some(step) = try_static_type_structure_rec_step::<INTERN>(
+                                    env,
+                                    tc,
+                                    rec,
+                                    const_ls,
+                                    args,
+                                    major_idx,
+                                    major,
+                                    delta,
+                                    rec_ih_memo,
+                                ) {
+                                    Some(step)
+                                } else {
+                                    release_consumed(tc, fresh_floor, spine, spine_len);
+                                    None
+                                }
                             } else {
                                 // Only the deferred case is guaranteed to use the copied
                                 // arguments. A stuck fast step still returns the original.

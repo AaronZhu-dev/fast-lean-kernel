@@ -255,7 +255,7 @@ fn closed_no_level_param(
 /// Strictly returns `true` only when `t1` and `t2` have identical syntax (modulo `MData`
 /// and binder metadata) and identical `LevelId`s within 16 node comparisons.
 #[inline]
-fn expr_quick_struct_eq(pool: &crate::kernel::expr_pool::ExprPool<'_>, t1: ExprId, t2: ExprId) -> bool {
+pub(crate) fn expr_quick_struct_eq(pool: &crate::kernel::expr_pool::ExprPool<'_>, t1: ExprId, t2: ExprId) -> bool {
     let mut stack = [(ExprId::INVALID, ExprId::INVALID); 16];
     stack[0] = (t1, t2);
     let mut sp = 1usize;

@@ -1558,6 +1558,8 @@ impl<'a> TcState<'a> {
         let within_budget = self.pool.scratch_len() < Self::PERSIST_SCRATCH_EXPR_LIMIT
             && self.pool.levels.len() < Self::PERSIST_LEVEL_LIMIT
             && self.scratch.infer_cache.len() < Self::PERSIST_INFER_LIMIT
+            && self.scratch.infer_only_cache.len() < Self::PERSIST_INFER_LIMIT
+            && self.scratch.checked_binders.len() < Self::PERSIST_INFER_LIMIT
             && self.scratch.whnf_cache.len() < Self::PERSIST_WHNF_LIMIT
             && self.scratch.defeq_cache.len() < Self::PERSIST_DEFEQ_LIMIT
             && self.scratch.prop_cache.len() < Self::PERSIST_PROP_LIMIT;
@@ -1607,6 +1609,114 @@ impl<'a> TcState<'a> {
             self.scratch.infer_poly_cache.insert(id.0, ty.0);
         } else {
             self.scratch.infer_cache.insert(id.0, ty.0);
+        }
+    }
+
+    /// Lookup for `infer_type_only` (`known_type`): consults full verified `infer_cache` first,
+    /// then the strictly isolated `infer_only_*_cache`. Never called by full `infer_type`.
+    #[inline(always)]
+    pub(crate) fn lookup_infer_only_cache_with_flags(
+        &self,
+        id: ExprId,
+        flags: u8,
+    ) -> Option<ExprId> {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch
+                .infer_local_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_local_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch
+                .infer_poly_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_poly_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else {
+            self.scratch
+                .infer_cache
+                .get(&id.0)
+                .or_else(|| self.scratch.infer_only_cache.get(&id.0))
+                .copied()
+                .map(ExprId)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn lookup_infer_only_cache(&self, id: ExprId) -> Option<ExprId> {
+        let hot = self.pool.get_expr(id)?;
+        self.lookup_infer_only_cache_with_flags(id, hot.flags)
+    }
+
+    /// Insert into the strictly isolated `infer_only_*_cache` (NEVER into `infer_cache`).
+    #[inline(always)]
+    pub(crate) fn insert_infer_only_cache_with_flags(
+        &mut self,
+        id: ExprId,
+        flags: u8,
+        ty: ExprId,
+    ) {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.infer_only_local_cache.insert(id.0, ty.0);
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.infer_only_poly_cache.insert(id.0, ty.0);
+        } else {
+            self.scratch.infer_only_cache.insert(id.0, ty.0);
+        }
+    }
+
+    /// Lookup a previously bidirectionally verified `(binder_expr -> expected_ty)` entry.
+    #[inline(always)]
+    pub(crate) fn lookup_checked_binder(&self, id: ExprId, flags: u8) -> Option<ExprId> {
+        if (flags & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch
+                .checked_binders_local
+                .get(&id.0)
+                .copied()
+                .map(ExprId)
+        } else if (flags & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch
+                .checked_binders_poly
+                .get(&id.0)
+                .or_else(|| self.scratch.checked_binders_local.get(&id.0))
+                .copied()
+                .map(ExprId)
+        } else {
+            self.scratch
+                .checked_binders
+                .get(&id.0)
+                .or_else(|| self.scratch.checked_binders_poly.get(&id.0))
+                .or_else(|| self.scratch.checked_binders_local.get(&id.0))
+                .copied()
+                .map(ExprId)
+        }
+    }
+
+    /// Record a bidirectionally verified `(binder_expr -> expected_ty)` entry, routing by the
+    /// union of `expr` and `expected_ty` flags so neither `FVar`s nor level params can ever leak
+    /// across declaration boundaries.
+    #[inline(always)]
+    pub(crate) fn insert_checked_binder(
+        &mut self,
+        id: ExprId,
+        expr_flags: u8,
+        expected_ty: ExprId,
+    ) {
+        let Some(exp_hot) = self.pool.get_expr(expected_ty) else {
+            return;
+        };
+        if exp_hot.loose_bvar_range != 0 {
+            return;
+        }
+        let combined = expr_flags | exp_hot.flags;
+        if (combined & crate::types::expr_flags::HAS_FVAR) != 0 {
+            self.scratch.checked_binders_local.insert(id.0, expected_ty.0);
+        } else if (combined & crate::types::expr_flags::HAS_LEVEL_PARAM) != 0 {
+            self.scratch.checked_binders_poly.insert(id.0, expected_ty.0);
+        } else {
+            self.scratch.checked_binders.insert(id.0, expected_ty.0);
         }
     }
 

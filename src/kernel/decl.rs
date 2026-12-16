@@ -5583,8 +5583,14 @@ fn check_header_without_dup(
                 ),
             ));
         }
-        if (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
-            inductive::check_expr_level_params_closed(arena, e, level_params)?;
+        if level_params.is_empty() && (hot.flags & expr_flags::HAS_LEVEL_PARAM) != 0 {
+            return Err(KernelError::new(
+                "UNDECLARED_LEVEL_PARAM",
+                format!(
+                    "expression in {} references a universe parameter not declared in level_params",
+                    quot::name_to_string(arena, name),
+                ),
+            ));
         }
     }
     Ok(())
@@ -5650,6 +5656,14 @@ fn check_typed_value<'a>(
         }
     } else {
         infer_and_ensure_sort(env, tc, ty)?;
+    }
+    let val_clean = tc.pool.strip_mdata(val);
+    if tc
+        .pool
+        .get_expr(val_clean)
+        .is_some_and(|h| matches!(h.tag, ExprTag::Lam | ExprTag::LetE))
+    {
+        return infer::check_type(env, tc, val, ty);
     }
     let val_ty = infer::infer_type(env, tc, val)?;
     if !defeq::is_def_eq(env, tc, val_ty, ty)? {
