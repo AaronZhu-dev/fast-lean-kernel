@@ -742,7 +742,7 @@ fn accepted_counts_are_deterministic() {
             ),
             (5, 1, 1)
         );
-        assert!(stats.safe_checked >= 128 && stats.dag_edges >= 128);
+        assert!(stats.safe_checked >= 128);
         assert_eq!(*reference.get_or_insert(counts(&stats)), counts(&stats));
     }
 }

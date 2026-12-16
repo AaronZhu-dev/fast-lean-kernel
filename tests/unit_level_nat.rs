@@ -1,5 +1,4 @@
-use fast_lean_kernel::kernel::{level::LevelPool, nat_fast::NatVal};
-use fast_lean_kernel::types::{LevelNode, NameId};
+use fast_lean_kernel::kernel::{level::Levels, nat_fast::NatVal};
 use num_bigint::BigUint;
 
 #[test]
@@ -68,42 +67,55 @@ fn decimal_parsing_across_chunks_and_word_boundaries() {
 
 #[test]
 fn nested_imax_instantiation_matches_concrete_levels() {
-    let mut pool = LevelPool::new();
-    let names = [NameId(1), NameId(2), NameId(3)];
-    let [u, v, w] = names.map(|name| pool.mk_param(name));
-    let succ_u = pool.mk_succ(u);
-    let inner = pool.mk_imax_raw(succ_u, v);
-    let root = pool.mk_imax_raw(inner, w);
+    let mut l = Levels::new();
+    let u = l.param(1);
+    let v = l.param(2);
+    let w = l.param(3);
+    let succ_u = l.succ(u);
+    let inner = l.imax(succ_u, v);
+    let root = l.imax(inner, w);
+
+    let mk_const = |l: &mut Levels, n: u32| {
+        let mut cur = 0;
+        for _ in 0..n {
+            cur = l.succ(cur);
+        }
+        cur
+    };
     for a in 0..=3 {
         for b in 0..=3 {
             for c in 0..=3 {
-                let args = [a, b, c].map(|n| pool.mk_const(n));
-                let result = pool.instantiate_level_params(root, &names, &args);
+                let la = mk_const(&mut l, a);
+                let lb = mk_const(&mut l, b);
+                let lc = mk_const(&mut l, c);
+                let sa = l.succ(la);
+                let in_v = l.imax(sa, lb);
+                let got = l.imax(in_v, lc);
                 let inner_value = if b == 0 { 0 } else { (a + 1).max(b) };
                 let expected = if c == 0 { 0 } else { inner_value.max(c) };
-                let canonical = pool.mk_const(expected);
-                assert_eq!(pool.normalize(result), canonical, "levels {a}, {b}, {c}");
+                let canonical = mk_const(&mut l, expected);
+                assert!(l.is_eq(got, canonical).unwrap(), "levels {a}, {b}, {c}");
             }
         }
     }
-    assert!(pool.is_leq(w, root));
-    assert!(!pool.is_leq(root, w));
-    assert!(!pool.is_leq(inner, root));
+    assert!(l.is_leq(w, root).unwrap());
+    assert!(!l.is_leq(root, w).unwrap());
+    assert!(!l.is_leq(inner, root).unwrap());
 }
 
 #[test]
-fn clearing_scratch_keeps_base_and_refreshes_normalization_cache() {
-    let name = NameId(1);
-    let base = [LevelNode::Zero, LevelNode::Param(name)];
-    let mut pool = LevelPool::from_slice(&base);
-    let param = fast_lean_kernel::types::LevelId(1);
-    let zero = pool.mk_zero();
-    let first = pool.mk_imax_raw(param, zero);
-    assert_eq!(pool.normalize(first), zero);
-    pool.clear_scratch();
-    assert_eq!(pool.scratch_len(), 0);
-    assert_eq!(pool.get(param), LevelNode::Param(name));
-    let second = pool.mk_succ(param);
-    assert_eq!(pool.normalize(second), second);
-    assert!(!pool.is_leq(second, param));
+fn level_zero_nonzero_and_succ_monotonicity() {
+    let mut l = Levels::new();
+    let u = l.param(1);
+    assert!(!l.nonzero(0));
+    assert!(!l.nonzero(u));
+    let im_u0 = l.imax(u, 0);
+    assert_eq!(im_u0, 0);
+    assert!(!l.nonzero(im_u0));
+    let su = l.succ(u);
+    assert!(l.nonzero(su));
+    assert!(l.is_leq(u, su).unwrap());
+    assert!(!l.is_leq(su, u).unwrap());
+    assert!(!l.is_leq(u, 0).unwrap());
+    assert!(!l.is_leq(1, 0).unwrap());
 }

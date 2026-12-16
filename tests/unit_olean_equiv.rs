@@ -1,5 +1,10 @@
 use fast_lean_kernel::{
     arena::intern::GlobalArena,
+    kernel::{
+        check_arena_v2,
+        decl::{topo_sort_olean_arena, CheckConfig},
+        CheckPolicy,
+    },
     parse::{
         equiv::*,
         ndjson::parse_ndjson,
@@ -7,15 +12,10 @@ use fast_lean_kernel::{
         olean_fast::load_module_closure_parallel,
         olean_loader::{LoadOptions, OleanSearchPath},
     },
-    sched::{DeclDag, ParallelDagExecutor, WeightedSchedule},
     types::*,
 };
 use num_bigint::BigUint;
-use std::{
-    path::PathBuf,
-    sync::atomic::{AtomicBool, Ordering::Relaxed},
-    time::Instant,
-};
+use std::{path::PathBuf, time::Instant};
 fn lib() -> PathBuf {
     std::env::var_os("LEAN_INIT_LIB")
         .expect("set LEAN_INIT_LIB to lib/lean")
@@ -24,45 +24,32 @@ fn lib() -> PathBuf {
 fn run_closure(module: &str) {
     let start = Instant::now();
     let search = OleanSearchPath::new([lib()]);
-    let (arena, summary) =
+    let (mut arena, summary) =
         load_module_closure_parallel(&search, &[module], LoadOptions::default(), 8).unwrap();
     let loaded = Instant::now();
     assert_eq!(summary.load_order.last().map(String::as_str), Some(module));
-    let dag = DeclDag::from_arena(&arena);
-    let schedule = WeightedSchedule::from_arena(&arena, &dag);
+    topo_sort_olean_arena(&mut arena).unwrap();
     let ready = Instant::now();
-    let visited: Vec<_> = dag.nodes().iter().map(|_| AtomicBool::new(false)).collect();
-    let decls: Vec<_> = (0..arena.num_decls())
-        .map(|_| AtomicBool::new(false))
-        .collect();
-    ParallelDagExecutor::new(8)
-        .execute_weighted::<()>(&schedule, |i, node| {
-            for &p in &node.predecessors {
-                assert!(visited[p].load(Relaxed))
-            }
-            for n in node.declarations.clone() {
-                let id = DeclId(n);
-                assert_eq!(arena.get_decl_id(arena.get_decl(id).name()), Some(id));
-                assert!(!decls[n as usize].swap(true, Relaxed))
-            }
-            assert!(!visited[i].swap(true, Relaxed));
-            Ok(())
-        })
-        .unwrap();
-    assert!(visited.iter().chain(&decls).all(|v| v.load(Relaxed)));
+    let (outcome, stats) = check_arena_v2(
+        &arena,
+        CheckConfig {
+            num_threads: 8,
+            policy: CheckPolicy::OleanLibrary,
+            cache_shard_limit: 4096,
+        },
+    );
+    assert!(
+        matches!(outcome, KernelOutcome::Accepted),
+        "module {module} failed verification: {outcome:?}"
+    );
     let end = Instant::now();
-    let stats = schedule.stats();
     eprintln!(
-        "{module} modules={} declarations={} exprs={} nodes={} edges={} total_weight={} \
-         span={} ideal={:.3} load={:?} dag_and_weights={:?} schedule_and_verify={:?} total={:?}",
+        "{module} modules={} declarations={} exprs={} safe_checked={} \
+         load={:?} topo={:?} verify={:?} total={:?}",
         summary.modules,
         arena.num_decls(),
         arena.num_exprs(),
-        dag.stats().nodes,
-        dag.stats().edges,
-        stats.total_weight,
-        stats.weighted_critical_path,
-        stats.ideal_weighted_speedup,
+        stats.safe_checked,
         loaded - start,
         ready - loaded,
         end - ready,

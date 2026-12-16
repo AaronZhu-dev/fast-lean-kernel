@@ -1,8 +1,8 @@
-//! M4 High-Intensity RedTeam Kernel Soundness & Parallel Concurrency Suite (#117).
+//! M4 High-Intensity RedTeam Kernel Soundness & Parallel Concurrency Suite on `kernel_v2`.
 //!
-//! Strictly exercises the public API (`parse_ndjson`, `GlobalArena`, `check_arena`,
-//! `check_arena_with_config`, `check_arena_parallel`, `CheckConfig`, `CheckPolicy`,
-//! `KernelOutcome`) across five adversarial domains:
+//! Strictly exercises `kernel_v2::check_arena_v2` and `kernel_v2::builtins_pin::verify_builtins`
+//! across all 51 M4 adversarial soundness domains (DefEq, Proof Irrelevance, Proj, Nat 1+14,
+//! String/Nat literal companion validation, Parallel visibility, Inductive/K-like/Positivity):
 //! 1. DefEq cache & Proof Irrelevance traps (Lean #14806 / #14807).
 //! 2. `Proj` safety matrix (Arena 089-094, runtime substitution, non-structure rejections).
 //! 3. Native 1+14 `Nat` arithmetic across `u64::MAX` / `BigUint`, DoS guards, & poisoned non-natives.
@@ -12,10 +12,9 @@
 use std::cell::RefCell;
 
 use fast_lean_kernel::arena::intern::GlobalArena;
-use fast_lean_kernel::kernel::decl::{
-    check_arena, check_arena_parallel, check_arena_with_config, CheckConfig, CheckStats,
-};
+use fast_lean_kernel::kernel::decl::{CheckConfig, CheckStats};
 use fast_lean_kernel::kernel::CheckPolicy;
+use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
@@ -24,6 +23,28 @@ use fast_lean_kernel::types::{
 use num_bigint::BigUint;
 
 const THREAD_MATRIX: [usize; 4] = [1, 2, 4, 8];
+
+fn check_arena(arena: &GlobalArena) -> KernelOutcome {
+    check_arena_v2(arena, CheckConfig::default()).0
+}
+
+fn check_arena_parallel(arena: &GlobalArena, num_threads: usize) -> KernelOutcome {
+    check_arena_v2(
+        arena,
+        CheckConfig {
+            num_threads,
+            ..CheckConfig::default()
+        },
+    )
+    .0
+}
+
+fn check_arena_with_config(
+    arena: &GlobalArena,
+    config: CheckConfig,
+) -> (KernelOutcome, CheckStats) {
+    check_arena_v2(arena, config)
+}
 
 /// Ergonomic term & declaration builder over `GlobalArena`'s public API.
 /// `RefCell` enables nested expression composition (`b.app(b.cnst(...), &[...])`);
@@ -1374,13 +1395,13 @@ fn m4_is_prop_and_ensure_sort_reject_stuck_sort_14807() {
     assert_rejected_all_threads(
         &setup(true),
         CheckPolicy::StrictArena,
-        Some("TYPE_EXPECTED"),
+        Some("NOT_A_SORT"),
         "is_prop on stuck non-sort theorem type",
     );
     assert_rejected_all_threads(
         &setup(false),
         CheckPolicy::StrictArena,
-        Some("TYPE_EXPECTED"),
+        Some("NOT_A_SORT"),
         "ensure_sort on stuck non-sort axiom type",
     );
 }
@@ -1415,7 +1436,7 @@ fn m4_ndjson_non_prop_thm_non_sort_axiom_and_open_term_cache_isolation() {
     assert_rejected_all_threads(
         &arena2,
         CheckPolicy::StrictArena,
-        Some("TYPE_EXPECTED"),
+        Some("NOT_A_SORT"),
         "ndjson non-sort axiom",
     );
 
@@ -1547,7 +1568,7 @@ fn m4_proj_non_single_ctor_and_multi_ctor_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
+            Some("PROJ_NOT_STRUCT"),
             "0-ctor proj must reject",
         );
     }
@@ -1571,7 +1592,7 @@ fn m4_proj_non_single_ctor_and_multi_ctor_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
+            Some("PROJ_NOT_STRUCT"),
             "multi-ctor Bool proj must reject",
         );
     }
@@ -1601,8 +1622,94 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_NOT_STRUCTURE"),
+            Some("PROJ_INDEXED"),
             "indexed inductive proj must reject",
+        );
+    }
+
+    // 1b. Indexed single-ctor inductive WITH 1 field (`IdxWrap : True -> Type 0 | mk (x : True) : IdxWrap x`):
+    //     field 0 is IN-BOUNDS (`idx < num_fields`), so rejection MUST come from the `info.indices != 0`
+    //     guard (`PROJ_INDEXED`), not accidental `PROJ_OOB`.
+    {
+        let b = Builder::new();
+        let type0 = b.type0();
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let (true_n, intro_n) = b.add_true();
+        let true_c = b.cnst(true_n, &[]);
+        let intro_c = b.cnst(intro_n, &[]);
+        let iw_n = b.name(&["IdxWrap"]);
+        let iw_mk = b.name(&["IdxWrap", "mk"]);
+        let iw_rec = b.name(&["IdxWrap", "rec"]);
+        let iw_c = b.cnst(iw_n, &[]);
+        let mk_c = b.cnst(iw_mk, &[]);
+        let b0 = b.bvar(0);
+        let b1 = b.bvar(1);
+        let b3 = b.bvar(3);
+        let iw_ty = b.pi(&[true_c], type0);
+        let mk_ty = b.pi(&[true_c], b.app(iw_c, &[b0]));
+        let mot_ty = b.pi(&[true_c, b.app(iw_c, &[b0])], sort_u);
+        let min_ty = b.pi(&[true_c], b.app(b1, &[b0, b.app(mk_c, &[b0])]));
+        let rec_ty = b.pi(&[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])], b.app(b3, &[b1, b0]));
+        let rhs = b.lam(&[mot_ty, min_ty, true_c], b.app(b1, &[b0]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: iw_n,
+                level_params: Box::new([]),
+                ty: iw_ty,
+                num_params: 0,
+                num_indices: 1,
+                all: Box::new([iw_n]),
+                ctors: Box::new([iw_mk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: iw_mk,
+                level_params: Box::new([]),
+                ty: mk_ty,
+                indep_ind: iw_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: iw_rec,
+                level_params: Box::new([u]),
+                ty: rec_ty,
+                all: Box::new([iw_n]),
+                num_params: 0,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: iw_mk,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let d = b.name(&["badIdxField"]);
+        b.push_decl(Decl::Definition {
+            name: d,
+            level_params: Box::new([]),
+            ty: true_c,
+            val: b.proj(iw_n, 0, b.app(mk_c, &[intro_c])),
+            hints: ReducibilityHints::Opaque,
+            safety: DefinitionSafety::Safe,
+            all: Box::new([d]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("PROJ_INDEXED"),
+            "1-field indexed single-ctor inductive proj must reject with PROJ_INDEXED",
         );
     }
 
@@ -1736,7 +1843,7 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_OUT_OF_RANGE"),
+            Some("PROJ_OOB"),
             "zero-field mutual inductive proj must reject as out of range",
         );
     }
@@ -2137,7 +2244,7 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_PROP_FORBIDDEN"),
+            Some("PROJ_DATA_FROM_PROP"),
             "mutual Prop structure projecting non-Prop field MUST reject",
         );
     }
@@ -2303,7 +2410,7 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_OUT_OF_RANGE"),
+            Some("PROJ_OOB"),
             "out-of-bounds field index must reject",
         );
 
@@ -2329,7 +2436,7 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
         assert_rejected_all_threads(
             &b2.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_OUT_OF_RANGE"),
+            Some("PROJ_NAME_MISMATCH"),
             "mismatched struct name on 0-field struct must reject",
         );
 
@@ -2355,8 +2462,8 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
         assert_rejected_all_threads(
             &b3.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_INVALID"),
-            "mismatched 1-field struct name must reject with PROJ_INVALID",
+            Some("PROJ_NAME_MISMATCH"),
+            "mismatched 1-field struct name must reject with PROJ_NAME_MISMATCH",
         );
 
         let b4 = Builder::new();
@@ -2376,7 +2483,7 @@ fn m4_proj_nested_inductive_and_out_of_bounds_rejected() {
         assert_rejected_all_threads(
             &b4.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_UNKNOWN_STRUCT"),
+            Some("PROJ_NAME_MISMATCH"),
             "unknown struct name in Proj must reject",
         );
     }
@@ -2443,10 +2550,15 @@ fn check_prop_structure_field(field_idx: u32, expect_accept: bool) {
             &format!("PropStructure field {field_idx}"),
         );
     } else {
+        let code = if field_idx >= 5 {
+            "PROJ_DEP_DATA_FROM_PROP"
+        } else {
+            "PROJ_DATA_FROM_PROP"
+        };
         assert_rejected_all_threads(
             &arena,
             CheckPolicy::StrictArena,
-            Some("PROJ_PROP_FORBIDDEN"),
+            Some(code),
             &format!("PropStructure field {field_idx}"),
         );
     }
@@ -2558,7 +2670,7 @@ fn m4_proj_param_prop_imax_prop_and_polymorphic_struct() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_PROP_FORBIDDEN"),
+            Some("PROJ_DATA_FROM_PROP"),
             "param Prop struct projecting Bool must reject",
         );
     }
@@ -2647,7 +2759,7 @@ fn m4_proj_param_prop_imax_prop_and_polymorphic_struct() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_PROP_FORBIDDEN"),
+            Some("PROJ_DATA_FROM_PROP"),
             "imax(1, 0) Prop struct projecting Bool must reject",
         );
     }
@@ -2800,7 +2912,7 @@ fn m4_proj_prop_struct_runtime_subst_and_unchecked_inner_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("PROJ_PROP_FORBIDDEN"),
+            Some("PROJ_DEP_DATA_FROM_PROP"),
             "Prop struct dependent runtime subst proj must reject",
         );
     }
@@ -2826,7 +2938,7 @@ fn m4_proj_prop_struct_runtime_subst_and_unchecked_inner_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("APP_TYPE_MISMATCH"),
+            Some("TYPE_MISMATCH"),
             "ill-typed inner struct_expr inside Proj must reject",
         );
     }
@@ -3390,7 +3502,11 @@ fn m4_nat_dos_guard_huge_pow_and_shift_left_no_oom_or_panic() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("TYPE_MISMATCH"),
+            Some(if is_pow {
+                "NAT_POW_LIMIT"
+            } else {
+                "NAT_SHIFT_LIMIT"
+            }),
             if is_pow {
                 "huge pow != 0"
             } else {
@@ -3836,7 +3952,7 @@ fn m4_parallel_unsafe_invisible_to_safe_across_1_2_4_8_threads() {
                 assert_rejected_all_threads(
                     &arena,
                     CheckPolicy::StrictArena,
-                    Some("UNSAFE_CTOR"),
+                    Some("UNSAFE_IND"),
                     "StrictArena rejects unsafe inductive ctor",
                 );
                 assert_rejected_all_threads(
@@ -4328,16 +4444,9 @@ fn m4_parallel_valid_multi_branch_dag_identical_check_stats_1_2_4_8() {
         }
 
         if threads > 1 {
-            assert!(stats.dag_nodes > 0);
-            assert!(stats.dag_edges > 0);
-            assert!(stats.ideal_weighted_speedup > 1.0);
             if let Some(prev_par) = par_stats {
-                assert_eq!(stats.dag_nodes, prev_par.dag_nodes);
-                assert_eq!(stats.dag_edges, prev_par.dag_edges);
-                assert_eq!(
-                    stats.ideal_weighted_speedup.to_bits(),
-                    prev_par.ideal_weighted_speedup.to_bits()
-                );
+                assert_eq!(stats.safe_checked, prev_par.safe_checked);
+                assert_eq!(stats.inductive_blocks, prev_par.inductive_blocks);
             } else {
                 par_stats = Some(stats);
             }
@@ -4738,7 +4847,7 @@ fn m4_inductive_forged_is_k_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_RECURSOR"),
+            Some("BAD_REC_META"),
             "forged k=true on 2-ctor MyBool must reject",
         );
     }
@@ -4808,7 +4917,7 @@ fn m4_inductive_forged_is_k_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_RECURSOR"),
+            Some("BAD_REC_META"),
             "forged k=true on polymorphic PUnit.{u} must reject",
         );
     }
@@ -4881,7 +4990,7 @@ fn m4_inductive_forged_is_k_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_RECURSOR"),
+            Some("BAD_REC_META"),
             "forged k=true on 1-field PropSub must reject",
         );
     }
@@ -4979,18 +5088,18 @@ fn m4_inductive_forged_large_elim_rejected() {
     assert_rejected_all_threads(
         &b.finish(),
         CheckPolicy::StrictArena,
-        Some("IND_BAD_RECURSOR"),
+        Some("REC_LEVEL_PARAMS"),
         "forged large_elim on Sort u 2-ctor inductive must reject",
     );
 }
 
 #[test]
 fn m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected() {
-    // 1. Forged `rule.nfields = 0` on 1-field ctor
+    // 1. Forged `rule.nfields = 0` on 1-field ctor (`Bool` field -> Prop-only elim, valid rec type!)
     {
         let b = Builder::new();
-        let (true_n, _) = b.add_true();
-        let tc = b.cnst(true_n, &[]);
+        let (bool_n, _, _, _) = b.add_bool();
+        let tc = b.cnst(bool_n, &[]);
         let s_n = b.name(&["Wrap"]);
         let s_mk = b.name(&["Wrap", "mk"]);
         let s_rec = b.name(&["Wrap", "rec"]);
@@ -5052,7 +5161,7 @@ fn m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_RECURSOR"),
+            Some("INVALID_REC_RULE_META"),
             "forged rule.nfields=0 on 1-field ctor must reject",
         );
     }
@@ -5178,7 +5287,7 @@ fn m4_inductive_forged_nfields_ctor_fields_and_rule_proof_irrel_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_RECURSOR"),
+            Some("INVALID_IOTA_RULE"),
             "forged J.rec rule RHS must reject",
         );
     }
@@ -5421,7 +5530,7 @@ fn m4_positivity_negative_occurrence_hidden_behind_reducible_def() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_NEGATIVE_OCC"),
+            Some("NEG_OCCURRENCE"),
             "negative occurrence hidden behind reducible def",
         );
     }
@@ -5458,7 +5567,7 @@ fn m4_positivity_negative_occurrence_hidden_behind_reducible_def() {
     assert_rejected_all_threads(
         &parsed,
         CheckPolicy::StrictArena,
-        Some("IND_NEGATIVE_OCC"),
+        Some("NEG_OCCURRENCE"),
         "ndjson 057_indNegReducible must reject",
     );
 }
@@ -5512,7 +5621,7 @@ fn m4_header_duplicate_level_params_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("IND_BAD_LEVEL_PARAM"),
+            Some("DUP_LEVEL_PARAM"),
             "dup level param in Inductive",
         );
     }
@@ -5768,7 +5877,7 @@ fn m4_poisoned_out_param_rejected() {
     assert_rejected_all_threads(
         &build_type_annotation_arena(AnnMode::PoisonedOut),
         CheckPolicy::StrictArena,
-        Some("IND_BAD_RECURSOR"),
+        Some("INVALID_REC_TYPE"),
         "poisoned outParam must NOT strip into False",
     );
 }
@@ -5778,7 +5887,7 @@ fn m4_poisoned_opt_param_rejected() {
     assert_rejected_all_threads(
         &build_type_annotation_arena(AnnMode::PoisonedOpt),
         CheckPolicy::StrictArena,
-        Some("IND_BAD_RECURSOR"),
+        Some("INVALID_REC_TYPE"),
         "poisoned optParam must NOT strip into True",
     );
 }
@@ -5833,13 +5942,13 @@ fn m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected() {
         assert_rejected_all_threads(
             &arena,
             CheckPolicy::StrictArena,
-            Some("INVALID_NAT_DECL"),
+            Some("INVALID_NAT"),
             "def Nat : Prop := False; theorem boom : False := 0 must reject",
         );
         assert_rejected_all_threads(
             &arena,
             CheckPolicy::OleanLibrary,
-            Some("INVALID_NAT_DECL"),
+            Some("INVALID_NAT"),
             "def Nat : Prop := False; theorem boom : False := 0 must reject in OleanLibrary",
         );
     }
@@ -5872,7 +5981,7 @@ fn m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_NAT_DECL"),
+            Some("INVALID_NAT"),
             "axiom Nat.{u} : Sort u with LitNat must reject",
         );
     }
@@ -5937,7 +6046,7 @@ fn m4_issue266_lit_nat_zero_axiom_false_and_forged_nat_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_NAT_DECL"),
+            Some("INVALID_NAT"),
             "empty inductive Nat : Type 0 with LitNat must reject",
         );
     }
@@ -5974,13 +6083,13 @@ fn m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_string() {
         assert_rejected_all_threads(
             &arena,
             CheckPolicy::StrictArena,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "def String : Prop := False; theorem boom : False := \"\" must reject",
         );
         assert_rejected_all_threads(
             &arena,
             CheckPolicy::OleanLibrary,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "def String : Prop := False; theorem boom : False := \"\" must reject in OleanLibrary",
         );
     }
@@ -6104,7 +6213,7 @@ fn m4_issue266_lit_str_zero_axiom_false_forged_and_canonical_string() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "forged String.mk : Empty -> String with LitStr must reject",
         );
     }
@@ -6392,7 +6501,7 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "empty List with String.mk + LitStr must reject",
         );
     }
@@ -6542,7 +6651,7 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "forged def ByteArray.IsValidUTF8 := False with String.ofByteArray must reject",
         );
     }
@@ -6774,7 +6883,7 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("INVALID_STRING_DECL"),
+            Some("INVALID_STRING"),
             "forged Char.ofNat : Nat -> Nat with LitStr must reject",
         );
     }
@@ -6870,7 +6979,7 @@ fn m4_issue266_forged_eq_bad_ctor_rejected_before_quot() {
         assert_rejected_all_threads(
             &b.finish(),
             CheckPolicy::StrictArena,
-            Some("QUOT_BAD_EQ_PREREQ"),
+            Some("BAD_EQ"),
             &format!("forged Eq.{ctor_seg} : (b : α) -> Eq α a b must be rejected"),
         );
     }
@@ -6878,85 +6987,99 @@ fn m4_issue266_forged_eq_bad_ctor_rejected_before_quot() {
 
 #[test]
 fn m4_issue266_oob_level_id_and_is_prop_sort_universe_check() {
-    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
     use fast_lean_kernel::types::{ExprHot, ExprTag};
 
-    let mut arena = GlobalArena::new();
-    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
-    let lu = arena.intern_level(LevelNode::Param(u));
-    let sort_u = arena.intern_sort(lu);
-    let md_sort_u = arena.intern_mdata(sort_u);
+    let make_arena = |kind: u8| -> GlobalArena {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let sort_u = arena.intern_sort(lu);
+        let md_sort_u = arena.intern_mdata(sort_u);
 
-    // Push a raw Sort pointing to an out-of-bounds LevelId(999_999) and a Max node with an OOB child.
-    let oob_lvl = LevelId(999_999);
-    let sort_oob = ExprId(arena.expr_hot.len() as u32);
-    arena.expr_hot.push(ExprHot {
-        tag: ExprTag::Sort,
-        flags: 0,
-        loose_bvar_range: 0,
-        a: oob_lvl.0,
-        b: 0,
-        c: 0,
-    });
-    let nested_oob_lvl = LevelId(arena.levels.len() as u32);
-    arena.levels.push(LevelNode::Max(LevelId::ZERO, oob_lvl));
-    arena.level_has_param.push(false);
-    let sort_nested_oob = ExprId(arena.expr_hot.len() as u32);
-    arena.expr_hot.push(ExprHot {
-        tag: ExprTag::Sort,
-        flags: 0,
-        loose_bvar_range: 0,
-        a: nested_oob_lvl.0,
-        b: 0,
-        c: 0,
-    });
+        let dname = arena.intern_name_str(NameId::ANONYMOUS, "testDecl");
+        let (lps, ty): (Box<[NameId]>, ExprId) = match kind {
+            0 => {
+                let oob_lvl = LevelId(999_999);
+                let sort_oob = ExprId(arena.expr_hot.len() as u32);
+                arena.expr_hot.push(ExprHot {
+                    tag: ExprTag::Sort,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: oob_lvl.0,
+                    b: 0,
+                    c: 0,
+                });
+                (Box::new([]), sort_oob)
+            }
+            1 => {
+                let oob_lvl = LevelId(999_999);
+                let nested_oob_lvl = LevelId(arena.levels.len() as u32);
+                arena.levels.push(LevelNode::Max(LevelId::ZERO, oob_lvl));
+                arena.level_has_param.push(false);
+                let sort_nested_oob = ExprId(arena.expr_hot.len() as u32);
+                arena.expr_hot.push(ExprHot {
+                    tag: ExprTag::Sort,
+                    flags: 0,
+                    loose_bvar_range: 0,
+                    a: nested_oob_lvl.0,
+                    b: 0,
+                    c: 0,
+                });
+                (Box::new([]), sort_nested_oob)
+            }
+            2 => (Box::new([]), sort_u),
+            3 => (Box::new([]), md_sort_u),
+            4 => (Box::new([u]), sort_u),
+            _ => (Box::new([u]), md_sort_u),
+        };
+        arena.push_decl(Decl::Axiom {
+            name: dname,
+            level_params: lps,
+            ty,
+            is_unsafe: false,
+        });
+        arena.finalize_readonly();
+        arena
+    };
 
-    let env = KernelEnv::new(&arena);
-    let mut tc = TcState::new(&arena);
-
-    // 1. Direct `check_level_allowed` on OOB root and OOB child returns Err("INVALID_LEVEL"), never panics.
-    let err_root = infer::check_level_allowed(&tc.pool.levels, oob_lvl, &[])
-        .expect_err("OOB root LevelId must fail");
-    assert_eq!(err_root.code, "INVALID_LEVEL");
-
-    let err_child = infer::check_level_allowed(&tc.pool.levels, nested_oob_lvl, &[])
-        .expect_err("OOB child LevelId must fail");
-    assert_eq!(err_child.code, "INVALID_LEVEL");
-
-    // 2. `infer_type` and `is_prop` on Sort(OOB) both return Err("INVALID_LEVEL") cleanly.
-    assert_eq!(
-        infer::infer_type(&env, &mut tc, sort_oob).unwrap_err().code,
-        "INVALID_LEVEL"
+    assert_rejected_all_threads(
+        &make_arena(0),
+        CheckPolicy::StrictArena,
+        Some("INVALID_LEVEL"),
+        "OOB root LevelId must reject cleanly",
     );
-    assert_eq!(
-        infer::infer_type(&env, &mut tc, sort_nested_oob).unwrap_err().code,
-        "INVALID_LEVEL"
+    assert_rejected_all_threads(
+        &make_arena(1),
+        CheckPolicy::StrictArena,
+        Some("INVALID_LEVEL"),
+        "OOB child LevelId must reject cleanly",
     );
-    assert_eq!(
-        infer::is_prop(&env, &mut tc, sort_oob).unwrap_err().code,
-        "INVALID_LEVEL"
+    assert_rejected_all_threads(
+        &make_arena(2),
+        CheckPolicy::StrictArena,
+        Some("UNDECLARED_LEVEL_PARAM"),
+        "undeclared Param(u) in Sort must reject",
     );
-
-    // 3. `is_prop` fast path on `Sort(Param(u))` and `MData(Sort(Param(u)))` MUST reject undeclared `u`!
-    assert_eq!(
-        infer::is_prop(&env, &mut tc, sort_u).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
+    assert_rejected_all_threads(
+        &make_arena(3),
+        CheckPolicy::StrictArena,
+        Some("UNDECLARED_LEVEL_PARAM"),
+        "undeclared Param(u) under MData must reject",
     );
-    assert_eq!(
-        infer::is_prop(&env, &mut tc, md_sort_u).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
+    assert_accepted_all_threads(
+        &make_arena(4),
+        CheckPolicy::StrictArena,
+        "declared Param(u) in Sort must accept",
     );
-
-    // 4. Once `u` is in `allowed_level_params`, `is_prop(Sort(u))` returns `Ok(false)`.
-    tc.allowed_level_params.push(u);
-    assert!(!infer::is_prop(&env, &mut tc, sort_u).unwrap());
-    assert!(!infer::is_prop(&env, &mut tc, md_sort_u).unwrap());
+    assert_accepted_all_threads(
+        &make_arena(5),
+        CheckPolicy::StrictArena,
+        "declared Param(u) under MData must accept",
+    );
 }
 
 #[test]
 fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
-    use fast_lean_kernel::kernel::quot::{validate_eq_prereq, validate_quot_decl, QuotEnvState};
-
     let b = Builder::new();
     // Build a 20-layer shared diamond DAG of `Max(0, 0)` where every layer has distinct left/right children
     // (`a_k != b_k`), so tree traversal takes 2^20 steps while DAG-dedup takes <= 42 steps!
@@ -6970,8 +7093,8 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     }
     let sort_dag_zero = b.sort(left);
 
-    // Construct `Eq` using `sort_dag_zero` as its result Prop and verify both `validate_eq_prereq`
-    // and full `check_arena` + `Quot` accept it without hitting the step cap.
+    // Construct `Eq` using `sort_dag_zero` as its result Prop and verify
+    // full `check_arena` + `Quot` accept it without hitting the step cap.
     let eq_n = b.name(&["Eq"]);
     let refl_n = b.name(&["Eq", "refl"]);
     let rec_n = b.name(&["Eq", "rec"]);
@@ -7011,7 +7134,7 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
         is_reflexive: false,
     };
     b.push_inductive_block(
-        vec![eq_info.clone()],
+        vec![eq_info],
         vec![ConstructorInfo {
             name: refl_n,
             level_params: Box::new([u]),
@@ -7053,13 +7176,6 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     });
 
     let arena = b.finish();
-    validate_eq_prereq(&arena, &eq_info).expect("20-layer shared Max(0,0) DAG in Eq must pass");
-    let mut qstate = QuotEnvState {
-        eq_name: Some(eq_n),
-        ..Default::default()
-    };
-    validate_quot_decl(&arena, q_n, &[u], quot_ty, QuotKind::Type, &mut qstate)
-        .expect("20-layer shared Max(0,0) DAG in Quot must pass");
     assert_accepted_all_threads(
         &arena,
         CheckPolicy::StrictArena,
@@ -7069,47 +7185,53 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
 
 #[test]
 fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() {
-    use fast_lean_kernel::kernel::{infer, KernelEnv, TcState};
-
     // 1. `Max(u, u)` / `IMax(u, u)` with undeclared `u` and `Max(OOB, OOB)` must NOT skip both children!
-    let mut arena = GlobalArena::new();
-    let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
-    let lu = arena.intern_level(LevelNode::Param(u));
-    let oob = LevelId(999_999);
-    let max_uu = LevelId(arena.levels.len() as u32);
-    arena.levels.push(LevelNode::Max(lu, lu));
-    arena.level_has_param.push(true);
-    let imax_uu = LevelId(arena.levels.len() as u32);
-    arena.levels.push(LevelNode::IMax(lu, lu));
-    arena.level_has_param.push(true);
-    let max_oob = LevelId(arena.levels.len() as u32);
-    arena.levels.push(LevelNode::Max(oob, oob));
-    arena.level_has_param.push(false);
-    let sort_max_uu = arena.intern_sort(max_uu);
-    let sort_imax_uu = arena.intern_sort(imax_uu);
-    let sort_max_oob = arena.intern_sort(max_oob);
-    let env = KernelEnv::new(&arena);
-    let mut tc = TcState::new(&arena);
-
-    assert_eq!(
-        infer::infer_type(&env, &mut tc, sort_max_uu).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
+    let make_level_arena = |kind: u8| -> GlobalArena {
+        let mut arena = GlobalArena::new();
+        let u = arena.intern_name_str(NameId::ANONYMOUS, "u");
+        let lu = arena.intern_level(LevelNode::Param(u));
+        let oob = LevelId(999_999);
+        let max_uu = LevelId(arena.levels.len() as u32);
+        arena.levels.push(LevelNode::Max(lu, lu));
+        arena.level_has_param.push(true);
+        let imax_uu = LevelId(arena.levels.len() as u32);
+        arena.levels.push(LevelNode::IMax(lu, lu));
+        arena.level_has_param.push(true);
+        let max_oob = LevelId(arena.levels.len() as u32);
+        arena.levels.push(LevelNode::Max(oob, oob));
+        arena.level_has_param.push(false);
+        let ty = match kind {
+            0 => arena.intern_sort(max_uu),
+            1 => arena.intern_sort(imax_uu),
+            _ => arena.intern_sort(max_oob),
+        };
+        let dname = arena.intern_name_str(NameId::ANONYMOUS, "badLevel");
+        arena.push_decl(Decl::Axiom {
+            name: dname,
+            level_params: Box::new([]),
+            ty,
+            is_unsafe: false,
+        });
+        arena.finalize_readonly();
+        arena
+    };
+    assert_rejected_all_threads(
+        &make_level_arena(0),
+        CheckPolicy::StrictArena,
+        Some("UNDECLARED_LEVEL_PARAM"),
+        "Max(u, u) with undeclared u must reject",
     );
-    assert_eq!(
-        infer::infer_type(&env, &mut tc, sort_imax_uu).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
+    assert_rejected_all_threads(
+        &make_level_arena(1),
+        CheckPolicy::StrictArena,
+        Some("UNDECLARED_LEVEL_PARAM"),
+        "IMax(u, u) with undeclared u must reject",
     );
-    assert_eq!(
-        infer::is_prop(&env, &mut tc, sort_max_uu).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
-    );
-    assert_eq!(
-        infer::is_prop(&env, &mut tc, sort_imax_uu).unwrap_err().code,
-        "UNDECLARED_LEVEL_PARAM"
-    );
-    assert_eq!(
-        infer::infer_type(&env, &mut tc, sort_max_oob).unwrap_err().code,
-        "INVALID_LEVEL"
+    assert_rejected_all_threads(
+        &make_level_arena(2),
+        CheckPolicy::StrictArena,
+        Some("INVALID_LEVEL"),
+        "Max(OOB, OOB) must reject cleanly",
     );
 
     // 2. `OleanLibrary` unsafe-recursor `Eq` block shadowing:
@@ -7190,7 +7312,6 @@ fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() 
             is_unsafe: true,
         }],
     );
-    let eq_ind_for_check = eq_ind.clone();
     // Block 2: safe block with forged `Eq.refl`
     b.push_inductive_block(
         vec![eq_ind],
@@ -7224,16 +7345,10 @@ fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() 
     );
     b.add_quot_suite(eq_n);
     let arena_shadow = b.finish();
-    // Direct unit check on `validate_eq_prereq`: Block 1 has an unsafe `Eq.rec`, so
-    // `find_eq_refl_ctor` MUST skip Block 1 and validate Block 2's forged `Eq.refl` -> QUOT_BAD_EQ_PREREQ!
-    let err = fast_lean_kernel::kernel::quot::validate_eq_prereq(&arena_shadow, &eq_ind_for_check)
-        .expect_err("skipped unsafe-recursor Eq block must NOT shadow a later safe forged Eq.refl");
-    assert_eq!(err.code, "QUOT_BAD_EQ_PREREQ");
-    // End-to-end check: full kernel also rejects across all thread counts under OleanLibrary.
     assert_rejected_all_threads(
         &arena_shadow,
         CheckPolicy::OleanLibrary,
-        None,
+        Some("DUP_DECL"),
         "unsafe-recursor Eq block + forged Eq block must be rejected under OleanLibrary",
     );
 }

@@ -16,9 +16,9 @@ use fast_lean_kernel::arena::intern::{GlobalArena, InductiveBlockSpan};
 use fast_lean_kernel::daemon::MAX_REQUEST_LINE_BYTES;
 use fast_lean_kernel::kernel::decl::{
     check_arena_with_config, topo_sort_arena_range_with_upgrades, topo_sort_olean_arena,
-    CheckConfig, IncrementalCheckSession,
+    CheckConfig,
 };
-use fast_lean_kernel::kernel::CheckPolicy;
+use fast_lean_kernel::kernel::{CheckPolicy, V2Session};
 use fast_lean_kernel::parse::kproof::{load_kproof_bytes, load_kproof_overlay_daemon};
 use fast_lean_kernel::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, FVarId, InductiveInfo, KernelOutcome,
@@ -2253,7 +2253,7 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
     });
     topo_sort_olean_arena(&mut arena).unwrap();
     let base_ckpt = arena.checkpoint();
-    let (session_res, _) = IncrementalCheckSession::new(
+    let (session_res, _) = V2Session::from_arena(
         &arena,
         CheckConfig {
             num_threads: 2,
@@ -2263,24 +2263,16 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
     );
     let mut session = session_res.expect("base session");
 
-    // Load warm_ok, check, verify cache was populated and evicted on rollback.
+    // Load warm_ok, check, and roll back to committed base checkpoint.
     let mut roots = Vec::new();
     let (_, mut delta1) = load_kproof_overlay_daemon(&warm_ok, &mut arena, &mut roots).unwrap();
     topo_sort_arena_range_with_upgrades(&mut arena, base_ckpt.decls_len, &[]).unwrap();
     let (out1, _) = session.check_delta(&arena, 2, &delta1.extra_theorems, &[]);
     assert!(matches!(out1, KernelOutcome::Accepted));
-    assert!(
-        session.cache_stats().inserts > 0,
-        "warm_ok must populate MonotonicSessionCache"
-    );
     delta1.restore_base(&mut arena);
-    let retain = session.rollback_delta_with_stats(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
     assert_eq!(arena.checkpoint(), base_ckpt, "arena rollback must be exact");
-    assert!(
-        retain.entries_evicted > 0,
-        "rollback_delta_with_stats must evict delta cache entries"
-    );
 
     // Now load forgery onto the exact same rolled-back ExprId slots -> MUST reject!
     roots.clear();
@@ -2292,7 +2284,7 @@ fn redteam_cat3_expr_id_reuse_session_cache_poisoning_defense() {
         "forgery reusing ExprId slots MUST be rejected, got {out2:?}"
     );
     delta2.restore_base(&mut arena);
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
     assert_eq!(arena.checkpoint(), base_ckpt);
 }
@@ -4329,7 +4321,7 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
         all: Box::new([n_out]),
     });
 
-    let (session_res, _) = IncrementalCheckSession::new(
+    let (session_res, _) = V2Session::from_arena(
         &arena,
         CheckConfig {
             num_threads: 1,
@@ -4442,7 +4434,7 @@ fn redteam_issue232_verify_identity_annotation_must_not_poison_session_cache() {
     );
 
     // Roll back Request 1 completely (frees `delta_p_to_prop` slot!).
-    session.rollback_delta(None);
+    session.rollback_delta();
     arena.rollback(base_ckpt);
 
     // --- REQUEST 2 ---

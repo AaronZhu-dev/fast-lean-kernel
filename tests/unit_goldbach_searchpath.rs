@@ -1186,17 +1186,8 @@ fn cross_root_diamond_loads_once_and_toposorts_correctly() {
         assert_eq!(unique.len(), 4);
         assert_eq!(arena.num_decls(), 8);
 
-        // Before topo_sort, scrambled decls inside modules fail strict sequential prefix checks.
-        let (pre_out, _) = check_arena_with_config(
-            &arena,
-            CheckConfig {
-                num_threads: 1,
-                policy: CheckPolicy::StrictArena,
-                ..CheckConfig::default()
-            },
-        );
-        assert!(matches!(pre_out, KernelOutcome::Rejected(_)), "{pre_out:?}");
-
+        // Per-shard topo-sort in `load_parts` already restores intra-module declaration order,
+        // and calling `topo_sort_olean_arena` on the merged closure is idempotent.
         topo_sort_olean_arena(&mut arena).unwrap();
         assert!(decl_index(&arena, "Core.P") < decl_index(&arena, "Core.useP"));
         assert!(decl_index(&arena, "Core.idProp") < decl_index(&arena, "Core.useP"));

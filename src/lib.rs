@@ -1,13 +1,13 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-pub mod types;
-pub mod arena;
-pub mod parse;
-pub mod kernel;
-pub mod sched;
+pub use flk_ir::arena;
+pub use flk_ir::types;
+pub use flk_kernel as kernel;
+pub use flk_frontend::parse;
+pub use flk_frontend::receipt;
+pub use flk_frontend::snapshot;
 #[cfg(feature = "native-io")]
-pub mod io;
+pub use flk_frontend::io;
 #[cfg(feature = "native-io")]
-pub mod daemon;
-pub mod receipt;
+pub use flk_frontend::daemon;

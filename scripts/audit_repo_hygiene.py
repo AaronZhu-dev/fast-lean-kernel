@@ -31,6 +31,7 @@ SECRET = re.compile(
 BASH_LINE_RE = re.compile(r"line (\d+):")
 SCAN_TARGETS = (
     ("src", {".rs"}),
+    ("crates", {".rs", ".toml"}),
     ("tests", {".rs"}),
     ("scripts", {".py", ".sh"}),
     (".github/workflows", {".yml", ".yaml"}),
@@ -43,7 +44,17 @@ CRATES_IO_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 
 
-def dependencies(doc):
+def _is_allowed_workspace_path_dep(path_val, manifest_dir, allowed_member_dirs):
+    if not isinstance(path_val, str) or not path_val or manifest_dir is None or not allowed_member_dirs:
+        return False
+    try:
+        resolved = (manifest_dir / path_val).resolve()
+    except OSError:
+        return False
+    return resolved in allowed_member_dirs
+
+
+def dependencies(doc, manifest_dir=None, allowed_member_dirs=None):
     groups = [doc, doc.get("workspace", {}), *doc.get("target", {}).values()]
     for group in groups:
         if not isinstance(group, dict):
@@ -59,17 +70,20 @@ def dependencies(doc):
                 if isinstance(spec, dict):
                     if "git" in spec:
                         yield name, package, f"forbidden git dependency {name}"
-                    if "path" in spec:
+                    if "path" in spec and not _is_allowed_workspace_path_dep(
+                        spec["path"], manifest_dir, allowed_member_dirs
+                    ):
                         yield name, package, f"forbidden path dependency {name}"
                     if "registry" in spec:
                         yield name, package, f"forbidden custom registry dependency {name}"
 
 
-def _fallback_cargo_findings(source):
+def _fallback_cargo_findings(source, manifest_dir=None, allowed_member_dirs=None):
     in_dep = False
     sec_re = re.compile(r"^\s*\[([^\]]+)\]\s*$")
     key_re = re.compile(r'^\s*(?:"([^"]+)"|([A-Za-z0-9_-]+))\s*=\s*(.*)$')
     pkg_re = re.compile(r'package\s*=\s*["\']([^"\']+)["\']')
+    path_re = re.compile(r'\bpath\s*=\s*["\']([^"\']+)["\']')
     for lineno, raw in enumerate(source.splitlines(), 1):
         line = raw.split("#", 1)[0].strip()
         if not line:
@@ -92,13 +106,18 @@ def _fallback_cargo_findings(source):
                     yield lineno, "forbidden dependency " + (name if name in BANNED else pkg)
                 if re.search(r"\bgit\s*=", rhs):
                     yield lineno, f"forbidden git dependency {name}"
-                if re.search(r"\bpath\s*=", rhs):
+                mpath = path_re.search(rhs)
+                if mpath and not _is_allowed_workspace_path_dep(
+                    mpath.group(1), manifest_dir, allowed_member_dirs
+                ):
+                    yield lineno, f"forbidden path dependency {name}"
+                elif not mpath and re.search(r"\bpath\s*=", rhs):
                     yield lineno, f"forbidden path dependency {name}"
 
 
-def cargo_findings(source):
+def cargo_findings(source, manifest_dir=None, allowed_member_dirs=None):
     if tomllib is None:
-        yield from _fallback_cargo_findings(source)
+        yield from _fallback_cargo_findings(source, manifest_dir, allowed_member_dirs)
         return
     try:
         doc = tomllib.loads(source)
@@ -114,13 +133,15 @@ def cargo_findings(source):
                 1,
             )
             yield lineno, f"forbidden Cargo [{forbidden_sec}] override"
-    pending = set(dependencies(doc))
+    pending = set(dependencies(doc, manifest_dir, allowed_member_dirs))
     # Locate each parsed dependency finding at its first complete TOML declaration.
     for number in range(1, len(lines) + 1):
         if not pending:
             break
         try:
-            found = pending.intersection(dependencies(tomllib.loads("".join(lines[:number]))))
+            found = pending.intersection(
+                dependencies(tomllib.loads("".join(lines[:number])), manifest_dir, allowed_member_dirs)
+            )
         except tomllib.TOMLDecodeError:
             continue
         for item in sorted(found):
@@ -130,7 +151,9 @@ def cargo_findings(source):
         yield 1, item[2]
 
 
-def cargo_lock_findings(source, root_pkg_name):
+def cargo_lock_findings(source, local_pkg_names):
+    if isinstance(local_pkg_names, str):
+        local_pkg_names = {local_pkg_names}
     if tomllib is None:
         pkg_name = None
         pkg_line = 1
@@ -139,7 +162,7 @@ def cargo_lock_findings(source, root_pkg_name):
         for lineno, raw in enumerate(source.splitlines(), 1):
             stripped = raw.strip()
             if stripped == "[[package]]":
-                if pkg_name is not None and pkg_name != root_pkg_name:
+                if pkg_name is not None and pkg_name not in local_pkg_names:
                     if not has_source:
                         yield pkg_line, f"Cargo.lock package {pkg_name} missing crates.io source"
                     if not has_checksum:
@@ -159,7 +182,7 @@ def cargo_lock_findings(source, root_pkg_name):
                 has_checksum = bool(HEX64_RE.match(val))
                 if not has_checksum:
                     yield lineno, f"invalid Cargo.lock checksum for {pkg_name}"
-        if pkg_name is not None and pkg_name != root_pkg_name:
+        if pkg_name is not None and pkg_name not in local_pkg_names:
             if not has_source:
                 yield pkg_line, f"Cargo.lock package {pkg_name} missing crates.io source"
             if not has_checksum:
@@ -186,7 +209,7 @@ def cargo_lock_findings(source, root_pkg_name):
         lineno = (name_lines.get(name) or [1])[min(idx, len(name_lines.get(name) or [1]) - 1)]
         if name in BANNED:
             yield lineno, f"forbidden Cargo.lock package {name}"
-        if name == root_pkg_name and "source" not in pkg:
+        if name in local_pkg_names and "source" not in pkg:
             continue
         src = pkg.get("source")
         if src != CRATES_IO_SOURCE:
@@ -204,6 +227,9 @@ SANDBOX_SYSCALL = re.compile(
 )
 
 
+SANDBOX_FILES = frozenset({"src/sandbox_linux.rs", "crates/flk-cli/src/sandbox_linux.rs"})
+
+
 def rust_findings(source, path):
     pos = 0
     while match := RUST.search(source, pos):
@@ -218,7 +244,7 @@ def rust_findings(source, path):
             else:
                 break
         elif match[0] == "unsafe":
-            if path != "src/sandbox_linux.rs" or not SANDBOX_SYSCALL.match(source, pos):
+            if path not in SANDBOX_FILES or not SANDBOX_SYSCALL.match(source, pos):
                 yield source.count("\n", 0, match.start()) + 1, "unregistered unsafe"
 
 
@@ -288,11 +314,8 @@ def files(root):
                     yield path
 
 
-def _detect_root_package_name(root):
-    cargo_toml = root / "Cargo.toml"
-    if not cargo_toml.is_file():
-        return "fast-lean-kernel"
-    raw = cargo_toml.resolve().read_text(encoding="utf-8", errors="replace")
+def _parse_pkg_name(manifest_path):
+    raw = manifest_path.resolve().read_text(encoding="utf-8", errors="replace")
     if tomllib is not None:
         try:
             name = tomllib.loads(raw).get("package", {}).get("name")
@@ -301,24 +324,61 @@ def _detect_root_package_name(root):
         except tomllib.TOMLDecodeError:
             pass
     m = re.search(r'^\s*name\s*=\s*"([^"]+)"', raw, re.M)
-    return m.group(1) if m else "fast-lean-kernel"
+    return m.group(1) if m else None
+
+
+def _discover_workspace_info(root):
+    root_resolved = root.resolve()
+    local_pkg_names = set()
+    allowed_member_dirs = set()
+    cargo_toml = root / "Cargo.toml"
+    if not cargo_toml.is_file():
+        return {"fast-lean-kernel"}, allowed_member_dirs
+    root_name = _parse_pkg_name(cargo_toml)
+    local_pkg_names.add(root_name or "fast-lean-kernel")
+    raw = cargo_toml.resolve().read_text(encoding="utf-8", errors="replace")
+    members = []
+    if tomllib is not None:
+        try:
+            ws = tomllib.loads(raw).get("workspace", {})
+            if isinstance(ws, dict) and isinstance(ws.get("members"), list):
+                members = [m for m in ws["members"] if isinstance(m, str)]
+        except tomllib.TOMLDecodeError:
+            pass
+    else:
+        m = re.search(r"(?ms)^\s*\[workspace\].*?^\s*members\s*=\s*\[([^\]]*)\]", raw)
+        if m:
+            members = re.findall(r'"([^"]+)"', m.group(1))
+    for rel in members:
+        if rel.startswith("/") or ".." in Path(rel).parts:
+            continue
+        mdir = (root_resolved / rel).resolve()
+        if root_resolved not in mdir.parents or not mdir.is_dir():
+            continue
+        m_toml = mdir / "Cargo.toml"
+        if m_toml.is_file():
+            allowed_member_dirs.add(mdir)
+            mname = _parse_pkg_name(m_toml)
+            if mname:
+                local_pkg_names.add(mname)
+    return local_pkg_names, allowed_member_dirs
 
 
 def audit(root, allowed):
     violations = []
-    root_pkg_name = _detect_root_package_name(root)
+    local_pkg_names, allowed_member_dirs = _discover_workspace_info(root)
     for file in files(root):
         path = file.relative_to(root).as_posix()
         source = file.resolve().read_text(encoding="utf-8", errors="replace")
         checks = [(CHECKS[2], ((i, "possible hardcoded secret") for i, line in
                                enumerate(source.splitlines(), 1) if SECRET.search(line)))]
-        if path == "Cargo.toml":
-            checks.append((CHECKS[0], cargo_findings(source)))
+        if path == "Cargo.toml" or (path.startswith("crates/") and path.endswith("/Cargo.toml")):
+            checks.append((CHECKS[0], cargo_findings(source, file.parent.resolve(), allowed_member_dirs)))
         elif path == "Cargo.lock":
-            checks.append((CHECKS[0], cargo_lock_findings(source, root_pkg_name)))
-        elif path == "build.rs":
+            checks.append((CHECKS[0], cargo_lock_findings(source, local_pkg_names)))
+        elif path == "build.rs" or path.endswith("/build.rs"):
             checks.append((CHECKS[0], [(1, "forbidden build.rs build script")]))
-        elif path.startswith("src/") and path not in allowed:
+        elif (path.startswith("src/") or (path.startswith("crates/") and path.endswith(".rs"))) and path not in allowed:
             checks.append((CHECKS[1], rust_findings(source, path)))
         elif path.startswith("scripts/") and path.endswith(".py"):
             checks.append((CHECKS[3], python_findings(source)))
@@ -372,6 +432,9 @@ def self_test():
             ("src/lib.rs", "unsafe fn example() {}\n", 1),
             ("src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
             ("src/sandbox_linux.rs", "unsafe fn arbitrary_evil() {}\n", 1),
+            ("crates/flk-cli/src/sandbox_linux.rs", "unsafe fn raw_syscall6(nr: usize) -> isize { 0 }\nfn call() { let _ = unsafe { raw_syscall6(0) }; }\n", 0),
+            ("crates/flk-kernel/src/bad.rs", "unsafe fn forbidden_in_workspace_crate() {}\n", 1),
+            ("crates/flk-ir/build.rs", "fn main() {}\n", 1),
             ("tests/test.rs", "// " + "-" * 5 + "BEGIN PRIVATE KEY-----\n", 1),
             ("scripts/job.py", "run(shell=True)\n", 1),
             ("scripts/job.py", "def (\n", 1),

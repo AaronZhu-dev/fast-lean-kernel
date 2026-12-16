@@ -11,7 +11,7 @@ HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
 POS_INT_RE = re.compile(r"^[1-9][0-9]*$")
 FORBIDDEN_DEP_RE = re.compile(r"(?m)^\s*serde(?:_json)?\s*=")
 REQUIRED_LAZY_MODE = "end_to_end_streaming_full_proofs_verified"
-CODE_BUILD_PATHS = ("Cargo.toml", "Cargo.lock", "build.rs", "src")
+CODE_BUILD_PATHS = ("Cargo.toml", "Cargo.lock", "build.rs", "src", "crates")
 
 
 def git_head_rev(root: Path) -> str | None:

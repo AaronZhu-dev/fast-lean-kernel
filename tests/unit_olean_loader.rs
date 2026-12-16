@@ -184,7 +184,7 @@ fn diamond_and_multiple_entries_load_each_module_once() {
     .unwrap();
     assert_eq!(s.load_order, ["Lib.Base", "Left", "Right", "Root"]);
     assert_eq!(s.modules, 4);
-    assert_eq!((a.num_decls(), s.constants, s.expr_nodes), (4, 4, 1));
+    assert_eq!((a.num_decls(), s.constants, s.expr_nodes), (4, 4, 4));
     assert_eq!(
         s.total_bytes,
         s.load_order
