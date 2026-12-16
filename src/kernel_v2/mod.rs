@@ -253,16 +253,19 @@ pub(crate) enum Val {
     Str(u32),
 }
 
-/// Persistent lexical environment node with 8-way inline jump table (`jump[0] = self`,
-/// `jump[1] = parent`, `jump[8] = 8th ancestor`) for O(1) near `BVar` lookup.
+/// Four ancestor links in a 32-byte row. Distances 1..=4 are indexed
+/// modulo four, so jump[1] is the parent and jump[0] skips four rows.
+/// Roots point to themselves at every distance.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
     pub(crate) slot: V,
     pub(crate) sub: u32,
-    pub(crate) jump: [Env; 9],
+    pub(crate) jump: [Env; 4],
     pub(crate) pad: Env,
     pub(crate) top: u32,
 }
+
+const _: () = assert!(std::mem::size_of::<Binding>() == 32);
 
 /// 20-byte zero-hash flat per-value memoization slot indexed directly by `V`.
 #[derive(Clone, Copy, Debug, Default)]
@@ -276,7 +279,62 @@ pub(crate) struct Memo {
 
 const _: () = assert!(std::mem::size_of::<Memo>() == 20);
 
+enum EvalFrame {
+    App {
+        e: E,
+        key: Env,
+        env: Env,
+        start: usize,
+        next: usize,
+    },
+    Lam {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    Pi {
+        e: E,
+        key: Env,
+        env: Env,
+        body: E,
+    },
+    LetTy {
+        e: E,
+        key: Env,
+        env: Env,
+        val_e: E,
+        body_e: E,
+    },
+    LetVal {
+        e: E,
+        key: Env,
+        env: Env,
+        ty_v: V,
+        body_e: E,
+    },
+    LetBody {
+        e: E,
+        key: Env,
+        ty_v: V,
+        val_v: V,
+    },
+    Proj {
+        e: E,
+        key: Env,
+        name: Name,
+        idx: u32,
+    },
+}
+
+#[derive(Default)]
+struct EvalScratch {
+    stack: Vec<EvalFrame>,
+    calls: Vec<u32>,
+}
+
 pub(crate) struct Heap {
+    deep_eval: EvalScratch,
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
@@ -304,6 +362,7 @@ impl Default for Heap {
 impl Heap {
     pub(crate) fn new() -> Self {
         let mut s = Self {
+            deep_eval: EvalScratch::default(),
             val: Vec::with_capacity(4096),
             args: Vec::with_capacity(8192),
             memo: Vec::with_capacity(4096),
@@ -337,7 +396,7 @@ impl Heap {
         self.roots.push(0);
         self.env.push(Binding {
             slot: 0,
-            jump: [0; 9],
+            jump: [0; 4],
             sub: 0,
             pad: 0,
             top: 0,
@@ -630,7 +689,7 @@ impl<'a> Check<'a> {
             let id = self.h.env.len() as Env;
             let env = self.binding(Binding {
                 slot: 0,
-                jump: [id; 9],
+                jump: [id; 4],
                 sub,
                 pad: 0,
                 top: 0,
@@ -666,17 +725,7 @@ impl<'a> Check<'a> {
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
-        let jump = [
-            next_id,
-            env,
-            parent.jump[1],
-            parent.jump[2],
-            parent.jump[3],
-            parent.jump[4],
-            parent.jump[5],
-            parent.jump[6],
-            parent.jump[7],
-        ];
+        let jump = [parent.jump[3], env, parent.jump[1], parent.jump[2]];
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -755,11 +804,14 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
-        while n >= 8 {
-            env = self.h.env[env as usize].jump[8];
-            n -= 8;
+        if n == 0 {
+            return env;
         }
-        self.h.env[env as usize].jump[(n & 7) as usize]
+        while n > 4 {
+            env = self.h.env[env as usize].jump[0];
+            n -= 4;
+        }
+        self.h.env[env as usize].jump[(n & 3) as usize]
     }
 
     #[inline(always)]
@@ -785,10 +837,14 @@ impl<'a> Check<'a> {
     fn eval_cache_key(&self, e: E, env: Env) -> Env {
         let usage = self.p.uses[e as usize];
         if (usage & BVAR_MASK) != 0 {
-            if (usage & 1) != 0 {
-                env
+            let first = self.outer(env, usage.trailing_zeros());
+            // For this fixed expression a single low bit and no open
+            // universes make that slot the entire substitution. HIGH_USE
+            // summarizes multiple possible slots and must keep its chain.
+            if usage < source::HIGH_USE && usage.is_power_of_two() {
+                self.h.env[first as usize].slot
             } else {
-                self.outer(env, usage.trailing_zeros())
+                first
             }
         } else if usage == 0 {
             0
@@ -991,55 +1047,14 @@ impl<'a> Check<'a> {
     /// Heap-backed iterative `eval` fallback triggered only when `self.depth >= NATIVE_DEPTH_LIMIT`.
     #[cold]
     fn eval_iter(&mut self, root_e: E, root_env: Env) -> R<V> {
-        enum Frame {
-            App {
-                e: E,
-                key: Env,
-                env: Env,
-                exprs: Vec<E>,
-                vals: Vec<V>,
-            },
-            Lam {
-                e: E,
-                key: Env,
-                env: Env,
-                body: E,
-            },
-            Pi {
-                e: E,
-                key: Env,
-                env: Env,
-                body: E,
-            },
-            LetTy {
-                e: E,
-                key: Env,
-                env: Env,
-                val_e: E,
-                body_e: E,
-            },
-            LetVal {
-                e: E,
-                key: Env,
-                env: Env,
-                ty_v: V,
-                body_e: E,
-            },
-            LetBody {
-                e: E,
-                key: Env,
-                ty_v: V,
-                val_v: V,
-            },
-            Proj {
-                e: E,
-                key: Env,
-                name: Name,
-                idx: u32,
-            },
-        }
-
-        let mut stack: Vec<Frame> = Vec::with_capacity(64);
+        use EvalFrame as Frame;
+        // Nested applications append disjoint suffixes. Each expression ID
+        // is overwritten by its result, in head-to-tail evaluation order.
+        // Taking scratch leaves an empty workspace behind on every error.
+        let EvalScratch {
+            mut stack,
+            mut calls,
+        } = std::mem::take(&mut self.h.deep_eval);
         let mut cur_e = root_e;
         let mut cur_env = root_env;
         let mut result: V;
@@ -1063,28 +1078,26 @@ impl<'a> Check<'a> {
                 } else {
                     match node.tag() {
                         TAG_APP => {
-                            let mut exprs = Vec::with_capacity(4);
+                            let start = calls.len();
                             let mut cursor = node;
-                            let head_e = loop {
-                                exprs.push(cursor.b());
+                            loop {
+                                calls.push(cursor.b());
                                 let next_f = cursor.a();
-                                let fnode = self.p.expr(next_f);
-                                if fnode.tag() != TAG_APP {
-                                    break next_f;
+                                cursor = self.p.expr(next_f);
+                                if cursor.tag() != TAG_APP {
+                                    calls.push(next_f);
+                                    break;
                                 }
-                                cursor = fnode;
-                            };
-                            exprs.push(head_e);
-                            let first = exprs.pop().unwrap();
-                            let count = exprs.len() + 1;
+                            }
+                            calls[start..].reverse();
                             stack.push(Frame::App {
                                 e: cur_e,
                                 key,
                                 env: cur_env,
-                                exprs,
-                                vals: Vec::with_capacity(count),
+                                start,
+                                next: start,
                             });
-                            cur_e = first;
+                            cur_e = calls[start];
                             continue 'dispatch;
                         }
                         TAG_LAM => {
@@ -1196,23 +1209,25 @@ impl<'a> Check<'a> {
                         e,
                         key,
                         env,
-                        mut exprs,
-                        mut vals,
+                        start,
+                        next,
                     } => {
-                        vals.push(result);
-                        if let Some(next_e) = exprs.pop() {
+                        calls[next] = result;
+                        let next = next + 1;
+                        if next < calls.len() {
                             stack.push(Frame::App {
                                 e,
                                 key,
                                 env,
-                                exprs,
-                                vals,
+                                start,
+                                next,
                             });
-                            cur_e = next_e;
+                            cur_e = calls[next];
                             cur_env = env;
                             continue 'dispatch;
                         }
-                        let v = self.apps(vals[0], &vals[1..]);
+                        let v = self.apps(calls[start], &calls[start + 1..]);
+                        calls.truncate(start);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
@@ -1280,6 +1295,10 @@ impl<'a> Check<'a> {
                         result = v;
                     }
                 }
+            }
+            debug_assert!(calls.is_empty());
+            if stack.capacity() <= 1024 && calls.capacity() <= 8192 {
+                self.h.deep_eval = EvalScratch { stack, calls };
             }
             return Ok(result);
         }
@@ -3190,5 +3209,99 @@ pub fn check_file_v2(path: &str, config: CheckConfig) -> (KernelOutcome, CheckSt
             (KernelOutcome::Declined(e.detail), CheckStats::default())
         }
         Err(e) => (KernelOutcome::Rejected(e), CheckStats::default()),
+    }
+}
+
+#[cfg(test)]
+mod eval_workspace_tests {
+    use super::*;
+    use crate::arena::intern::ExprInput;
+
+    #[test]
+    fn ancestor_and_single_slot_keys_respect_free_variables() {
+        let mut arena = GlobalArena::new();
+        let b = arena.intern_expr(ExprInput::BVar(3));
+        let single = arena.intern_expr(ExprInput::App {
+            fn_id: b,
+            arg_id: b,
+        });
+        let hi = arena.intern_expr(ExprInput::BVar(17));
+        let high = arena.intern_expr(ExprInput::App {
+            fn_id: hi,
+            arg_id: hi,
+        });
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let mut rows = vec![0];
+        for i in 0..64 {
+            let x = c.v(Val::Small(i));
+            rows.push(c.push(*rows.last().unwrap(), x));
+        }
+        for (i, &env) in rows.iter().enumerate() {
+            for n in 0..=i + 3 {
+                assert_eq!(c.outer(env, n as u32), rows[i.saturating_sub(n)]);
+            }
+        }
+        let mut a = rows[32];
+        let mut b = rows[64];
+        for _ in 0..16 {
+            a = c.push(a, 1);
+            b = c.push(b, 1);
+        }
+        let v = c.eval(single.0, a).unwrap();
+        let writes = c.h.eval.len();
+        assert_eq!(c.eval(single.0, b).unwrap(), v);
+        assert_eq!(c.h.eval.len(), writes);
+        assert!(c.eval(single.0, 0).is_err());
+        assert_ne!(c.eval(high.0, a).unwrap(), c.eval(high.0, b).unwrap());
+    }
+
+    #[test]
+    fn deep_calls_restore_outer_arguments_and_discard_partial_results() {
+        let mut arena = GlobalArena::new();
+        let f = arena.intern_expr(ExprInput::BVar(2));
+        let x = arena.intern_expr(ExprInput::BVar(1));
+        let y = arena.intern_expr(ExprInput::BVar(0));
+        let mut body = x;
+        for _ in 0..180 {
+            let a = arena.intern_expr(ExprInput::App {
+                fn_id: f,
+                arg_id: y,
+            });
+            let b = arena.intern_expr(ExprInput::App {
+                fn_id: a,
+                arg_id: body,
+            });
+            body = arena.intern_expr(ExprInput::App {
+                fn_id: b,
+                arg_id: x,
+            });
+        }
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let p = owned.view(&arena);
+        let ns = SharedNaturals::default();
+        let mut c = Check::new(&p, Primitives::new(&p), &ns);
+        let f = c.v(Val::Small(1));
+        let x = c.v(Val::Small(2));
+        let y = c.v(Val::Small(3));
+        let e = c.push(0, f);
+        let e = c.push(e, x);
+        let e = c.push(e, y);
+        c.budget = 100;
+        assert!(matches!(
+            c.eval_iter(body.0, e),
+            Err(V2Error::BudgetExhausted)
+        ));
+        c.budget = u64::MAX;
+        let mut v = c.eval_iter(body.0, e).unwrap();
+        for _ in 0..180 {
+            assert_eq!(c.head(v), f);
+            let args = c.slice(v);
+            assert_eq!((args.len(), args[0], args[2]), (3, y, x));
+            v = args[1];
+        }
+        assert_eq!(v, x);
     }
 }
