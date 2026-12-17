@@ -51,6 +51,7 @@ const INITIAL_CELL_THRESHOLD: usize = 1 << 17;
 const RAMP_CELL_THRESHOLD: usize = 1 << 20;
 const MAX_GC_GROWTH_STEP: usize = 4 << 20;
 const MAX_LIVE_CELLS: usize = 8_000_000;
+const FULL_FUEL: u64 = 2_000_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
@@ -342,6 +343,11 @@ pub(crate) struct ComputeScratch {
     frames: Vec<Frame>,
     extra_roots: Vec<T>,
     closed: Map<E, T>,
+    // At most eight canonical literals (each at most 4096 UTF-8 bytes).
+    // Relocate with closed roots on normal GC; drop on large collections.
+    string_literals: Map<u32, T>,
+    // Direct-mapped weak references, invalidated before every collection.
+    unary: Vec<(E, T, T)>,
     lengths: Map<T, u32>,
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
@@ -367,6 +373,8 @@ impl Default for ComputeScratch {
             frames: Vec::new(),
             extra_roots: Vec::new(),
             closed: Map::default(),
+            string_literals: Map::default(),
+            unary: Vec::new(),
             lengths: Map::default(),
             val_memo: Map::default(),
             mask_cache: Map::default(),
@@ -384,6 +392,8 @@ impl Default for ComputeScratch {
 impl ComputeScratch {
     fn prepare(&mut self, limit: u32) {
         self.cells.clear();
+        self.unary.clear();
+        self.string_literals.clear();
         self.cells.push(Cell::Empty);
         self.packed.clear();
         self.bigs.clear();
@@ -412,6 +422,8 @@ impl ComputeScratch {
 
     fn reset_and_shrink(&mut self) {
         self.cells.clear();
+        self.unary.clear();
+        self.string_literals.clear();
         if self.cells.capacity() > 131_072 {
             self.cells = Vec::new();
         }
@@ -714,6 +726,7 @@ struct Machine<'a> {
     update: T,
     fuel: u64,
     short_probe: bool,
+    full_scalar: bool,
     string_canonical: bool,
     last: Control,
     max_decl_seen: u32,
@@ -744,8 +757,9 @@ impl<'a> Machine<'a> {
             threshold: INITIAL_CELL_THRESHOLD,
             base: 0,
             update: 0,
-            fuel: if short_probe { 4096 } else { 2_000_000_000 },
+            fuel: if short_probe { 4096 } else { FULL_FUEL },
             short_probe,
+            full_scalar: false,
             string_canonical: false,
             last: Control::Atom(0),
             max_decl_seen: 0,
@@ -777,6 +791,7 @@ impl<'a> Machine<'a> {
             update: 0,
             fuel,
             short_probe: true,
+            full_scalar: false,
             string_canonical: false,
             last: Control::Atom(0),
             max_decl_seen: 0,
@@ -902,6 +917,13 @@ impl<'a> Machine<'a> {
         if !self.string_canonical {
             return None;
         }
+        // Rebuilding the same list on every occurrence defeats sharing of
+        // computations that capture the literal. Cache only validated builds.
+        if self.full_scalar {
+            if let Some(&id) = self.s.string_literals.get(&str_idx) {
+                return Some(id);
+            }
+        }
         let of_list = self.prim.string_of_list;
         let char_of_nat = self.prim.char_of_nat;
         let list_nil = self.prim.list_nil;
@@ -944,7 +966,11 @@ impl<'a> Machine<'a> {
             let fields = Fields::append(&mut self.s.packed, &[list, c_val])?;
             list = self.alloc(Cell::Data(list_cons, fields))?;
         }
-        self.alloc(Cell::App(SYM_TAG | of_list, list))
+        let id = self.alloc(Cell::App(SYM_TAG | of_list, list))?;
+        if self.full_scalar && self.s.string_literals.len() < 8 {
+            self.s.string_literals.insert(str_idx, id);
+        }
+        Some(id)
     }
 
     #[inline(always)]
@@ -3077,9 +3103,51 @@ impl<'a> Machine<'a> {
                     }
                     return self.alloc(Cell::Thunk(e, 0));
                 }
+                // Amortize the table only on long-running closed reductions.
+                if !SYMBOLIC
+                    && self.full_scalar
+                    && self.fuel < FULL_FUEL - 100_000
+                    && uses & HIGH_USE == 0
+                    && uses.is_power_of_two()
+                    && node.tag() == TAG_APP
+                {
+                    return self.unary_thunk(e, env, uses.trailing_zeros());
+                }
                 self.alloc(Cell::Thunk(e, env))
             }
         }
+    }
+
+    // A single set bit (with HIGH_USE excluded) names the entire runtime
+    // environment read by e. Two different slot chains may capture the same
+    // argument. Only share on exact identity after following update aliases.
+    fn unary_thunk(&mut self, e: E, env: T, depth: u32) -> Option<T> {
+        let mut cur = env;
+        for _ in 0..depth {
+            let Some(&Cell::Slot(_, prev)) = self.s.cells.get(cur as usize) else {
+                return self.alloc(Cell::Thunk(e, env));
+            };
+            cur = prev;
+        }
+        let Some(&Cell::Slot(arg, _)) = self.s.cells.get(cur as usize) else {
+            return self.alloc(Cell::Thunk(e, env));
+        };
+        let arg = self.deref(arg);
+        if arg == 0 {
+            return self.alloc(Cell::Thunk(e, env));
+        }
+        const BITS: u32 = 13;
+        let pos = (super::index::mix(e, arg) >> (u32::BITS - BITS)) as usize;
+        if self.s.unary.is_empty() {
+            self.s.unary.resize(1 << BITS, (0, 0, 0));
+        }
+        let (prior, slot, id) = self.s.unary[pos];
+        if e == prior && arg == slot && id != 0 {
+            return Some(id);
+        }
+        let t = self.alloc(Cell::Thunk(e, env))?;
+        self.s.unary[pos] = (e, arg, t);
+        Some(t)
     }
 
     /// Copying garbage collector with uses-mask lexical environment trimming:
@@ -3087,6 +3155,7 @@ impl<'a> Machine<'a> {
     /// `update`, and (on non-bigint GC) `closed`.
     #[cold]
     fn gc(&mut self, ctrl: Control) -> Option<Control> {
+        self.s.unary.clear();
         self.s.lengths.clear();
         self.sparse_factors.invalidate();
         let big_gc = self.big_bytes >= self.byte_target;
@@ -3160,8 +3229,14 @@ impl<'a> Machine<'a> {
         }
         if big_gc {
             self.s.closed.clear();
+            self.s.string_literals.clear();
         } else {
-            for t in self.s.closed.values_mut() {
+            for t in self
+                .s
+                .closed
+                .values_mut()
+                .chain(self.s.string_literals.values_mut())
+            {
                 *t = gc.evacuate(*t)?;
             }
         }
@@ -4558,6 +4633,7 @@ impl Check<'_> {
                 short_probe,
             );
             machine.string_canonical = string_canonical;
+            machine.full_scalar = !short_probe;
             // Only full, closed scalar evaluation needs long constructor chains.
             // Short probes and disjointness keep their original depth bound.
             let depth_limit = if short_probe {
@@ -4828,6 +4904,54 @@ mod tests {
     use crate::nat::Primitives;
     use crate::source::OwnedProgram;
     use crate::CheckPolicy;
+
+    #[test]
+    fn unary_sharing_requires_exact_capture_and_current_heap() {
+        use crate::arena::intern::ExprInput;
+        let mut a = GlobalArena::new();
+        let x = a.intern_expr(ExprInput::BVar(1));
+        let y = a.intern_expr(ExprInput::BVar(0));
+        let z = a.intern_expr(ExprInput::BVar(24));
+        let mut app = |arg_id| a.intern_expr(ExprInput::App { fn_id: x, arg_id }).0;
+        let e = app(x);
+        let multi = app(y);
+        let high = app(z);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(&view, &prim, &nats, 0, &mut scratch, false);
+        let arg = NUM_TAG | 7;
+        let outer = m.alloc(Cell::Slot(arg, 0)).unwrap();
+        let first = m.alloc(Cell::Slot(NUM_TAG | 8, outer)).unwrap();
+        let alias = m.alloc(Cell::Alias(arg)).unwrap();
+        let other = m.alloc(Cell::Slot(alias, 0)).unwrap();
+        let second = m.alloc(Cell::Slot(NUM_TAG | 9, other)).unwrap();
+        m.full_scalar = true;
+        m.make_thunk::<false>(e, first).unwrap();
+        assert!(m.s.unary.is_empty());
+        m.fuel /= 2;
+        for expr in [multi, high] {
+            m.make_thunk::<false>(expr, first).unwrap();
+            assert!(m.s.unary.is_empty());
+        }
+        let t = m.make_thunk::<false>(e, first).unwrap();
+        assert_eq!(m.make_thunk::<false>(e, second), Some(t));
+        assert_ne!(m.make_thunk::<true>(e, first).unwrap(), t);
+        // Force a hash collision without relying on the specific hash function.
+        m.s.unary.fill((e, arg, t));
+        let changed = m.alloc(Cell::Slot(NUM_TAG | 10, 0)).unwrap();
+        let third = m.alloc(Cell::Slot(NUM_TAG | 8, changed)).unwrap();
+        assert_ne!(m.make_thunk::<false>(e, third).unwrap(), t);
+        m.s.string_literals.insert(1, other);
+        m.gc(Control::Atom(arg)).unwrap();
+        assert!(m.s.unary.is_empty());
+        let id = m.s.string_literals[&1];
+        assert!(matches!(m.s.cells[id as usize], Cell::Slot(_, 0)));
+        m.s.prepare(0);
+        assert!(m.s.string_literals.is_empty());
+    }
 
     #[test]
     fn shared_naturals_retains_base_entries() {
