@@ -571,6 +571,7 @@ pub(crate) struct Check<'a> {
     pub(crate) depth: u32,
     pub(crate) steps: u64,
     pub(crate) budget: u64,
+    pub(crate) in_speculate: bool,
     pub(crate) transparency: TransparencyMode,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
@@ -606,6 +607,7 @@ impl<'a> Check<'a> {
             depth: 0,
             steps: 0,
             budget: u64::MAX,
+            in_speculate: false,
             transparency: TransparencyMode::All,
             fvar_vals: None,
         }
@@ -1044,7 +1046,7 @@ impl<'a> Check<'a> {
         }
         self.check_heap_capacity()?;
         if self.depth >= MAX_NATIVE_OS_DEPTH {
-            if self.budget != u64::MAX {
+            if self.in_speculate {
                 return Err(V2Error::BudgetExhausted);
             }
             return Err(V2Error::declined("checker recursion depth limit"));
@@ -1076,16 +1078,33 @@ impl<'a> Check<'a> {
     }
 
     /// Error returned when an iterative driver reaches `MAX_SEMANTIC_DEPTH`.
-    /// Under a speculative budget (`self.budget != u64::MAX`), cleanly aborts speculation
+    /// Under a speculative trial (`self.in_speculate`), cleanly aborts speculation
     /// via `BudgetExhausted` instead of declining the enclosing declaration.
     #[cold]
     #[inline(never)]
     pub(crate) fn semantic_depth_exceeded(&self) -> V2Error {
-        if self.budget != u64::MAX {
+        if self.in_speculate {
             V2Error::BudgetExhausted
         } else {
             V2Error::declined("checker recursion depth limit")
         }
+    }
+
+    /// Charge one step against `self.budget` and periodically enforce heap capacity.
+    #[inline(always)]
+    pub(crate) fn tick_step(&mut self) -> R<()> {
+        self.steps += 1;
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
+        self.check_heap_capacity()
+    }
+
+    /// Whether enough step budget remains to cover `compute.rs`'s isolated,
+    /// uncharged `Machine` fuel cap (`2_000_000_000` in `Machine::new`).
+    #[inline(always)]
+    pub(crate) fn has_compute_budget(&self) -> bool {
+        self.budget.saturating_sub(self.steps) >= 2_000_000_000
     }
 
     #[inline(always)]
@@ -2172,6 +2191,7 @@ impl<'a> Check<'a> {
         self.steps = 0;
         self.depth = 0;
         self.budget = u64::MAX;
+        self.in_speculate = false;
         self.limit = g.first;
         self.allow_partials = false;
         let res = match first_decl.kind {
@@ -2196,6 +2216,7 @@ impl<'a> Check<'a> {
         self.steps = 0;
         self.depth = 0;
         self.budget = u64::MAX;
+        self.in_speculate = false;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_type_only(d) {
@@ -2210,6 +2231,7 @@ impl<'a> Check<'a> {
         self.steps = 0;
         self.depth = 0;
         self.budget = u64::MAX;
+        self.in_speculate = false;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = true;
         if let Err(err) = self.declaration_body_only(d) {
@@ -2224,6 +2246,7 @@ impl<'a> Check<'a> {
         self.steps = 0;
         self.depth = 0;
         self.budget = u64::MAX;
+        self.in_speculate = false;
         self.limit = self.p.decls.len() as u32;
         self.allow_partials = false;
         if let Err(err) = self.declaration(d) {
@@ -5137,6 +5160,7 @@ impl<'a> V2Transaction<'a> {
         checker.steps = 0;
         checker.depth = 0;
         checker.budget = self.step_budget;
+        checker.in_speculate = false;
 
         let mut cached_ctx = self.query_cache.local_ctx.take();
         let res = match checker.sync_local_ctx(ctx, level_params, params_list, &mut cached_ctx) {
@@ -5808,6 +5832,7 @@ pub mod audit_support {
             self.c.steps = 0;
             self.c.depth = 0;
             self.c.budget = u64::MAX;
+            self.c.in_speculate = false;
             self.c.whnf(v.0).map(AuditVal).map_err(|e| {
                 KernelError::new(
                     "BUILTINS_PIN_ERROR",
@@ -5821,6 +5846,7 @@ pub mod audit_support {
             self.c.steps = 0;
             self.c.depth = 0;
             self.c.budget = u64::MAX;
+            self.c.in_speculate = false;
             self.c.known_type(v.0).map(AuditVal).map_err(|e| {
                 KernelError::new(
                     "BUILTINS_PIN_ERROR",
@@ -5834,6 +5860,7 @@ pub mod audit_support {
             self.c.steps = 0;
             self.c.depth = 0;
             self.c.budget = u64::MAX;
+            self.c.in_speculate = false;
             self.c.prop(ty.0).unwrap_or(false)
         }
 
@@ -5842,6 +5869,7 @@ pub mod audit_support {
             self.c.steps = 0;
             self.c.depth = 0;
             self.c.budget = u64::MAX;
+            self.c.in_speculate = false;
             self.c.eq(lhs.0, rhs.0).unwrap_or(false)
         }
 
