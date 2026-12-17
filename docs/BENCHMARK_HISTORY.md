@@ -1,7 +1,61 @@
-# `fast-lean-kernel` Benchmark History (SSOT Ledger)
+# `Sieve` (formerly `fast-lean-kernel`) Benchmark History (SSOT Ledger)
 
-> Canonical data source: `bench_data/history.jsonl`. Every entry is measured on real hardware with `bad.UNSOUND_FALSE_ACCEPT == 0`.
-> Cross-machine rows (e.g., `48c-linux-x86_64` / `48c-xeon-5118-linux-x86_64` vs `32c-sa5-8xlarge64-linux-x86_64`) reflect different single-core IPC and clock rates and must **never** be compared directly as code deltas; use the same-machine A/B section below for true code comparisons.
+> **Canonical data source**: `bench_data/history.jsonl` and `bench_data/baselines/*.json`.  
+> **Evidence-gap notice (`2026-12-17`)**: `bench_data/` currently ends at **v1 `174fbb2` (`2026-12-09`)**. The v2 `.olean` table below (`583bdca`–`c0d8b88`) is recorded in Markdown only and has **not** yet been landed as structured JSON baselines (tracked by `IND-101`–`IND-103` in [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)).  
+> **Terminology & comparability**: Never compare cross-machine rows directly, never compare **`.olean` `-j 16` wall time** against **Arena NDJSON `-j 4` virtual CPU time (`instructions:u / 6e9`)**, and distinguish **`leanchecker`** (official C++ checker) from **`leck-kernel`** ([`Goldbach-Proofs/leck`](https://github.com/Goldbach-Proofs/leck), independent Rust checker). Historical tables below preserve their original labels.
+
+---
+
+## Live Official `arena.lean-lang.org` Snapshot (`2026-12-17`, upstream `checkers/sieve.yaml`)
+
+Upstream `leanprover/lean-kernel-arena` registers this repository as **`sieve`** (PR `#443` / `#448`), currently still pinned at **v1 `41d90a1e8789f1fe0aa4ec28b46d4fc12b4d62ec` (`2026-12-10`, `-j 4`, `--strict-arena`)**:
+
+- **Overall verdict**: `bad` **`98/0/0`** (`0` unsound), `good` **`145 ✅ / 1 ❌ / 4 🚫`**, `🤷` **`28 ✅ / 2 ⌛`** (`eta-struct-major-no-whnf`, `eta-struct-major-and-no-whnf` timed out).
+- **5 failing/incomplete large `good` cases** (mandatory verification targets for v2 in `IND-102` before bumping upstream `checkers/sieve.yaml`):
+  - `navier-stokes-euler`: `✋` **false reject**
+  - `cedar`: `💥` **crash / OOM**
+  - `mathlib`: `💥` **crash / OOM**
+  - `con-leche`: `⌛` **timeout**
+  - `cslib`: `⌛` **timeout**
+- **Selected passing cases (`sieve @ 41d90a1`, virtual time `instructions / 6e9`)**:
+  - `init`: `31.5s` (`188.8G`) | `std`: `82.1s` (`492.9G`) | `reachability`: `11.4s` (`68.6G`)
+  - `grind-field-kernel-cancel`: `4.99s` (`30.0G`) | `magma-list-deep-n36`: `2.08s` (`12.5G`) | `magma-list-pair-n21`: `2.89s` (`17.4G`)
+  - `magma-string-n4`: `1.64s` (`9.9G`) | `magma-string-pair-n9`: `2.78s` (`16.7G`) | `shared-subterm`: `6.33 ms` (`38.0M`)
+
+### Upstream Leaderboard Reference (`mathlib` 6.33 GB NDJSON, `2026-12-17`)
+
+| Checker | Language / Threads | `mathlib` Virtual Time (Instructions) | `mathlib` Wall Time | Peak Memory | `init` Virtual |
+| :--- | :---: | ---: | ---: | ---: | ---: |
+| `lean-jl` (#1) | Julia | `48.8s` (`292.7G`) | — | `11.4 GB` | `2.68s` |
+| `leck-kernel` (#2) | Rust / `-j 4` | `51.2s` (`307.3G`) | `24.0s` | `1.6 GB` | `2.82s` |
+| `alien` (#3) | Common Lisp | `52.3s` (`314.0G`) | — | `14.4 GB` | `2.61s` |
+| `nano-lean` (#4) | Rust / `-j 4` | `53.6s` (`321.3G`) | — | `5.4 GB` | `3.19s` |
+| `rpylean` (#5) | RPython | `65.9s` (`395.6G`) | `16.8s` | `1.9 GB` | `3.74s` |
+| `slean` (#6) | Rust / `-j 4` | `70.6s` (`423.9G`) | — | `4.6 GB` | `3.71s` |
+| `gruszka` (#7) | Rust / `-j 4` | `74.9s` (`449.6G`) | `25.8s` | `1.8 GB` | `4.01s` |
+| `official` (`v4.35.0`) | C++ / 1T | `33.5 min` (`12.1T`) | — | `9.9 GB` | `66.9s` |
+| **`sieve` (`41d90a1`, v1)** | Rust / `-j 4` | `💥` (crash/OOM) | — | — | `31.5s` |
+
+---
+
+## v2 Unified-Val `.olean` Ledger (`48c-goldbach-ci-xupt`, Lean 4.36.0, 2026-12-16)
+
+> **Caveat**: Binary `.olean` format at `-j 16` (default `OleanLibrary` policy; skips `unsafe` declarations and includes no NDJSON parsing). **Not** directly comparable to the Arena NDJSON virtual-time table above. No JSON artifact is archived in `bench_data/` yet (`IND-101`–`IND-103`). Note also that `2026-12-17` static audit identified `IND-001`–`IND-004` P0 bugs in this revision range; re-measure after Phase 0.
+
+Same-machine progression on `goldbach-ci-xupt` (48C / 251 GiB Linux x86_64, `rustc 1.100.1`, Lean 4.36.0 `.olean` corpus, all `ACCEPTED`, Guard-Mutation `63/63 KILLED`, Arena-238 `238/238 PASS`):
+
+| Workload | B0 (`583bdca`) | B1 (`883217f`) | B2.1 (`a9f1b30`) | B3.1 (`c0d8b88`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `Init` eager `-j 4` | `2.14s / 685 MiB` | `1.95s` | `2.00s / 582 MiB` | **`1.87s / 552 MiB`** |
+| `Init` eager `-j 16` | `0.99s / 1,421 MiB` | `0.91s` | `0.87s / 1,443 MiB` | **`0.86s / 1,391 MiB`** |
+| `Batteries` eager `-j 16` (`#310`) | `1.44s / 1,653 MiB` | — | `1.37s / 1,603 MiB` | **`1.37s / 1,523 MiB`** |
+| `Mathlib` eager `-j 16` (11,125 mods) | `14.04s / 6,284 MiB` | `13.25s / 6,239 MiB` | `11.76s / 5,153 MiB` | **`11.94s / 5,135 MiB`** (`user 141.0s`) |
+| `Mathlib --lazy-proofs -j 16` | `88.47s / 3,242 MiB` | — | `40.22s / 3,368 MiB` | **`41.93s / 3,143 MiB`** (`2.1×` vs B0) |
+| `Goldbach Main` eager `-j 16` (11,928 mods) | `23.98s / 10,277 MiB` | `22.65s / 10,166 MiB` | `20.73s / 7,016 MiB` | **`21.12s / 7,021 MiB`** (`-3.26 GiB`) |
+| `Goldbach Main --lazy-proofs -j 16` | `107.4s` (B2) | — | `59.83s / 3,502 MiB` | **`61.43s / 3,514 MiB`** (`3.0×` lower RSS) |
+| `Mathlib .flksnap` (922 MB) SAVE / LOAD / VERIFY | ~6–9 GiB OOM | — | **`45.1s / 3,167 MiB`** / **`4.91s / 1,693 MiB`** / **`7.61s / 1,707 MiB`** | — |
+
+---
 
 ## Arena 238 & `.olean.private` Milestone Ledger
 

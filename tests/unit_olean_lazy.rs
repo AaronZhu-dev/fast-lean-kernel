@@ -6,7 +6,9 @@
 use fast_lean_kernel::{
     arena::intern::GlobalArena,
     kernel::{
-        decl::{check_arena_with_config, topo_sort_olean_arena, CheckConfig, StreamingOleanSession},
+        decl::{
+            check_arena_with_config, topo_sort_olean_arena, CheckConfig, StreamingOleanSession,
+        },
         CheckPolicy,
     },
     parse::{
@@ -435,7 +437,12 @@ fn lazy_hook_error_propagates_and_still_rolls_back_cleanly() {
         &["BadWave"],
         &LazyLoadOptions::default(),
         1,
-        |_arena, _ctx| Err(fast_lean_kernel::types::KernelError::new("TEST_FAIL", "injected")),
+        |_arena, _ctx| {
+            Err(fast_lean_kernel::types::KernelError::new(
+                "TEST_FAIL",
+                "injected",
+            ))
+        },
     )
     .expect_err("hook error must abort lazy load");
     assert_eq!(err.code, "TEST_FAIL");
@@ -513,7 +520,10 @@ fn streaming_session_multi_wave_valid_proofs_and_out_of_order_decls_accepted() {
     assert_eq!(session.stats().safe_checked, arena.num_decls());
     assert_eq!(summary.theorems_verified_and_stripped, 10);
     assert!(summary.total_exprs_reclaimed > 0);
-    assert!(arena.decls.iter().all(|d| !matches!(d, Decl::Theorem { .. })));
+    assert!(arena
+        .decls
+        .iter()
+        .all(|d| !matches!(d, Decl::Theorem { .. })));
 }
 
 #[test]
@@ -625,7 +635,10 @@ fn streaming_session_rejects_ill_typed_theorem_proof_in_wave_k() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("REJECTED"), "stderr={stderr}");
     assert!(stdout.contains("\"ok\": false"), "stdout={stdout}");
-    assert!(stdout.contains("\"outcome\": \"rejected\""), "stdout={stdout}");
+    assert!(
+        stdout.contains("\"outcome\": \"rejected\""),
+        "stdout={stdout}"
+    );
 }
 
 #[test]
@@ -1579,7 +1592,10 @@ fn two_phase_streaming_rejects_cyclic_theorems_and_non_prop_theorem() {
     assert_eq!(session.waves_verified(), 2);
     assert_eq!(summary.theorems_verified_and_stripped, 6);
     assert!(summary.total_exprs_reclaimed > 0);
-    assert!(arena.decls.iter().all(|d| !matches!(d, Decl::Theorem { .. })));
+    assert!(arena
+        .decls
+        .iter()
+        .all(|d| !matches!(d, Decl::Theorem { .. })));
 }
 
 #[test]
@@ -1700,12 +1716,8 @@ fn duplicate_theorem_distinct_proof_body_rejected_order_independently_same_and_c
                 ..CheckConfig::default()
             });
             let mut captured_single: Option<KernelOutcome> = None;
-            let res_single = load_closure_lazy_with_hook(
-                &search,
-                &["ModSecond"],
-                &opts,
-                2,
-                |a, ctx| {
+            let res_single =
+                load_closure_lazy_with_hook(&search, &["ModSecond"], &opts, 2, |a, ctx| {
                     let out = single_session.verify_wave_with_extras(
                         a,
                         ctx.wave_decl_start,
@@ -1717,8 +1729,7 @@ fn duplicate_theorem_distinct_proof_body_rejected_order_independently_same_and_c
                         return Err(KernelError::new("WAVE_REJECTED", "wave rejected"));
                     }
                     Ok(())
-                },
-            );
+                });
             assert!(
                 res_single.is_err(),
                 "single-phase ({order_label}, {wave_label}) must reject ill-typed duplicate theorem"
@@ -1888,7 +1899,8 @@ fn duplicate_theorem_reexport_axiom_audit_catches_cross_wave_disallowed_axiom() 
     );
     let stdout_rej = String::from_utf8_lossy(&out_reject.stdout);
     assert!(
-        stdout_rej.contains("\"DISALLOWED_AXIOM\"") || stdout_rej.contains("\"disallowed_axioms\": [\"EvilAx\"]"),
+        stdout_rej.contains("\"DISALLOWED_AXIOM\"")
+            || stdout_rej.contains("\"disallowed_axioms\": [\"EvilAx\"]"),
         "expected EvilAx disallowed in JSON, got {stdout_rej}"
     );
     assert!(
@@ -1966,35 +1978,32 @@ fn cross_wave_axiom_upgrade_and_extra_theorem_cycles_through_stripped_proofs_rej
             ..CheckConfig::default()
         });
         let mut captured_tp: Option<KernelOutcome> = None;
-        let res_tp = load_closure_lazy_with_two_phase_hooks(
-            &search,
-            &["W1"],
-            &opts,
-            2,
-            |a, stage| match stage {
-                LazyWaveStage::Durable(dctx) => {
-                    let out = two_phase.verify_wave_durable(a, dctx.wave_decl_start);
-                    if !matches!(out, KernelOutcome::Accepted) {
-                        captured_tp = Some(out);
-                        return Err(KernelError::new("WAVE_REJECTED", "durable rejected"));
+        let res_tp =
+            load_closure_lazy_with_two_phase_hooks(&search, &["W1"], &opts, 2, |a, stage| {
+                match stage {
+                    LazyWaveStage::Durable(dctx) => {
+                        let out = two_phase.verify_wave_durable(a, dctx.wave_decl_start);
+                        if !matches!(out, KernelOutcome::Accepted) {
+                            captured_tp = Some(out);
+                            return Err(KernelError::new("WAVE_REJECTED", "durable rejected"));
+                        }
+                        Ok(())
                     }
-                    Ok(())
-                }
-                LazyWaveStage::Theorems(tctx) => {
-                    let out = two_phase.verify_wave_theorems_with_extras(
-                        a,
-                        tctx.wave_decl_start,
-                        tctx.materialized_theorem_slots,
-                        tctx.extra_theorems,
-                    );
-                    if !matches!(out, KernelOutcome::Accepted) {
-                        captured_tp = Some(out);
-                        return Err(KernelError::new("WAVE_REJECTED", "theorem rejected"));
+                    LazyWaveStage::Theorems(tctx) => {
+                        let out = two_phase.verify_wave_theorems_with_extras(
+                            a,
+                            tctx.wave_decl_start,
+                            tctx.materialized_theorem_slots,
+                            tctx.extra_theorems,
+                        );
+                        if !matches!(out, KernelOutcome::Accepted) {
+                            captured_tp = Some(out);
+                            return Err(KernelError::new("WAVE_REJECTED", "theorem rejected"));
+                        }
+                        Ok(())
                     }
-                    Ok(())
                 }
-            },
-        );
+            });
         assert!(res_tp.is_err(), "{label}: two-phase must reject cycle");
         assert!(
             matches!(captured_tp, Some(KernelOutcome::Rejected(ref e)) if e.code == "CYCLIC_DECL"),
@@ -2697,7 +2706,12 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
 
         // Phase B materialization helper values:
         let self_app = a.intern_app(b0, b0);
-        let half_omega = a.intern_lam(NameId::ANONYMOUS, false_ind_c, self_app, BinderInfo::Default);
+        let half_omega = a.intern_lam(
+            NameId::ANONYMOUS,
+            false_ind_c,
+            self_app,
+            BinderInfo::Default,
+        );
         let omega = a.intern_app(half_omega, half_omega);
         let t1_val = if valid_positive_control {
             p_ax_c
@@ -2727,7 +2741,8 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
     for via_def in [false, true] {
         for threads in [1usize, 4] {
             for reversed in [true, false] {
-                let (mut arena, slot_t1, slot_t2, t1_thm, t2_thm) = build_wave_arena(via_def, false);
+                let (mut arena, slot_t1, slot_t2, t1_thm, t2_thm) =
+                    build_wave_arena(via_def, false);
                 let mut session = StreamingOleanSession::new(CheckConfig {
                     num_threads: threads,
                     policy: CheckPolicy::OleanLibrary,
@@ -2855,8 +2870,7 @@ fn issue267_two_phase_wave_omega_theorem_with_dependent_sibling_rejects_without_
             ));
             arena.decls[slot_t1] = t1_thm;
             arena.decls[slot_t2] = t2_thm;
-            let out =
-                session.verify_wave_theorems_with_extras(&arena, 0, &[slot_t2, slot_t1], &[]);
+            let out = session.verify_wave_theorems_with_extras(&arena, 0, &[slot_t2, slot_t1], &[]);
             assert!(
                 matches!(out, KernelOutcome::Accepted),
                 "valid intra-wave theorem chain must accept (via_def={via_def}, threads={threads}), got {out:?}"
@@ -3006,11 +3020,19 @@ fn read_rss_mib() -> (f64, f64) {
     if let Ok(text) = fs::read_to_string("/proc/self/status") {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("VmRSS:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
                     rss = kb / 1024.0;
                 }
             } else if let Some(rest) = line.strip_prefix("VmHWM:") {
-                if let Some(kb) = rest.split_whitespace().next().and_then(|s| s.parse::<f64>().ok()) {
+                if let Some(kb) = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|s| s.parse::<f64>().ok())
+                {
                     hwm = kb / 1024.0;
                 }
             }
@@ -3034,9 +3056,13 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
     let search = OleanSearchPath::new(vec![lib_dir]);
     match mode.as_str() {
         "eager" => {
-            let (mut arena, sum) =
-                load_module_closure_with_private(&search, &[module.as_str()], LoadOptions::default(), 8)
-                    .expect("eager closure load");
+            let (mut arena, sum) = load_module_closure_with_private(
+                &search,
+                &[module.as_str()],
+                LoadOptions::default(),
+                8,
+            )
+            .expect("eager closure load");
             let (rss_load, hwm_load) = read_rss_mib();
             let mut check_s = 0.0;
             if verify_stripped {
@@ -3051,7 +3077,10 @@ fn bench_real_corpus_lazy_reclaim_and_stripped_soundness() {
                     },
                 );
                 check_s = t0.elapsed().as_secs_f64();
-                assert!(matches!(out, KernelOutcome::Accepted), "eager check failed: {out:?}");
+                assert!(
+                    matches!(out, KernelOutcome::Accepted),
+                    "eager check failed: {out:?}"
+                );
             }
             let (rss_end, hwm_end) = read_rss_mib();
             println!(
@@ -3286,7 +3315,12 @@ fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness(
         let b_m_t = a.intern_app(b3, b0);
         let b_rec_ty = mk_pi(
             &mut a,
-            &[(nx, b_mot_ty), (nx, b_m_true), (nx, b_m_false), (nx, bool_c)],
+            &[
+                (nx, b_mot_ty),
+                (nx, b_m_true),
+                (nx, b_m_false),
+                (nx, bool_c),
+            ],
             b_m_t,
         );
         let b_rhs_true = mk_lam(
@@ -3562,12 +3596,7 @@ fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness(
         );
         let eq_rhs = mk_lam(
             &mut a,
-            &[
-                (nx, sort_u),
-                (nx, b0),
-                (nx, eq_mot_ty),
-                (nx, eq_minor_ty),
-            ],
+            &[(nx, sort_u), (nx, b0), (nx, eq_mot_ty), (nx, eq_minor_ty)],
             b0,
         );
         a.push_inductive_block(
@@ -3713,12 +3742,18 @@ fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness(
     };
     let mut session = StreamingOleanSession::new(cfg);
     let out0 = session.verify_wave(&a, 0, &[]);
-    assert!(matches!(out0, KernelOutcome::Accepted), "wave0 failed: {out0:?}");
+    assert!(
+        matches!(out0, KernelOutcome::Accepted),
+        "wave0 failed: {out0:?}"
+    );
 
     let w1_start = a.num_decls();
     make_valid_wave1(&mut a, &ids);
     let out1 = session.verify_wave(&a, w1_start, &[]);
-    assert!(matches!(out1, KernelOutcome::Accepted), "wave1 failed: {out1:?}");
+    assert!(
+        matches!(out1, KernelOutcome::Accepted),
+        "wave1 failed: {out1:?}"
+    );
 
     // Negative soundness checks in Wave 2 on fresh streaming sessions seeded with Wave 0+1:
     // forged `Bool.true = Bool.false`, `Nat.zero = Nat.succ Nat.zero`, and
@@ -3726,10 +3761,16 @@ fn p0_1_streaming_session_multi_wave_persisted_inductive_result_level_soundness(
     for forge_kind in 0..3 {
         let (mut fa, fids) = build_wave0_arena();
         let mut f_sess = StreamingOleanSession::new(cfg);
-        assert!(matches!(f_sess.verify_wave(&fa, 0, &[]), KernelOutcome::Accepted));
+        assert!(matches!(
+            f_sess.verify_wave(&fa, 0, &[]),
+            KernelOutcome::Accepted
+        ));
         let f_w1 = fa.num_decls();
         make_valid_wave1(&mut fa, &fids);
-        assert!(matches!(f_sess.verify_wave(&fa, f_w1, &[]), KernelOutcome::Accepted));
+        assert!(matches!(
+            f_sess.verify_wave(&fa, f_w1, &[]),
+            KernelOutcome::Accepted
+        ));
 
         let f_w2 = fa.num_decls();
         let l1 = fa.intern_level(LevelNode::Succ(LevelId::ZERO));
@@ -3844,12 +3885,12 @@ fn phase2_lazy_one_wave_prefetch_and_uninterned_rollback_parity() {
     assert_eq!(s_no_pf.waves, 4);
     assert_eq!(s_pf.waves, 4);
     assert_eq!(s_no_pf.total_decls, s_pf.total_decls);
-    assert_eq!(s_no_pf.theorems_verified_and_stripped, s_pf.theorems_verified_and_stripped);
+    assert_eq!(
+        s_no_pf.theorems_verified_and_stripped,
+        s_pf.theorems_verified_and_stripped
+    );
     assert_eq!(s_no_pf.retained_expr_nodes, s_pf.retained_expr_nodes);
     assert_eq!(s_no_pf.total_exprs_reclaimed, s_pf.total_exprs_reclaimed);
     assert_eq!(a_no_pf.num_decls(), a_pf.num_decls());
     assert_eq!(a_no_pf.num_exprs(), a_pf.num_exprs());
 }
-
-
-

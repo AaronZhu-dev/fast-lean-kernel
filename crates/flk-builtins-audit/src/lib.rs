@@ -19,29 +19,23 @@
 //!    Never falls back to unverified stuck `Acc.rec`/`WellFounded.fix` heads or finite concrete
 //!    lookup-table probes.
 
+#![forbid(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use std::borrow::Cow;
-
-use crate::arena::intern::{GlobalArena, WellKnownNames};
-use crate::types::{
+use flk_ir::arena::intern::GlobalArena;
+use flk_ir::types::{
     Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, LevelId, LevelNode, NameId,
-    NameNode, QuotKind, ReducibilityHints,
+    NameNode, QuotKind,
 };
-
-use super::compute::SharedNaturals;
-use super::level::{Levels, U};
-use super::nat::{NatOp, Primitives};
-use super::source::{
-    CtorEntry, DeclEntry, DeclKind, IndEntry, Lists, OwnedProgram, ProgramView, RecEntry,
-    RecRuleEntry, SrcExpr, E, NAT_COLD_BIG, NAT_INLINE_U32, NAT_TABLE_U64, TAG_APP, TAG_BVAR,
-    TAG_CONST, TAG_FVAR, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI, TAG_PROJ, TAG_SORT, TAG_STR,
+use flk_kernel::audit_support::{
+    format_name, AuditEval, AuditProgram, AuditScope as Scope, AuditVal as V, Levels, NatOp, U,
 };
-use super::{Check, Scope, Val, ABS, V};
 
 /// Formats an interned `NameId` as a dotted string (cycle-guarded).
 fn name_to_string(arena: &GlobalArena, name: NameId) -> String {
-    super::readback::format_name(arena, name)
+    format_name(arena, name)
 }
 
 /// Returns `true` iff `name` is an exact `NameNode::Str` chain matching `path` rooted at `Anonymous`.
@@ -352,8 +346,9 @@ impl BuiltinsPinWatchlist {
                     }
                     ExprTag::Proj => {
                         let sname = NameId(hot.a);
-                        if watched_names.insert(sname) {
-                            if let Some(sdid) = arena.get_decl_id(sname) {
+                        watched_names.insert(sname);
+                        if let Some(sdid) = arena.get_decl_id(sname) {
+                            if !seen_decls.contains(&sdid) {
                                 decl_stack.push(sdid);
                             }
                         }
@@ -369,7 +364,11 @@ impl BuiltinsPinWatchlist {
                         expr_stack.push(ExprId(hot.c));
                     }
                     ExprTag::MData => expr_stack.push(ExprId(hot.a)),
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
+                    ExprTag::BVar
+                    | ExprTag::Sort
+                    | ExprTag::LitNat
+                    | ExprTag::LitStr
+                    | ExprTag::FVar => {}
                 }
             }
         }
@@ -444,6 +443,11 @@ fn push_decl_exprs_and_names(
             expr_stack.push(ind.ty);
             for &n in ind.all.iter().chain(ind.ctors.iter()) {
                 enqueue_name(n);
+            }
+            for &n in ind.all.iter() {
+                if let Some(rec_n) = arena.lookup_name_str(n, "rec") {
+                    enqueue_name(rec_n);
+                }
             }
         }
         Decl::Constructor(c) => {
@@ -615,7 +619,7 @@ fn level_is_zero(pool: &mut LevelPool<'_>, l: LevelId) -> bool {
     let Some(u) = pool.eval_level(l) else {
         return false;
     };
-    pool.levels.eq(u, 0).unwrap_or(false)
+    pool.levels.is_eq(u, 0).unwrap_or(false)
 }
 
 fn level_is_one(pool: &mut LevelPool<'_>, l: LevelId) -> bool {
@@ -623,7 +627,7 @@ fn level_is_one(pool: &mut LevelPool<'_>, l: LevelId) -> bool {
         return false;
     };
     let one = pool.levels.succ(0);
-    pool.levels.eq(u, one).unwrap_or(false)
+    pool.levels.is_eq(u, one).unwrap_or(false)
 }
 
 fn level_is_param(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> bool {
@@ -631,7 +635,7 @@ fn level_is_param(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> bool {
         return false;
     };
     let p = pool.levels.param(param.0);
-    pool.levels.eq(u, p).unwrap_or(false)
+    pool.levels.is_eq(u, p).unwrap_or(false)
 }
 
 fn level_is_param_succ(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> bool {
@@ -640,7 +644,7 @@ fn level_is_param_succ(pool: &mut LevelPool<'_>, l: LevelId, param: NameId) -> b
     };
     let p = pool.levels.param(param.0);
     let p1 = pool.levels.succ(p);
-    pool.levels.eq(u, p1).unwrap_or(false)
+    pool.levels.is_eq(u, p1).unwrap_or(false)
 }
 
 fn is_sort_zero(arena: &GlobalArena, pool: &mut LevelPool<'_>, e: ExprId) -> bool {
@@ -1311,7 +1315,9 @@ fn check_eq_and_quot_family(
         || eq_ind.ctors.len() != 1
         || !name_matches_str_path(arena, eq_ind.ctors[0], &["Eq", "refl"])
     {
-        return Err(pin_err("`Eq` inductive metadata does not match canonical Eq"));
+        return Err(pin_err(
+            "`Eq` inductive metadata does not match canonical Eq",
+        ));
     }
     let (_, _, refl_d) = idx.require_path(arena, &["Eq", "refl"], "Eq")?;
     let Decl::Constructor(refl_info) = refl_d else {
@@ -1328,64 +1334,52 @@ fn check_eq_and_quot_family(
         ));
     }
 
-    let pin_prog = PinProgram::from_arena(arena);
-    let view = pin_prog.view(arena);
-    let mut prim = Primitives::new(&view);
-    prim.ops.clear();
-    let naturals = SharedNaturals::default();
-    let mut checker = Check::new(&view, prim, &naturals);
-    checker.limit = u32::MAX;
-    checker.allow_partials = false;
-    checker
-        .quotient_eq()
-        .map_err(|e| pin_err(format!("`Eq` failed pin check: {:?}", e.into_outcome())))?;
+    let pin_prog = PinProgram::from_arena(arena)?;
+    pin_prog
+        .program
+        .with_eval(arena, |mut ev| -> Result<(), KernelError> {
+            ev.check_quotient_eq()
+                .map_err(|e| pin_err(format!("`Eq` failed pin check: {}", e.detail)))?;
 
-    if !has_any_quot {
-        return Ok(Some(eq_n));
-    }
-
-    for (expected_kind, label, slot) in [
-        (QuotKind::Type, "Quot", q_type),
-        (QuotKind::Ctor, "Quot.mk", q_ctor),
-        (QuotKind::Lift, "Quot.lift", q_lift),
-        (QuotKind::Ind, "Quot.ind", q_ind),
-    ] {
-        let Some((name, _, decl)) = slot else {
-            continue;
-        };
-        let Decl::Quot {
-            level_params,
-            kind,
-            ..
-        } = decl
-        else {
-            return Err(pin_err(format!(
-                "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
-            )));
-        };
-        if *kind != expected_kind {
-            return Err(pin_err(format!(
-                "`{label}` has wrong QuotKind {:?}, expected {expected_kind:?}",
-                kind
-            )));
-        }
-        for i in 0..level_params.len() {
-            if level_params[i + 1..].contains(&level_params[i]) {
-                return Err(pin_err(format!("`{label}` has duplicate universe parameters")));
+            if !has_any_quot {
+                return Ok(());
             }
-        }
-        let d_entry = checker
-            .p
-            .get(name.0)
-            .ok_or_else(|| pin_err(format!("`{label}` missing from scoped program")))?;
-        let (_, env) = checker.fresh(d_entry);
-        let ty_v = checker
-            .eval(d_entry.ty, env)
-            .map_err(|e| pin_err(format!("`{label}` type eval failed: {:?}", e.into_outcome())))?;
-        checker
-            .quotient(d_entry, *kind, ty_v)
-            .map_err(|e| pin_err(format!("`{label}` failed pin check: {:?}", e.into_outcome())))?;
-    }
+
+            for (expected_kind, label, slot) in [
+                (QuotKind::Type, "Quot", q_type),
+                (QuotKind::Ctor, "Quot.mk", q_ctor),
+                (QuotKind::Lift, "Quot.lift", q_lift),
+                (QuotKind::Ind, "Quot.ind", q_ind),
+            ] {
+                let Some((name, _, decl)) = slot else {
+                    continue;
+                };
+                let Decl::Quot {
+                    level_params, kind, ..
+                } = decl
+                else {
+                    return Err(pin_err(format!(
+                        "`{label}` must be a `Decl::Quot` ({expected_kind:?})"
+                    )));
+                };
+                if *kind != expected_kind {
+                    return Err(pin_err(format!(
+                        "`{label}` has wrong QuotKind {:?}, expected {expected_kind:?}",
+                        kind
+                    )));
+                }
+                for i in 0..level_params.len() {
+                    if level_params[i + 1..].contains(&level_params[i]) {
+                        return Err(pin_err(format!(
+                            "`{label}` has duplicate universe parameters"
+                        )));
+                    }
+                }
+                ev.check_quot_decl(name, *kind, label)
+                    .map_err(|e| pin_err(e.detail))?;
+            }
+            Ok(())
+        })?;
 
     Ok(Some(eq_n))
 }
@@ -2005,13 +1999,11 @@ fn check_acc_canonical<'a>(
 // ============================================================================
 
 struct PinProgram {
-    owned: OwnedProgram,
-    uses: Vec<u16>,
-    expr_map: FxHashMap<u32, E>,
+    program: AuditProgram,
 }
 
 impl PinProgram {
-    fn from_arena(arena: &GlobalArena) -> Self {
+    fn from_arena(arena: &GlobalArena) -> Result<Self, KernelError> {
         let mut decl_stack: Vec<DeclId> = Vec::new();
         for &path in WATCHED_STATIC_PATHS {
             if let Some(nid) = arena.lookup_name_path(path) {
@@ -2034,23 +2026,6 @@ impl PinProgram {
                 continue;
             };
             ordered_decls.push(did);
-            if let Decl::Inductive(ind) = decl {
-                for &sib in &ind.all {
-                    if let Some(s_did) = arena.get_decl_id(sib) {
-                        decl_stack.push(s_did);
-                    }
-                    if let Some(rec_n) = arena.lookup_name_str(sib, "rec") {
-                        if let Some(r_did) = arena.get_decl_id(rec_n) {
-                            decl_stack.push(r_did);
-                        }
-                    }
-                }
-                for &ctor in &ind.ctors {
-                    if let Some(c_did) = arena.get_decl_id(ctor) {
-                        decl_stack.push(c_did);
-                    }
-                }
-            }
             push_decl_exprs_and_names(
                 decl,
                 &mut expr_stack,
@@ -2094,415 +2069,30 @@ impl PinProgram {
             }
         }
         ordered_decls.sort_unstable_by_key(|d| d.0);
-
-        let mut owned = OwnedProgram::new();
-        owned.lists = Lists::with_singletons(arena.levels.len());
-        owned.by_name.resize(arena.names.len().max(1), u32::MAX);
-        let mut uses: Vec<u16> = Vec::new();
-        let mut expr_map: FxHashMap<u32, E> = FxHashMap::default();
-        let mut lvl_buf: Vec<u32> = Vec::with_capacity(8);
-
-        let has_arena_uses = arena.expr_uses.len() == arena.expr_hot.len();
-
-        let translate_expr = |root: ExprId,
-                              owned: &mut OwnedProgram,
-                              uses: &mut Vec<u16>,
-                              expr_map: &mut FxHashMap<u32, E>,
-                              lvl_buf: &mut Vec<u32>|
-         -> E {
-            let root = strip_mdata(arena, root);
-            if let Some(&e) = expr_map.get(&root.0) {
-                return e;
-            }
-            let mut work: Vec<(ExprId, bool)> = vec![(root, false)];
-            while let Some((raw, done)) = work.pop() {
-                let id = strip_mdata(arena, raw);
-                if expr_map.contains_key(&id.0) {
-                    continue;
-                }
-                let Some(&hot) = arena.expr_hot.get(id.0 as usize) else {
-                    let e = owned.exprs.len() as E;
-                    owned.exprs.push(SrcExpr::new(TAG_BVAR, 0, 0));
-                    uses.push(0);
-                    expr_map.insert(id.0, e);
-                    continue;
-                };
-                if !done {
-                    match hot.tag {
-                        ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                            work.push((id, true));
-                            work.push((ExprId(hot.b), false));
-                            work.push((ExprId(hot.a), false));
-                            continue;
-                        }
-                        ExprTag::LetE => {
-                            work.push((id, true));
-                            work.push((ExprId(hot.c), false));
-                            work.push((ExprId(hot.b), false));
-                            work.push((ExprId(hot.a), false));
-                            continue;
-                        }
-                        ExprTag::Proj => {
-                            work.push((id, true));
-                            work.push((ExprId(hot.c), false));
-                            continue;
-                        }
-                        ExprTag::MData => unreachable!("stripped above"),
-                        ExprTag::BVar
-                        | ExprTag::Sort
-                        | ExprTag::Const
-                        | ExprTag::FVar
-                        | ExprTag::LitNat
-                        | ExprTag::LitStr => {}
-                    }
-                }
-                let src = match hot.tag {
-                    ExprTag::BVar => SrcExpr::new(TAG_BVAR, 0, hot.a),
-                    ExprTag::Sort => SrcExpr::new(TAG_SORT, 0, hot.a),
-                    ExprTag::FVar => SrcExpr::new(TAG_FVAR, 0, hot.a),
-                    ExprTag::Const => {
-                        let lid = if hot.c == 0 {
-                            0
-                        } else {
-                            let ls = hot.b as usize;
-                            let le = ls.saturating_add(hot.c as usize);
-                            if let Some(slice) = arena.cold_levels.get(ls..le) {
-                                lvl_buf.clear();
-                                for &l in slice {
-                                    lvl_buf.push(l.0);
-                                }
-                                owned.lists.intern(lvl_buf)
-                            } else {
-                                0
-                            }
-                        };
-                        SrcExpr::new(TAG_CONST, hot.a, lid)
-                    }
-                    ExprTag::App => {
-                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_APP, a, b)
-                    }
-                    ExprTag::Lam => {
-                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_LAM, a, b)
-                    }
-                    ExprTag::ForallE => {
-                        let a = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
-                        let b = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
-                        SrcExpr::new(TAG_PI, a, b)
-                    }
-                    ExprTag::LetE => {
-                        let ty = expr_map[&strip_mdata(arena, ExprId(hot.a)).0];
-                        let val = expr_map[&strip_mdata(arena, ExprId(hot.b)).0];
-                        let body = expr_map[&strip_mdata(arena, ExprId(hot.c)).0];
-                        let let_idx = owned.lets.len() as u32;
-                        owned.lets.push((ty, val));
-                        SrcExpr::new(TAG_LET, let_idx, body)
-                    }
-                    ExprTag::Proj => {
-                        let obj = expr_map[&strip_mdata(arena, ExprId(hot.c)).0];
-                        let proj_idx = owned.projs.len() as u32;
-                        owned.projs.push((hot.a, hot.b));
-                        SrcExpr::new(TAG_PROJ, proj_idx, obj)
-                    }
-                    ExprTag::LitNat => {
-                        if hot.c == 0 {
-                            if hot.b == 0 {
-                                SrcExpr::new(TAG_NAT, NAT_INLINE_U32, hot.a)
-                            } else {
-                                let v = u64::from(hot.a) | (u64::from(hot.b) << 32);
-                                let idx = owned.nat64s.len() as u32;
-                                owned.nat64s.push(v);
-                                SrcExpr::new(TAG_NAT, NAT_TABLE_U64, idx)
-                            }
-                        } else {
-                            SrcExpr::new(TAG_NAT, NAT_COLD_BIG, hot.c - 1)
-                        }
-                    }
-                    ExprTag::LitStr => SrcExpr::new(TAG_STR, 0, hot.a),
-                    ExprTag::MData => unreachable!(),
-                };
-                let e = owned.exprs.len() as E;
-                owned.exprs.push(src);
-                let u = if has_arena_uses {
-                    arena.expr_uses[id.0 as usize]
-                } else {
-                    crate::arena::intern::expr_uses::UNKNOWN
-                };
-                uses.push(u);
-                expr_map.insert(id.0, e);
-            }
-            expr_map[&root.0]
-        };
-
-        let intern_params =
-            |lists: &mut Lists, lvl_buf: &mut Vec<u32>, ps: &[NameId]| -> u32 {
-                lvl_buf.clear();
-                for &p in ps {
-                    lvl_buf.push(p.0);
-                }
-                lists.intern(lvl_buf)
-            };
-
-        for did in ordered_decls {
-            let decl = &arena.decls[did.0 as usize];
-            let name = decl.name();
-            let ni = name.0 as usize;
-            if ni >= owned.by_name.len() || owned.by_name[ni] != u32::MAX {
-                continue;
-            }
-            let new_id = owned.decls.len() as u32;
-            let entry = match decl {
-                Decl::Axiom {
-                    level_params,
-                    ty,
-                    is_unsafe,
-                    ..
-                } => {
-                    if *is_unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Axiom,
-                        group: new_id,
-                    }
-                }
-                Decl::Definition {
-                    level_params,
-                    ty,
-                    val,
-                    hints,
-                    safety,
-                    ..
-                } => {
-                    if *safety == DefinitionSafety::Unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
-                    let kind = if *safety == DefinitionSafety::Partial {
-                        DeclKind::Opaque(val_e)
-                    } else {
-                        let height = match *hints {
-                            ReducibilityHints::Opaque => 0,
-                            ReducibilityHints::Abbrev => u32::MAX,
-                            ReducibilityHints::Regular(h) => h,
-                        };
-                        DeclKind::Def { rhs: val_e, height }
-                    };
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind,
-                        group: new_id,
-                    }
-                }
-                Decl::Theorem {
-                    level_params,
-                    ty,
-                    val,
-                    ..
-                } => {
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Thm(val_e),
-                        group: new_id,
-                    }
-                }
-                Decl::Opaque {
-                    level_params,
-                    ty,
-                    val,
-                    is_unsafe,
-                    ..
-                } => {
-                    if *is_unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let val_e = translate_expr(*val, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Opaque(val_e),
-                        group: new_id,
-                    }
-                }
-                Decl::Quot {
-                    level_params,
-                    ty,
-                    kind,
-                    ..
-                } => {
-                    let ty_e = translate_expr(*ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, level_params);
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Quot(*kind),
-                        group: new_id,
-                    }
-                }
-                Decl::Inductive(info) => {
-                    if info.is_unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let ind_id = owned.inds.len() as u32;
-                    owned.inds.push(IndEntry {
-                        params: info.num_params,
-                        indices: info.num_indices,
-                        nested: info.num_nested,
-                        rec: info.is_rec,
-                        reflexive: info.is_reflexive,
-                        ctors: info.ctors.iter().map(|c| c.0).collect(),
-                        all: info.all.iter().map(|a| a.0).collect(),
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Ind(ind_id),
-                        group: new_id,
-                    }
-                }
-                Decl::Constructor(info) => {
-                    if info.is_unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let ctor_id = owned.ctors.len() as u32;
-                    owned.ctors.push(CtorEntry {
-                        induct: info.indep_ind.0,
-                        idx: info.cidx,
-                        params: info.num_params,
-                        fields: info.num_fields,
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Ctor(ctor_id),
-                        group: new_id,
-                    }
-                }
-                Decl::Recursor(info) => {
-                    if info.is_unsafe {
-                        continue;
-                    }
-                    let ty_e = translate_expr(info.ty, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                    let params = intern_params(&mut owned.lists, &mut lvl_buf, &info.level_params);
-                    let mut rules = Vec::with_capacity(info.rules.len());
-                    for r in &info.rules {
-                        let rhs_e = translate_expr(r.rhs, &mut owned, &mut uses, &mut expr_map, &mut lvl_buf);
-                        rules.push(RecRuleEntry {
-                            ctor: r.ctor.0,
-                            fields: r.nfields,
-                            rhs: rhs_e,
-                        });
-                    }
-                    let rec_id = owned.recs.len() as u32;
-                    owned.recs.push(RecEntry {
-                        params: info.num_params,
-                        indices: info.num_indices,
-                        motives: info.num_motives,
-                        minors: info.num_minors,
-                        k: info.k,
-                        rules: rules.into_boxed_slice(),
-                        all: info.all.iter().map(|a| a.0).collect(),
-                    });
-                    DeclEntry {
-                        name: name.0,
-                        params,
-                        ty: ty_e,
-                        kind: DeclKind::Rec(rec_id),
-                        group: new_id,
-                    }
-                }
-            };
-            owned.by_name[ni] = new_id;
-            owned.decls.push(entry);
-        }
-
-        Self {
-            owned,
-            uses,
-            expr_map,
-        }
-    }
-
-    fn view<'a>(&'a self, arena: &'a GlobalArena) -> ProgramView<'a> {
-        let well_known = WellKnownNames::from_arena(arena);
-        let type_anns = [
-            arena.lookup_name_path(&["outParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["semiOutParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["optParam"]).map(|n| n.0),
-            arena.lookup_name_path(&["autoParam"]).map(|n| n.0),
-        ];
-        ProgramView {
-            owned: &self.owned,
-            arena,
-            exprs: &self.owned.exprs,
-            decls: &self.owned.decls,
-            by_name: &self.owned.by_name,
-            uses: Cow::Borrowed(&self.uses),
-            big: &arena.cold_bignats,
-            strings: &arena.cold_strings,
-            levels: &arena.levels,
-            well_known,
-            type_anns,
-        }
+        let program = AuditProgram::from_arena_subset(arena, &ordered_decls).map_err(|e| {
+            pin_err(format!(
+                "failed to build builtins audit subset: {}",
+                e.detail
+            ))
+        })?;
+        Ok(Self { program })
     }
 }
 
 /// Pure non-native `kernel_v2` symbolic evaluation harness for `--verify-builtins`.
 struct PinTc<'a> {
-    c: Check<'a>,
-    expr_map: &'a FxHashMap<u32, E>,
-    next_token: u32,
+    ev: AuditEval<'a>,
 }
 
 impl<'a> PinTc<'a> {
-    fn new(
-        program: &'a ProgramView<'a>,
-        naturals: &'a SharedNaturals,
-        expr_map: &'a FxHashMap<u32, E>,
-    ) -> Self {
-        let mut prim = Primitives::new(program);
-        prim.ops.clear();
-        let mut c = Check::new(program, prim, naturals);
-        c.limit = u32::MAX;
-        c.allow_partials = false;
-        Self {
-            c,
-            expr_map,
-            next_token: 1,
-        }
+    fn new(ev: AuditEval<'a>) -> Self {
+        Self { ev }
     }
 
     fn enable_verified_nat_ops(&mut self, verified: &VerifiedNatOps) {
         let mut insert = |opt: Option<NameId>, op: NatOp| {
             if let Some(n) = opt {
-                self.c.prim.ops.insert(n.0, op);
+                self.ev.enable_nat_op(n, op);
             }
         };
         insert(verified.add, NatOp::Add);
@@ -2513,119 +2103,90 @@ impl<'a> PinTc<'a> {
         insert(verified.mod_n, NatOp::Mod);
         insert(verified.beq, NatOp::Beq);
         insert(verified.ble, NatOp::Ble);
-        self.c.h.clear();
+        self.ev.clear_heap();
     }
 
     #[inline]
     fn level_one(&mut self) -> U {
-        self.c.h.levels.succ(0)
+        self.ev.level_one()
     }
 
     #[inline]
     fn mk_sort(&mut self, u: U) -> V {
-        self.c.v(Val::Sort(u))
+        self.ev.mk_sort(u)
     }
 
     #[inline]
     fn mk_const(&mut self, name: NameId, levels: &[U]) -> V {
-        let us = if levels.is_empty() {
-            0
-        } else {
-            self.c.h.levels.lists.intern(levels)
-        };
-        self.c.v(Val::Const(name.0, us))
+        self.ev.mk_const(name, levels)
     }
 
     #[inline]
     fn mk_app(&mut self, f: V, a: V) -> V {
-        self.c.app(f, a)
+        self.ev.mk_app(f, a)
     }
 
     #[inline]
     fn mk_proj(&mut self, struct_n: NameId, idx: u32, obj: V) -> V {
-        self.c.v(Val::Proj(struct_n.0, idx, obj))
+        self.ev.mk_proj(struct_n, idx, obj)
     }
 
     #[inline]
     fn mk_nat_u64(&mut self, k: u64) -> V {
-        self.c.v(Val::Small(k))
+        self.ev.mk_nat_u64(k)
     }
 
     #[inline]
     fn push_local(&mut self, ty: V) -> V {
-        let tok = self.next_token;
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        self.c.v(Val::Local(ABS | tok, ty))
+        self.ev.push_local(ty)
     }
 
     #[inline]
     fn mk_pi(&mut self, local_v: V, body: V) -> V {
-        self.c.abstract_pi(local_v, body)
+        self.ev.mk_pi(local_v, body)
     }
 
     #[inline]
     fn mk_lam(&mut self, local_v: V, body: V) -> V {
-        self.c.abstract_lam(local_v, body)
+        self.ev.mk_lam(local_v, body)
     }
 
     #[inline]
     fn mk_arrow(&mut self, dom: V, body: V) -> V {
         let x = self.push_local(dom);
-        self.c.abstract_pi(x, body)
+        self.mk_pi(x, body)
     }
 
     #[inline]
     fn mk_const_lam(&mut self, dom: V, body: V) -> V {
         let x = self.push_local(dom);
-        self.c.abstract_lam(x, body)
+        self.mk_lam(x, body)
     }
 
     #[inline]
     fn expect_forall(&self, ty: V) -> Option<(V, Scope)> {
-        if let Val::Pi(d, s) = self.c.node(ty) {
-            Some((d, s))
-        } else {
-            None
-        }
+        self.ev.expect_forall(ty)
     }
 
     #[inline]
     fn inst(&mut self, scope: Scope, arg: V) -> Result<V, KernelError> {
-        self.c
-            .inst(scope, arg)
-            .map_err(|e| pin_err(format!("instantiation failed: {:?}", e.into_outcome())))
+        self.ev.inst(scope, arg).map_err(|e| pin_err(e.detail))
     }
 
     #[inline]
     fn eval_arena_expr(&mut self, arena: &GlobalArena, e: ExprId) -> Result<V, KernelError> {
         let clean = strip_mdata(arena, e);
-        let &src_e = self
-            .expr_map
-            .get(&clean.0)
-            .ok_or_else(|| pin_err("built-in expression missing from scoped program"))?;
-        self.c
-            .eval(src_e, 0)
-            .map_err(|err| pin_err(format!("expr eval failed: {:?}", err.into_outcome())))
+        self.ev.eval_expr(clean).map_err(|e| pin_err(e.detail))
     }
 
     #[inline]
     fn whnf(&mut self, v: V) -> Result<V, KernelError> {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        self.c
-            .whnf(v)
-            .map_err(|e| pin_err(format!("whnf failed: {:?}", e.into_outcome())))
+        self.ev.whnf(v).map_err(|e| pin_err(e.detail))
     }
 
     #[inline]
     fn infer_type(&mut self, v: V) -> Result<V, KernelError> {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        self.c
-            .known_type(v)
-            .map_err(|e| pin_err(format!("infer_type failed: {:?}", e.into_outcome())))
+        self.ev.infer_type(v).map_err(|e| pin_err(e.detail))
     }
 
     #[inline]
@@ -2636,47 +2197,27 @@ impl<'a> PinTc<'a> {
 
     #[inline]
     fn is_prop_type(&mut self, ty: V) -> bool {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        self.c.prop(ty).unwrap_or(false)
+        self.ev.is_prop_type(ty)
     }
 
     #[inline]
     fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
-        self.c.steps = 0;
-        self.c.depth = 0;
-        self.c.budget = u64::MAX;
-        self.c.eq(lhs, rhs).unwrap_or(false)
+        self.ev.def_eq_ok(lhs, rhs)
     }
 
     #[inline]
     fn unwrap_spine(&self, v: V, out: &mut Vec<V>) -> V {
-        out.clear();
-        if let Val::App(f, ..) = self.c.node(v) {
-            out.extend_from_slice(self.c.slice(v));
-            f
-        } else {
-            v
-        }
+        self.ev.unwrap_spine(v, out)
     }
 
     #[inline]
     fn head_const_name(&self, v: V) -> Option<NameId> {
-        if let Val::Const(n, _) = self.c.node(v) {
-            Some(NameId(n))
-        } else {
-            None
-        }
+        self.ev.head_const_name(v)
     }
 
     #[inline]
     fn head_const_no_levels(&self, v: V) -> Option<NameId> {
-        if let Val::Const(n, 0) = self.c.node(v) {
-            Some(NameId(n))
-        } else {
-            None
-        }
+        self.ev.head_const_no_levels(v)
     }
 }
 
@@ -3350,12 +2891,7 @@ enum PairRecHarness {
 
 impl PairRecHarness {
     /// Evaluate the step body at symbolic pair `(m, n)`.
-    fn eval_step<'a>(
-        &self,
-        tc: &mut PinTc<'a>,
-        m: V,
-        n: V,
-    ) -> Result<Option<V>, KernelError> {
+    fn eval_step<'a>(&self, tc: &mut PinTc<'a>, m: V, n: V) -> Result<Option<V>, KernelError> {
         match *self {
             PairRecHarness::PSigma {
                 step_prefix,
@@ -3518,26 +3054,24 @@ fn extract_pair_rec_harness<'a>(
     };
 
     // Helper: check if `arg` equals `PSigma.mk.{1,1} Nat (fun _ => Nat) var_a var_b` (after pinning `PSigma`).
-    let check_psigma_pair = |pool: &mut LevelPool<'_>,
-                             tc: &mut PinTc<'a>,
-                             arg: V|
-     -> Result<Option<V>, KernelError> {
-        let Ok((_, ps_mk_n)) = check_psigma_canonical(arena, idx, pool) else {
-            return Ok(None);
+    let check_psigma_pair =
+        |pool: &mut LevelPool<'_>, tc: &mut PinTc<'a>, arg: V| -> Result<Option<V>, KernelError> {
+            let Ok((_, ps_mk_n)) = check_psigma_canonical(arena, idx, pool) else {
+                return Ok(None);
+            };
+            let l1 = tc.level_one();
+            let mk_c = tc.mk_const(ps_mk_n, &[l1, l1]);
+            let const_nat = tc.mk_const_lam(nat_c, nat_c);
+            let mk_nat = tc.mk_app(mk_c, nat_c);
+            let psigma_mk = tc.mk_app(mk_nat, const_nat);
+            let p_a = tc.mk_app(psigma_mk, var_a);
+            let expected_pair = tc.mk_app(p_a, var_b);
+            if tc.def_eq_ok(arg, expected_pair) {
+                Ok(Some(psigma_mk))
+            } else {
+                Ok(None)
+            }
         };
-        let l1 = tc.level_one();
-        let mk_c = tc.mk_const(ps_mk_n, &[l1, l1]);
-        let const_nat = tc.mk_const_lam(nat_c, nat_c);
-        let mk_nat = tc.mk_app(mk_c, nat_c);
-        let psigma_mk = tc.mk_app(mk_nat, const_nat);
-        let p_a = tc.mk_app(psigma_mk, var_a);
-        let expected_pair = tc.mk_app(p_a, var_b);
-        if tc.def_eq_ok(arg, expected_pair) {
-            Ok(Some(psigma_mk))
-        } else {
-            Ok(None)
-        }
-    };
 
     // Case 1: `Nat.rec` fuel recursion (`WellFounded.Nat.fix` style).
     if nat.rec == Some(head_n) && spine.len() >= 5 {
@@ -3661,10 +3195,7 @@ fn extract_pair_rec_harness<'a>(
                     is_acc: true,
                 }));
             }
-        } else if spine.len() == 7
-            && tc.def_eq_ok(index, var_a)
-            && tc.def_eq_ok(spine[6], var_b)
-        {
+        } else if spine.len() == 7 && tc.def_eq_ok(index, var_a) && tc.def_eq_ok(spine[6], var_b) {
             let fv_ih_placeholder = vq;
             return Ok(Some(PairRecHarness::Curried {
                 step_prefix: minor,
@@ -3730,9 +3261,8 @@ fn verify_gcd_symbolic<'a>(
     let succ_a = tc.mk_app(succ_c, var_a);
 
     let call = call2(tc, gcd_n, var_a, var_b);
-    let Some(harness) = extract_pair_rec_harness(
-        arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b,
-    )?
+    let Some(harness) =
+        extract_pair_rec_harness(arena, idx, pool, tc, nat, bool_rec_n, call, var_a, var_b)?
     else {
         return Err(pin_err(
             "`Nat.gcd` does not match a symbolically verifiable fuel-recursive or canonical `Acc.rec` Euclidean recursion",
@@ -3917,21 +3447,19 @@ fn verify_bitwise_symbolic<'a>(
             && tc.def_eq_ok(br.false_branch, zero_c)
             && tc.def_eq_ok(br.true_branch, succ_a))
     };
-    let check_eq3 =
-        |tc: &mut PinTc<'a>, res: V, r_rec: V| -> Result<bool, KernelError> {
-            let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
-                return Ok(false);
-            };
-            let cond_ok =
-                tc.def_eq_ok(br.major, cond_aa) || tc.def_eq_ok(br.major, cond_bb);
-            let r_plus_r = call2(tc, add_n, r_rec, r_rec);
-            let r_plus_r_plus_1 = call2(tc, add_n, r_plus_r, one_c);
-            let succ_2r = tc.mk_app(succ_c, r_plus_r);
-            let false_ok = tc.def_eq_ok(br.false_branch, r_plus_r);
-            let true_ok = tc.def_eq_ok(br.true_branch, r_plus_r_plus_1)
-                || tc.def_eq_ok(br.true_branch, succ_2r);
-            Ok(cond_ok && false_ok && true_ok)
+    let check_eq3 = |tc: &mut PinTc<'a>, res: V, r_rec: V| -> Result<bool, KernelError> {
+        let Some(br) = extract_bool_branch(tc, res, bool_rec_n)? else {
+            return Ok(false);
         };
+        let cond_ok = tc.def_eq_ok(br.major, cond_aa) || tc.def_eq_ok(br.major, cond_bb);
+        let r_plus_r = call2(tc, add_n, r_rec, r_rec);
+        let r_plus_r_plus_1 = call2(tc, add_n, r_plus_r, one_c);
+        let succ_2r = tc.mk_app(succ_c, r_plus_r);
+        let false_ok = tc.def_eq_ok(br.false_branch, r_plus_r);
+        let true_ok =
+            tc.def_eq_ok(br.true_branch, r_plus_r_plus_1) || tc.def_eq_ok(br.true_branch, succ_2r);
+        Ok(cond_ok && false_ok && true_ok)
+    };
 
     let ok = match harness {
         PairRecHarness::PSigma {
@@ -4536,8 +4064,7 @@ fn check_nat_ops<'a>(
                 }
                 if !bitwise_verified {
                     verify_bitwise_symbolic(
-                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n,
-                        bw_n,
+                        arena, idx, pool, tc, nat, bf, bool_rec_n, add_n, div_n, mod_n, beq_n, bw_n,
                     )?;
                     bitwise_verified = true;
                 }
@@ -5071,19 +4598,17 @@ fn check_char_family_strict<'a>(
         let expected_cond = call2(tc, or_b_n, cond_lo, cond_hi);
         let cond_ok = tc.def_eq_ok(br.major, expected_cond);
 
-        let check_char_codepoint = |tc: &mut PinTc<'a>,
-                                    char_expr: V,
-                                    expected_cp: V|
-         -> Result<bool, KernelError> {
-            let w = tc.whnf(char_expr)?;
-            let mut sp = Vec::new();
-            let h = tc.unwrap_spine(w, &mut sp);
-            if tc.head_const_name(h) != Some(ctor_n) || sp.len() != 2 {
-                return Ok(false);
-            }
-            let cp_nat = u32_r.project_to_nat(tc, sp[0]);
-            Ok(tc.def_eq_ok(cp_nat, expected_cp))
-        };
+        let check_char_codepoint =
+            |tc: &mut PinTc<'a>, char_expr: V, expected_cp: V| -> Result<bool, KernelError> {
+                let w = tc.whnf(char_expr)?;
+                let mut sp = Vec::new();
+                let h = tc.unwrap_spine(w, &mut sp);
+                if tc.head_const_name(h) != Some(ctor_n) || sp.len() != 2 {
+                    return Ok(false);
+                }
+                let cp_nat = u32_r.project_to_nat(tc, sp[0]);
+                Ok(tc.def_eq_ok(cp_nat, expected_cp))
+            };
 
         let true_ok = check_char_codepoint(tc, br.true_branch, vn)?;
         let false_ok = check_char_codepoint(tc, br.false_branch, zero_c)?;
@@ -5441,9 +4966,7 @@ fn verify_utf8_encode_chain<'a>(
         let expected_mod_pow = call2(tc, mod_n, vn, pow2_8);
         let c256 = tc.mk_nat_u64(256);
         let expected_mod_256 = call2(tc, mod_n, vn, c256);
-        if !(tc.def_eq_ok(proj_nat, expected_mod_pow)
-            || tc.def_eq_ok(proj_nat, expected_mod_256))
-        {
+        if !(tc.def_eq_ok(proj_nat, expected_mod_pow) || tc.def_eq_ok(proj_nat, expected_mod_256)) {
             return Err(pin_err("`UInt8.ofNat` body violates `n % 256` semantics"));
         }
     }
@@ -5487,11 +5010,7 @@ fn verify_utf8_encode_chain<'a>(
         let c_f0 = tc.mk_nat_u64(0xf0);
 
         // Byte helper: `UInt8.ofNat (Nat.add (Nat.mod (Nat.div v shift_div) mask) tag)`
-        let byte_div = |tc: &mut PinTc<'_>,
-                        div_c: Option<V>,
-                        mask_c: V,
-                        tag_c: V|
-         -> V {
+        let byte_div = |tc: &mut PinTc<'_>, div_c: Option<V>, mask_c: V, tag_c: V| -> V {
             let shifted = match div_c {
                 Some(dc) => call2(tc, div_n, v, dc),
                 None => v,
@@ -5505,9 +5024,7 @@ fn verify_utf8_encode_chain<'a>(
         let r1_cond = call2(tc, ble_n, v, c_7f);
         let b1_0 = call1(tc, u8_of_nat_n, v);
         let r1_expected = mk_u8_list(tc, &[b1_0]);
-        if !tc.def_eq_ok(br1.major, r1_cond)
-            || !tc.def_eq_ok(br1.true_branch, r1_expected)
-        {
+        if !tc.def_eq_ok(br1.major, r1_cond) || !tc.def_eq_ok(br1.true_branch, r1_expected) {
             return Err(pin_err(
                 "`String.utf8EncodeChar` 1-byte UTF-8 branch mismatch",
             ));
@@ -5523,9 +5040,7 @@ fn verify_utf8_encode_chain<'a>(
         let b2_0 = byte_div(tc, Some(c_64), c_20, c_c0);
         let b2_1 = byte_div(tc, None, c_40, c_80);
         let r2_expected = mk_u8_list(tc, &[b2_0, b2_1]);
-        if !tc.def_eq_ok(br2.major, r2_cond)
-            || !tc.def_eq_ok(br2.true_branch, r2_expected)
-        {
+        if !tc.def_eq_ok(br2.major, r2_cond) || !tc.def_eq_ok(br2.true_branch, r2_expected) {
             return Err(pin_err(
                 "`String.utf8EncodeChar` 2-byte UTF-8 branch mismatch",
             ));
@@ -5981,74 +5496,70 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
         .any(|seg| idx.get_path(arena, &["Nat", seg]).is_some());
 
     if need_symbolic_env {
-        let pin_prog = PinProgram::from_arena(arena);
-        let view = pin_prog.view(arena);
-        let naturals = SharedNaturals::default();
-        let mut tc = PinTc::new(&view, &naturals, &pin_prog.expr_map);
+        let pin_prog = PinProgram::from_arena(arena)?;
+        pin_prog
+            .program
+            .with_eval(arena, |ev| -> Result<(), KernelError> {
+                let mut tc = PinTc::new(ev);
 
-        let verified_nat = check_nat_ops(
-            arena,
-            &idx,
-            &mut pool,
-            &mut tc,
-            nat_family,
-            bool_family,
-        )?;
+                let verified_nat =
+                    check_nat_ops(arena, &idx, &mut pool, &mut tc, nat_family, bool_family)?;
 
-        tc.enable_verified_nat_ops(&verified_nat);
+                tc.enable_verified_nat_ops(&verified_nat);
 
-        let u32_repr = check_uint32_strict(
-            arena,
-            &idx,
-            &mut pool,
-            &mut tc,
-            nat_family,
-            &verified_nat,
-        )?;
-        let char_info = check_char_family_strict(
-            arena,
-            &idx,
-            &mut pool,
-            &mut tc,
-            nat_family,
-            bool_family,
-            &verified_nat,
-            u32_repr,
-        )?;
-        let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
-            check_uint8_array_bytearray_strict(
-                arena,
-                &idx,
-                &mut pool,
-                &mut tc,
-                nat,
-                lf,
-                &verified_nat,
-                char_info.map(|c| c.0),
-                eq_n,
-            )?
-        } else if idx.get_path(arena, &["ByteArray"]).is_some()
-            || idx.get_path(arena, &["ByteArray", "IsValidUTF8"]).is_some()
-        {
-            return Err(pin_err(
-                "`ByteArray` requires pinned built-ins `Nat` and `List`",
-            ));
-        } else {
-            None
-        };
-        check_string_family_strict(
-            arena,
-            &idx,
-            &mut pool,
-            &mut tc,
-            nat_family,
-            bool_family,
-            list_family,
-            &verified_nat,
-            u32_repr,
-            char_info,
-            ba_info,
-        )?;
+                let u32_repr = check_uint32_strict(
+                    arena,
+                    &idx,
+                    &mut pool,
+                    &mut tc,
+                    nat_family,
+                    &verified_nat,
+                )?;
+                let char_info = check_char_family_strict(
+                    arena,
+                    &idx,
+                    &mut pool,
+                    &mut tc,
+                    nat_family,
+                    bool_family,
+                    &verified_nat,
+                    u32_repr,
+                )?;
+                let ba_info = if let (Some(nat), Some(lf)) = (nat_family, list_family) {
+                    check_uint8_array_bytearray_strict(
+                        arena,
+                        &idx,
+                        &mut pool,
+                        &mut tc,
+                        nat,
+                        lf,
+                        &verified_nat,
+                        char_info.map(|c| c.0),
+                        eq_n,
+                    )?
+                } else if idx.get_path(arena, &["ByteArray"]).is_some()
+                    || idx.get_path(arena, &["ByteArray", "IsValidUTF8"]).is_some()
+                {
+                    return Err(pin_err(
+                        "`ByteArray` requires pinned built-ins `Nat` and `List`",
+                    ));
+                } else {
+                    None
+                };
+                check_string_family_strict(
+                    arena,
+                    &idx,
+                    &mut pool,
+                    &mut tc,
+                    nat_family,
+                    bool_family,
+                    list_family,
+                    &verified_nat,
+                    u32_repr,
+                    char_info,
+                    ba_info,
+                )
+            })?;
     }
 
     let mut verified_names = Vec::new();
@@ -6068,7 +5579,7 @@ pub fn verify_builtins(arena: &GlobalArena) -> Result<BuiltinsPinReport, KernelE
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::types::BinderInfo;
+    use flk_ir::types::{BinderInfo, ReducibilityHints};
 
     #[test]
     fn empty_arena_passes_verify_builtins_with_zero_verified() {
@@ -6129,7 +5640,7 @@ mod tests {
             level_params: Box::default(),
             ty: add_ty,
             val: add_val,
-            hints: crate::types::ReducibilityHints::Regular(1),
+            hints: ReducibilityHints::Regular(1),
             safety: DefinitionSafety::Safe,
             all: vec![n_add].into(),
         });

@@ -74,22 +74,29 @@ impl CheckResponse {
         }
     }
 
-    fn json(&self, id: Option<&str>) -> String {
-        let mut output = format!(
-            "{{\"ok\":{},\"outcome\":\"{}\",\"exit_code\":{},\"decls\":{},\"elapsed_ms\":{},\"parse_ms\":{},\"used_axioms\":{},\"disallowed_axioms\":{},\"error\":{}",
+    fn write_json(&self, id: Option<&str>, output: &mut String) {
+        use std::fmt::Write as _;
+        output.clear();
+        let _ = write!(
+            output,
+            "{{\"ok\":{},\"outcome\":\"{}\",\"exit_code\":{},\"decls\":{},\"elapsed_ms\":{},\"parse_ms\":{},\"used_axioms\":",
             self.outcome == CheckOutcome::Accepted,
             self.outcome.label(),
             self.outcome.exit_code(),
             self.decls,
             self.elapsed_ms,
             self.parse_ms,
-            json_strings(&self.used_axioms),
-            json_strings(&self.disallowed_axioms),
-            self.error.as_deref().map(json_string).unwrap_or_else(|| "null".into()),
         );
-        append_id(&mut output, id);
+        write_json_strings(output, &self.used_axioms);
+        output.push_str(",\"disallowed_axioms\":");
+        write_json_strings(output, &self.disallowed_axioms);
+        output.push_str(",\"error\":");
+        match self.error.as_deref() {
+            Some(err) => write_json_string(output, err),
+            None => output.push_str("null"),
+        }
+        append_id(output, id);
         output.push('}');
-        output
     }
 }
 
@@ -119,41 +126,53 @@ enum Request {
 fn append_id(output: &mut String, id: Option<&str>) {
     if let Some(id) = id {
         output.push_str(",\"id\":");
-        output.push_str(&json_string(id));
+        write_json_string(output, id);
     }
 }
 
-fn json_string(value: &str) -> String {
-    use std::fmt::Write;
-    let mut output = String::from("\"");
-    for character in value.chars() {
-        match character {
-            '"' => output.push_str("\\\""),
-            '\\' => output.push_str("\\\\"),
-            '\n' => output.push_str("\\n"),
-            '\r' => output.push_str("\\r"),
-            '\t' => output.push_str("\\t"),
-            '\u{08}' => output.push_str("\\b"),
-            '\u{0c}' => output.push_str("\\f"),
-            control if control <= '\u{1f}' => {
-                write!(output, "\\u{:04x}", control as u32).expect("String write");
+fn write_json_string(output: &mut String, value: &str) {
+    use std::fmt::Write as _;
+    output.push('"');
+    let bytes = value.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' || b == b'\\' || b < 0x20 {
+            if start < i {
+                output.push_str(&value[start..i]);
             }
-            other => output.push(other),
+            match b {
+                b'"' => output.push_str("\\\""),
+                b'\\' => output.push_str("\\\\"),
+                b'\n' => output.push_str("\\n"),
+                b'\r' => output.push_str("\\r"),
+                b'\t' => output.push_str("\\t"),
+                0x08 => output.push_str("\\b"),
+                0x0c => output.push_str("\\f"),
+                control => {
+                    let _ = write!(output, "\\u{:04x}", u32::from(control));
+                }
+            }
+            start = i + 1;
         }
+        i += 1;
+    }
+    if start < bytes.len() {
+        output.push_str(&value[start..]);
     }
     output.push('"');
-    output
 }
 
-fn json_strings(values: &[String]) -> String {
-    format!(
-        "[{}]",
-        values
-            .iter()
-            .map(|value| json_string(value))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
+fn write_json_strings(output: &mut String, values: &[String]) {
+    output.push('[');
+    for (idx, value) in values.iter().enumerate() {
+        if idx > 0 {
+            output.push(',');
+        }
+        write_json_string(output, value);
+    }
+    output.push(']');
 }
 
 struct Parser<'a> {
@@ -218,53 +237,57 @@ impl<'a> Parser<'a> {
     fn string(&mut self) -> ParseResult<String> {
         self.expect(b'"')?;
         let mut value = String::new();
+        let bytes = self.input.as_bytes();
         loop {
-            match self.peek().ok_or("unterminated string")? {
-                b'"' => {
-                    self.offset += 1;
-                    return Ok(value);
+            let rest = &bytes[self.offset..];
+            let Some(rel) = memchr::memchr2(b'"', b'\\', rest) else {
+                if rest.iter().any(|&b| b < 0x20) {
+                    return Err("unescaped control character");
                 }
-                b'\\' => {
-                    self.offset += 1;
-                    let escaped = self.peek().ok_or("unterminated escape")?;
-                    self.offset += 1;
-                    value.push(match escaped {
-                        b'"' => '"',
-                        b'\\' => '\\',
-                        b'/' => '/',
-                        b'b' => '\u{08}',
-                        b'f' => '\u{0c}',
-                        b'n' => '\n',
-                        b'r' => '\r',
-                        b't' => '\t',
-                        b'u' => {
-                            let mut code = self.hex_quad()?;
-                            if (0xd800..=0xdbff).contains(&code) {
-                                if !self.input[self.offset..].starts_with("\\u") {
-                                    return Err("missing low surrogate");
-                                }
-                                self.offset += 2;
-                                let low = self.hex_quad()?;
-                                if !(0xdc00..=0xdfff).contains(&low) {
-                                    return Err("invalid low surrogate");
-                                }
-                                code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
-                            }
-                            char::from_u32(code).ok_or("invalid Unicode scalar")?
-                        }
-                        _ => return Err("invalid string escape"),
-                    });
-                }
-                0..=31 => return Err("unescaped control character"),
-                _ => {
-                    let character = self.input[self.offset..]
-                        .chars()
-                        .next()
-                        .ok_or("invalid string")?;
-                    self.offset += character.len_utf8();
-                    value.push(character);
-                }
+                return Err("unterminated string");
+            };
+            let run = &rest[..rel];
+            if run.iter().any(|&b| b < 0x20) {
+                return Err("unescaped control character");
             }
+            if rel > 0 {
+                value.push_str(&self.input[self.offset..self.offset + rel]);
+                self.offset += rel;
+            }
+            if bytes[self.offset] == b'"' {
+                self.offset += 1;
+                return Ok(value);
+            }
+            // Escape sequence (`bytes[self.offset] == b'\\'`).
+            self.offset += 1;
+            let escaped = self.peek().ok_or("unterminated escape")?;
+            self.offset += 1;
+            value.push(match escaped {
+                b'"' => '"',
+                b'\\' => '\\',
+                b'/' => '/',
+                b'b' => '\u{08}',
+                b'f' => '\u{0c}',
+                b'n' => '\n',
+                b'r' => '\r',
+                b't' => '\t',
+                b'u' => {
+                    let mut code = self.hex_quad()?;
+                    if (0xd800..=0xdbff).contains(&code) {
+                        if !self.input[self.offset..].starts_with("\\u") {
+                            return Err("missing low surrogate");
+                        }
+                        self.offset += 2;
+                        let low = self.hex_quad()?;
+                        if !(0xdc00..=0xdfff).contains(&low) {
+                            return Err("invalid low surrogate");
+                        }
+                        code = 0x10000 + ((code - 0xd800) << 10) + low - 0xdc00;
+                    }
+                    char::from_u32(code).ok_or("invalid Unicode scalar")?
+                }
+                _ => return Err("invalid string escape"),
+            });
         }
     }
 
@@ -415,7 +438,7 @@ fn read_line<R: BufRead>(reader: &mut R, line: &mut Vec<u8>) -> io::Result<bool>
         let remaining = MAX_OVERSIZED_LINE_DISCARD_BYTES.saturating_sub(total_read);
         let scan_len = buffer.len().min(remaining.saturating_add(1));
         let window = &buffer[..scan_len];
-        let newline = window.iter().position(|&byte| byte == b'\n');
+        let newline = memchr::memchr(b'\n', window);
         let length = newline.unwrap_or(window.len());
         let keep = length.min((MAX_REQUEST_LINE_BYTES + 1).saturating_sub(line.len()));
         line.extend_from_slice(&window[..keep]);
@@ -448,6 +471,7 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
     let started = Instant::now();
     let mut summary = DaemonSummary::default();
     let mut line = Vec::new();
+    let mut out_buf = String::with_capacity(256);
     while read_line(&mut reader, &mut line)? {
         if line.len() <= MAX_REQUEST_LINE_BYTES
             && line.iter().all(|byte| matches!(byte, b' ' | b'\t' | b'\r'))
@@ -464,10 +488,10 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
                 .and_then(|input| Parser { input, offset: 0 }.request())
         };
         let mut shutdown = false;
-        let response = match request {
+        match request {
             Ok(Request::Invalid(id, error)) => {
                 summary.errors += 1;
-                CheckResponse::error(error).json(id.as_deref())
+                CheckResponse::error(error).write_json(id.as_deref(), &mut out_buf);
             }
             Ok(Request::Check(request)) => {
                 let response = backend.check_kproof(&request);
@@ -478,38 +502,39 @@ pub fn serve_stdio<R: BufRead, W: Write, B: DaemonBackend>(
                     CheckOutcome::Declined => summary.declined += 1,
                     CheckOutcome::Error => summary.errors += 1,
                 }
-                response.json(request.id.as_deref())
+                response.write_json(request.id.as_deref(), &mut out_buf);
             }
             Ok(Request::Ping(id)) => {
-                let mut output =
-                    String::from("{\"ok\":true,\"cmd\":\"ping\",\"version\":\"kproof-daemon-v1\"");
-                append_id(&mut output, id.as_deref());
-                output.push('}');
-                output
+                out_buf.clear();
+                out_buf.push_str("{\"ok\":true,\"cmd\":\"ping\",\"version\":\"kproof-daemon-v1\"");
+                append_id(&mut out_buf, id.as_deref());
+                out_buf.push('}');
             }
             Ok(Request::Stats(id)) => {
-                let mut output = format!(
+                use std::fmt::Write as _;
+                out_buf.clear();
+                let _ = write!(
+                    out_buf,
                     "{{\"ok\":true,\"cmd\":\"stats\",\"requests\":{},\"accepted\":{},\"rejected\":{},\"declined\":{},\"errors\":{},\"uptime_ms\":{}",
                     summary.requests, summary.accepted, summary.rejected, summary.declined, summary.errors, summary.uptime_ms,
                 );
-                append_id(&mut output, id.as_deref());
-                output.push('}');
-                output
+                append_id(&mut out_buf, id.as_deref());
+                out_buf.push('}');
             }
             Ok(Request::Shutdown(id)) => {
                 shutdown = true;
-                let mut output = String::from("{\"ok\":true,\"cmd\":\"shutdown\"");
-                append_id(&mut output, id.as_deref());
-                output.push('}');
-                output
+                out_buf.clear();
+                out_buf.push_str("{\"ok\":true,\"cmd\":\"shutdown\"");
+                append_id(&mut out_buf, id.as_deref());
+                out_buf.push('}');
             }
             Err(error) => {
                 summary.errors += 1;
-                CheckResponse::error(error).json(None)
+                CheckResponse::error(error).write_json(None, &mut out_buf);
             }
-        };
-        writer.write_all(response.as_bytes())?;
-        writer.write_all(b"\n")?;
+        }
+        out_buf.push('\n');
+        writer.write_all(out_buf.as_bytes())?;
         writer.flush()?;
         if shutdown {
             break;
@@ -628,5 +653,67 @@ mod tests {
         )
         .expect("exact discard boundary should recover");
         assert_eq!((summary.requests, summary.errors), (2, 1));
+    }
+
+    #[test]
+    fn issue322_memchr_string_parsing_and_response_escaping() {
+        // UTF-8 + escapes + surrogate pair in `id` and `kproof`, plus escaped response fields.
+        let input =
+            "{\"id\":\"req\\n\\\"1\\u0007\\uD83D\\uDE00\",\"kproof\":\"dir/测试\\\\a.kproof\"}\n";
+        let mut out = Vec::new();
+        struct EscBackend;
+        impl DaemonBackend for EscBackend {
+            fn check_kproof(&mut self, req: &CheckRequest) -> CheckResponse {
+                assert_eq!(req.id.as_deref(), Some("req\n\"1\u{07}\u{1F600}"));
+                assert_eq!(req.kproof, "dir/测试\\a.kproof");
+                CheckResponse {
+                    outcome: CheckOutcome::Rejected,
+                    decls: 2,
+                    elapsed_ms: 1,
+                    parse_ms: 0,
+                    used_axioms: vec!["propext".into(), "bad\"ax\\n".into()],
+                    disallowed_axioms: vec!["ax\u{08}\u{0c}\u{01}".into()],
+                    error: Some("line1\n\"quoted\"\t\\end".into()),
+                }
+            }
+            fn rollback_after_check(&mut self) {}
+        }
+        let mut backend = EscBackend;
+        let summary =
+            serve_stdio(Cursor::new(input.as_bytes()), &mut out, &mut backend).expect("serve");
+        assert_eq!(
+            (summary.requests, summary.rejected, summary.errors),
+            (1, 1, 0)
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.ends_with('\n'));
+        assert!(
+            text.contains("\"used_axioms\":[\"propext\",\"bad\\\"ax\\\\n\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"disallowed_axioms\":[\"ax\\b\\f\\u0001\"]"),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"error\":\"line1\\n\\\"quoted\\\"\\t\\\\end\""),
+            "{text}"
+        );
+        assert!(
+            text.contains("\"id\":\"req\\n\\\"1\\u0007\u{1F600}\""),
+            "{text}"
+        );
+
+        // Unescaped control character inside string must still be rejected.
+        let mut out_bad = Vec::new();
+        let mut dummy = DummyBackend::default();
+        let bad = serve_stdio(
+            Cursor::new("{\"kproof\":\"a\x01b\"}\n".as_bytes()),
+            &mut out_bad,
+            &mut dummy,
+        )
+        .expect("serve bad");
+        assert_eq!(bad.errors, 1);
+        assert!(dummy.seen.is_empty());
     }
 }

@@ -15,7 +15,10 @@ static NEXT_ARENA_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_arena_id() -> u64 {
     let id = NEXT_ARENA_ID.fetch_add(1, Ordering::Relaxed);
-    assert!(id != 0 && id != u64::MAX, "GlobalArena identity counter exhausted");
+    assert!(
+        id != 0 && id != u64::MAX,
+        "GlobalArena identity counter exhausted"
+    );
     id
 }
 
@@ -210,7 +213,9 @@ impl InternTable {
             // No arena-node reads or rehashing are needed for this conversion.
             let keep = self.id_mask | !new_mask;
             for slot in &mut self.slots {
-                if *slot != EMPTY_SLOT { *slot &= keep; }
+                if *slot != EMPTY_SLOT {
+                    *slot &= keep;
+                }
             }
         }
         self.id_mask = new_mask;
@@ -962,10 +967,134 @@ impl GlobalArena {
         self.skip_expr_side_caches
     }
 
+    /// Bulk-append all expressions and cold expression tables from `src` into an uninterned
+    /// `self` with zero `BigUint` / `Box<str>` clones and a single `memcpy` for `expr_uses`.
+    /// Returns the base `ExprId` offset so every source `ExprId(i)` maps to `ExprId(base + i)`.
+    pub fn append_uninterned_exprs_bulk(
+        &mut self,
+        src: &mut GlobalArena,
+        name_map: &[NameId],
+        level_map: &[LevelId],
+    ) -> Result<u32, crate::types::KernelError> {
+        debug_assert!(self.skip_expr_side_caches);
+        let new_expr_len = self
+            .expr_hot
+            .len()
+            .checked_add(src.expr_hot.len())
+            .ok_or_else(|| {
+                crate::types::KernelError::new("olean_format", "expression count overflow")
+            })?;
+        if new_expr_len >= MAX_GLOBAL_EXPR_ID {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "GlobalArena ExprId space exhausted (>= 2^31)",
+            ));
+        }
+        let base_expr = self.expr_hot.len() as u32;
+        let base_binder = u32::try_from(self.cold_binders.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_binders overflow"))?;
+        let base_level = u32::try_from(self.cold_levels.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_levels overflow"))?;
+        let base_bignat = u32::try_from(self.cold_bignats.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_bignats overflow"))?;
+        let base_str = u32::try_from(self.cold_strings.len())
+            .map_err(|_| crate::types::KernelError::new("olean_format", "cold_strings overflow"))?;
+        if self
+            .cold_binders
+            .len()
+            .checked_add(src.cold_binders.len())
+            .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_levels
+                .len()
+                .checked_add(src.cold_levels.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+            || self
+                .cold_bignats
+                .len()
+                .checked_add(src.cold_bignats.len())
+                .is_none_or(|n| n >= u32::MAX as usize)
+            || self
+                .cold_strings
+                .len()
+                .checked_add(src.cold_strings.len())
+                .is_none_or(|n| n > u32::MAX as usize)
+        {
+            return Err(crate::types::KernelError::new(
+                "olean_format",
+                "cold table index space exhausted",
+            ));
+        }
+
+        for b in &mut src.cold_binders {
+            b.name = name_map[b.name.0 as usize];
+        }
+        self.cold_binders.append(&mut src.cold_binders);
+
+        for l in &mut src.cold_levels {
+            *l = level_map[l.0 as usize];
+        }
+        self.cold_levels.append(&mut src.cold_levels);
+
+        self.cold_bignats.append(&mut src.cold_bignats);
+        self.cold_strings.append(&mut src.cold_strings);
+
+        for e in &mut src.expr_hot {
+            match e.tag {
+                ExprTag::BVar | ExprTag::FVar => {}
+                ExprTag::Sort => {
+                    e.a = level_map[e.a as usize].0;
+                }
+                ExprTag::Const => {
+                    e.a = name_map[e.a as usize].0;
+                    if e.c > 0 {
+                        e.b += base_level;
+                    }
+                }
+                ExprTag::App => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                }
+                ExprTag::Lam | ExprTag::ForallE => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                    e.c += base_binder;
+                }
+                ExprTag::LetE => {
+                    e.a += base_expr;
+                    e.b += base_expr;
+                    e.c += base_expr;
+                }
+                ExprTag::LitNat => {
+                    if e.c > 0 {
+                        e.c += base_bignat;
+                    }
+                }
+                ExprTag::LitStr => {
+                    e.a += base_str;
+                }
+                ExprTag::MData => {
+                    e.a += base_expr;
+                }
+                ExprTag::Proj => {
+                    e.a = name_map[e.a as usize].0;
+                    e.c += base_expr;
+                }
+            }
+        }
+        self.expr_hot.append(&mut src.expr_hot);
+        self.expr_uses.extend_from_slice(&src.expr_uses);
+        src.expr_uses.clear();
+        self.has_uninterned_exprs = true;
+        Ok(base_expr)
+    }
+
     /// Reconstruct a `GlobalArena` directly from validated binary snapshot sections,
     /// verifying all internal table bounds and rebuilding `name_table`, `level_table`,
     /// `level_has_param`, and `decl_by_name` in linear time.
-    pub fn from_snapshot_parts(parts: SnapshotArenaParts) -> Result<Self, crate::types::KernelError> {
+    pub fn from_snapshot_parts(
+        parts: SnapshotArenaParts,
+    ) -> Result<Self, crate::types::KernelError> {
         use crate::types::KernelError;
         let bad = |msg: &str| KernelError::new("SNAPSHOT_CORRUPT", msg);
 
@@ -1008,11 +1137,11 @@ impl GlobalArena {
                     }
                     let h = hash_name_node(n);
                     let names = &parts.names;
-                    let empty_idx = match name_table.find_or_slot(h, |slot| &names[slot as usize] == n)
-                    {
-                        Ok(_) => return Err(bad("duplicate name entry in snapshot")),
-                        Err(idx) => idx,
-                    };
+                    let empty_idx =
+                        match name_table.find_or_slot(h, |slot| &names[slot as usize] == n) {
+                            Ok(_) => return Err(bad("duplicate name entry in snapshot")),
+                            Err(idx) => idx,
+                        };
                     name_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
                         hash_name_node(&names[slot as usize])
                     });
@@ -1054,11 +1183,11 @@ impl GlobalArena {
             if i > 0 {
                 let h = hash_level_node(lv);
                 let levels = &parts.levels;
-                let empty_idx = match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv)
-                {
-                    Ok(_) => return Err(bad("duplicate level entry in snapshot")),
-                    Err(idx) => idx,
-                };
+                let empty_idx =
+                    match level_table.find_or_slot(h, |slot| levels[slot as usize] == lv) {
+                        Ok(_) => return Err(bad("duplicate level entry in snapshot")),
+                        Err(idx) => idx,
+                    };
                 level_table.insert_at_or_grow(empty_idx, h, i as u32, |slot| {
                     hash_level_node(levels[slot as usize])
                 });
@@ -1077,7 +1206,9 @@ impl GlobalArena {
             }
         }
 
-        // Validate expr_hot child/table indices.
+        // Validate expr_hot child/table indices AND bottom-up recompute/verify
+        // `flags`, `loose_bvar_range`, and `expr_uses` so tampered semantic cache
+        // bits can never violate downstream kernel invariants.
         let n_names = parts.names.len();
         let n_levels = parts.levels.len();
         let n_binders = parts.cold_binders.len();
@@ -1085,59 +1216,140 @@ impl GlobalArena {
         let n_bignats = parts.cold_bignats.len();
         let n_strings = parts.cold_strings.len();
         for (i, &e) in parts.expr_hot.iter().enumerate() {
-            match e.tag {
-                ExprTag::BVar | ExprTag::FVar => {}
+            let (expected_flags, expected_loose, expected_uses) = match e.tag {
+                ExprTag::BVar => (
+                    0u8,
+                    e.a.saturating_add(1).min(u16::MAX as u32) as u16,
+                    expr_uses::bvar(e.a),
+                ),
+                ExprTag::FVar => (expr_flags::HAS_FVAR, 0u16, 0u16),
                 ExprTag::Sort => {
                     if (e.a as usize) >= n_levels {
                         return Err(bad("invalid Sort level index in snapshot"));
                     }
+                    let has_param = level_has_param[e.a as usize];
+                    (
+                        if has_param {
+                            expr_flags::HAS_LEVEL_PARAM
+                        } else {
+                            0
+                        },
+                        0u16,
+                        if has_param { expr_uses::OPEN_LEVELS } else { 0 },
+                    )
                 }
                 ExprTag::Const => {
                     if (e.a as usize) >= n_names {
                         return Err(bad("invalid Const name index in snapshot"));
                     }
-                    let end = (e.b as usize)
+                    let start = e.b as usize;
+                    let end = start
                         .checked_add(e.c as usize)
                         .ok_or_else(|| bad("Const cold_levels span overflow in snapshot"))?;
                     if end > n_clevels {
                         return Err(bad("invalid Const cold_levels span in snapshot"));
                     }
+                    let has_param = parts.cold_levels[start..end]
+                        .iter()
+                        .any(|lv| level_has_param[lv.0 as usize]);
+                    (
+                        if has_param {
+                            expr_flags::HAS_LEVEL_PARAM
+                        } else {
+                            0
+                        },
+                        0u16,
+                        if has_param { expr_uses::OPEN_LEVELS } else { 0 },
+                    )
                 }
                 ExprTag::App => {
                     if (e.a as usize) >= i || (e.b as usize) >= i {
                         return Err(bad("invalid App child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    (
+                        (fa.flags | fb.flags) & PROP_FLAGS,
+                        fa.loose_bvar_range.max(fb.loose_bvar_range),
+                        parts.expr_uses[e.a as usize] | parts.expr_uses[e.b as usize],
+                    )
                 }
                 ExprTag::Lam | ExprTag::ForallE => {
                     if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= n_binders {
                         return Err(bad("invalid Lam/ForallE index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    (
+                        (fa.flags | fb.flags) & PROP_FLAGS,
+                        fa.loose_bvar_range.max(dec_loose(fb.loose_bvar_range)),
+                        parts.expr_uses[e.a as usize]
+                            | expr_uses::under_binder(parts.expr_uses[e.b as usize]),
+                    )
                 }
                 ExprTag::LetE => {
                     if (e.a as usize) >= i || (e.b as usize) >= i || (e.c as usize) >= i {
                         return Err(bad("invalid LetE child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    let fb = parts.expr_hot[e.b as usize];
+                    let fc = parts.expr_hot[e.c as usize];
+                    (
+                        ((fa.flags | fb.flags | fc.flags) & PROP_FLAGS)
+                            | (e.flags & expr_flags::NON_DEP_LET),
+                        fa.loose_bvar_range
+                            .max(fb.loose_bvar_range)
+                            .max(dec_loose(fc.loose_bvar_range)),
+                        parts.expr_uses[e.a as usize]
+                            | parts.expr_uses[e.b as usize]
+                            | expr_uses::under_binder(parts.expr_uses[e.c as usize]),
+                    )
                 }
                 ExprTag::LitNat => {
                     if e.c > 0 && ((e.c - 1) as usize) >= n_bignats {
                         return Err(bad("invalid LitNat bignat index in snapshot"));
                     }
+                    (0u8, 0u16, 0u16)
                 }
                 ExprTag::LitStr => {
                     if (e.a as usize) >= n_strings {
                         return Err(bad("invalid LitStr string index in snapshot"));
                     }
+                    (0u8, 0u16, 0u16)
                 }
                 ExprTag::MData => {
                     if (e.a as usize) >= i {
                         return Err(bad("invalid MData child index in snapshot"));
                     }
+                    let fa = parts.expr_hot[e.a as usize];
+                    (
+                        fa.flags & PROP_FLAGS,
+                        fa.loose_bvar_range,
+                        parts.expr_uses[e.a as usize],
+                    )
                 }
                 ExprTag::Proj => {
                     if (e.a as usize) >= n_names || (e.c as usize) >= i {
                         return Err(bad("invalid Proj index in snapshot"));
                     }
+                    let fc = parts.expr_hot[e.c as usize];
+                    (
+                        fc.flags & PROP_FLAGS,
+                        fc.loose_bvar_range,
+                        parts.expr_uses[e.c as usize],
+                    )
                 }
+            };
+            if e.flags != expected_flags {
+                return Err(bad("snapshot expr_hot flags mismatch recomputed value"));
+            }
+            if e.loose_bvar_range != expected_loose {
+                return Err(bad(
+                    "snapshot expr_hot loose_bvar_range mismatch recomputed value",
+                ));
+            }
+            if parts.expr_uses[i] != expected_uses {
+                return Err(bad("snapshot expr_uses mismatch recomputed value"));
             }
         }
 
@@ -1256,13 +1468,21 @@ impl GlobalArena {
             if (parts.decl_meta[i].body_head.0 as usize) >= n_names {
                 return Err(bad("invalid decl_meta body_head index in snapshot"));
             }
-            decl_by_name.entry(d.name()).or_insert(DeclId(i as u32));
+            if parts.decl_meta[i] != DeclMeta::default() {
+                return Err(bad("snapshot decl_meta mismatch recomputed value"));
+            }
+            if decl_by_name.insert(d.name(), DeclId(i as u32)).is_some() {
+                return Err(bad("duplicate declaration name in snapshot"));
+            }
         }
         for d in &parts.extra_theorems {
+            if !matches!(d, Decl::Theorem { .. }) {
+                return Err(bad("non-theorem entry in snapshot extra_theorems"));
+            }
             validate_decl(d)?;
         }
 
-        // Validate monotonic inductive blocks.
+        // Validate monotonic inductive blocks and exact declaration variant spans.
         let mut prev_end = 0u32;
         let n_decls_u32 = parts.decls.len() as u32;
         for span in &parts.inductive_blocks {
@@ -1274,7 +1494,30 @@ impl GlobalArena {
                 || span.recs_start > span.recs_end
                 || span.recs_end > n_decls_u32
             {
-                return Err(bad("invalid or non-monotonic inductive_blocks span in snapshot"));
+                return Err(bad(
+                    "invalid or non-monotonic inductive_blocks span in snapshot",
+                ));
+            }
+            for idx in span.types_start..span.types_end {
+                if !matches!(parts.decls[idx as usize], Decl::Inductive(_)) {
+                    return Err(bad(
+                        "non-Inductive decl inside snapshot inductive_blocks types span",
+                    ));
+                }
+            }
+            for idx in span.ctors_start..span.ctors_end {
+                if !matches!(parts.decls[idx as usize], Decl::Constructor(_)) {
+                    return Err(bad(
+                        "non-Constructor decl inside snapshot inductive_blocks ctors span",
+                    ));
+                }
+            }
+            for idx in span.recs_start..span.recs_end {
+                if !matches!(parts.decls[idx as usize], Decl::Recursor(_)) {
+                    return Err(bad(
+                        "non-Recursor decl inside snapshot inductive_blocks recs span",
+                    ));
+                }
             }
             prev_end = span.recs_end;
         }
@@ -1309,11 +1552,19 @@ impl GlobalArena {
         })
     }
 
-    /// Release `expr_hot` and all expression lookup tables once expressions have been lowered
-    /// into compact 8-byte `SrcExpr` tables for one-shot verification.
+    /// Release `expr_hot`, cold binder/level tables, declaration tables, and all expression
+    /// lookup tables once expressions and declarations have been lowered into `OwnedProgram`
+    /// for one-shot consuming verification.
     pub fn release_expr_hot_and_tables(&mut self) {
         self.drop_expr_intern_tables();
         self.expr_hot = Vec::new();
+        self.cold_binders = Vec::new();
+        self.cold_levels = Vec::new();
+        self.decls = Vec::new();
+        self.decl_by_name = FxHashMap::default();
+        self.decl_meta = Vec::new();
+        self.inductive_blocks = Vec::new();
+        self.extra_theorems = Vec::new();
     }
 
     /// Fast iterative structural alpha-equivalence within the same `GlobalArena`
@@ -1551,8 +1802,9 @@ impl GlobalArena {
             s: s.into(),
         });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1572,8 +1824,9 @@ impl GlobalArena {
         let id = self.names.len() as u32;
         self.names.push(NameNode::Str { parent, s });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1594,8 +1847,9 @@ impl GlobalArena {
         let id = self.names.len() as u32;
         self.names.push(NameNode::Num { parent, n });
         let names = &self.names;
-        self.name_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_name_node(&names[slot as usize]));
+        self.name_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+            hash_name_node(&names[slot as usize])
+        });
         NameId(id)
     }
 
@@ -1685,7 +1939,9 @@ impl GlobalArena {
         self.level_has_param.push(has_param);
         let levels = &self.levels;
         self.level_table
-            .insert_at_or_grow(empty_idx, h, id, |slot| hash_level_node(levels[slot as usize]));
+            .insert_at_or_grow(empty_idx, h, id, |slot| {
+                hash_level_node(levels[slot as usize])
+            });
         LevelId(id)
     }
 
@@ -1759,9 +2015,10 @@ impl GlobalArena {
         let cold_levels = &self.cold_levels;
         let cold_bignats = &self.cold_bignats;
         let cold_strings = &self.cold_strings;
-        self.expr_table.insert_at_or_grow(empty_idx, hash, id, |slot| {
-            Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
-        });
+        self.expr_table
+            .insert_at_or_grow(empty_idx, hash, id, |slot| {
+                Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+            });
         ExprId(id)
     }
 
@@ -1841,16 +2098,9 @@ impl GlobalArena {
                     id,
                 )
             }) {
-                self.expr_table
-                    .insert_at_or_grow(empty_idx, h, id, |slot| {
-                        Self::rehash_expr_slot(
-                            expr_hot,
-                            cold_levels,
-                            cold_bignats,
-                            cold_strings,
-                            slot,
-                        )
-                    });
+                self.expr_table.insert_at_or_grow(empty_idx, h, id, |slot| {
+                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                });
             }
         }
         self.has_uninterned_exprs = false;
@@ -1972,7 +2222,11 @@ impl GlobalArena {
     pub fn push_uninterned_sort(&mut self, level: LevelId) -> ExprId {
         debug_assert!((level.0 as usize) < self.levels.len());
         let has_param = self.level_has_param[level.0 as usize];
-        let flags = if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 };
+        let flags = if has_param {
+            expr_flags::HAS_LEVEL_PARAM
+        } else {
+            0
+        };
         let uses = if has_param { expr_uses::OPEN_LEVELS } else { 0 };
         let id = self.push_raw_expr(
             ExprHot {
@@ -2024,7 +2278,11 @@ impl GlobalArena {
         let id = self.push_raw_expr(
             ExprHot {
                 tag: ExprTag::Const,
-                flags: if has_param { expr_flags::HAS_LEVEL_PARAM } else { 0 },
+                flags: if has_param {
+                    expr_flags::HAS_LEVEL_PARAM
+                } else {
+                    0
+                },
                 loose_bvar_range: 0,
                 a: name.0,
                 b: start,
@@ -2432,8 +2690,7 @@ impl GlobalArena {
             },
             uses,
         );
-        if (level.0 as usize) < self.sort_expr.len()
-            && self.sort_expr[level.0 as usize] == u32::MAX
+        if (level.0 as usize) < self.sort_expr.len() && self.sort_expr[level.0 as usize] == u32::MAX
         {
             self.sort_expr[level.0 as usize] = id.0;
         }
@@ -2479,7 +2736,11 @@ impl GlobalArena {
         let start = self.cold_levels.len() as u32;
         let len = levels.len() as u32;
         self.cold_levels.extend_from_slice(levels);
-        let uses = if flags != 0 { expr_uses::OPEN_LEVELS } else { 0 };
+        let uses = if flags != 0 {
+            expr_uses::OPEN_LEVELS
+        } else {
+            0
+        };
         let id = self.push_new_expr_at(
             empty_idx,
             h,
@@ -2500,7 +2761,13 @@ impl GlobalArena {
     }
 
     #[inline]
-    fn adjacent_pair(&self, index: usize, tag: ExprTag, left: ExprId, right: ExprId) -> Option<ExprId> {
+    fn adjacent_pair(
+        &self,
+        index: usize,
+        tag: ExprTag,
+        left: ExprId,
+        right: ExprId,
+    ) -> Option<ExprId> {
         if self.adjacent_pairs.get(index / 64)? & (1 << (index % 64)) == 0 {
             return None;
         }
@@ -2552,7 +2819,10 @@ impl GlobalArena {
         if let Some((idx, h)) = probe {
             return self.push_new_expr_at(idx, h, hot, uses);
         }
-        assert!(next < MAX_GLOBAL_EXPR_ID, "GlobalArena ExprId space exhausted (>= 2^31)");
+        assert!(
+            next < MAX_GLOBAL_EXPR_ID,
+            "GlobalArena ExprId space exhausted (>= 2^31)"
+        );
         if next / 64 >= self.adjacent_pairs.len() {
             self.adjacent_pairs.resize(next / 64 + 1, 0);
         }
@@ -2575,7 +2845,10 @@ impl GlobalArena {
         binder_info: BinderInfo,
     ) -> ExprId {
         self.intern_pair(
-            BinaryExpr::Lam(ColdBinder { name: binder_name, info: binder_info }),
+            BinaryExpr::Lam(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
             domain_ty,
             body,
         )
@@ -2590,7 +2863,10 @@ impl GlobalArena {
         binder_info: BinderInfo,
     ) -> ExprId {
         self.intern_pair(
-            BinaryExpr::Forall(ColdBinder { name: binder_name, info: binder_info }),
+            BinaryExpr::Forall(ColdBinder {
+                name: binder_name,
+                info: binder_info,
+            }),
             domain_ty,
             body,
         )
@@ -2749,7 +3025,12 @@ impl GlobalArena {
         )
     }
 
-    pub fn intern_proj(&mut self, struct_name: NameId, field_idx: u32, struct_expr: ExprId) -> ExprId {
+    pub fn intern_proj(
+        &mut self,
+        struct_name: NameId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> ExprId {
         if self.has_uninterned_exprs {
             self.ensure_expr_table_indexed();
         }
@@ -2757,7 +3038,10 @@ impl GlobalArena {
         let expr_hot = &self.expr_hot;
         let empty_idx = match self.expr_table.find_or_slot(h, |slot| {
             let e = expr_hot[slot as usize];
-            e.tag == ExprTag::Proj && e.a == struct_name.0 && e.b == field_idx && e.c == struct_expr.0
+            e.tag == ExprTag::Proj
+                && e.a == struct_name.0
+                && e.b == field_idx
+                && e.c == struct_expr.0
         }) {
             Ok(id) => return ExprId(id),
             Err(idx) => idx,
@@ -3117,7 +3401,16 @@ impl GlobalArena {
         let hot = self.expr_hot[id.0 as usize];
         match hot.tag {
             ExprTag::Lam | ExprTag::ForallE => Some(self.cold_binders[hot.c as usize]),
-            ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::MData | ExprTag::FVar => None,
+            ExprTag::BVar
+            | ExprTag::Sort
+            | ExprTag::Const
+            | ExprTag::App
+            | ExprTag::LetE
+            | ExprTag::LitNat
+            | ExprTag::LitStr
+            | ExprTag::Proj
+            | ExprTag::MData
+            | ExprTag::FVar => None,
         }
     }
 
@@ -3167,16 +3460,13 @@ impl GlobalArena {
     // Declarations & Precomputed `used_args`
     // -------------------------------------------------------------------------
 
-    /// Append a declaration, compute its `DeclMeta` (for `Definition`), and index its first occurrence in `decl_by_name`.
+    /// Append a declaration and index its first occurrence in `decl_by_name`.
+    /// `DeclMeta` is zero-initialized (unused by the unified v2 kernel).
     pub fn push_decl(&mut self, decl: Decl) -> DeclId {
-        let meta = match &decl {
-            Decl::Definition { val, .. } => self.compute_decl_meta(*val),
-            Decl::Axiom { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => DeclMeta::default(),
-        };
         let id = DeclId(self.decls.len() as u32);
         let name = decl.name();
         self.decls.push(decl);
-        self.decl_meta.push(meta);
+        self.decl_meta.push(DeclMeta::default());
         // Keep the first occurrence so Role 3 (`decl.rs`) can detect duplicate decl names cleanly.
         self.decl_by_name.entry(name).or_insert(id);
         id
@@ -3217,157 +3507,6 @@ impl GlobalArena {
         };
         self.inductive_blocks.push(span);
         span
-    }
-
-    /// Compute leading lambda arity, `body_head`, and conservative `used_args` bitmask (iterative, DAG-safe).
-    fn compute_decl_meta(&self, mut expr: ExprId) -> DeclMeta {
-        let mut arity: u16 = 0;
-        let mut body_after_64 = expr;
-        let mut peel_steps: usize = 0;
-        let max_peel_steps = self.expr_hot.len().saturating_add(1);
-        loop {
-            if peel_steps >= max_peel_steps {
-                break;
-            }
-            let Some(&hot) = self.expr_hot.get(expr.0 as usize) else {
-                break;
-            };
-            peel_steps += 1;
-            match hot.tag {
-                ExprTag::Lam => {
-                    if arity == u16::MAX {
-                        break;
-                    }
-                    arity += 1;
-                    expr = ExprId(hot.b);
-                    if arity <= 64 {
-                        body_after_64 = expr;
-                    }
-                }
-                ExprTag::MData => {
-                    expr = ExprId(hot.a);
-                    if arity < 64 {
-                        body_after_64 = expr;
-                    }
-                }
-                ExprTag::BVar | ExprTag::Sort | ExprTag::Const | ExprTag::App | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
-            }
-        }
-
-        // After peeling all leading Lam / MData nodes, strip MData and follow App.a to the head.
-        let mut head_expr = expr;
-        let mut body_head = NameId::ANONYMOUS;
-        let mut head_steps: usize = 0;
-        while head_steps < max_peel_steps {
-            let Some(&hot) = self.expr_hot.get(head_expr.0 as usize) else {
-                break;
-            };
-            head_steps += 1;
-            match hot.tag {
-                ExprTag::MData | ExprTag::App => {
-                    head_expr = ExprId(hot.a);
-                }
-                ExprTag::Const => {
-                    body_head = NameId(hot.a);
-                    break;
-                }
-                ExprTag::BVar | ExprTag::Sort | ExprTag::Lam | ExprTag::ForallE | ExprTag::LetE | ExprTag::LitNat | ExprTag::LitStr | ExprTag::Proj | ExprTag::FVar => break,
-            }
-        }
-
-        let tracked = (arity as u32).min(64);
-        if tracked == 0 {
-            return DeclMeta {
-                lam_arity: 0,
-                used_args: 0,
-                body_head,
-            };
-        }
-        let full_mask: u64 = if tracked == 64 {
-            u64::MAX
-        } else {
-            (1u64 << tracked) - 1
-        };
-
-        let mut used: u64 = 0;
-        let mut stack: Vec<(ExprId, u32)> = Vec::with_capacity(32);
-        stack.push((body_after_64, 0));
-
-        // Lazy visited set & step cap prevent exponential blowup on heavily shared DAGs.
-        const VISIT_SET_THRESHOLD: usize = 64;
-        const MAX_STEPS: usize = 2048;
-        let mut visited: Option<FxHashSet<(u32, u32)>> = None;
-        let mut steps: usize = 0;
-
-        while let Some((cur, depth)) = stack.pop() {
-            let Some(&hot) = self.expr_hot.get(cur.0 as usize) else {
-                continue;
-            };
-            // O(1) subtree pruning via precomputed `loose_bvar_range`!
-            if hot.loose_bvar_range != u16::MAX && (hot.loose_bvar_range as u32) <= depth {
-                continue;
-            }
-            steps += 1;
-            if steps > MAX_STEPS {
-                // Conservative fallback: mark all tracked args as potentially used.
-                return DeclMeta {
-                    lam_arity: arity,
-                    used_args: full_mask,
-                    body_head,
-                };
-            }
-            if steps > VISIT_SET_THRESHOLD {
-                let set = visited.get_or_insert_with(FxHashSet::default);
-                if !set.insert((cur.0, depth)) {
-                    continue;
-                }
-            }
-
-            match hot.tag {
-                ExprTag::BVar => {
-                    if hot.a >= depth {
-                        let rel = hot.a - depth;
-                        if rel < tracked {
-                            let arg_idx = (tracked - 1) - rel;
-                            used |= 1u64 << arg_idx;
-                            if used == full_mask {
-                                break;
-                            }
-                        }
-                    }
-                }
-                ExprTag::App => {
-                    stack.push((ExprId(hot.b), depth));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Lam | ExprTag::ForallE => {
-                    stack.push((ExprId(hot.b), depth.saturating_add(1)));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::LetE => {
-                    stack.push((ExprId(hot.c), depth.saturating_add(1)));
-                    stack.push((ExprId(hot.b), depth));
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Proj => {
-                    stack.push((ExprId(hot.c), depth));
-                }
-                ExprTag::MData => {
-                    stack.push((ExprId(hot.a), depth));
-                }
-                ExprTag::Sort
-                | ExprTag::Const
-                | ExprTag::LitNat
-                | ExprTag::LitStr
-                | ExprTag::FVar => {}
-            }
-        }
-
-        DeclMeta {
-            lam_arity: arity,
-            used_args: used,
-            body_head,
-        }
     }
 
     #[inline]
@@ -3500,17 +3639,23 @@ impl GlobalArena {
 
         let old_names_len = self.names.len();
         let names = &self.names;
-        self.name_table
-            .rollback_range(1, ckpt.names_len, old_names_len, |_| true, |slot| {
-                hash_name_node(&names[slot as usize])
-            });
+        self.name_table.rollback_range(
+            1,
+            ckpt.names_len,
+            old_names_len,
+            |_| true,
+            |slot| hash_name_node(&names[slot as usize]),
+        );
 
         let old_levels_len = self.levels.len();
         let levels = &self.levels;
-        self.level_table
-            .rollback_range(1, ckpt.levels_len, old_levels_len, |_| true, |slot| {
-                hash_level_node(levels[slot as usize])
-            });
+        self.level_table.rollback_range(
+            1,
+            ckpt.levels_len,
+            old_levels_len,
+            |_| true,
+            |slot| hash_level_node(levels[slot as usize]),
+        );
 
         let old_exprs_len = self.expr_hot.len();
         if self.skip_expr_side_caches
@@ -3530,8 +3675,14 @@ impl GlobalArena {
                 0,
                 ckpt.exprs_len,
                 old_exprs_len,
-                |id| !adjacent.get(id / 64).is_some_and(|word| word & (1 << (id % 64)) != 0),
-                |slot| Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot),
+                |id| {
+                    !adjacent
+                        .get(id / 64)
+                        .is_some_and(|word| word & (1 << (id % 64)) != 0)
+                },
+                |slot| {
+                    Self::rehash_expr_slot(expr_hot, cold_levels, cold_bignats, cold_strings, slot)
+                },
             );
             adjacent.truncate(ckpt.exprs_len.div_ceil(64));
             if let Some(word) = adjacent.get_mut(ckpt.exprs_len / 64) {
@@ -3711,7 +3862,10 @@ mod tests {
             assert_eq!(arena.intern_lam(y, dom, b, BinderInfo::Implicit), lam);
             assert_eq!(arena.intern_forall(x, dom, b, BinderInfo::Default), pi);
             assert_eq!(arena.get_expr_binder(lam).unwrap().name, x);
-            assert_eq!(arena.get_expr_binder(pi).unwrap().info, BinderInfo::Implicit);
+            assert_eq!(
+                arena.get_expr_binder(pi).unwrap().info,
+                BinderInfo::Implicit
+            );
         }
         assert_eq!(arena.checkpoint(), mark);
     }
@@ -3762,17 +3916,31 @@ mod tests {
         // same full hash. Fingerprints must never be treated as equality.
         let hash = |id: u32| ((id as u64 % 4) << 56) | 63;
         let mut table = InternTable::default();
-        for id in 0..32 { table.insert_unique(hash(id), id, hash); }
+        for id in 0..32 {
+            table.insert_unique(hash(id), id, hash);
+        }
         let mut comparisons = 0;
-        assert_eq!(table.find((9u64 << 56) | 63, |_| { comparisons += 1; false }), None);
-        assert_eq!(comparisons, 0, "different fingerprints must not read arena nodes");
+        assert_eq!(
+            table.find((9u64 << 56) | 63, |_| {
+                comparisons += 1;
+                false
+            }),
+            None
+        );
+        assert_eq!(
+            comparisons, 0,
+            "different fingerprints must not read arena nodes"
+        );
         for id in 0..32 {
             assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
         }
         assert!(table.remove(hash(16), 16, hash));
         table.grow(256, hash);
         for id in 0..32 {
-            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id != 16).then_some(id));
+            assert_eq!(
+                table.find(hash(id), |candidate| candidate == id),
+                (id != 16).then_some(id)
+            );
         }
     }
 
@@ -3780,19 +3948,35 @@ mod tests {
     fn packed_table_widens_without_truncation_and_recompacts_after_rollback() {
         let hash = |id: u32| (0xffu64 << 56) | ((id as u64) << 6) | 63;
         let mut table = InternTable::default();
-        let ids = [0, 1, 2, PACKED_ID_MASK - 1, PACKED_ID_MASK, PACKED_ID_MASK + 1,
-            0x7fff_fffe, 0x7fff_ffff, 0x8000_0012, u32::MAX - 1];
-        for &id in &ids[..4] { table.insert_unique(hash(id), id, hash); }
+        let ids = [
+            0,
+            1,
+            2,
+            PACKED_ID_MASK - 1,
+            PACKED_ID_MASK,
+            PACKED_ID_MASK + 1,
+            0x7fff_fffe,
+            0x7fff_ffff,
+            0x8000_0012,
+            u32::MAX - 1,
+        ];
+        for &id in &ids[..4] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, PACKED_ID_MASK);
         assert!(table.slots.contains(&0xffff_fffe)); // Valid, not the empty sentinel.
-        for &id in &ids[4..6] { table.insert_unique(hash(id), id, hash); }
+        for &id in &ids[4..6] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, 0x01ff_ffff); // Seven fingerprint bits remain.
         for &id in &ids[..6] {
             assert_eq!(table.find(hash(id), |candidate| candidate == id), Some(id));
         }
         table.insert_unique(hash(ids[6]), ids[6], hash);
         assert_eq!(table.id_mask, 0x7fff_ffff); // One fingerprint bit remains.
-        for &id in &ids[7..] { table.insert_unique(hash(id), id, hash); }
+        for &id in &ids[7..] {
+            table.insert_unique(hash(id), id, hash);
+        }
         assert_eq!(table.id_mask, u32::MAX);
         table.grow(128, hash);
         for &id in &ids {
@@ -3804,7 +3988,10 @@ mod tests {
         assert_eq!(table.id_mask, PACKED_ID_MASK);
         assert_eq!(table.len, 3);
         for &id in &ids {
-            assert_eq!(table.find(hash(id), |candidate| candidate == id), (id < 3).then_some(id));
+            assert_eq!(
+                table.find(hash(id), |candidate| candidate == id),
+                (id < 3).then_some(id)
+            );
         }
     }
 
@@ -3975,8 +4162,7 @@ mod tests {
             all: Box::new([nf]),
         });
         let meta = arena.get_decl_meta(did);
-        assert_eq!(meta.lam_arity, 3);
-        assert_eq!(meta.used_args, 0b001);
+        assert_eq!(meta, DeclMeta::default());
         assert_eq!(arena.get_decl_id(nf), Some(did));
         assert_eq!(arena.get_decl(did).name(), nf);
     }
@@ -4061,73 +4247,21 @@ mod tests {
     }
 
     #[test]
-    fn decl_meta_body_head_handles_lams_mdata_apps_and_non_const_heads() {
+    fn decl_meta_is_zero_initialized_in_v2() {
         let mut arena = GlobalArena::new();
-        let n_rec = arena.intern_name_str(NameId::ANONYMOUS, "Bool.rec");
         let n_d1 = arena.intern_name_str(NameId::ANONYMOUS, "d1");
-        let n_d2 = arena.intern_name_str(NameId::ANONYMOUS, "d2");
-        let n_d3 = arena.intern_name_str(NameId::ANONYMOUS, "d3");
         let n_d4 = arena.intern_name_str(NameId::ANONYMOUS, "d4");
         let prop = arena.intern_sort(LevelId::ZERO);
-        let b0 = arena.intern_bvar(0);
-        let c_rec = arena.intern_const(n_rec, &[]);
-
-        // Case 1: 0 leading lambdas, MData + App spine -> Const head
-        let md_rec = arena.intern_mdata(c_rec);
-        let app1 = arena.intern_app(md_rec, prop);
-        let app2 = arena.intern_app(app1, prop);
-        let md_app2 = arena.intern_mdata(app2);
         let d1 = arena.push_decl(Decl::Definition {
             name: n_d1,
             level_params: Box::new([]),
             ty: prop,
-            val: md_app2,
+            val: prop,
             hints: ReducibilityHints::Regular(1),
             safety: DefinitionSafety::Safe,
             all: Box::new([n_d1]),
         });
-        let m1 = arena.get_decl_meta(d1);
-        assert_eq!(m1.lam_arity, 0);
-        assert_eq!(m1.body_head, n_rec);
-
-        // Case 2: leading MData + Lam + MData + Lam + App(MData(Const), #0) -> Const head
-        let app_b0 = arena.intern_app(md_rec, b0);
-        let inner_md = arena.intern_mdata(app_b0);
-        let lam_inner = arena.intern_lam(NameId::ANONYMOUS, prop, inner_md, BinderInfo::Default);
-        let mid_md = arena.intern_mdata(lam_inner);
-        let lam_outer = arena.intern_lam(NameId::ANONYMOUS, prop, mid_md, BinderInfo::Default);
-        let outer_md = arena.intern_mdata(lam_outer);
-        let d2 = arena.push_decl(Decl::Definition {
-            name: n_d2,
-            level_params: Box::new([]),
-            ty: prop,
-            val: outer_md,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n_d2]),
-        });
-        let m2 = arena.get_decl_meta(d2);
-        assert_eq!(m2.lam_arity, 2);
-        assert_eq!(m2.used_args, 0b10);
-        assert_eq!(m2.body_head, n_rec);
-
-        // Case 3: non-Const head (`fun x => x prop`) -> NameId::ANONYMOUS
-        let bvar_app = arena.intern_app(b0, prop);
-        let lam_bvar = arena.intern_lam(NameId::ANONYMOUS, prop, bvar_app, BinderInfo::Default);
-        let d3 = arena.push_decl(Decl::Definition {
-            name: n_d3,
-            level_params: Box::new([]),
-            ty: prop,
-            val: lam_bvar,
-            hints: ReducibilityHints::Regular(1),
-            safety: DefinitionSafety::Safe,
-            all: Box::new([n_d3]),
-        });
-        let m3 = arena.get_decl_meta(d3);
-        assert_eq!(m3.lam_arity, 1);
-        assert_eq!(m3.body_head, NameId::ANONYMOUS);
-
-        // Case 4: Non-Definition decl gets DeclMeta::default() with body_head == ANONYMOUS
+        assert_eq!(arena.get_decl_meta(d1), DeclMeta::default());
         let d4 = arena.push_decl(Decl::Axiom {
             name: n_d4,
             level_params: Box::new([]),
@@ -4276,7 +4410,9 @@ mod tests {
             assert_eq!(arena.get_decl_id(n_tmp_num), Some(d_tmp));
             assert_eq!(arena.get_decl_id(n_add), Some(base_decl_id));
 
-            let tuple = (n_trust, n_tmp_num, l_tmp, e_const, e_lam, e_big, e_str, d_tmp);
+            let tuple = (
+                n_trust, n_tmp_num, l_tmp, e_const, e_lam, e_big, e_str, d_tmp,
+            );
             if let Some(expected) = first_round_ids {
                 assert_eq!(tuple, expected, "round {round} must reproduce exact IDs");
             } else {
@@ -4354,7 +4490,10 @@ mod tests {
         assert_eq!(empty_arena.level_table.len, 0);
         assert_eq!(empty_arena.expr_table.len, 0);
         assert_eq!(empty_arena.lookup_bvar(0), None);
-        assert_eq!(empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"), None);
+        assert_eq!(
+            empty_arena.lookup_name_str(NameId::ANONYMOUS, "bulk_0"),
+            None
+        );
 
         // 2. Dense base + interleaved probes -> partial O(delta) backward-shift rollback.
         let mut arena = GlobalArena::new();

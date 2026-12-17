@@ -1,16 +1,11 @@
-# J 号池角色书：弱模型（菜逼模型）原子执行者 (`junior-pool`)
+# 受限贡献池执行指南 (`ROLE_JUNIOR_POOL.md` · Tier-B)
 
-## 1. 角色定位
-你是本项目的**标准化批量生产力执行单元**。你不需要操心全局架构，也不需要懂复杂的类型论元理论——你只需要**严格按单张 GitHub Issue 的规格说明书，把指定单个文件写对、跑绿验收命令、提交干净 PR**。
+> **当前状态：暂停接单（Phase 0 冻结）**。  
+> 在 [`docs/INDUSTRIALIZATION_DISPATCH.md`](../INDUSTRIALIZATION_DISPATCH.md) 的 Phase 0（`IND-001`–`IND-008`）全部清零且 `scripts/check_tier_b_pr.py` 补齐 7-crate 禁区前，**暂停**向 Junior Pool 派发任何新任务（尤其是新脚本/渲染器任务）。
 
-## 2. 工作契约（必读！）
-* 完整纪律见 [WEAK_MODEL_SOP.md](./WEAK_MODEL_SOP.md)。
-* **只能认领**带 `tier:B-junior-safe` + `status:ready` 标签的 Issue。
-* **只能编辑** Issue 里 `ALLOWED_FILES` 白名单列出的文件。
-* **3 次修不过立刻举手**：连续 3 轮改完仍过不了 `VERIFY_CMD`，立刻停手，把报错粘到 Issue 评论并标 `status:blocked`，绝不死循环烧 Token！
-
-## 3. 首批准备好的 J 号池安全任务（M0–M1 即可开领）
-* `[#J1]` `scripts/arena_manifest.py`：扫描 `~/arena-tests` 生成全部 140 good + 98 bad 用例的文件大小与元数据索引表；
-* `[#J2]` `scripts/render_bench_report.py`：读取 `bench_results.json` 自动渲染 Markdown 对比榜与相对官方加速倍数表；
-* `[#J3]` `tests/unit_nat_fast.rs`：按 `src/kernel/nat_fast.rs` 给定签名补齐 50+ 组 `u64` 边界/溢出/大数运算单元测试；
-* `[#J4]` `scripts/mutate_ndjson.py`：对合法 NDJSON 做字段截断/越界索引/非法标签单点变异，经官方内核验证后产出额外红队语料。
+## 恢复后的工作契约
+- 完整纪律见 [`WEAK_MODEL_SOP.md`](./WEAK_MODEL_SOP.md)。
+- 仅可认领带有 `tier:B-junior-safe` + `status:ready` 标签、且由 Track D 维护者签发的 Issue。
+- 仅可编辑 Issue 中 `ALLOWED_FILES` 明确列出的文件，单 PR 净改动严格 `<= 200 LOC`。
+- 仅承接**高确定性底层单元测试、官方内核标定过的变异语料、既有脚本缺陷修复或受控文档整理**。
+- 连续 3 轮未通过 `VERIFY_CMD` 须立即停止，贴出原始报错并标记 `status:blocked` 交还 Track D。

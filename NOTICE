@@ -1,0 +1,37 @@
+Sieve (formerly fast-lean-kernel)
+https://github.com/goldbach-proofs-resources/sieve
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes software derived from and adapted from:
+
+  Leck (leck-kernel)
+  https://github.com/Goldbach-Proofs/leck
+  Licensed under the Apache License, Version 2.0.
+
+Specifically, the unified single-value-domain kernel core in
+`crates/flk-kernel/src/` (introduced in `kernel_v2`) builds on the design,
+module structure, and core algorithms of `leck/kernel/src/check/` (including
+the `Val` / `Scope` representation, hash-consing fingerprint and value-cache
+index in `index.rs`, `uses`-guided sparse closure environment trimming in
+`capture.rs`, reusable local-variable slot bitset tracking in `locals.rs`,
+universe level `IMax` decision procedure with `HIGH_VALUE` bound in `level.rs`,
+inductive eliminator reconstruction in `inductive.rs`, quotient verification in
+`quot.rs`, and core reduction / definitional equality / demand-driven compute
+architecture).
+
+Major modifications and additions in Sieve include:
+- Multi-crate workspace separation with `#![forbid(unsafe_code)]` across core
+  crates and `wasm32-unknown-unknown --no-default-features` zero-I/O builds.
+- Hybrid native-recursion / heap-backed iterative execution (`force-iter`
+  differential gate) so checking runs on default OS thread stacks and WASM32
+  without requiring a 192 MiB worker stack.
+- Replacement of `smallvec` / `dashu` / `malachite` with inline `SmallArgs`,
+  `num-bigint`, and custom pure-Rust arithmetic (`crates/flk-ir/src/nat_fast.rs`).
+- Direct safe-Rust `.olean` / `.olean.private` / `.olean.server` loading,
+  two-phase streaming `--lazy-proofs` verification, and `KPRF\x01` (`.kproof`)
+  overlay / `--serve-kproof` daemon mode.
+- Streaming `FLKSNAP\x01` snapshot serialization, deterministic `ReceiptV1`
+  taint tracking, `V2Session` / `V2Transaction` incremental APIs, standalone
+  `flk-builtins-audit` symbolic primitive verifier, Linux Landlock/seccomp
+  containment (`crates/flk-cli/src/sandbox_linux.rs`), and experimental
+  `flk-ffi` / `flk-wasm` crates.

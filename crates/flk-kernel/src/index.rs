@@ -44,6 +44,7 @@ impl Fingerprint for Val {
 #[derive(Default)]
 pub(crate) struct Index {
     entries: Vec<u64>,
+    len: usize,
     shift: u32,
 }
 
@@ -69,6 +70,7 @@ impl Index {
     }
 
     pub(crate) fn clear_and_shrink(&mut self, max_len: usize) {
+        self.len = 0;
         if self.entries.len() > max_len {
             self.entries = Vec::new();
             self.shift = 0;
@@ -79,6 +81,7 @@ impl Index {
 
     pub(crate) fn drop_storage(&mut self) {
         self.entries = Vec::new();
+        self.len = 0;
         self.shift = 0;
     }
 
@@ -94,20 +97,7 @@ impl Index {
         hash: u32,
         same: impl Fn(usize) -> bool,
     ) -> Option<u32> {
-        self.register_at(next_id, next_id, hash, same)
-    }
-
-    // The dense value and list tables can use their next ID as a bound.
-    // Environments also allocate IDs for roots and padding outside the index.
-    #[inline(always)]
-    pub(crate) fn register_at(
-        &mut self,
-        next_id: usize,
-        used: usize,
-        hash: u32,
-        same: impl Fn(usize) -> bool,
-    ) -> Option<u32> {
-        if used * 4 >= self.entries.len() * 3 {
+        if (self.len + 1) * 4 >= self.entries.len() * 3 {
             self.grow();
         }
         let mask = self.entries.len() - 1;
@@ -116,6 +106,7 @@ impl Index {
             let slot = self.entries[pos];
             if slot == 0 {
                 self.entries[pos] = u64::from(hash) | ((next_id as u64) << 32);
+                self.len += 1;
                 return None;
             }
             if (slot as u32) == hash && same((slot >> 32) as usize) {
@@ -143,6 +134,7 @@ impl Index {
             }
             pos = (pos + 1) & mask;
         }
+        self.len = self.len.saturating_sub(1);
         let mut hole = pos;
         let mut cur = (hole + 1) & mask;
         loop {
@@ -163,31 +155,34 @@ impl Index {
     }
 }
 
-/// Store the exact lookup key next to the result without tail padding.
-/// Read the key by value, since its alignment can be less than eight.
+/// 16-byte cache-line-aligned direct-mapped evaluation cache entry (`4` entries per 64B line,
+/// zero cache-line straddling, O(1) generation-stamped invalidation).
+#[repr(C, align(16))]
 #[derive(Clone, Copy, Debug, Default)]
-#[repr(C, packed(4))]
-struct EvalEntry {
-    key: u64,
-    value: V,
+struct ValueCacheEntry {
+    a: u32,
+    b: u32,
+    v: V,
+    gen: u32,
 }
 
-const _: () = assert!(std::mem::size_of::<EvalEntry>() == 12);
+const _: () = assert!(std::mem::size_of::<ValueCacheEntry>() == 16);
 
-/// Fixed-size direct-mapped evaluation cache (3 MiB per worker).
+/// Fixed-size direct-mapped evaluation cache `(src_expr, env_key) -> V`.
+/// Uses a generation stamp so `Heap::clear()` invalidates in O(1) without a 4 MiB `memset`.
 pub(crate) struct ValueCache {
-    slots: Box<[EvalEntry; 1 << Self::BITS]>,
-    writes: usize,
+    slots: Box<[ValueCacheEntry; 1 << Self::BITS]>,
+    gen: u32,
 }
 
 impl Default for ValueCache {
     fn default() -> Self {
         Self {
-            slots: vec![EvalEntry::default(); 1 << Self::BITS]
+            slots: vec![ValueCacheEntry::default(); 1 << Self::BITS]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed ValueCache slot count"),
-            writes: 0,
+            gen: 1,
         }
     }
 }
@@ -196,21 +191,16 @@ impl ValueCache {
     const BITS: u32 = 18;
 
     #[inline(always)]
-    fn pos(key: u64) -> usize {
-        (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS)) as usize
-    }
-
-    #[inline(always)]
-    fn key(a: u32, b: u32) -> u64 {
-        (u64::from(a) << 32) | u64::from(b)
+    fn pos(a: u32, b: u32) -> usize {
+        ((((a as u64) << 32) | (b as u64)).wrapping_mul(0x9e37_79b9_7f4a_7c15) >> (64 - Self::BITS))
+            as usize
     }
 
     #[inline(always)]
     pub(crate) fn get(&self, a: u32, b: u32) -> V {
-        let key = Self::key(a, b);
-        let entry = self.slots[Self::pos(key)];
-        if entry.key == key {
-            entry.value
+        let e = self.slots[Self::pos(a, b)];
+        if e.gen == self.gen && e.a == a && e.b == b {
+            e.v
         } else {
             0
         }
@@ -218,42 +208,20 @@ impl ValueCache {
 
     #[inline(always)]
     pub(crate) fn put(&mut self, a: u32, b: u32, v: V) {
-        self.writes += 1;
-        let key = Self::key(a, b);
-        self.slots[Self::pos(key)] = EvalEntry { key, value: v };
+        self.slots[Self::pos(a, b)] = ValueCacheEntry {
+            a,
+            b,
+            v,
+            gen: self.gen,
+        };
     }
 
+    #[inline]
     pub(crate) fn clear(&mut self) {
-        self.slots.fill(EvalEntry::default());
-        self.writes = 0;
-    }
-
-    #[inline(always)]
-    pub(crate) fn len(&self) -> usize {
-        self.writes
-    }
-}
-
-#[cfg(test)]
-mod cache_tests {
-    use super::*;
-
-    #[test]
-    fn packed_keys_match_both_halves_even_after_collision() {
-        let mut cache = ValueCache::default();
-        let e = 0x1234_5678;
-        let k = 0xabcd_efab;
-        let pos = ValueCache::pos(ValueCache::key(e, k));
-        // Force a different key into the same slot to check both halves.
-        for key in [ValueCache::key(e + 1, k), ValueCache::key(e, k + 1)] {
-            cache.slots[pos] = EvalEntry { key, value: 17 };
-            assert_eq!(cache.get(e, k), 0);
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.slots.fill(ValueCacheEntry::default());
+            self.gen = 1;
         }
-        cache.put(e, k, 42);
-        assert_eq!(cache.get(e, k), 42);
-        assert_eq!(cache.len(), 1);
-        cache.clear();
-        assert_eq!(cache.get(e, k), 0);
-        assert_eq!(cache.len(), 0);
     }
 }

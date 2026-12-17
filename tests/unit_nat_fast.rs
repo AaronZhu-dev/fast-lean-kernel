@@ -135,15 +135,31 @@ fn assert_canonical_eq(actual: &NatVal, expected: &BigUint, ctx: &str) {
         *expected,
         "value mismatch for {ctx}: actual={actual}, expected={expected}"
     );
-    assert_eq!(actual.to_u64(), expected.to_u64(), "to_u64 mismatch for {ctx}");
+    assert_eq!(
+        actual.to_u64(),
+        expected.to_u64(),
+        "to_u64 mismatch for {ctx}"
+    );
     assert_eq!(
         actual.to_u128(),
         expected.to_u128(),
         "to_u128 mismatch for {ctx}"
     );
-    assert_eq!(actual.bit_len(), expected.bits(), "bit_len mismatch for {ctx}");
-    assert_eq!(actual.is_zero(), expected.is_zero(), "is_zero mismatch for {ctx}");
-    assert_eq!(actual.is_one(), expected.is_one(), "is_one mismatch for {ctx}");
+    assert_eq!(
+        actual.bit_len(),
+        expected.bits(),
+        "bit_len mismatch for {ctx}"
+    );
+    assert_eq!(
+        actual.is_zero(),
+        expected.is_zero(),
+        "is_zero mismatch for {ctx}"
+    );
+    assert_eq!(
+        actual.is_one(),
+        expected.is_one(),
+        "is_one mismatch for {ctx}"
+    );
 }
 
 /// Verify all 14 binary ops (with bounded pow/shl where specified) + comparisons against `BigUint`.
@@ -164,11 +180,7 @@ fn verify_pair(a: &BigUint, b: &BigUint, check_pow_and_shl: bool) {
     assert_canonical_eq(&na.mul(&nb), &(a * b), "mul");
 
     // 4. div (Lean 4 total: a / 0 = 0)
-    let exp_div = if b.is_zero() {
-        BigUint::zero()
-    } else {
-        a / b
-    };
+    let exp_div = if b.is_zero() { BigUint::zero() } else { a / b };
     let q = na.div(&nb);
     assert_canonical_eq(&q, &exp_div, "div");
 
@@ -212,7 +224,8 @@ fn verify_pair(a: &BigUint, b: &BigUint, check_pow_and_shl: bool) {
             || a.is_zero()
             || a.is_one()
             || b.is_one()
-            || b.to_u32().is_some_and(|e| a.bits().saturating_mul(e as u64) <= 2048);
+            || b.to_u32()
+                .is_some_and(|e| a.bits().saturating_mul(e as u64) <= 2048);
         if pow_safe {
             let exp_pow = if b.is_zero() || a.is_one() {
                 BigUint::one()
@@ -221,14 +234,15 @@ fn verify_pair(a: &BigUint, b: &BigUint, check_pow_and_shl: bool) {
             } else {
                 a.pow(b.to_u32().unwrap())
             };
-            let actual_pow = na.checked_pow(&nb).expect("bounded checked_pow must return Some");
+            let actual_pow = na
+                .checked_pow(&nb)
+                .expect("bounded checked_pow must return Some");
             assert_canonical_eq(&actual_pow, &exp_pow, "checked_pow");
             assert_eq!(na.pow(&nb), actual_pow, "pow == checked_pow.unwrap()");
         }
 
-        let shl_safe = a.is_zero()
-            || b.is_zero()
-            || b.to_u32().is_some_and(|s| a.bits() + (s as u64) <= 2048);
+        let shl_safe =
+            a.is_zero() || b.is_zero() || b.to_u32().is_some_and(|s| a.bits() + (s as u64) <= 2048);
         if shl_safe {
             let exp_shl = if a.is_zero() || b.is_zero() {
                 a.clone()
@@ -437,7 +451,8 @@ fn stress_moller_granlund_big_rem_u64_every_leading_zero_and_edge() {
     ];
     for limbs in 2..=10 {
         for _ in 0..8 {
-            dividends.push(rng.next_biguint_bits(limbs * 64) | (BigUint::one() << (limbs * 64 - 1)));
+            dividends
+                .push(rng.next_biguint_bits(limbs * 64) | (BigUint::one() << (limbs * 64 - 1)));
         }
     }
 
@@ -502,7 +517,9 @@ fn stress_lehmer_gcd_fibonacci_and_scaled_big_gcds() {
         let a = rng.next_u64();
         let b = rng.next_u64();
         let g = gcd_u64(a, b);
-        let exp = ref_gcd(BigUint::from(a), BigUint::from(b)).to_u64().unwrap();
+        let exp = ref_gcd(BigUint::from(a), BigUint::from(b))
+            .to_u64()
+            .unwrap();
         assert_eq!(g, exp, "gcd_u64 mismatch for ({a}, {b})");
     }
 }
@@ -571,7 +588,9 @@ fn differential_10000_decimal_parsing_and_swar_corruption_matrix() {
         0xB9, // '9' | 0x80
         0xFF,
     ];
-    for len in [1usize, 2, 4, 7, 8, 9, 12, 15, 16, 18, 19, 20, 21, 37, 38, 39, 57, 58, 100] {
+    for len in [
+        1usize, 2, 4, 7, 8, 9, 12, 15, 16, 18, 19, 20, 21, 37, 38, 39, 57, 58, 100,
+    ] {
         let base = vec![b'5'; len];
         for pos in 0..len {
             for &bad in &bad_bytes {
@@ -719,17 +738,9 @@ fn differential_bitwise_register_and_fallback_boundaries() {
             let small = NatVal::from_u64(mask);
             let reference = BigUint::from(mask);
             assert_canonical_eq(&natural.lor(&small), &(value | &reference), "mixed lor");
-            assert_canonical_eq(
-                &small.lor(&natural),
-                &(value | &reference),
-                "reverse lor",
-            );
+            assert_canonical_eq(&small.lor(&natural), &(value | &reference), "reverse lor");
             assert_canonical_eq(&natural.xor(&small), &(value ^ &reference), "mixed xor");
-            assert_canonical_eq(
-                &small.xor(&natural),
-                &(value ^ &reference),
-                "reverse xor",
-            );
+            assert_canonical_eq(&small.xor(&natural), &(value ^ &reference), "reverse xor");
             assert_eq!(natural.xor(&small).xor(&small), natural);
         }
         for other in &values {
@@ -837,30 +848,84 @@ fn differential_u64_limb_boundaries_all_ones_carry_chains_and_ntt() {
         let a_pow2 = BigUint::one() << (n * 64 - 1);
 
         // Balanced random & all-u64::MAX carry-chain multiplication and squaring
-        assert_eq!(mul_big_ref(&a_rand, &b_rand), &a_rand * &b_rand, "rand mul n={n}");
-        assert_eq!(mul_big_ref(&a_ones, &b_ones), &a_ones * &b_ones, "all-ones mul n={n}");
-        assert_eq!(mul_big_ref(&a_ones, &b_rand), &a_ones * &b_rand, "ones*rand mul n={n}");
-        assert_eq!(mul_big_ref(&a_pow2, &a_ones), &a_pow2 * &a_ones, "pow2*ones mul n={n}");
+        assert_eq!(
+            mul_big_ref(&a_rand, &b_rand),
+            &a_rand * &b_rand,
+            "rand mul n={n}"
+        );
+        assert_eq!(
+            mul_big_ref(&a_ones, &b_ones),
+            &a_ones * &b_ones,
+            "all-ones mul n={n}"
+        );
+        assert_eq!(
+            mul_big_ref(&a_ones, &b_rand),
+            &a_ones * &b_rand,
+            "ones*rand mul n={n}"
+        );
+        assert_eq!(
+            mul_big_ref(&a_pow2, &a_ones),
+            &a_pow2 * &a_ones,
+            "pow2*ones mul n={n}"
+        );
 
         // Direct squaring & aliased pointer-equal mul_big_ref(&a, &a)
         assert_eq!(sqr_big_ref(&a_rand), &a_rand * &a_rand, "rand sqr n={n}");
-        assert_eq!(sqr_big_ref(&a_ones), &a_ones * &a_ones, "all-ones sqr n={n}");
-        assert_eq!(mul_big_ref(&a_rand, &a_rand), &a_rand * &a_rand, "aliased mul n={n}");
-        assert_eq!(mul_big_ref(&a_ones, &a_ones), &a_ones * &a_ones, "aliased ones mul n={n}");
+        assert_eq!(
+            sqr_big_ref(&a_ones),
+            &a_ones * &a_ones,
+            "all-ones sqr n={n}"
+        );
+        assert_eq!(
+            mul_big_ref(&a_rand, &a_rand),
+            &a_rand * &a_rand,
+            "aliased mul n={n}"
+        );
+        assert_eq!(
+            mul_big_ref(&a_ones, &a_ones),
+            &a_ones * &a_ones,
+            "aliased ones mul n={n}"
+        );
 
         // NatVal::mul wrapper preserves canonical invariant
         let na = NatVal::from_biguint(a_rand.clone());
         let nb = NatVal::from_biguint(b_rand.clone());
-        assert_canonical_eq(&na.mul(&nb), &(&a_rand * &b_rand), "NatVal::mul limb boundary");
-        assert_canonical_eq(&na.mul(&na), &(&a_rand * &a_rand), "NatVal::mul aliased sqr");
+        assert_canonical_eq(
+            &na.mul(&nb),
+            &(&a_rand * &b_rand),
+            "NatVal::mul limb boundary",
+        );
+        assert_canonical_eq(
+            &na.mul(&na),
+            &(&a_rand * &a_rand),
+            "NatVal::mul aliased sqr",
+        );
 
         // Big * u64 across 1..=65 limb boundaries including u64::MAX carry chain
         if n <= 65 {
-            for &s in &[0u64, 1, 2, 3, 7, 1u64 << 32, 1u64 << 63, u64::MAX - 1, u64::MAX] {
+            for &s in &[
+                0u64,
+                1,
+                2,
+                3,
+                7,
+                1u64 << 32,
+                1u64 << 63,
+                u64::MAX - 1,
+                u64::MAX,
+            ] {
                 let exp = &a_ones * s;
-                assert_eq!(mul_big_small_ref(&a_ones, s), exp, "mul_big_small ones n={n} s={s}");
+                assert_eq!(
+                    mul_big_small_ref(&a_ones, s),
+                    exp,
+                    "mul_big_small ones n={n} s={s}"
+                );
                 let exp_r = &a_rand * s;
-                assert_eq!(mul_big_small_ref(&a_rand, s), exp_r, "mul_big_small rand n={n} s={s}");
+                assert_eq!(
+                    mul_big_small_ref(&a_rand, s),
+                    exp_r,
+                    "mul_big_small rand n={n} s={s}"
+                );
             }
         }
     }
@@ -1010,7 +1075,10 @@ fn differential_ref_helpers_edge_cases_and_knuth_d_triggers() {
 
     // Direct big_shr_to_u64 / big_shr_to_u128 / big_rem_u64 sanity
     let sample_big = (BigUint::one() << 190usize) + BigUint::from(0xDEAD_BEEF_CAFE_BABEu64);
-    assert_eq!(big_shr_to_u64(&sample_big, 128), (&sample_big >> 128usize).to_u64().unwrap());
+    assert_eq!(
+        big_shr_to_u64(&sample_big, 128),
+        (&sample_big >> 128usize).to_u64().unwrap()
+    );
     assert_eq!(
         big_shr_to_u128(&sample_big, 64),
         (&sample_big >> 64usize).to_u128().unwrap()
@@ -1027,7 +1095,9 @@ fn differential_ref_helpers_edge_cases_and_knuth_d_triggers() {
     let knuth_pairs: Vec<(BigUint, BigUint)> = vec![
         // u2 == d1 with shift == 0
         (
-            (BigUint::from(1u64 << 63) << 128usize) | (BigUint::from(u64::MAX) << 64usize) | BigUint::from(u64::MAX),
+            (BigUint::from(1u64 << 63) << 128usize)
+                | (BigUint::from(u64::MAX) << 64usize)
+                | BigUint::from(u64::MAX),
             (BigUint::from(1u64 << 63) << 64usize) | BigUint::from(u64::MAX),
         ),
         // Classic Knuth D add-back trigger: d = [0, u64::MAX, 1<<63], u = [0, 0, u64::MAX - 1, 1<<63]
@@ -1037,15 +1107,20 @@ fn differential_ref_helpers_edge_cases_and_knuth_d_triggers() {
         ),
         // Same with non-zero shift (top bit at bit 0 of top limb => shift = 63)
         (
-            (BigUint::one() << 192usize) | (BigUint::from(u64::MAX) << 128usize) | BigUint::from(u64::MAX),
-            (BigUint::one() << 128usize) | (BigUint::from(u64::MAX) << 64usize) | BigUint::from(u64::MAX),
+            (BigUint::one() << 192usize)
+                | (BigUint::from(u64::MAX) << 128usize)
+                | BigUint::from(u64::MAX),
+            (BigUint::one() << 128usize)
+                | (BigUint::from(u64::MAX) << 64usize)
+                | BigUint::from(u64::MAX),
         ),
         // All-ones divided by all-ones (exact 0 remainder, Big -> Small(0) demotion)
         (make_all_ones_limbs(8), make_all_ones_limbs(4)),
         (make_all_ones_limbs(8), make_all_ones_limbs(3)),
         // Exact multiple + u64::MAX (demotes to Small(u64::MAX))
         (
-            (make_all_ones_limbs(3) * BigUint::from(0x1234_5678_9ABC_DEF1u64)) + BigUint::from(u64::MAX),
+            (make_all_ones_limbs(3) * BigUint::from(0x1234_5678_9ABC_DEF1u64))
+                + BigUint::from(u64::MAX),
             make_all_ones_limbs(3),
         ),
         // Exact multiple + 2^64 (stays Big(2^64))
@@ -1058,7 +1133,11 @@ fn differential_ref_helpers_edge_cases_and_knuth_d_triggers() {
     for (a, b) in &knuth_pairs {
         assert_canonical_eq(&rem_big_ref(a, b), &(a % b), "knuth rem_big_ref");
         assert_canonical_eq(&div_big_ref(a, b), &(a / b), "knuth div_big_ref");
-        assert_canonical_eq(&gcd_big_ref(a, b), &ref_gcd(a.clone(), b.clone()), "knuth gcd_big_ref");
+        assert_canonical_eq(
+            &gcd_big_ref(a, b),
+            &ref_gcd(a.clone(), b.clone()),
+            "knuth gcd_big_ref",
+        );
     }
 
     // 3. Random sweep across 2..=10 limbs exercising stack Knuth D (<=8) and fallback (>8)
@@ -1136,7 +1215,9 @@ fn differential_ltr_pow_and_large_decimal_stack_boundaries() {
     }
 
     // 3. Decimal parsing across the 38 / 39 / 152 / 153-digit stack boundaries
-    for digits_len in [37usize, 38, 39, 40, 57, 58, 76, 95, 114, 133, 151, 152, 153, 154, 190, 220] {
+    for digits_len in [
+        37usize, 38, 39, 40, 57, 58, 76, 95, 114, 133, 151, 152, 153, 154, 190, 220,
+    ] {
         let all_nines = "9".repeat(digits_len);
         let exp_9 = BigUint::parse_bytes(all_nines.as_bytes(), 10).unwrap();
         let got_9 = NatVal::from_decimal_str(&all_nines).unwrap();
@@ -1222,10 +1303,7 @@ fn issue237_pow_and_shift_left_enforce_result_bit_width_dos_cap() {
         NatVal::from_u64(1).checked_shift_left(&NatVal::from_u64(1024)),
         Some(NatVal::from_biguint(BigUint::ONE << 1024))
     );
-    assert_eq!(
-        pow_big_u32_ref(&big_2_64, 100),
-        Some(BigUint::ONE << 6400)
-    );
+    assert_eq!(pow_big_u32_ref(&big_2_64, 100), Some(BigUint::ONE << 6400));
 }
 
 #[test]
@@ -1234,7 +1312,11 @@ fn bench_nat_bigint_u64_mul_ab() {
     use std::hint::black_box;
     use std::time::Instant;
 
-    fn ab_median_ns(reps: usize, mut fa: impl FnMut() -> u64, mut fb: impl FnMut() -> u64) -> (f64, f64) {
+    fn ab_median_ns(
+        reps: usize,
+        mut fa: impl FnMut() -> u64,
+        mut fb: impl FnMut() -> u64,
+    ) -> (f64, f64) {
         let mut w = 0u64;
         for _ in 0..(reps / 10).clamp(1, 50) {
             w = w.wrapping_add(fa());
@@ -1283,7 +1365,9 @@ fn bench_nat_bigint_u64_mul_ab() {
 
     let mut rng = SplitMix64::new(0x0214_BE4C_0000_0001);
 
-    println!("=== Issue #214 A/B/B/A BigInt Multi-Limb Benchmark (baseline num-bigint vs nat_fast) ===");
+    println!(
+        "=== Issue #214 A/B/B/A BigInt Multi-Limb Benchmark (baseline num-bigint vs nat_fast) ==="
+    );
     let a_sp = make_sparse_gf3_limbs(&mut rng, 781, 781);
     let a_dn = make_random_exact_limbs(&mut rng, 9531);
     let b_13 = make_random_exact_limbs(&mut rng, 13);
@@ -1341,8 +1425,13 @@ fn bench_nat_bigint_u64_mul_ab() {
         bp / fp
     );
 
-    println!("\n  {:>5} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}", "limbs", "base_mul", "fast_mul", "speedup", "base_sqr", "fast_sqr", "speedup");
-    for &n in &[2usize, 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192] {
+    println!(
+        "\n  {:>5} | {:>10} {:>10} {:>7} | {:>10} {:>10} {:>7}",
+        "limbs", "base_mul", "fast_mul", "speedup", "base_sqr", "fast_sqr", "speedup"
+    );
+    for &n in &[
+        2usize, 4, 8, 16, 32, 48, 64, 128, 256, 512, 1024, 2048, 4096, 8192,
+    ] {
         let a = make_random_exact_limbs(&mut rng, n);
         let b = make_random_exact_limbs(&mut rng, n);
         assert_eq!(mul_big_ref(&a, &b), &a * &b);

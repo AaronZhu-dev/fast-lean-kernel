@@ -7,7 +7,10 @@
 use super::level::U;
 use super::locals::merge;
 use super::source::{DeclEntry, DeclKind, List, Name, E, TAG_PI};
-use super::{Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_SEMANTIC_DEPTH, NATIVE_DEPTH_LIMIT, R, V};
+use super::{
+    Check, Env, Scope, SmallArgs, V2Error, Val, ABS, MAX_CHECKED_BINDERS, MAX_SEMANTIC_DEPTH,
+    NATIVE_DEPTH_LIMIT, R, V,
+};
 
 impl Check<'_> {
     #[inline]
@@ -137,14 +140,6 @@ impl Check<'_> {
             self.h.memo[root as usize].ty = t | ABS;
             return Ok(t);
         }
-        if self.depth >= NATIVE_DEPTH_LIMIT {
-            let t = self.known_type_iter(v)?;
-            if root != v && self.h.memo[root as usize].ty == 0 {
-                self.h.memo[root as usize].ty = t | ABS;
-            }
-            return Ok(t);
-        }
-        self.start()?;
         let t = match self.node(v) {
             Val::Local(_, ty) => ty,
             Val::Sort(l) => {
@@ -152,9 +147,35 @@ impl Check<'_> {
                 self.v(Val::Sort(up))
             }
             Val::Const(n, us) => self.const_type(n, us)?,
+            Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
+            Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
+            Val::Let(..) => unreachable!("Let chain already peeled"),
+            Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Proj(..) => {
+                if self.depth >= NATIVE_DEPTH_LIMIT {
+                    let t = self.known_type_iter(v)?;
+                    if root != v && self.h.memo[root as usize].ty == 0 {
+                        self.h.memo[root as usize].ty = t | ABS;
+                    }
+                    return Ok(t);
+                }
+                self.with_depth_guard(|this| this.known_type_inner(v))?
+            }
+        };
+        self.h.memo[v as usize].ty = t | ABS;
+        if root != v && self.h.memo[root as usize].ty == 0 {
+            self.h.memo[root as usize].ty = t | ABS;
+        }
+        Ok(t)
+    }
+
+    #[inline]
+    fn known_type_inner(&mut self, v: V) -> R<V> {
+        let t = match self.node(v) {
             Val::App(..) => self.infer_app::<false>(v)?,
             Val::Pi(d, s) => {
-                let mut us_stack: Vec<U> = Vec::new();
+                let mut inline: [U; 16] = [0; 16];
+                let mut inline_len = 0usize;
+                let mut spill: Vec<U> = Vec::new();
                 let mut cur_v = v;
                 let mut cur_d = d;
                 let mut cur_s = s;
@@ -162,7 +183,12 @@ impl Check<'_> {
                     let x = self.eigen(cur_d, self.top(cur_v));
                     let b = self.inst(cur_s, x)?;
                     let u = self.known_sort(cur_d)?;
-                    us_stack.push(u);
+                    if inline_len < inline.len() {
+                        inline[inline_len] = u;
+                        inline_len += 1;
+                    } else {
+                        spill.push(u);
+                    }
                     if let Val::Pi(nd, ns) = self.node(b) {
                         cur_v = b;
                         cur_d = nd;
@@ -172,20 +198,30 @@ impl Check<'_> {
                     break self.known_sort(b)?;
                 };
                 let mut level = end_u;
-                for u in us_stack.into_iter().rev() {
+                for u in spill.into_iter().rev() {
+                    level = self.h.levels.imax(u, level);
+                }
+                for &u in inline[..inline_len].iter().rev() {
                     level = self.h.levels.imax(u, level);
                 }
                 self.v(Val::Sort(level))
             }
             Val::Lam(d, s) => {
-                let mut xs: Vec<V> = Vec::new();
+                let mut inline: [V; 16] = [0; 16];
+                let mut inline_len = 0usize;
+                let mut spill: Vec<V> = Vec::new();
                 let mut cur_v = v;
                 let mut cur_d = d;
                 let mut cur_s = s;
                 let mut body_ty = loop {
                     let x = self.eigen(cur_d, self.top(cur_v));
                     let b = self.inst(cur_s, x)?;
-                    xs.push(x);
+                    if inline_len < inline.len() {
+                        inline[inline_len] = x;
+                        inline_len += 1;
+                    } else {
+                        spill.push(x);
+                    }
                     if let Val::Lam(nd, ns) = self.node(b) {
                         cur_v = b;
                         cur_d = nd;
@@ -194,21 +230,23 @@ impl Check<'_> {
                     }
                     break self.known_type(b)?;
                 };
-                for x in xs.into_iter().rev() {
+                for x in spill.into_iter().rev() {
+                    body_ty = self.abstract_pi(x, body_ty);
+                }
+                for &x in inline[..inline_len].iter().rev() {
                     body_ty = self.abstract_pi(x, body_ty);
                 }
                 body_ty
             }
-            Val::Let(..) => unreachable!("Let chain already peeled"),
             Val::Proj(n, i, x) => self.project_type(n, i, x, true)?,
-            Val::Small(_) | Val::Big(_) => self.v(Val::Const(self.prim.nat, 0)),
-            Val::Str(_) => self.v(Val::Const(self.prim.string, 0)),
+            Val::Local(..)
+            | Val::Sort(_)
+            | Val::Const(..)
+            | Val::Let(..)
+            | Val::Small(_)
+            | Val::Big(_)
+            | Val::Str(_) => unreachable!("leaf cases handled in known_type"),
         };
-        self.depth -= 1;
-        self.h.memo[v as usize].ty = t | ABS;
-        if root != v && self.h.memo[root as usize].ty == 0 {
-            self.h.memo[root as usize].ty = t | ABS;
-        }
         Ok(t)
     }
 
@@ -235,14 +273,25 @@ impl Check<'_> {
 
     #[inline]
     pub(crate) fn prop(&mut self, t: V) -> R<bool> {
+        if matches!(self.node(t), Val::Sort(_)) {
+            return Ok(false);
+        }
         Ok(self.known_sort(t)? == 0)
     }
 
     /// Bidirectional checking `v : t` with iterative peeling for `Lam` and `Let` chains.
-    pub(crate) fn check(&mut self, mut v: V, mut t: V) -> R<()> {
+    pub(crate) fn check(&mut self, v: V, t: V) -> R<()> {
+        if t == self.h.memo[v as usize].ty {
+            return Ok(());
+        }
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.check_iter(v, t);
         }
+        self.check_inner(v, t)
+    }
+
+    #[inline]
+    fn check_inner(&mut self, mut v: V, mut t: V) -> R<()> {
         let mut peeled_first: Option<(V, V)> = None;
         let mut peeled_rest: Vec<(V, V)> = Vec::new();
         loop {
@@ -288,7 +337,7 @@ impl Check<'_> {
                     }
                     Val::Let(d, x, b) => {
                         self.sort(d)?;
-                        self.check(x, d)?;
+                        self.with_depth_guard(|this| this.check(x, d))?;
                         if peeled_first.is_none() {
                             peeled_first = Some((v, t));
                         } else {
@@ -321,6 +370,11 @@ impl Check<'_> {
                 ));
             }
             break;
+        }
+        if peeled_first.is_some()
+            && self.h.checked_binders.len() + 1 + peeled_rest.len() >= MAX_CHECKED_BINDERS
+        {
+            self.h.checked_binders.clear();
         }
         if let Some((bv, bt)) = peeled_first {
             self.h.checked_binders.insert(bv, bt);
@@ -446,7 +500,16 @@ impl Check<'_> {
             return Ok(m);
         }
 
-        self.start()?;
+        let ty = self.with_native_frame(|this| this.infer_inner(v))?;
+        self.h.memo[v as usize].ty = ty;
+        for lv in peeled_lets {
+            self.h.memo[lv as usize].ty = ty;
+        }
+        Ok(ty)
+    }
+
+    #[inline]
+    fn infer_inner(&mut self, v: V) -> R<V> {
         let ty = match self.node(v) {
             Val::Local(_, ty) => ty,
             Val::Sort(l) => {
@@ -456,7 +519,9 @@ impl Check<'_> {
             Val::Const(n, us) => self.const_type(n, us)?,
             Val::App(..) => self.infer_app::<true>(v)?,
             Val::Pi(domain, s) => {
-                let mut levels_stack: Vec<(V, U)> = Vec::new();
+                let mut inline: [(V, U); 16] = [(0, 0); 16];
+                let mut inline_len = 0usize;
+                let mut spill: Vec<(V, U)> = Vec::new();
                 let mut cur_v = v;
                 let mut cur_d = domain;
                 let mut cur_s = s;
@@ -464,7 +529,12 @@ impl Check<'_> {
                     let u = self.sort(cur_d)?;
                     let x = self.eigen(cur_d, self.top(cur_v));
                     let body = self.inst(cur_s, x)?;
-                    levels_stack.push((cur_v, u));
+                    if inline_len < inline.len() {
+                        inline[inline_len] = (cur_v, u);
+                        inline_len += 1;
+                    } else {
+                        spill.push((cur_v, u));
+                    }
                     if let Val::Pi(nd, ns) = self.node(body) {
                         let bm = self.h.memo[body as usize].ty;
                         if bm != 0 && (bm & ABS) == 0 {
@@ -480,7 +550,12 @@ impl Check<'_> {
                     break self.sort(body)?;
                 };
                 let mut level = end_w;
-                for (pv, u) in levels_stack.into_iter().rev() {
+                for (pv, u) in spill.into_iter().rev() {
+                    level = self.h.levels.imax(u, level);
+                    let sort_v = self.v(Val::Sort(level));
+                    self.h.memo[pv as usize].ty = sort_v;
+                }
+                for &(pv, u) in inline[..inline_len].iter().rev() {
                     level = self.h.levels.imax(u, level);
                     let sort_v = self.v(Val::Sort(level));
                     self.h.memo[pv as usize].ty = sort_v;
@@ -488,7 +563,9 @@ impl Check<'_> {
                 self.h.memo[v as usize].ty
             }
             Val::Lam(domain, s) => {
-                let mut binders: Vec<(V, V)> = Vec::new();
+                let mut inline: [(V, V); 16] = [(0, 0); 16];
+                let mut inline_len = 0usize;
+                let mut spill: Vec<(V, V)> = Vec::new();
                 let mut cur_v = v;
                 let mut cur_d = domain;
                 let mut cur_s = s;
@@ -496,7 +573,12 @@ impl Check<'_> {
                     self.sort(cur_d)?;
                     let x = self.eigen(cur_d, self.top(cur_v));
                     let body = self.inst(cur_s, x)?;
-                    binders.push((cur_v, x));
+                    if inline_len < inline.len() {
+                        inline[inline_len] = (cur_v, x);
+                        inline_len += 1;
+                    } else {
+                        spill.push((cur_v, x));
+                    }
                     if let Val::Lam(nd, ns) = self.node(body) {
                         let bm = self.h.memo[body as usize].ty;
                         if bm != 0 && (bm & ABS) == 0 {
@@ -509,7 +591,11 @@ impl Check<'_> {
                     }
                     break self.infer(body)?;
                 };
-                for (lv, x) in binders.into_iter().rev() {
+                for (lv, x) in spill.into_iter().rev() {
+                    acc_ty = self.abstract_pi(x, acc_ty);
+                    self.h.memo[lv as usize].ty = acc_ty;
+                }
+                for &(lv, x) in inline[..inline_len].iter().rev() {
                     acc_ty = self.abstract_pi(x, acc_ty);
                     self.h.memo[lv as usize].ty = acc_ty;
                 }
@@ -522,18 +608,10 @@ impl Check<'_> {
                 self.v(Val::Const(self.prim.nat, 0))
             }
             Val::Str(_) => {
-                if let Err(e) = self.validate_string() {
-                    self.depth -= 1;
-                    return Err(e);
-                }
+                self.validate_string()?;
                 self.v(Val::Const(self.prim.string, 0))
             }
         };
-        self.depth -= 1;
-        self.h.memo[v as usize].ty = ty;
-        for lv in peeled_lets {
-            self.h.memo[lv as usize].ty = ty;
-        }
         Ok(ty)
     }
 
@@ -588,15 +666,16 @@ impl Check<'_> {
                 format!("field {idx} does not exist"),
             ));
         }
-        let args = self.args(ty);
-        if args.len() != (info.params + info.indices) as usize {
+        let (arg_start, arg_len) = self.arg_span(ty);
+        if arg_len != (info.params + info.indices) as usize {
             return Err(V2Error::invalid(
                 "PROJ_UNSATURATED",
                 "unsaturated projection type",
             ));
         }
         let mut r = self.const_type(ctor, levels)?;
-        for &p in &args[..info.params as usize] {
+        for pi in 0..info.params as usize {
+            let p = self.h.args[arg_start + pi];
             let (_, s) = self.pi(r)?;
             r = self.inst(s, p)?;
         }
@@ -612,7 +691,16 @@ impl Check<'_> {
                 }
                 return Ok(field);
             }
-            let p = self.v(Val::Proj(n, j, x));
+            let dep_on_j = (s.0 & ABS) != 0 || (self.p.uses[s.0 as usize] & 1) != 0;
+            if !dep_on_j && !proof {
+                r = self.inst(s, 1)?;
+                continue;
+            }
+            let p = if dep_on_j {
+                self.v(Val::Proj(n, j, x))
+            } else {
+                1
+            };
             let body = self.inst(s, p)?;
             if proof && !self.prop(field)? {
                 let fresh = self.local(field);
@@ -632,13 +720,38 @@ impl Check<'_> {
     /// Heap-backed iterative `known_type` fallback for deep trees (`depth >= NATIVE_DEPTH_LIMIT`).
     #[cold]
     fn known_type_iter(&mut self, root: V) -> R<V> {
+        self.with_depth_guard(|this| this.known_type_iter_inner(root))
+    }
+
+    #[cold]
+    fn known_type_iter_inner(&mut self, root: V) -> R<V> {
         enum KFrame {
-            AppHead { app_v: V, start: usize, end: usize },
-            Proj { proj_v: V, name: Name, idx: u32, x: V },
-            PiDom { pi_v: V, body: V },
-            PiBody { pi_v: V, u: U },
-            LamBody { lam_v: V, x: V },
-            LetChain { orig: V },
+            AppHead {
+                app_v: V,
+                start: usize,
+                end: usize,
+            },
+            Proj {
+                proj_v: V,
+                name: Name,
+                idx: u32,
+                x: V,
+            },
+            PiDom {
+                pi_v: V,
+                body: V,
+            },
+            PiBody {
+                pi_v: V,
+                u: U,
+            },
+            LamBody {
+                lam_v: V,
+                x: V,
+            },
+            LetChain {
+                orig: V,
+            },
         }
 
         let mut stack: Vec<KFrame> = Vec::with_capacity(64);
@@ -647,7 +760,7 @@ impl Check<'_> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -842,12 +955,13 @@ impl Check<'_> {
 
     #[cold]
     fn infer_iter(&mut self, root: V) -> R<V> {
-        self.infer_check_driver(IterGoal::Infer(root))
+        self.with_depth_guard(|this| this.infer_check_driver(IterGoal::Infer(root)))
     }
 
     #[cold]
     fn check_iter(&mut self, v: V, expected: V) -> R<()> {
-        let _ = self.infer_check_driver(IterGoal::Check(v, expected))?;
+        let _ =
+            self.with_depth_guard(|this| this.infer_check_driver(IterGoal::Check(v, expected)))?;
         Ok(())
     }
 
@@ -938,7 +1052,7 @@ impl Check<'_> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -1134,83 +1248,44 @@ impl Check<'_> {
                         end,
                         arg,
                         cont,
-                    } => {
-                        match cont {
-                            AppCont::Scope(scope) => {
-                                if (scope.0 & ABS) != 0 {
-                                    let ty = self.inst(scope, arg)?;
-                                    if next_i >= end {
-                                        self.h.memo[app_v as usize].ty = ty;
-                                        result = ty;
-                                    } else {
-                                        let next_arg = self.h.args[next_i];
-                                        let (domain, next_scope) = self.pi(ty)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Scope(next_scope),
-                                        });
-                                        goal = IterGoal::Check(next_arg, domain);
-                                        continue 'dispatch;
-                                    }
+                    } => match cont {
+                        AppCont::Scope(scope) => {
+                            if (scope.0 & ABS) != 0 {
+                                let ty = self.inst(scope, arg)?;
+                                if next_i >= end {
+                                    self.h.memo[app_v as usize].ty = ty;
+                                    result = ty;
                                 } else {
-                                    let e = scope.0;
-                                    let env = self.extend(scope.1, arg, e);
-                                    if next_i < end && self.p.expr(e).tag() == TAG_PI {
-                                        let pi = self.p.expr(e);
-                                        let next_arg = self.h.args[next_i];
-                                        let d = self.eval(pi.a(), env)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Raw { e: pi.b(), env },
-                                        });
-                                        goal = IterGoal::Check(next_arg, d);
-                                        continue 'dispatch;
-                                    }
-                                    let ty = self.eval(e, env)?;
-                                    if next_i >= end {
-                                        self.h.memo[app_v as usize].ty = ty;
-                                        result = ty;
-                                    } else {
-                                        let next_arg = self.h.args[next_i];
-                                        let (domain, next_scope) = self.pi(ty)?;
-                                        stack.push(Frame::AppArg {
-                                            app_v,
-                                            next_i: next_i + 1,
-                                            end,
-                                            arg: next_arg,
-                                            cont: AppCont::Scope(next_scope),
-                                        });
-                                        goal = IterGoal::Check(next_arg, domain);
-                                        continue 'dispatch;
-                                    }
-                                }
-                            }
-                            AppCont::Raw { e, env } => {
-                                let next_env = self.extend(env, arg, e);
-                                if next_i < end && self.p.expr(e).tag() == TAG_PI {
-                                    let pi = self.p.expr(e);
                                     let next_arg = self.h.args[next_i];
-                                    let d = self.eval(pi.a(), next_env)?;
+                                    let (domain, next_scope) = self.pi(ty)?;
                                     stack.push(Frame::AppArg {
                                         app_v,
                                         next_i: next_i + 1,
                                         end,
                                         arg: next_arg,
-                                        cont: AppCont::Raw {
-                                            e: pi.b(),
-                                            env: next_env,
-                                        },
+                                        cont: AppCont::Scope(next_scope),
+                                    });
+                                    goal = IterGoal::Check(next_arg, domain);
+                                    continue 'dispatch;
+                                }
+                            } else {
+                                let e = scope.0;
+                                let env = self.extend(scope.1, arg, e);
+                                if next_i < end && self.p.expr(e).tag() == TAG_PI {
+                                    let pi = self.p.expr(e);
+                                    let next_arg = self.h.args[next_i];
+                                    let d = self.eval(pi.a(), env)?;
+                                    stack.push(Frame::AppArg {
+                                        app_v,
+                                        next_i: next_i + 1,
+                                        end,
+                                        arg: next_arg,
+                                        cont: AppCont::Raw { e: pi.b(), env },
                                     });
                                     goal = IterGoal::Check(next_arg, d);
                                     continue 'dispatch;
                                 }
-                                let ty = self.eval(e, next_env)?;
+                                let ty = self.eval(e, env)?;
                                 if next_i >= end {
                                     self.h.memo[app_v as usize].ty = ty;
                                     result = ty;
@@ -1229,7 +1304,44 @@ impl Check<'_> {
                                 }
                             }
                         }
-                    }
+                        AppCont::Raw { e, env } => {
+                            let next_env = self.extend(env, arg, e);
+                            if next_i < end && self.p.expr(e).tag() == TAG_PI {
+                                let pi = self.p.expr(e);
+                                let next_arg = self.h.args[next_i];
+                                let d = self.eval(pi.a(), next_env)?;
+                                stack.push(Frame::AppArg {
+                                    app_v,
+                                    next_i: next_i + 1,
+                                    end,
+                                    arg: next_arg,
+                                    cont: AppCont::Raw {
+                                        e: pi.b(),
+                                        env: next_env,
+                                    },
+                                });
+                                goal = IterGoal::Check(next_arg, d);
+                                continue 'dispatch;
+                            }
+                            let ty = self.eval(e, next_env)?;
+                            if next_i >= end {
+                                self.h.memo[app_v as usize].ty = ty;
+                                result = ty;
+                            } else {
+                                let next_arg = self.h.args[next_i];
+                                let (domain, next_scope) = self.pi(ty)?;
+                                stack.push(Frame::AppArg {
+                                    app_v,
+                                    next_i: next_i + 1,
+                                    end,
+                                    arg: next_arg,
+                                    cont: AppCont::Scope(next_scope),
+                                });
+                                goal = IterGoal::Check(next_arg, domain);
+                                continue 'dispatch;
+                            }
+                        }
+                    },
                     Frame::ProjObj {
                         proj_v,
                         name,
@@ -1290,6 +1402,9 @@ impl Check<'_> {
                     }
                     Frame::LetBody { let_v, expected } => {
                         if let Some(t) = expected {
+                            if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
+                                self.h.checked_binders.clear();
+                            }
                             self.h.checked_binders.insert(let_v, t);
                             result = t;
                         } else {
@@ -1323,6 +1438,9 @@ impl Check<'_> {
                         continue 'dispatch;
                     }
                     Frame::CheckLamBody { lam_v, t } => {
+                        if self.h.checked_binders.len() >= MAX_CHECKED_BINDERS {
+                            self.h.checked_binders.clear();
+                        }
                         self.h.checked_binders.insert(lam_v, t);
                         result = t;
                     }
@@ -1372,8 +1490,8 @@ mod tests {
     use crate::compute::SharedNaturals;
     use crate::nat::Primitives;
     use crate::source::OwnedProgram;
-    use crate::CheckPolicy;
     use crate::types::{BinderInfo, Decl, LevelId, NameId};
+    use crate::CheckPolicy;
 
     fn mk_pqf_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId) {
         let mut a = GlobalArena::new();
@@ -1387,11 +1505,36 @@ mod tests {
         let ep = a.intern_const(np, &[]);
         let eq = a.intern_const(nq, &[]);
         let f_ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
-        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nf, level_params: Box::new([]), ty: f_ty, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nhp, level_params: Box::new([]), ty: ep, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nhq, level_params: Box::new([]), ty: eq, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nq,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nf,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nhp,
+            level_params: Box::new([]),
+            ty: ep,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nhq,
+            level_params: Box::new([]),
+            ty: eq,
+            is_unsafe: false,
+        });
         a.finalize_readonly();
         (a, np, nq, nf, nhp, nhq)
     }
@@ -1429,6 +1572,9 @@ mod tests {
         // Conversion-only known_type skips argument verification and tags memo with ABS.
         assert_eq!(c.known_type(bad).unwrap(), vp);
         // Full infer MUST NOT treat the ABS-tagged memo entry as verified.
-        assert!(c.infer(bad).is_err(), "known_type ABS tag must not bypass infer");
+        assert!(
+            c.infer(bad).is_err(),
+            "known_type ABS tag must not bypass infer"
+        );
     }
 }

@@ -170,7 +170,10 @@ pub(super) fn unix_open_flags(nofollow: bool) -> i32 {
     let (nonblock, nf) = (0o4000, 0o400000);
     #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
     let (nonblock, nf) = (0o4000, 0o100000);
-    #[cfg(all(target_os = "linux", any(target_arch = "powerpc64", target_arch = "powerpc")))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "powerpc64", target_arch = "powerpc")
+    ))]
     let (nonblock, nf) = (0o4000, 0o100000);
     #[cfg(any(
         target_vendor = "apple",
@@ -479,7 +482,8 @@ pub(super) fn read_exact_file(mut file: File, file_len: u64, what: &str) -> Resu
             "{what} size {file_len} exceeds limit {DEFAULT_MAX_OLEAN_FILE_BYTES} bytes"
         )));
     }
-    let len = usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
+    let len =
+        usize::try_from(file_len).map_err(|_| format_error(&format!("{what} length overflow")))?;
     let mut bytes = Vec::new();
     bytes
         .try_reserve_exact(len)
@@ -487,7 +491,10 @@ pub(super) fn read_exact_file(mut file: File, file_len: u64, what: &str) -> Resu
     bytes.resize(len, 0);
     file.read_exact(&mut bytes).map_err(io_error)?;
     if file.read(&mut [0]).map_err(io_error)? != 0 {
-        return Err(KernelError::new("olean_io", format!("{what} grew during read")));
+        return Err(KernelError::new(
+            "olean_io",
+            format!("{what} grew during read"),
+        ));
     }
     Ok(bytes)
 }
@@ -661,14 +668,14 @@ enum DirState {
 /// validating every leaf file (using Linux `O_PATH` + `/proc/self/fd` when available,
 /// or per-leaf `symlink_metadata` + `canonicalize` fallback) so symlink escapes and
 /// directory-swap races are never bypassed.
-pub(super) struct ResolveCache<'a> {
+pub(crate) struct ResolveCache<'a> {
     search: &'a OleanSearchPath,
     roots: Vec<RootState>,
     dirs: Vec<RwLock<FxHashMap<PathBuf, DirState>>>,
 }
 
 impl<'a> ResolveCache<'a> {
-    pub(super) fn new(search: &'a OleanSearchPath) -> Self {
+    pub(crate) fn new(search: &'a OleanSearchPath) -> Self {
         let mut roots = Vec::with_capacity(search.roots.len());
         let mut dirs = Vec::with_capacity(search.roots.len());
         for root in &search.roots {
@@ -748,7 +755,7 @@ impl<'a> ResolveCache<'a> {
         DirState::Inside(base_dir)
     }
 
-    pub(super) fn resolve_and_open(&self, module: &str) -> Result<(PathBuf, PathBuf, File, u64)> {
+    pub(crate) fn resolve_and_open(&self, module: &str) -> Result<(PathBuf, PathBuf, File, u64)> {
         let (parent_rel, leaf) = split_module_path(module)?;
         for (root_idx, root) in self.search.roots.iter().enumerate() {
             let canonical_root = match &self.roots[root_idx] {
@@ -1279,7 +1286,36 @@ pub(super) fn metadata_with_private<R: Read + Seek>(
     load_server: impl FnMut() -> Result<Option<(R, u64)>>,
 ) -> Result<Metadata> {
     let pub_len = public_bytes.len() as u64;
-    let mut pub_stream = RegionStream::Slice(public_bytes);
+    metadata_with_private_stream(
+        RegionStream::Slice(public_bytes),
+        pub_len,
+        private,
+        load_server,
+    )
+}
+
+pub(super) fn metadata_with_private_reader<R: Read + Seek>(
+    public: (R, u64),
+    private: Option<(R, u64)>,
+    load_server: impl FnMut() -> Result<Option<(R, u64)>>,
+) -> Result<Metadata> {
+    metadata_with_private_stream(
+        RegionStream::Reader {
+            input: public.0,
+            pos: 0,
+        },
+        public.1,
+        private,
+        load_server,
+    )
+}
+
+fn metadata_with_private_stream<R: Read + Seek>(
+    mut pub_stream: RegionStream<'_, R>,
+    pub_len: u64,
+    private: Option<(R, u64)>,
+    load_server: impl FnMut() -> Result<Option<(R, u64)>>,
+) -> Result<Metadata> {
     let pub_header = read_region_header(&mut pub_stream, pub_len)?;
     let pub_root_ptr = pub_header.root_ptr;
     let toolchain = pub_header.toolchain.clone();
@@ -1457,9 +1493,13 @@ pub fn load_module_closure(
     let load_cache = ResolveCache::new(search);
     for module in order {
         let name = &module.name;
-        let (path, b) = load_cache
-            .resolve_and_read(name)
-            .map_err(|e| if e.code == "olean_io" { context(name, e) } else { e })?;
+        let (path, b) = load_cache.resolve_and_read(name).map_err(|e| {
+            if e.code == "olean_io" {
+                context(name, e)
+            } else {
+                e
+            }
+        })?;
         if path != module.path {
             return Err(KernelError::new("olean_module_changed", name));
         }
@@ -2101,9 +2141,7 @@ pub(super) fn merge_reexports_range(
     }
     let src_len = (end - start) as u32;
     for (idx, &(off, module)) in src_origins.iter().enumerate() {
-        let next_off = src_origins
-            .get(idx + 1)
-            .map_or(src_len, |&(next, _)| next);
+        let next_off = src_origins.get(idx + 1).map_or(src_len, |&(next, _)| next);
         let new_start = boundaries[off as usize];
         let new_end = boundaries[next_off as usize];
         if new_start < new_end {
@@ -2192,8 +2230,9 @@ mod tests {
             level_params: Box::default(),
             all: vec![th].into(),
         });
-        let err = merge_reexports_daemon(&mut a, start, 0)
-            .expect_err("delta-internal duplicate theorem with distinct val must not silently drop first proof");
+        let err = merge_reexports_daemon(&mut a, start, 0).expect_err(
+            "delta-internal duplicate theorem with distinct val must not silently drop first proof",
+        );
         assert_eq!(err.code, "olean_duplicate_constant");
     }
     #[test]

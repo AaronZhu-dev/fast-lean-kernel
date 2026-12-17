@@ -155,7 +155,9 @@ impl<'a> Object<'a> {
             | Self::Array(fields)
             | Self::Thunk(fields)
             | Self::RuntimeRef(fields) => fields,
-            Self::Scalar(_) | Self::String(_) | Self::Mpz { .. } | Self::ScalarArray(_) => Fields(&[]),
+            Self::Scalar(_) | Self::String(_) | Self::Mpz { .. } | Self::ScalarArray(_) => {
+                Fields(&[])
+            }
         }
     }
 }
@@ -237,10 +239,7 @@ pub(super) fn decode<'a>(
             let abs_count = count.unsigned_abs() as usize;
             let gmp = h.flags & 1 != 0
                 || (h.format_version == 1
-                    && abs_count
-                        .checked_mul(8)
-                        .and_then(|v| v.checked_add(24))
-                        == Some(sz));
+                    && abs_count.checked_mul(8).and_then(|v| v.checked_add(24)) == Some(sz));
             let (n, width, negative) = if gmp {
                 if u32::from_le_bytes(fixed(b, 8)?) != count.unsigned_abs() {
                     return Err(invalid("invalid GMP limb count"));
@@ -653,7 +652,13 @@ impl<'a> OleanModule<'a> {
     fn array(&self, p: u64) -> Result<Fields<'a>> {
         match self.object(p)? {
             Object::Array(f) => Ok(f),
-            Object::Scalar(_) | Object::Ctor { .. } | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("expected array")),
+            Object::Scalar(_)
+            | Object::Ctor { .. }
+            | Object::String(_)
+            | Object::Mpz { .. }
+            | Object::ScalarArray(_)
+            | Object::Thunk(_)
+            | Object::RuntimeRef(_) => Err(invalid("expected array")),
         }
     }
     #[inline]
@@ -700,7 +705,14 @@ impl<'a> OleanModule<'a> {
                 negative: false,
                 limbs,
             } => limbs_to_u64(limbs).ok_or_else(|| invalid("natural exceeds u64")),
-            Object::Scalar(_) | Object::Ctor { .. } | Object::Array(_) | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("expected natural")),
+            Object::Scalar(_)
+            | Object::Ctor { .. }
+            | Object::Array(_)
+            | Object::String(_)
+            | Object::Mpz { .. }
+            | Object::ScalarArray(_)
+            | Object::Thunk(_)
+            | Object::RuntimeRef(_) => Err(invalid("expected natural")),
         }
     }
     #[inline]
@@ -933,7 +945,12 @@ struct Lower<'a, 'b> {
     list_ptrs: Vec<u64>,
 }
 impl<'a, 'b> Lower<'a, 'b> {
-    fn new(m: &'b OleanModule<'a>, arena: &'b mut GlobalArena, ids: TypedIds, budget: usize) -> Self {
+    fn new(
+        m: &'b OleanModule<'a>,
+        arena: &'b mut GlobalArena,
+        ids: TypedIds,
+        budget: usize,
+    ) -> Self {
         Self {
             m,
             arena,
@@ -1022,7 +1039,14 @@ impl<'a, 'b> Lower<'a, 'b> {
                         })
                     }
                 }
-                Object::Scalar(_) | Object::Ctor { .. } | Object::Array(_) | Object::String(_) | Object::Mpz { .. } | Object::ScalarArray(_) | Object::Thunk(_) | Object::RuntimeRef(_) => Err(invalid("invalid literal")),
+                Object::Scalar(_)
+                | Object::Ctor { .. }
+                | Object::Array(_)
+                | Object::String(_)
+                | Object::Mpz { .. }
+                | Object::ScalarArray(_)
+                | Object::Thunk(_)
+                | Object::RuntimeRef(_) => Err(invalid("invalid literal")),
             },
             1 => {
                 let st = self.m.string(val)?;
@@ -1878,7 +1902,11 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
                 .all
                 .first()
                 .ok_or_else(|| invalid("empty recursor group"))?,
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. } => {
                 order.push(Ok(d));
                 continue;
             }
@@ -1894,7 +1922,11 @@ fn append_table(arena: &mut GlobalArena, decls: Vec<Decl>) -> Result<()> {
             Decl::Inductive(i) => block.types.push(i),
             Decl::Constructor(c) => block.ctors.push(c),
             Decl::Recursor(r) => block.recs.push(r),
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. } => {}
         }
     }
     for item in order {
@@ -2023,12 +2055,15 @@ fn validate_server_layer(
         .saturating_add(server.extra_const_names.len())
         .min(1 << 18);
     let mut scratch = GlobalArena::with_capacity(est_names, 0, 0, 0);
-    let mut l = Lower::new(private, &mut scratch, TypedIds::sparse(est_names), private.budget);
+    let mut l = Lower::new(
+        private,
+        &mut scratch,
+        TypedIds::sparse(est_names),
+        private.budget,
+    );
     if server.imports.len() > 0 || server.extra_const_names.len() > 0 {
-        let mut priv_imports = HashSet::with_capacity_and_hasher(
-            private.imports.len(),
-            Default::default(),
-        );
+        let mut priv_imports =
+            HashSet::with_capacity_and_hasher(private.imports.len(), Default::default());
         if server.imports.len() > 0 {
             for import in private.imports.iter() {
                 let (f, s) = private.record(import, 0, 1)?;
@@ -2146,7 +2181,10 @@ fn compare_server_decl_in_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> 
     let conflict = |field: &str| {
         KernelError::new(
             "olean_server_conflict",
-            format!("{} / {field}: mismatch between .olean.server and .olean.private", arena.format_name(lhs.name())),
+            format!(
+                "{} / {field}: mismatch between .olean.server and .olean.private",
+                arena.format_name(lhs.name())
+            ),
         )
     };
     let expr_eq = |a: ExprId, b: ExprId| -> bool {
@@ -2359,11 +2397,9 @@ fn compare_server_decl_in_arena(arena: &GlobalArena, lhs: &Decl, rhs: &Decl) -> 
                 || a.k != b.k
                 || a.is_unsafe != b.is_unsafe
                 || a.rules.len() != b.rules.len()
-                || !a
-                    .rules
-                    .iter()
-                    .zip(&b.rules)
-                    .all(|(x, y)| x.ctor == y.ctor && x.nfields == y.nfields && expr_eq(x.rhs, y.rhs))
+                || !a.rules.iter().zip(&b.rules).all(|(x, y)| {
+                    x.ctor == y.ctor && x.nfields == y.nfields && expr_eq(x.rhs, y.rhs)
+                })
             {
                 return Err(conflict("recursor"));
             }
@@ -2393,7 +2429,8 @@ fn lower_shared(
         return Ok(None);
     }
     let mut seen = HashSet::with_capacity_and_hasher(full.constants.len(), Default::default());
-    let mut additional = Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
+    let mut additional =
+        Vec::with_capacity(full.constants.len().saturating_sub(public.constants.len()));
     let mut upgraded = 0;
     for (n, p) in full.const_names.iter().zip(full.constants.iter()) {
         let name = l.name(n)?;
@@ -2454,7 +2491,11 @@ fn lower_shared(
                 Decl::Inductive(i) => i.all.iter().chain(&i.ctors).copied().any(shared),
                 Decl::Constructor(c) => shared(c.indep_ind),
                 Decl::Recursor(r) => r.all.iter().copied().any(shared),
-                Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
+                Decl::Axiom { .. }
+                | Decl::Definition { .. }
+                | Decl::Theorem { .. }
+                | Decl::Opaque { .. }
+                | Decl::Quot { .. } => false,
             };
             if overlaps {
                 return Ok(None);

@@ -3,11 +3,11 @@
 use crate::arena::intern::{GlobalArena, InductiveBlockSpan, WellKnownNames};
 use crate::readback::format_name;
 use crate::source::is_compiler_partial;
-use crate::{check_arena_v2, CheckPolicy, V2Session};
 use crate::types::{
     expr_flags, Decl, DeclId, DefinitionSafety, ExprId, ExprTag, KernelError, KernelOutcome,
     NameId, QuotKind,
 };
+use crate::{check_arena_v2, CheckPolicy, V2Session};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -62,14 +62,6 @@ pub struct CheckStats {
     pub cache_stats: CacheStats,
     pub dag_time: Duration,
     pub check_time: Duration,
-}
-
-/// Profiling sample for one of the slowest checked declaration units.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct SlowDeclSample {
-    pub decl_id: DeclId,
-    pub name: String,
-    pub elapsed_ns: u64,
 }
 
 pub fn check_arena(arena: &GlobalArena) -> KernelOutcome {
@@ -864,7 +856,14 @@ pub fn topo_sort_arena_range_with_upgrades(
                         Decl::Inductive(i) if i.is_unsafe => any_unsafe = true,
                         Decl::Constructor(c) if c.is_unsafe => any_unsafe = true,
                         Decl::Recursor(r) if r.is_unsafe => any_unsafe = true,
-                        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
+                        Decl::Axiom { .. }
+                        | Decl::Definition { .. }
+                        | Decl::Theorem { .. }
+                        | Decl::Opaque { .. }
+                        | Decl::Quot { .. }
+                        | Decl::Inductive(_)
+                        | Decl::Constructor(_)
+                        | Decl::Recursor(_) => {}
                     }
                 }
                 if !any_unsafe {
@@ -876,7 +875,11 @@ pub fn topo_sort_arena_range_with_upgrades(
                                 stack.push(r.ty);
                                 stack.extend(r.rules.iter().map(|rule| rule.rhs));
                             }
-                            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {}
+                            Decl::Axiom { .. }
+                            | Decl::Definition { .. }
+                            | Decl::Theorem { .. }
+                            | Decl::Opaque { .. }
+                            | Decl::Quot { .. } => {}
                         }
                     }
                 }
@@ -1036,8 +1039,12 @@ pub fn topo_sort_arena_range_with_upgrades(
             UnitSpan::Single(old_idx) => {
                 let new_id = DeclId(arena.decls.len() as u32);
                 let rel = old_idx as usize - base_decl_len;
-                let decl = decl_slots[rel].take().expect("single delta decl emitted once");
-                let meta = meta_slots[rel].take().expect("single delta meta emitted once");
+                let decl = decl_slots[rel]
+                    .take()
+                    .expect("single delta decl emitted once");
+                let meta = meta_slots[rel]
+                    .take()
+                    .expect("single delta meta emitted once");
                 arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                 arena.decls.push(decl);
                 arena.decl_meta.push(meta);
@@ -1050,8 +1057,12 @@ pub fn topo_sort_arena_range_with_upgrades(
                 for old_idx in span.types_start..span.recs_end {
                     let new_id = DeclId(arena.decls.len() as u32);
                     let rel = old_idx as usize - base_decl_len;
-                    let decl = decl_slots[rel].take().expect("block delta decl emitted once");
-                    let meta = meta_slots[rel].take().expect("block delta meta emitted once");
+                    let decl = decl_slots[rel]
+                        .take()
+                        .expect("block delta decl emitted once");
+                    let meta = meta_slots[rel]
+                        .take()
+                        .expect("block delta meta emitted once");
                     arena.decl_by_name.entry(decl.name()).or_insert(new_id);
                     arena.decls.push(decl);
                     arena.decl_meta.push(meta);
@@ -1270,6 +1281,174 @@ pub(crate) struct ElidedDepsCheckpoint {
     heads_len: usize,
     chunks_len: usize,
     pool_len: usize,
+    upward_edges_len: usize,
+}
+
+/// Precomputed direct unit dependencies of one lazy wave's theorem proofs.
+pub(crate) struct WaveTheoremDeps {
+    pub(crate) entries: Vec<(usize, Vec<u32>)>,
+    pub(crate) upward_edges: Vec<(u32, u32)>,
+}
+
+/// Collect direct unit dependencies of every materialized theorem slot and extra theorem
+/// in one pass (parallelized across `workers` when `native-io` is enabled).
+pub(crate) fn collect_wave_theorem_deps(
+    arena: &GlobalArena,
+    slots: &[usize],
+    extra_theorems: &[Decl],
+    workers: usize,
+) -> WaveTheoremDeps {
+    let mut tasks: Vec<(usize, ExprId)> = Vec::with_capacity(slots.len() + extra_theorems.len());
+    for &slot in slots {
+        if let Some(Decl::Theorem { val, .. }) = arena.decls.get(slot) {
+            tasks.push((slot, *val));
+        }
+    }
+    for extra in extra_theorems {
+        if let Decl::Theorem { name, val, .. } = extra {
+            if let Some(did) = arena.get_decl_id(*name) {
+                tasks.push((did.0 as usize, *val));
+            }
+        }
+    }
+    if tasks.is_empty() {
+        return WaveTheoremDeps {
+            entries: Vec::new(),
+            upward_edges: Vec::new(),
+        };
+    }
+    let wk = WellKnownNames::from_arena(arena);
+    type DepScanChunk = (Vec<(usize, Vec<u32>)>, Vec<(u32, u32)>);
+    let scan_slice = |slice: &[(usize, ExprId)]| -> DepScanChunk {
+        let mut expr_stack: Vec<ExprId> = Vec::new();
+        let mut seen_exprs: FxHashSet<ExprId> = FxHashSet::default();
+        let mut seen_units: FxHashSet<u32> = FxHashSet::default();
+        let mut out: Vec<(usize, Vec<u32>)> = Vec::with_capacity(slice.len());
+        let mut upward_edges: Vec<(u32, u32)> = Vec::new();
+        let num_exprs = arena.num_exprs();
+
+        for &(slot, val) in slice {
+            expr_stack.clear();
+            seen_exprs.clear();
+            seen_units.clear();
+            let mut deps: Vec<u32> = Vec::new();
+            expr_stack.push(val);
+            let slot_u32 = slot as u32;
+
+            let mut add_name_dep = |cname: NameId| {
+                if let Some(did) = arena.get_decl_id(cname) {
+                    let (dep_unit, _, _) = decl_unit_span(arena, did.0 as usize);
+                    let dep_u32 = dep_unit as u32;
+                    if seen_units.insert(dep_u32) {
+                        if dep_u32 >= slot_u32 {
+                            upward_edges.push((slot_u32, dep_u32));
+                        }
+                        deps.push(dep_u32);
+                    }
+                }
+            };
+
+            let mut saw_lit_nat = false;
+            let mut saw_lit_str = false;
+            let mut saw_nat_cmp = false;
+            while let Some(eid) = expr_stack.pop() {
+                if (eid.0 as usize) >= num_exprs || !seen_exprs.insert(eid) {
+                    continue;
+                }
+                let e = arena.get_expr(eid);
+                match e.tag {
+                    ExprTag::Const => {
+                        let cname = NameId(e.a);
+                        add_name_dep(cname);
+                        if Some(cname) == wk.nat_beq || Some(cname) == wk.nat_ble {
+                            saw_nat_cmp = true;
+                        }
+                    }
+                    ExprTag::Proj => {
+                        add_name_dep(NameId(e.a));
+                        expr_stack.push(ExprId(e.c));
+                    }
+                    ExprTag::MData => expr_stack.push(ExprId(e.a)),
+                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b)]);
+                    }
+                    ExprTag::LetE => {
+                        expr_stack.extend([ExprId(e.a), ExprId(e.b), ExprId(e.c)]);
+                    }
+                    ExprTag::LitNat => saw_lit_nat = true,
+                    ExprTag::LitStr => saw_lit_str = true,
+                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
+                }
+            }
+            if saw_lit_nat {
+                if let Some(n) = wk.nat {
+                    add_name_dep(n);
+                }
+            }
+            if saw_lit_str {
+                for n in [
+                    wk.string,
+                    wk.string_of_list,
+                    wk.string_mk,
+                    wk.list,
+                    wk.char_,
+                    wk.char_of_nat,
+                    wk.nat,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    add_name_dep(n);
+                }
+            }
+            if saw_nat_cmp {
+                if let Some(n) = wk.bool_ {
+                    add_name_dep(n);
+                }
+            }
+            if !deps.is_empty() {
+                out.push((slot, deps));
+            }
+        }
+        (out, upward_edges)
+    };
+
+    #[cfg(feature = "native-io")]
+    {
+        let eff = workers.min(tasks.len() / 64).clamp(1, 32);
+        if eff > 1 {
+            let chunk_len = tasks.len().div_ceil(eff);
+            let parts: Vec<DepScanChunk> = std::thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(eff);
+                for chunk in tasks.chunks(chunk_len) {
+                    handles.push(scope.spawn(move || scan_slice(chunk)));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("wave dep scan worker panicked"))
+                    .collect()
+            });
+            let total_entries: usize = parts.iter().map(|(v, _)| v.len()).sum();
+            let mut entries = Vec::with_capacity(total_entries);
+            let mut upward_edges = Vec::new();
+            for (part, part_upward) in parts {
+                upward_edges.extend(part_upward);
+                entries.extend(part);
+            }
+            return WaveTheoremDeps {
+                entries,
+                upward_edges,
+            };
+        }
+    }
+    #[cfg(not(feature = "native-io"))]
+    let _ = workers;
+
+    let (entries, upward_edges) = scan_slice(&tasks);
+    WaveTheoremDeps {
+        entries,
+        upward_edges,
+    }
 }
 
 /// Compact flat-pool dependency graph retaining direct unit dependencies of verified theorem
@@ -1283,9 +1462,36 @@ pub(crate) struct ElidedProofDepGraph {
     heads: Vec<u32>,
     chunks: Vec<ElidedDepChunk>,
     pool: Vec<u32>,
+    upward_edges: Vec<(u32, u32)>,
 }
 
 impl ElidedProofDepGraph {
+    /// Record precomputed theorem proof dependencies from `collect_wave_theorem_deps`
+    /// without re-traversing expression ASTs.
+    pub(crate) fn record_precomputed(&mut self, wave: &WaveTheoremDeps) {
+        self.upward_edges.extend_from_slice(&wave.upward_edges);
+        for (slot, deps) in &wave.entries {
+            if deps.is_empty() {
+                continue;
+            }
+            let slot = *slot;
+            if slot >= self.heads.len() {
+                self.heads.resize(slot + 1, u32::MAX);
+            }
+            let start = self.pool.len() as u32;
+            let len = deps.len() as u32;
+            self.pool.extend_from_slice(deps);
+            let chunk_idx = self.chunks.len() as u32;
+            let prev = self.heads[slot];
+            self.chunks.push(ElidedDepChunk {
+                slot: slot as u32,
+                start,
+                len,
+                next: prev,
+            });
+            self.heads[slot] = chunk_idx;
+        }
+    }
     pub(crate) fn record_theorem_vals(
         &mut self,
         arena: &GlobalArena,
@@ -1381,6 +1587,12 @@ impl ElidedProofDepGraph {
             if deps.is_empty() {
                 return;
             }
+            let slot_u32 = slot as u32;
+            for &dep in &deps {
+                if dep >= slot_u32 {
+                    self.upward_edges.push((slot_u32, dep));
+                }
+            }
             if slot >= self.heads.len() {
                 self.heads.resize(slot + 1, u32::MAX);
             }
@@ -1417,6 +1629,7 @@ impl ElidedProofDepGraph {
             heads_len: self.heads.len(),
             chunks_len: self.chunks.len(),
             pool_len: self.pool.len(),
+            upward_edges_len: self.upward_edges.len(),
         }
     }
 
@@ -1433,6 +1646,7 @@ impl ElidedProofDepGraph {
         }
         self.heads.truncate(ckpt.heads_len);
         self.pool.truncate(ckpt.pool_len);
+        self.upward_edges.truncate(ckpt.upward_edges_len);
     }
 
     fn extend_deps_for_decl(
@@ -1456,6 +1670,84 @@ impl ElidedProofDepGraph {
             cur = chunk.next;
         }
     }
+}
+
+/// Sound, exact cycle detection for a streaming lazy wave using the upward-closure interval
+/// bound theorem:
+/// - All durable declarations (already verified by `verify_wave_durable`) satisfy `dep < unit`,
+///   so the ONLY edges `(x -> y)` with `y >= x` in the entire arena come from
+///   `elided_proof_deps.upward_edges ∪ wave_deps.upward_edges`.
+/// - Merging all upward edges `[x, y]` into disjoint sorted intervals `[L_i, R_i]` gives for
+///   every vertex `u` its exact backward-climbing lower bound `lo(u)` (`L_i` if `u ∈ [L_i, R_i]`,
+///   else `u`). No vertex `< lo(u)` can ever reach `u`.
+/// - Therefore, a wave theorem at `u` can only close a cycle if it has a new edge `(u -> v)`
+///   with `v >= lo(u)`, and any cycle through `u` must remain strictly within `[lo(u), N)`.
+pub(crate) fn check_wave_theorem_cycles_with_deps(
+    arena: &GlobalArena,
+    extra_theorems: &[Decl],
+    wave_deps: &WaveTheoremDeps,
+    elided_proof_deps: &ElidedProofDepGraph,
+) -> Result<(), KernelOutcome> {
+    let total_upward = elided_proof_deps.upward_edges.len() + wave_deps.upward_edges.len();
+    if total_upward == 0 || wave_deps.entries.is_empty() {
+        return Ok(());
+    }
+
+    let mut raw_intervals: Vec<(u32, u32)> = Vec::with_capacity(total_upward);
+    raw_intervals.extend_from_slice(&elided_proof_deps.upward_edges);
+    raw_intervals.extend_from_slice(&wave_deps.upward_edges);
+    raw_intervals.sort_unstable();
+
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(raw_intervals.len());
+    for (l, r) in raw_intervals {
+        if let Some(last) = merged.last_mut() {
+            if l <= last.1 {
+                if r > last.1 {
+                    last.1 = r;
+                }
+                continue;
+            }
+        }
+        merged.push((l, r));
+    }
+
+    let lo_of = |u: u32| -> u32 {
+        let pos = merged.partition_point(|&(l, _)| l <= u);
+        if pos > 0 && u <= merged[pos - 1].1 {
+            merged[pos - 1].0
+        } else {
+            u
+        }
+    };
+
+    // Group suspect units by their exact `lo(u)` bound so an unrelated early-wave local upward
+    // cluster never drags a later wave's DFS down to slot 0.
+    let mut suspects_by_lo: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+    let mut seen_suspect: FxHashSet<usize> = FxHashSet::default();
+    for (slot, deps) in &wave_deps.entries {
+        let slot_u32 = *slot as u32;
+        let lo = lo_of(slot_u32);
+        if deps.iter().any(|&dep| dep >= lo) && seen_suspect.insert(*slot) {
+            suspects_by_lo.entry(lo).or_default().push(*slot);
+        }
+    }
+    if suspects_by_lo.is_empty() {
+        return Ok(());
+    }
+
+    let mut extra_by_idx: FxHashMap<usize, Vec<&Decl>> = FxHashMap::default();
+    for extra in extra_theorems {
+        if let Some(did) = arena.get_decl_id(extra.name()) {
+            extra_by_idx.entry(did.0 as usize).or_default().push(extra);
+        }
+    }
+
+    let mut groups: Vec<(u32, Vec<usize>)> = suspects_by_lo.into_iter().collect();
+    groups.sort_unstable_by_key(|&(lo, _)| lo);
+    for (lo, units) in groups {
+        run_wave_cycle_dfs(arena, &units, lo as usize, &extra_by_idx, elided_proof_deps)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn check_wave_theorem_cycles(
@@ -1753,7 +2045,12 @@ fn collect_decl_unit_deps(
     }
 }
 
-fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_ind_block: bool) -> bool {
+fn unit_is_unsafe_block(
+    arena: &GlobalArena,
+    u_start: usize,
+    u_end: usize,
+    is_ind_block: bool,
+) -> bool {
     if !is_ind_block {
         return false;
     }
@@ -1761,7 +2058,11 @@ fn unit_is_unsafe_block(arena: &GlobalArena, u_start: usize, u_end: usize, is_in
         Decl::Inductive(i) => i.is_unsafe,
         Decl::Constructor(c) => c.is_unsafe,
         Decl::Recursor(r) => r.is_unsafe,
-        Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => false,
+        Decl::Axiom { .. }
+        | Decl::Definition { .. }
+        | Decl::Theorem { .. }
+        | Decl::Opaque { .. }
+        | Decl::Quot { .. } => false,
     })
 }
 
@@ -1858,7 +2159,6 @@ fn collect_delta_deps_through_base(
 
     Vec::new()
 }
-
 
 pub(crate) fn check_reexport_and_upgrade_cycles(
     arena: &GlobalArena,
@@ -2034,7 +2334,13 @@ pub(crate) fn validate_extra_theorems_against_arena(
                 ty: main_ty,
                 is_unsafe: false,
             } => (*main_name, main_lps.as_ref(), *main_ty),
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Opaque { .. } | Decl::Quot { .. } | Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. }
+            | Decl::Inductive(_)
+            | Decl::Constructor(_)
+            | Decl::Recursor(_) => {
                 let nm = format_name(arena, *name);
                 let mut err = KernelError::new(
                     "INVALID_EXTRA_THEOREM",
@@ -2067,7 +2373,6 @@ pub(crate) fn validate_extra_theorems_against_arena(
     Ok(())
 }
 
-
 #[inline]
 pub(crate) fn map_kernel_outcome(
     arena: &GlobalArena,
@@ -2091,7 +2396,6 @@ pub(crate) fn prefix_decl_name(err: &mut KernelError, name: &str) {
         err.detail = format!("{tag}{}", err.detail);
     }
 }
-
 
 /// Exact iterative closedness check for expressions whose `u16` `loose_bvar_range`
 /// saturated at `u16::MAX` (65,535+ nested binders). Returns `true` iff any `BVar(idx)`
@@ -2124,11 +2428,7 @@ pub(crate) fn expr_has_loose_bvar_exact(arena: &GlobalArena, root: ExprId) -> bo
                     return true;
                 }
             }
-            ExprTag::Sort
-            | ExprTag::Const
-            | ExprTag::LitNat
-            | ExprTag::LitStr
-            | ExprTag::FVar => {}
+            ExprTag::Sort | ExprTag::Const | ExprTag::LitNat | ExprTag::LitStr | ExprTag::FVar => {}
             ExprTag::App => {
                 stack.push((ExprId(hot.a), depth));
                 stack.push((ExprId(hot.b), depth));
@@ -2233,509 +2533,4 @@ pub(crate) fn check_header_without_dup(
         }
     }
     Ok(())
-}
-
-// ============================================================================
-// Phase 2B: IncrementalDepDag (Pearce-Kelly Dynamic Topological Ordering)
-// ============================================================================
-
-/// Error returned when inserting a dependency edge would introduce a cycle.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct DepCycleError {
-    pub from: u32,
-    pub to: u32,
-}
-
-/// Snapshot of `IncrementalDepDag` enabling O(delta) rollback across daemon/lazy waves.
-#[derive(Clone, Debug)]
-pub struct IncrementalDepDagCheckpoint {
-    num_nodes: usize,
-    edge_log_len: usize,
-    saved_ord: Vec<u32>,
-    saved_node_at: Vec<u32>,
-    saved_in_deg: Vec<u32>,
-    saved_names_len: usize,
-    saved_wk: WellKnownNames,
-}
-
-/// Pearce-Kelly (PK) dynamic topological dependency DAG with hoisted `WellKnownNames`
-/// and single-pass incremental declaration dependency extraction.
-///
-/// Maintains the invariant: for every directed edge `u -> v` (meaning `u` must precede `v`),
-/// `ord[u] < ord[v]` and `node_at[ord[x]] == x`.
-///
-/// - Inserting an edge where `ord[u] < ord[v]` completes in **O(1)** time.
-/// - Inserting an out-of-order edge (`ord[u] > ord[v]`) performs bounded forward/backward
-///   traversals restricted strictly to the rank window `[ord[v], ord[u]]`, detecting cycles
-///   atomically before mutating `ord`/`node_at`.
-#[derive(Clone, Debug, Default)]
-pub struct IncrementalDepDag {
-    out_edges: Vec<Vec<u32>>,
-    in_edges: Vec<Vec<u32>>,
-    ord: Vec<u32>,
-    node_at: Vec<u32>,
-    edge_log: Vec<(u32, u32)>,
-    edge_set: FxHashSet<(u32, u32)>,
-    name_to_node: FxHashMap<NameId, u32>,
-    wk: WellKnownNames,
-    wk_names_len: usize,
-    // Reusable scratch buffers for Pearce-Kelly DFS & single-pass dep extraction.
-    visited_f: Vec<u32>,
-    visited_b: Vec<u32>,
-    mark_epoch: u32,
-    marks: Vec<u32>,
-    dfs_stack: Vec<u32>,
-}
-
-impl IncrementalDepDag {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    #[inline]
-    pub fn len(&self) -> usize {
-        self.ord.len()
-    }
-
-    #[inline]
-    pub fn is_empty(&self) -> bool {
-        self.ord.is_empty()
-    }
-
-    #[inline]
-    pub fn edge_count(&self) -> usize {
-        self.edge_log.len()
-    }
-
-    #[inline]
-    pub fn rank(&self, node: u32) -> u32 {
-        self.ord[node as usize]
-    }
-
-    #[inline]
-    pub fn topo_order(&self) -> &[u32] {
-        &self.node_at
-    }
-
-    #[inline]
-    pub fn well_known(&self) -> &WellKnownNames {
-        &self.wk
-    }
-
-    /// Append a new node at the end of the current topological order in O(1).
-    pub fn add_node(&mut self) -> u32 {
-        let id = u32::try_from(self.ord.len()).expect("IncrementalDepDag node overflow");
-        self.out_edges.push(Vec::new());
-        self.in_edges.push(Vec::new());
-        self.ord.push(id);
-        self.node_at.push(id);
-        self.marks.push(0);
-        id
-    }
-
-    /// Refresh hoisted `WellKnownNames` incrementally (O(1) once Prelude names are present).
-    pub fn refresh_well_known(&mut self, arena: &GlobalArena) {
-        let n = arena.names.len();
-        if n == self.wk_names_len {
-            return;
-        }
-        if n < self.wk_names_len {
-            self.wk = WellKnownNames::from_arena(arena);
-        } else {
-            self.wk.refresh_from_arena(arena);
-        }
-        self.wk_names_len = n;
-    }
-
-    fn next_epoch(&mut self) -> u32 {
-        self.mark_epoch = self.mark_epoch.wrapping_add(1);
-        if self.mark_epoch == 0 {
-            self.marks.fill(0);
-            self.mark_epoch = 1;
-        }
-        self.mark_epoch
-    }
-
-    /// Insert directed dependency edge `from -> to` (`from` must precede `to`).
-    ///
-    /// Returns `Ok(true)` if the edge was newly added, `Ok(false)` if already present,
-    /// or `Err(DepCycleError)` without mutating graph state if adding the edge creates a cycle.
-    pub fn add_edge(&mut self, from: u32, to: u32) -> Result<bool, DepCycleError> {
-        if from == to {
-            return Err(DepCycleError { from, to });
-        }
-        if self.edge_set.contains(&(from, to)) {
-            return Ok(false);
-        }
-
-        let ub = self.ord[from as usize];
-        let lb = self.ord[to as usize];
-
-        if ub > lb {
-            // Pearce-Kelly bounded forward DFS from `to` within ranks `[lb, ub]`.
-            let epoch_f = self.next_epoch();
-            self.visited_f.clear();
-            self.dfs_stack.clear();
-            self.marks[to as usize] = epoch_f;
-            self.visited_f.push(to);
-            self.dfs_stack.push(to);
-
-            while let Some(cur) = self.dfs_stack.pop() {
-                for &nxt in &self.out_edges[cur as usize] {
-                    if nxt == from {
-                        return Err(DepCycleError { from, to });
-                    }
-                    let r = self.ord[nxt as usize];
-                    if r < ub && self.marks[nxt as usize] != epoch_f {
-                        self.marks[nxt as usize] = epoch_f;
-                        self.visited_f.push(nxt);
-                        self.dfs_stack.push(nxt);
-                    }
-                }
-            }
-
-            // Pearce-Kelly bounded backward DFS from `from` within ranks `(lb, ub]`.
-            let epoch_b = self.next_epoch();
-            self.visited_b.clear();
-            self.dfs_stack.clear();
-            self.marks[from as usize] = epoch_b;
-            self.visited_b.push(from);
-            self.dfs_stack.push(from);
-
-            while let Some(cur) = self.dfs_stack.pop() {
-                for &prev in &self.in_edges[cur as usize] {
-                    let r = self.ord[prev as usize];
-                    if r > lb && self.marks[prev as usize] != epoch_b {
-                        self.marks[prev as usize] = epoch_b;
-                        self.visited_b.push(prev);
-                        self.dfs_stack.push(prev);
-                    }
-                }
-            }
-
-            // Reorder ONLY the affected ranks: place `visited_b` before `visited_f`,
-            // each preserving its internal relative topological order.
-            let ord = &self.ord;
-            self.visited_b.sort_unstable_by_key(|&x| ord[x as usize]);
-            self.visited_f.sort_unstable_by_key(|&x| ord[x as usize]);
-
-            let mut slots: Vec<u32> =
-                Vec::with_capacity(self.visited_b.len() + self.visited_f.len());
-            slots.extend(self.visited_b.iter().map(|&x| self.ord[x as usize]));
-            slots.extend(self.visited_f.iter().map(|&x| self.ord[x as usize]));
-            slots.sort_unstable();
-
-            for (&node, &slot) in self
-                .visited_b
-                .iter()
-                .chain(self.visited_f.iter())
-                .zip(slots.iter())
-            {
-                self.ord[node as usize] = slot;
-                self.node_at[slot as usize] = node;
-            }
-        }
-
-        self.edge_set.insert((from, to));
-        self.edge_log.push((from, to));
-        self.out_edges[from as usize].push(to);
-        self.in_edges[to as usize].push(from);
-        Ok(true)
-    }
-
-    pub fn checkpoint(&self) -> IncrementalDepDagCheckpoint {
-        IncrementalDepDagCheckpoint {
-            num_nodes: self.ord.len(),
-            edge_log_len: self.edge_log.len(),
-            saved_ord: self.ord.clone(),
-            saved_node_at: self.node_at.clone(),
-            saved_in_deg: self.in_edges.iter().map(|v| v.len() as u32).collect(),
-            saved_names_len: self.wk_names_len,
-            saved_wk: self.wk,
-        }
-    }
-
-    pub fn rollback(&mut self, ckpt: IncrementalDepDagCheckpoint) {
-        for &(from, to) in self.edge_log[ckpt.edge_log_len..].iter().rev() {
-            self.edge_set.remove(&(from, to));
-            if (from as usize) < ckpt.num_nodes {
-                let _ = self.out_edges[from as usize].pop();
-            }
-            if (to as usize) < ckpt.num_nodes {
-                let _ = self.in_edges[to as usize].pop();
-            }
-        }
-        self.edge_log.truncate(ckpt.edge_log_len);
-        self.out_edges.truncate(ckpt.num_nodes);
-        self.in_edges.truncate(ckpt.num_nodes);
-        for (i, &deg) in ckpt.saved_in_deg.iter().enumerate() {
-            self.in_edges[i].truncate(deg as usize);
-        }
-        self.ord = ckpt.saved_ord;
-        self.node_at = ckpt.saved_node_at;
-        self.marks.truncate(ckpt.num_nodes);
-        self.name_to_node.retain(|_, &mut nid| (nid as usize) < ckpt.num_nodes);
-        self.wk_names_len = ckpt.saved_names_len;
-        self.wk = ckpt.saved_wk;
-    }
-
-    /// Single-pass incremental dependency ingestion for declarations in `start_decl..arena.decls.len()`.
-    /// Uses hoisted `WellKnownNames` and maintains live Pearce-Kelly topological ordering.
-    pub fn ingest_arena_range(
-        &mut self,
-        arena: &GlobalArena,
-        start_decl: usize,
-    ) -> Result<usize, KernelError> {
-        self.refresh_well_known(arena);
-        let first_block = arena
-            .inductive_blocks
-            .partition_point(|s| (s.types_start as usize) < start_decl);
-        let mut new_units: Vec<(u32, usize, usize)> = Vec::new();
-
-        let mut block_idx = first_block;
-        let mut decl_idx = start_decl;
-        while decl_idx < arena.decls.len() {
-            if let Some(span) = arena.inductive_blocks.get(block_idx).copied() {
-                if span.types_start as usize == decl_idx {
-                    let nid = self.add_node();
-                    for d in span.types_start..span.recs_end {
-                        let name = arena.decls[d as usize].name();
-                        self.name_to_node.entry(name).or_insert(nid);
-                    }
-                    new_units.push((nid, span.types_start as usize, span.recs_end as usize));
-                    decl_idx = span.recs_end as usize;
-                    block_idx += 1;
-                    continue;
-                }
-            }
-            let nid = self.add_node();
-            let name = arena.decls[decl_idx].name();
-            self.name_to_node.entry(name).or_insert(nid);
-            new_units.push((nid, decl_idx, decl_idx + 1));
-            decl_idx += 1;
-        }
-
-        let mut stack: Vec<ExprId> = Vec::new();
-        let mut seen: FxHashSet<ExprId> = FxHashSet::default();
-        let mut deps_buf: Vec<u32> = Vec::new();
-        let wk = self.wk;
-
-        for &(nid, d_start, d_end) in &new_units {
-            stack.clear();
-            seen.clear();
-            deps_buf.clear();
-
-            for d_idx in d_start..d_end {
-                match &arena.decls[d_idx] {
-                    Decl::Axiom { ty, is_unsafe: false, .. } => stack.push(*ty),
-                    Decl::Axiom { is_unsafe: true, .. } => {}
-                    decl @ Decl::Definition { ty, val, safety, .. } => match safety {
-                        DefinitionSafety::Safe => stack.extend([*ty, *val]),
-                        DefinitionSafety::Partial if !is_compiler_partial(arena, decl) => {
-                            stack.extend([*ty, *val]);
-                        }
-                        DefinitionSafety::Partial | DefinitionSafety::Unsafe => {}
-                    },
-                    Decl::Opaque { ty, val, is_unsafe: false, .. } => stack.extend([*ty, *val]),
-                    Decl::Opaque { is_unsafe: true, .. } => {}
-                    Decl::Theorem { ty, val, .. } => stack.extend([*ty, *val]),
-                    Decl::Quot { ty, .. } => {
-                        stack.push(*ty);
-                        if let Some(eq_n) = wk.eq {
-                            if let Some(&dep) = self.name_to_node.get(&eq_n) {
-                                if dep != nid {
-                                    deps_buf.push(dep);
-                                }
-                            }
-                        }
-                    }
-                    Decl::Inductive(i) if !i.is_unsafe => stack.push(i.ty),
-                    Decl::Constructor(c) if !c.is_unsafe => stack.push(c.ty),
-                    Decl::Recursor(r) if !r.is_unsafe => {
-                        stack.push(r.ty);
-                        stack.extend(r.rules.iter().map(|rule| rule.rhs));
-                    }
-                    Decl::Inductive(_) | Decl::Constructor(_) | Decl::Recursor(_) => {}
-                }
-            }
-
-            while let Some(eid) = stack.pop() {
-                if (eid.0 as usize) >= arena.num_exprs() || !seen.insert(eid) {
-                    continue;
-                }
-                let e = arena.get_expr(eid);
-                match e.tag {
-                    ExprTag::Const => {
-                        let cname = NameId(e.a);
-                        if let Some(&dep) = self.name_to_node.get(&cname) {
-                            if dep != nid {
-                                deps_buf.push(dep);
-                            }
-                        }
-                    }
-                    ExprTag::App | ExprTag::Lam | ExprTag::ForallE => {
-                        stack.push(ExprId(e.a));
-                        stack.push(ExprId(e.b));
-                    }
-                    ExprTag::LetE => {
-                        stack.push(ExprId(e.a));
-                        stack.push(ExprId(e.b));
-                        stack.push(ExprId(e.c));
-                    }
-                    ExprTag::Proj => {
-                        let sname = NameId(e.a);
-                        if let Some(&dep) = self.name_to_node.get(&sname) {
-                            if dep != nid {
-                                deps_buf.push(dep);
-                            }
-                        }
-                        stack.push(ExprId(e.c));
-                    }
-                    ExprTag::MData => stack.push(ExprId(e.a)),
-                    ExprTag::LitNat => {
-                        if let Some(nat_n) = wk.nat {
-                            if let Some(&dep) = self.name_to_node.get(&nat_n) {
-                                if dep != nid {
-                                    deps_buf.push(dep);
-                                }
-                            }
-                        }
-                    }
-                    ExprTag::LitStr => {
-                        if let Some(str_n) = wk.string {
-                            if let Some(&dep) = self.name_to_node.get(&str_n) {
-                                if dep != nid {
-                                    deps_buf.push(dep);
-                                }
-                            }
-                        }
-                    }
-                    ExprTag::BVar | ExprTag::Sort | ExprTag::FVar => {}
-                }
-            }
-
-            for &dep in &deps_buf {
-                self.add_edge(dep, nid).map_err(|cyc| {
-                    KernelError::new(
-                        "CYCLIC_DECL",
-                        format!("cyclic declaration dependency between unit {} and unit {}", cyc.from, cyc.to),
-                    )
-                })?;
-            }
-        }
-        Ok(new_units.len())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::LevelId;
-
-    fn assert_valid_topo(dag: &IncrementalDepDag) {
-        let n = dag.len();
-        assert_eq!(dag.topo_order().len(), n);
-        let mut seen = vec![false; n];
-        for (slot, &node) in dag.topo_order().iter().enumerate() {
-            assert_eq!(dag.rank(node) as usize, slot);
-            assert!(!seen[node as usize]);
-            seen[node as usize] = true;
-        }
-        for &(u, v) in &dag.edge_log {
-            assert!(
-                dag.rank(u) < dag.rank(v),
-                "edge ({u} -> {v}) violates topological order: ord[{u}]={} >= ord[{v}]={}",
-                dag.rank(u),
-                dag.rank(v)
-            );
-        }
-    }
-
-    #[test]
-    fn pearce_kelly_out_of_order_edges_and_cycle_rejection() {
-        let mut dag = IncrementalDepDag::new();
-        let nodes: Vec<u32> = (0..12).map(|_| dag.add_node()).collect();
-
-        // Insert reverse-order chain edges to force repeated Pearce-Kelly local reorderings.
-        for i in (1..12).rev() {
-            assert_eq!(dag.add_edge(nodes[i], nodes[i - 1]), Ok(true));
-            assert_valid_topo(&dag);
-        }
-        // Duplicate edge is a no-op returning Ok(false).
-        assert_eq!(dag.add_edge(nodes[5], nodes[4]), Ok(false));
-
-        // Closing the chain into a cycle must fail atomically without corrupting order.
-        let before_order = dag.topo_order().to_vec();
-        assert!(dag.add_edge(nodes[0], nodes[11]).is_err());
-        assert_eq!(dag.topo_order(), before_order.as_slice());
-        assert_valid_topo(&dag);
-    }
-
-    #[test]
-    fn pearce_kelly_checkpoint_and_rollback_restores_exact_state() {
-        let mut dag = IncrementalDepDag::new();
-        for _ in 0..6 {
-            dag.add_node();
-        }
-        dag.add_edge(4, 1).unwrap();
-        dag.add_edge(5, 2).unwrap();
-        assert_valid_topo(&dag);
-
-        let ckpt = dag.checkpoint();
-        let base_order = dag.topo_order().to_vec();
-        let base_edges = dag.edge_count();
-
-        let n6 = dag.add_node();
-        let n7 = dag.add_node();
-        dag.add_edge(n7, 0).unwrap();
-        dag.add_edge(n6, n7).unwrap();
-        dag.add_edge(2, 4).unwrap();
-        assert_valid_topo(&dag);
-
-        dag.rollback(ckpt);
-        assert_eq!(dag.len(), 6);
-        assert_eq!(dag.edge_count(), base_edges);
-        assert_eq!(dag.topo_order(), base_order.as_slice());
-        assert_valid_topo(&dag);
-    }
-
-    #[test]
-    fn incremental_dep_dag_ingests_out_of_order_arena_waves_and_hoists_well_known() {
-        let mut arena = GlobalArena::new_uninterned();
-        let prop = arena.push_uninterned_sort(LevelId::ZERO);
-        let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
-        let n_b = arena.intern_name_str(NameId::ANONYMOUS, "B");
-        let n_a = arena.intern_name_str(NameId::ANONYMOUS, "A");
-        let e_a = arena.push_uninterned_const(n_a, &[]);
-        let e_lit = arena.push_uninterned_nat_u64(42);
-        let e_app = arena.push_uninterned_app(e_a, e_lit);
-
-        // Wave 0: B references A and Nat literal before A and Nat are pushed.
-        arena.push_decl(Decl::Axiom {
-            name: n_b,
-            level_params: Box::default(),
-            ty: e_app,
-            is_unsafe: false,
-        });
-        arena.push_decl(Decl::Axiom {
-            name: n_nat,
-            level_params: Box::default(),
-            ty: prop,
-            is_unsafe: false,
-        });
-        arena.push_decl(Decl::Axiom {
-            name: n_a,
-            level_params: Box::default(),
-            ty: prop,
-            is_unsafe: false,
-        });
-
-        let mut dag = IncrementalDepDag::new();
-        assert_eq!(dag.ingest_arena_range(&arena, 0).unwrap(), 3);
-        assert_eq!(dag.well_known().nat, Some(n_nat));
-        assert_valid_topo(&dag);
-        // Both Nat (node 1) and A (node 2) must precede B (node 0) in topo order!
-        assert!(dag.rank(1) < dag.rank(0));
-        assert!(dag.rank(2) < dag.rank(0));
-    }
 }

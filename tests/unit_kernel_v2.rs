@@ -742,7 +742,9 @@ fn mdata_canonical_stripping_matches_v1_in_v2() {
 
 #[test]
 fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule};
+    use fast_lean_kernel::types::{
+        ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule,
+    };
 
     // 1. Lambda domain mismatch: `theorem bad : P -> P := fun (x : Q) => x` -> LAM_DOM_MISMATCH
     {
@@ -755,8 +757,18 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
         let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_lam");
         let ep = a.intern_const(np, &[]);
         let eq = a.intern_const(nq, &[]);
-        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nq,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
         let ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
         let val = a.intern_lam(nx, eq, b0, BinderInfo::Default);
         a.push_decl(Decl::Theorem {
@@ -783,8 +795,18 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
         let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_app");
         let ep = a.intern_const(np, &[]);
         let eh = a.intern_const(nh, &[]);
-        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nh, level_params: Box::new([]), ty: ep, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nh,
+            level_params: Box::new([]),
+            ty: ep,
+            is_unsafe: false,
+        });
         let app = a.intern_app(eh, eh);
         a.push_decl(Decl::Theorem {
             name: nbad,
@@ -893,7 +915,11 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
                 num_indices: 1,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs: eq_rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: nrefl,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
                 k: true,
                 is_unsafe: false,
             }],
@@ -917,9 +943,24 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
         let resp_ty = mk_pi(&mut a, &[b3, b4, r_xy], eq_fx_fy);
         let q_ar = mk_app(&mut a, qu, &[b4, b3]);
         let qlift_ty = mk_pi(&mut a, &[su, rel, sv, f_ty, resp_ty, q_ar], b3);
-        a.push_decl(Decl::Quot { name: nq, level_params: Box::new([nu]), ty: q_ty, kind: QuotKind::Type });
-        a.push_decl(Decl::Quot { name: nqmk, level_params: Box::new([nu]), ty: qmk_ty, kind: QuotKind::Ctor });
-        a.push_decl(Decl::Quot { name: nqlift, level_params: Box::new([nu, nv]), ty: qlift_ty, kind: QuotKind::Lift });
+        a.push_decl(Decl::Quot {
+            name: nq,
+            level_params: Box::new([nu]),
+            ty: q_ty,
+            kind: QuotKind::Type,
+        });
+        a.push_decl(Decl::Quot {
+            name: nqmk,
+            level_params: Box::new([nu]),
+            ty: qmk_ty,
+            kind: QuotKind::Ctor,
+        });
+        a.push_decl(Decl::Quot {
+            name: nqlift,
+            level_params: Box::new([nu, nv]),
+            ty: qlift_ty,
+            kind: QuotKind::Lift,
+        });
 
         // Axioms A : Type 0, a0 : A, R : A -> A -> Prop, resp : (x y : A) -> R x y -> Eq A x y
         let na = a.intern_name_str(NameId::ANONYMOUS, "A");
@@ -939,10 +980,30 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
         let r_b1_b0 = mk_app(&mut a, er, &[b1, b0]);
         let eq_b2_b1 = mk_app(&mut a, eq1, &[ea, b2, b1]);
         let resp_ax_ty = mk_pi(&mut a, &[ea, ea, r_b1_b0], eq_b2_b1);
-        a.push_decl(Decl::Axiom { name: na, level_params: Box::new([]), ty: type0, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: na0, level_params: Box::new([]), ty: ea, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nr, level_params: Box::new([]), ty: r_ty, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nresp, level_params: Box::new([]), ty: resp_ax_ty, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: na,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: na0,
+            level_params: Box::new([]),
+            ty: ea,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nr,
+            level_params: Box::new([]),
+            ty: r_ty,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nresp,
+            level_params: Box::new([]),
+            ty: resp_ax_ty,
+            is_unsafe: false,
+        });
         let id_a = mk_lam(&mut a, &[ea], b0);
         let mk_a0 = mk_app(&mut a, qmk1, &[ea, er, ea0]);
         let lift_a0 = mk_app(&mut a, qlift11, &[ea, er, ea, id_a, eresp, mk_a0]);
@@ -967,7 +1028,9 @@ fn lam_dom_mismatch_fn_expected_and_quot_lift_reduction() {
 
 #[test]
 fn v2_guard_level_app_and_quot_arity() {
-    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule};
+    use fast_lean_kernel::types::{
+        ConstructorInfo, InductiveInfo, QuotKind, RecursorInfo, RecursorRule,
+    };
 
     // 1. Undeclared level parameter inside a polymorphic declaration (`level_params = [u]`, body uses `v`).
     {
@@ -1006,10 +1069,30 @@ fn v2_guard_level_app_and_quot_arity() {
         let ef = a.intern_const(nf, &[]);
         let ehq = a.intern_const(nhq, &[]);
         let f_ty = a.intern_forall(nx, ep, ep, BinderInfo::Default);
-        a.push_decl(Decl::Axiom { name: np, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nq, level_params: Box::new([]), ty: prop, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nf, level_params: Box::new([]), ty: f_ty, is_unsafe: false });
-        a.push_decl(Decl::Axiom { name: nhq, level_params: Box::new([]), ty: eq, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: np,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nq,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nf,
+            level_params: Box::new([]),
+            ty: f_ty,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nhq,
+            level_params: Box::new([]),
+            ty: eq,
+            is_unsafe: false,
+        });
         let call = a.intern_app(ef, ehq);
         a.push_decl(Decl::Theorem {
             name: nbad,
@@ -1135,7 +1218,11 @@ fn v2_guard_level_app_and_quot_arity() {
                 num_indices: 1,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: nrefl,
+                    nfields: 0,
+                    rhs,
+                }]),
                 k: true,
                 is_unsafe: false,
             }],
@@ -1222,19 +1309,44 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         let rhs = mk_lam(a, &[su, b0, mot_ty, min_ty], b0);
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: neq, level_params: Box::new([nu]), ty: eq_ty,
-                num_params: 2, num_indices: 1, all: Box::new([neq]), ctors: Box::new([nrefl]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: neq,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([neq]),
+                ctors: Box::new([nrefl]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: nrefl, level_params: Box::new([nu]), ty: refl_ty,
-                indep_ind: neq, cidx: 0, num_params: 2, num_fields: 0, is_unsafe: false,
+                name: nrefl,
+                level_params: Box::new([nu]),
+                ty: refl_ty,
+                indep_ind: neq,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: neqrec, level_params: Box::new([nu1, nu]), ty: rec_ty,
-                all: Box::new([neq]), num_params: 2, num_indices: 1, num_motives: 1, num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs }]),
-                k: true, is_unsafe: false,
+                name: neqrec,
+                level_params: Box::new([nu1, nu]),
+                ty: rec_ty,
+                all: Box::new([neq]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: nrefl,
+                    nfields: 0,
+                    rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
             }],
         );
 
@@ -1251,19 +1363,44 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         let t_rhs = mk_lam(a, &[t_mot, t_min], b0);
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: nt, level_params: Box::new([]), ty: prop,
-                num_params: 0, num_indices: 0, all: Box::new([nt]), ctors: Box::new([nti]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: nt,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nt]),
+                ctors: Box::new([nti]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: nti, level_params: Box::new([]), ty: ct,
-                indep_ind: nt, cidx: 0, num_params: 0, num_fields: 0, is_unsafe: false,
+                name: nti,
+                level_params: Box::new([]),
+                ty: ct,
+                indep_ind: nt,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: ntr, level_params: Box::new([nu]), ty: t_rec_ty,
-                all: Box::new([nt]), num_params: 0, num_indices: 0, num_motives: 1, num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nti, nfields: 0, rhs: t_rhs }]),
-                k: true, is_unsafe: false,
+                name: ntr,
+                level_params: Box::new([nu]),
+                ty: t_rec_ty,
+                all: Box::new([nt]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: nti,
+                    nfields: 0,
+                    rhs: t_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
             }],
         );
 
@@ -1284,28 +1421,63 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         let b_rhsf = mk_lam(a, &[b_mot, b_mt, b_mf], b0);
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: nb, level_params: Box::new([]), ty: type0,
-                num_params: 0, num_indices: 0, all: Box::new([nb]), ctors: Box::new([nbt, nbf]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: nb,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nb]),
+                ctors: Box::new([nbt, nbf]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![
                 ConstructorInfo {
-                    name: nbt, level_params: Box::new([]), ty: cb,
-                    indep_ind: nb, cidx: 0, num_params: 0, num_fields: 0, is_unsafe: false,
+                    name: nbt,
+                    level_params: Box::new([]),
+                    ty: cb,
+                    indep_ind: nb,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
                 },
                 ConstructorInfo {
-                    name: nbf, level_params: Box::new([]), ty: cb,
-                    indep_ind: nb, cidx: 1, num_params: 0, num_fields: 0, is_unsafe: false,
+                    name: nbf,
+                    level_params: Box::new([]),
+                    ty: cb,
+                    indep_ind: nb,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
                 },
             ],
             vec![RecursorInfo {
-                name: nbr, level_params: Box::new([nu]), ty: b_rec_ty,
-                all: Box::new([nb]), num_params: 0, num_indices: 0, num_motives: 1, num_minors: 2,
+                name: nbr,
+                level_params: Box::new([nu]),
+                ty: b_rec_ty,
+                all: Box::new([nb]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
                 rules: Box::new([
-                    RecursorRule { ctor: nbt, nfields: 0, rhs: b_rhst },
-                    RecursorRule { ctor: nbf, nfields: 0, rhs: b_rhsf },
+                    RecursorRule {
+                        ctor: nbt,
+                        nfields: 0,
+                        rhs: b_rhst,
+                    },
+                    RecursorRule {
+                        ctor: nbf,
+                        nfields: 0,
+                        rhs: b_rhsf,
+                    },
                 ]),
-                k: false, is_unsafe: false,
+                k: false,
+                is_unsafe: false,
             }],
         );
         (neq, nrefl, nt, nb, nbt, nu, l1)
@@ -1361,24 +1533,54 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         };
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: ni, level_params: Box::new([]), ty: ind_ty,
-                num_params: 0, num_indices: 1, all: Box::new([ni]), ctors: Box::new([nmk]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: ni,
+                level_params: Box::new([]),
+                ty: ind_ty,
+                num_params: 0,
+                num_indices: 1,
+                all: Box::new([ni]),
+                ctors: Box::new([nmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: nmk, level_params: Box::new([]), ty: i_true,
-                indep_ind: ni, cidx: 0, num_params: 0, num_fields: 0, is_unsafe: false,
+                name: nmk,
+                level_params: Box::new([]),
+                ty: i_true,
+                indep_ind: ni,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: nr, level_params: Box::new([nu]), ty: rec_ty,
-                all: Box::new([ni]), num_params: 0, num_indices: 1, num_motives: 1, num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nmk, nfields: 0, rhs }]),
-                k: false, is_unsafe: false,
+                name: nr,
+                level_params: Box::new([nu]),
+                ty: rec_ty,
+                all: Box::new([ni]),
+                num_params: 0,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: nmk,
+                    nfields: 0,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
             }],
         );
         let nax = a.intern_name_str(NameId::ANONYMOUS, "u_ax");
         let cax = a.intern_const(nax, &[]);
-        a.push_decl(Decl::Axiom { name: nax, level_params: Box::new([]), ty: i_true, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: nax,
+            level_params: Box::new([]),
+            ty: i_true,
+            is_unsafe: false,
+        });
         let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_idx_eta");
         let eq_ty = {
             let t = a.intern_app(eq1, i_true);
@@ -1390,7 +1592,11 @@ fn v2_guard_struct_eta_and_nested_reduction() {
             a.intern_app(t, cmk)
         };
         a.push_decl(Decl::Theorem {
-            name: nbad, level_params: Box::new([]), ty: eq_ty, val: eq_val, all: Box::new([nbad]),
+            name: nbad,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            val: eq_val,
+            all: Box::new([nbad]),
         });
         a.finalize_readonly();
         let (out, _) = check_arena_v2(&a, CheckConfig::default());
@@ -1443,24 +1649,54 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         };
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: npb, level_params: Box::new([]), ty: prop,
-                num_params: 0, num_indices: 0, all: Box::new([npb]), ctors: Box::new([npmk]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: npb,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([npb]),
+                ctors: Box::new([npmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: npmk, level_params: Box::new([]), ty: mk_ty,
-                indep_ind: npb, cidx: 0, num_params: 0, num_fields: 1, is_unsafe: false,
+                name: npmk,
+                level_params: Box::new([]),
+                ty: mk_ty,
+                indep_ind: npb,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: npr, level_params: Box::new([nu]), ty: rec_ty,
-                all: Box::new([npb]), num_params: 0, num_indices: 0, num_motives: 1, num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: npmk, nfields: 1, rhs }]),
-                k: false, is_unsafe: false,
+                name: npr,
+                level_params: Box::new([nu]),
+                ty: rec_ty,
+                all: Box::new([npb]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: npmk,
+                    nfields: 1,
+                    rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
             }],
         );
         let nh = a.intern_name_str(NameId::ANONYMOUS, "h_pbox");
         let ch = a.intern_const(nh, &[]);
-        a.push_decl(Decl::Axiom { name: nh, level_params: Box::new([]), ty: cpb, is_unsafe: false });
+        a.push_decl(Decl::Axiom {
+            name: nh,
+            level_params: Box::new([]),
+            ty: cpb,
+            is_unsafe: false,
+        });
         let mot_val = a.intern_lam(nx, cpb, cb, BinderInfo::Default);
         let min_val = a.intern_lam(nx, ct, cbt, BinderInfo::Default);
         let rec_call = {
@@ -1479,7 +1715,11 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         };
         let nbad = a.intern_name_str(NameId::ANONYMOUS, "bad_prop_iota_eta");
         a.push_decl(Decl::Theorem {
-            name: nbad, level_params: Box::new([]), ty: eq_ty, val: eq_val, all: Box::new([nbad]),
+            name: nbad,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            val: eq_val,
+            all: Box::new([nbad]),
         });
         a.finalize_readonly();
         let (out, _) = check_arena_v2(&a, CheckConfig::default());
@@ -1540,19 +1780,44 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         };
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: nbox, level_params: Box::new([]), ty: box_ty,
-                num_params: 1, num_indices: 0, all: Box::new([nbox]), ctors: Box::new([nbmk]),
-                num_nested: 0, is_rec: false, is_unsafe: false, is_reflexive: false,
+                name: nbox,
+                level_params: Box::new([]),
+                ty: box_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([nbox]),
+                ctors: Box::new([nbmk]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: nbmk, level_params: Box::new([]), ty: bmk_ty,
-                indep_ind: nbox, cidx: 0, num_params: 1, num_fields: 1, is_unsafe: false,
+                name: nbmk,
+                level_params: Box::new([]),
+                ty: bmk_ty,
+                indep_ind: nbox,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 1,
+                is_unsafe: false,
             }],
             vec![RecursorInfo {
-                name: nbrec, level_params: Box::new([nu]), ty: brec_ty,
-                all: Box::new([nbox]), num_params: 1, num_indices: 0, num_motives: 1, num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nbmk, nfields: 1, rhs: brhs }]),
-                k: false, is_unsafe: false,
+                name: nbrec,
+                level_params: Box::new([nu]),
+                ty: brec_ty,
+                all: Box::new([nbox]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: nbmk,
+                    nfields: 1,
+                    rhs: brhs,
+                }]),
+                k: false,
+                is_unsafe: false,
             }],
         );
 
@@ -1580,24 +1845,54 @@ fn v2_guard_struct_eta_and_nested_reduction() {
         let bn_mk_ty = a.intern_forall(nx, wrap_bn, cbn, BinderInfo::Default);
         a.push_inductive_block(
             vec![InductiveInfo {
-                name: nbn, level_params: Box::new([]), ty: type0,
-                num_params: 0, num_indices: 0, all: Box::new([nbn]), ctors: Box::new([nbn_mk]),
-                num_nested: 1, is_rec: true, is_unsafe: false, is_reflexive: false,
+                name: nbn,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nbn]),
+                ctors: Box::new([nbn_mk]),
+                num_nested: 1,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
             }],
             vec![ConstructorInfo {
-                name: nbn_mk, level_params: Box::new([]), ty: bn_mk_ty,
-                indep_ind: nbn, cidx: 0, num_params: 0, num_fields: 1, is_unsafe: false,
+                name: nbn_mk,
+                level_params: Box::new([]),
+                ty: bn_mk_ty,
+                indep_ind: nbn,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
             }],
             vec![
                 RecursorInfo {
-                    name: nbn_rec, level_params: Box::new([nu]), ty: type0,
-                    all: Box::new([nbn]), num_params: 0, num_indices: 0, num_motives: 2, num_minors: 2,
-                    rules: Box::new([]), k: false, is_unsafe: false,
+                    name: nbn_rec,
+                    level_params: Box::new([nu]),
+                    ty: type0,
+                    all: Box::new([nbn]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([]),
+                    k: false,
+                    is_unsafe: false,
                 },
                 RecursorInfo {
-                    name: nbn_rec1, level_params: Box::new([nu]), ty: type0,
-                    all: Box::new([nbn]), num_params: 0, num_indices: 0, num_motives: 2, num_minors: 2,
-                    rules: Box::new([]), k: false, is_unsafe: false,
+                    name: nbn_rec1,
+                    level_params: Box::new([nu]),
+                    ty: type0,
+                    all: Box::new([nbn]),
+                    num_params: 0,
+                    num_indices: 0,
+                    num_motives: 2,
+                    num_minors: 2,
+                    rules: Box::new([]),
+                    k: false,
+                    is_unsafe: false,
                 },
             ],
         );
@@ -1608,4 +1903,1134 @@ fn v2_guard_struct_eta_and_nested_reduction() {
             "nested inductive hidden behind abbrev must reject with NESTED_BY_REDUCTION, got {out:?}"
         );
     }
+}
+
+/// Regression test for Issue #316 (`con-leche` `ConLeche.Cached.reduceNatI._mutual.eq_def`):
+/// 1. At `depth >= NATIVE_DEPTH_LIMIT` (`eq_iter`), speculative congruence must compare
+///    arguments of a `Decl::Definition` (`slowMul (id x) 2^32 == slowMul x 2^32`) BEFORE
+///    delta-unfolding into a 4.29B-step Peano `Nat.rec` recursion.
+/// 2. When speculative congruence fails inside `eq_iter` (`slowMul (id x) 1 == x`),
+///    `SpecResume` must cleanly fall back to delta/iota reduction without poisoning caches.
+/// 3. Deep nested `Proj` reduction at `depth >= NATIVE_DEPTH_LIMIT` must run iteratively via
+///    `reduce_iter` without overflowing the OS stack.
+#[test]
+fn issue_316_eq_iter_speculative_congruence_and_reduce_iter() {
+    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+    let mut arena = GlobalArena::new();
+    let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+    let lvl_u_name = arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lvl_u = arena.intern_level(LevelNode::Param(lvl_u_name));
+    let sort_u = arena.intern_expr(ExprInput::Sort(lvl_u));
+    let b_name = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let b0 = arena.intern_expr(ExprInput::BVar(0));
+    let b1 = arena.intern_expr(ExprInput::BVar(1));
+    let b2 = arena.intern_expr(ExprInput::BVar(2));
+    let b3 = arena.intern_expr(ExprInput::BVar(3));
+
+    // Minimal `Nat` inductive (zero, succ, rec).
+    let nat_n = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let zero_n = arena.intern_name_str(nat_n, "zero");
+    let succ_n = arena.intern_name_str(nat_n, "succ");
+    let nat_rec_n = arena.intern_name_str(nat_n, "rec");
+    let nat_c = arena.intern_expr(ExprInput::Const {
+        name: nat_n,
+        levels: &[],
+    });
+    let zero_c = arena.intern_expr(ExprInput::Const {
+        name: zero_n,
+        levels: &[],
+    });
+    let succ_c = arena.intern_expr(ExprInput::Const {
+        name: succ_n,
+        levels: &[],
+    });
+    let nat_to_nat = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: nat_c,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_motive_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: sort_u,
+        binder_info: BinderInfo::Default,
+    });
+    let motive_zero = arena.intern_expr(ExprInput::App {
+        fn_id: b0,
+        arg_id: zero_c,
+    });
+    let succ_b1 = arena.intern_expr(ExprInput::App {
+        fn_id: succ_c,
+        arg_id: b1,
+    });
+    let motive_succ_n = arena.intern_expr(ExprInput::App {
+        fn_id: b3,
+        arg_id: succ_b1,
+    });
+    let motive_n = arena.intern_expr(ExprInput::App {
+        fn_id: b2,
+        arg_id: b0,
+    });
+    let ih_arrow = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: motive_n,
+        body: motive_succ_n,
+        binder_info: BinderInfo::Default,
+    });
+    let succ_minor_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: ih_arrow,
+        binder_info: BinderInfo::Default,
+    });
+    let motive_target = arena.intern_expr(ExprInput::App {
+        fn_id: b3,
+        arg_id: b0,
+    });
+    let rec_ret = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: motive_target,
+        binder_info: BinderInfo::Default,
+    });
+    let rec_t3 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: succ_minor_ty,
+        body: rec_ret,
+        binder_info: BinderInfo::Default,
+    });
+    let rec_t2 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: motive_zero,
+        body: rec_t3,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_rec_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_motive_ty,
+        body: rec_t2,
+        binder_info: BinderInfo::Implicit,
+    });
+
+    // Nat.rec rules:
+    // zero: fun m z s => z
+    let rule_zero_rhs = {
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: succ_minor_ty,
+            body: b1,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: motive_zero,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+    // succ: fun m z s n => s n (Nat.rec.{u} m z s n)
+    let nat_rec_u = arena.intern_expr(ExprInput::Const {
+        name: nat_rec_n,
+        levels: &[lvl_u],
+    });
+    let rule_succ_rhs = {
+        let r1 = arena.intern_expr(ExprInput::App {
+            fn_id: nat_rec_u,
+            arg_id: b3,
+        });
+        let r2 = arena.intern_expr(ExprInput::App {
+            fn_id: r1,
+            arg_id: b2,
+        });
+        let r3 = arena.intern_expr(ExprInput::App {
+            fn_id: r2,
+            arg_id: b1,
+        });
+        let ih = arena.intern_expr(ExprInput::App {
+            fn_id: r3,
+            arg_id: b0,
+        });
+        let s_n = arena.intern_expr(ExprInput::App {
+            fn_id: b1,
+            arg_id: b0,
+        });
+        let body = arena.intern_expr(ExprInput::App {
+            fn_id: s_n,
+            arg_id: ih,
+        });
+        let l4 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body,
+            binder_info: BinderInfo::Default,
+        });
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: succ_minor_ty,
+            body: l4,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: motive_zero,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([nat_n]),
+            ctors: Box::new([zero_n, succ_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: zero_n,
+                level_params: Box::new([]),
+                ty: nat_c,
+                indep_ind: nat_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: succ_n,
+                level_params: Box::new([]),
+                ty: nat_to_nat,
+                indep_ind: nat_n,
+                cidx: 1,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: nat_rec_n,
+            level_params: Box::new([lvl_u_name]),
+            ty: nat_rec_ty,
+            all: Box::new([nat_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: zero_n,
+                    nfields: 0,
+                    rhs: rule_zero_rhs,
+                },
+                RecursorRule {
+                    ctor: succ_n,
+                    nfields: 1,
+                    rhs: rule_succ_rhs,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Simple structure `Box (val : Nat)` for deep `Proj` testing in `reduce_iter`.
+    let box_n = arena.intern_name_str(NameId::ANONYMOUS, "Box");
+    let box_mk_n = arena.intern_name_str(box_n, "mk");
+    let box_rec_n = arena.intern_name_str(box_n, "rec");
+    let box_c = arena.intern_expr(ExprInput::Const {
+        name: box_n,
+        levels: &[],
+    });
+    let box_mk_c = arena.intern_expr(ExprInput::Const {
+        name: box_mk_n,
+        levels: &[],
+    });
+    let box_mk_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: box_c,
+        binder_info: BinderInfo::Default,
+    });
+    let box_motive_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_c,
+        body: sort_u,
+        binder_info: BinderInfo::Default,
+    });
+    let mk_b0 = arena.intern_expr(ExprInput::App {
+        fn_id: box_mk_c,
+        arg_id: b0,
+    });
+    let m_mk_b0 = arena.intern_expr(ExprInput::App {
+        fn_id: b1,
+        arg_id: mk_b0,
+    });
+    let box_minor_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: m_mk_b0,
+        binder_info: BinderInfo::Default,
+    });
+    let box_m_t = arena.intern_expr(ExprInput::App {
+        fn_id: b2,
+        arg_id: b0,
+    });
+    let box_rec_ret = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_c,
+        body: box_m_t,
+        binder_info: BinderInfo::Default,
+    });
+    let box_rec_t2 = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_minor_ty,
+        body: box_rec_ret,
+        binder_info: BinderInfo::Default,
+    });
+    let box_rec_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: box_motive_ty,
+        body: box_rec_t2,
+        binder_info: BinderInfo::Implicit,
+    });
+    let box_rule_rhs = {
+        let app = arena.intern_expr(ExprInput::App {
+            fn_id: b1,
+            arg_id: b0,
+        });
+        let l3 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: app,
+            binder_info: BinderInfo::Default,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: box_minor_ty,
+            body: l3,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: box_motive_ty,
+            body: l2,
+            binder_info: BinderInfo::Implicit,
+        })
+    };
+    arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: box_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([box_n]),
+            ctors: Box::new([box_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: box_mk_n,
+            level_params: Box::new([]),
+            ty: box_mk_ty,
+            indep_ind: box_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: box_rec_n,
+            level_params: Box::new([lvl_u_name]),
+            ty: box_rec_ty,
+            all: Box::new([box_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: box_mk_n,
+                nfields: 1,
+                rhs: box_rule_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // Equality predicate `EqNat : Nat -> Nat -> Prop` and `EqNat.refl : (a : Nat) -> EqNat a a`.
+    let eq_n = arena.intern_name_str(NameId::ANONYMOUS, "EqNat");
+    let refl_n = arena.intern_name_str(eq_n, "refl");
+    let eq_c = arena.intern_expr(ExprInput::Const {
+        name: eq_n,
+        levels: &[],
+    });
+    let refl_c = arena.intern_expr(ExprInput::Const {
+        name: refl_n,
+        levels: &[],
+    });
+    let eq_ty = {
+        let inner = arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: prop,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: inner,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let refl_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: b0,
+        });
+        let e2 = arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        arena.intern_expr(ExprInput::ForallE {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: e2,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    arena.push_decl(Decl::Axiom {
+        name: eq_n,
+        level_params: Box::new([]),
+        ty: eq_ty,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: refl_n,
+        level_params: Box::new([]),
+        ty: refl_ty,
+        is_unsafe: false,
+    });
+
+    // Rigid wrapper `g : Nat -> Nat`, open constant `x : Nat`, and `idNat : Nat -> Nat := fun n => n`.
+    let g_n = arena.intern_name_str(NameId::ANONYMOUS, "g");
+    let x_n = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let id_n = arena.intern_name_str(NameId::ANONYMOUS, "idNat");
+    let g_c = arena.intern_expr(ExprInput::Const {
+        name: g_n,
+        levels: &[],
+    });
+    let x_c = arena.intern_expr(ExprInput::Const {
+        name: x_n,
+        levels: &[],
+    });
+    let id_c = arena.intern_expr(ExprInput::Const {
+        name: id_n,
+        levels: &[],
+    });
+    let id_val = arena.intern_expr(ExprInput::Lam {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: b0,
+        binder_info: BinderInfo::Default,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: g_n,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: x_n,
+        level_params: Box::new([]),
+        ty: nat_c,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: id_n,
+        level_params: Box::new([]),
+        ty: nat_to_nat,
+        val: id_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([id_n]),
+    });
+
+    // `slowStep (a b : Nat) : Nat := Nat.rec (fun _ => Nat) zero (fun _ ih => ih) b`
+    // Structurally recursive on `b` via `Nat.rec` — unfolding on `b = 2^32` would do 4.29B Peano steps!
+    let slow_n = arena.intern_name_str(NameId::ANONYMOUS, "slowStep");
+    let slow_c = arena.intern_expr(ExprInput::Const {
+        name: slow_n,
+        levels: &[],
+    });
+    let slow_ty = arena.intern_expr(ExprInput::ForallE {
+        binder_name: b_name,
+        domain_ty: nat_c,
+        body: nat_to_nat,
+        binder_info: BinderInfo::Default,
+    });
+    let nat_rec_1 = arena.intern_expr(ExprInput::Const {
+        name: nat_rec_n,
+        levels: &[lvl1],
+    });
+    let slow_val = {
+        let motive = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: nat_c,
+            binder_info: BinderInfo::Default,
+        });
+        let step_inner = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: b0,
+            binder_info: BinderInfo::Default,
+        });
+        let step = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: step_inner,
+            binder_info: BinderInfo::Default,
+        });
+        let r1 = arena.intern_expr(ExprInput::App {
+            fn_id: nat_rec_1,
+            arg_id: motive,
+        });
+        // Base case returns `a` (BVar 1 under `fun a b => ...`) so `slowStep a 1 == a`!
+        let r2 = arena.intern_expr(ExprInput::App {
+            fn_id: r1,
+            arg_id: b1,
+        });
+        let r3 = arena.intern_expr(ExprInput::App {
+            fn_id: r2,
+            arg_id: step,
+        });
+        let r4 = arena.intern_expr(ExprInput::App {
+            fn_id: r3,
+            arg_id: b0,
+        });
+        let l2 = arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: r4,
+            binder_info: BinderInfo::Default,
+        });
+        arena.intern_expr(ExprInput::Lam {
+            binder_name: b_name,
+            domain_ty: nat_c,
+            body: l2,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    arena.push_decl(Decl::Definition {
+        name: slow_n,
+        level_params: Box::new([]),
+        ty: slow_ty,
+        val: slow_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([slow_n]),
+    });
+
+    let wrap_g = |arena: &mut GlobalArena, mut e: ExprId, n: usize| -> ExprId {
+        for _ in 0..n {
+            e = arena.intern_expr(ExprInput::App {
+                fn_id: g_c,
+                arg_id: e,
+            });
+        }
+        e
+    };
+
+    // Case 1: Deep (`depth = 120 > NATIVE_DEPTH_LIMIT`) congruence on `slowStep (id x) 2^32 == slowStep x 2^32`.
+    let huge_lit = arena.intern_expr(ExprInput::LitNatU64(4_294_967_296));
+    let id_x = arena.intern_expr(ExprInput::App {
+        fn_id: id_c,
+        arg_id: x_c,
+    });
+    let lhs1_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: id_x,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: huge_lit,
+        })
+    };
+    let rhs1_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: x_c,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: huge_lit,
+        })
+    };
+    let lhs1 = wrap_g(&mut arena, lhs1_inner, 120);
+    let rhs1 = wrap_g(&mut arena, rhs1_inner, 120);
+    let thm1_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs1,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs1,
+        })
+    };
+    let thm1_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs1,
+    });
+    let thm1_n = arena.intern_name_str(NameId::ANONYMOUS, "deepSpecCongr");
+    arena.push_decl(Decl::Theorem {
+        name: thm1_n,
+        level_params: Box::new([]),
+        ty: thm1_ty,
+        val: thm1_val,
+        all: Box::new([thm1_n]),
+    });
+
+    // Case 2: Deep (`depth = 120`) speculative congruence failure -> falls back to delta/iota (`slowStep (id x) 1 == x`).
+    let one_lit = arena.intern_expr(ExprInput::LitNatU64(1));
+    let lhs2_inner = {
+        let a = arena.intern_expr(ExprInput::App {
+            fn_id: slow_c,
+            arg_id: id_x,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: a,
+            arg_id: one_lit,
+        })
+    };
+    let lhs2 = wrap_g(&mut arena, lhs2_inner, 120);
+    let rhs2 = wrap_g(&mut arena, x_c, 120);
+    let thm2_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs2,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs2,
+        })
+    };
+    let thm2_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs2,
+    });
+    let thm2_n = arena.intern_name_str(NameId::ANONYMOUS, "deepSpecFallback");
+    arena.push_decl(Decl::Theorem {
+        name: thm2_n,
+        level_params: Box::new([]),
+        ty: thm2_ty,
+        val: thm2_val,
+        all: Box::new([thm2_n]),
+    });
+
+    // Case 3: Deep `reduce_iter` chain (200 nested `Box.0 (Box.mk ...)` under 120 `g` frames).
+    let mut proj_chain = x_c;
+    for _ in 0..200 {
+        let mk = arena.intern_expr(ExprInput::App {
+            fn_id: box_mk_c,
+            arg_id: proj_chain,
+        });
+        proj_chain = arena.intern_expr(ExprInput::Proj {
+            struct_name: box_n,
+            field_idx: 0,
+            struct_expr: mk,
+        });
+    }
+    let lhs3 = wrap_g(&mut arena, proj_chain, 120);
+    let thm3_ty = {
+        let e1 = arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs3,
+        });
+        arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs2,
+        })
+    };
+    let thm3_val = arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs2,
+    });
+    let thm3_n = arena.intern_name_str(NameId::ANONYMOUS, "deepReduceIterProj");
+    arena.push_decl(Decl::Theorem {
+        name: thm3_n,
+        level_params: Box::new([]),
+        ty: thm3_ty,
+        val: thm3_val,
+        all: Box::new([thm3_n]),
+    });
+
+    arena.finalize_readonly();
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 0,
+    };
+    let (v2_out, _) = check_arena_v2(&arena, cfg);
+    assert!(
+        matches!(v2_out, KernelOutcome::Accepted),
+        "expected Issue #316 regression cases to accept in kernel_v2, got {v2_out:?}"
+    );
+}
+
+/// Deep left-nested `let` chains (`let x1 := (let x2 := ... in x) in x`) must switch
+/// cleanly into `check_iter` via `Check::check`'s `with_native_frame` guard without
+/// overflowing a 1 MiB stack, and deep K-reduction under `reduce_iter` must resolve
+/// `Frame::CoreIotaKType` iteratively without recursing into `self.whnf` on the OS stack.
+#[test]
+fn issue_316_left_nested_let_and_deep_k_reduction_on_1mib_stack() {
+    use fast_lean_kernel::types::{ConstructorInfo, InductiveInfo, RecursorInfo, RecursorRule};
+
+    // 1. Left-nested `let` of depth 4000 on a 1 MiB stack thread.
+    let mut let_arena = GlobalArena::new();
+    let lvl1 = let_arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = let_arena.intern_expr(ExprInput::Sort(lvl1));
+    let a_n = let_arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let x_n = let_arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let d_n = let_arena.intern_name_str(NameId::ANONYMOUS, "deepLeftLet");
+    let b_n = let_arena.intern_name_str(NameId::ANONYMOUS, "v");
+    let a_c = let_arena.intern_expr(ExprInput::Const {
+        name: a_n,
+        levels: &[],
+    });
+    let x_c = let_arena.intern_expr(ExprInput::Const {
+        name: x_n,
+        levels: &[],
+    });
+    let_arena.push_decl(Decl::Axiom {
+        name: a_n,
+        level_params: Box::new([]),
+        ty: type0,
+        is_unsafe: false,
+    });
+    let_arena.push_decl(Decl::Axiom {
+        name: x_n,
+        level_params: Box::new([]),
+        ty: a_c,
+        is_unsafe: false,
+    });
+    let mut cur = x_c;
+    for _ in 0..4000 {
+        cur = let_arena.intern_expr(ExprInput::LetE {
+            binder_name: b_n,
+            ty: a_c,
+            value: cur,
+            body: x_c,
+            non_dep: false,
+        });
+    }
+    let_arena.push_decl(Decl::Definition {
+        name: d_n,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: cur,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([d_n]),
+    });
+    let_arena.finalize_readonly();
+
+    // 2. Deep `reduce_iter` K-reduction (`Frame::CoreIotaKType`) nested under 120 `g` frames.
+    let mut k_arena = GlobalArena::new();
+    let prop = k_arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+    let l1 = k_arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let t0 = k_arena.intern_expr(ExprInput::Sort(l1));
+    let nu = k_arena.intern_name_str(NameId::ANONYMOUS, "u");
+    let lu = k_arena.intern_level(LevelNode::Param(nu));
+    let su = k_arena.intern_expr(ExprInput::Sort(lu));
+    let nv = k_arena.intern_name_str(NameId::ANONYMOUS, "v");
+    let b0 = k_arena.intern_expr(ExprInput::BVar(0));
+    let b1 = k_arena.intern_expr(ExprInput::BVar(1));
+    let b3 = k_arena.intern_expr(ExprInput::BVar(3));
+
+    let a_n = k_arena.intern_name_str(NameId::ANONYMOUS, "A");
+    let x_n = k_arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let g_n = k_arena.intern_name_str(NameId::ANONYMOUS, "g");
+    let a_c = k_arena.intern_expr(ExprInput::Const {
+        name: a_n,
+        levels: &[],
+    });
+    let x_c = k_arena.intern_expr(ExprInput::Const {
+        name: x_n,
+        levels: &[],
+    });
+    let g_c = k_arena.intern_expr(ExprInput::Const {
+        name: g_n,
+        levels: &[],
+    });
+    let a_to_a = k_arena.intern_expr(ExprInput::ForallE {
+        binder_name: nv,
+        domain_ty: a_c,
+        body: a_c,
+        binder_info: BinderInfo::Default,
+    });
+    k_arena.push_decl(Decl::Axiom {
+        name: a_n,
+        level_params: Box::new([]),
+        ty: t0,
+        is_unsafe: false,
+    });
+    k_arena.push_decl(Decl::Axiom {
+        name: x_n,
+        level_params: Box::new([]),
+        ty: a_c,
+        is_unsafe: false,
+    });
+    k_arena.push_decl(Decl::Axiom {
+        name: g_n,
+        level_params: Box::new([]),
+        ty: a_to_a,
+        is_unsafe: false,
+    });
+
+    // `EqA (a b : A) : Prop | refl (a : A) : EqA a a` with `k: true` recursor
+    let eq_n = k_arena.intern_name_str(NameId::ANONYMOUS, "EqA");
+    let refl_n = k_arena.intern_name_str(eq_n, "refl");
+    let rec_n = k_arena.intern_name_str(eq_n, "rec");
+    let eq_c = k_arena.intern_expr(ExprInput::Const {
+        name: eq_n,
+        levels: &[],
+    });
+    let refl_c = k_arena.intern_expr(ExprInput::Const {
+        name: refl_n,
+        levels: &[],
+    });
+    let eq_ty = {
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: prop,
+            binder_info: BinderInfo::Default,
+        });
+        k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let refl_ty = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: b0,
+        });
+        let e2 = k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: e2,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let mot_ty = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: b1,
+        });
+        let e2 = k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: e2,
+            body: su,
+            binder_info: BinderInfo::Default,
+        });
+        k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let min_ty = {
+        let r = k_arena.intern_expr(ExprInput::App {
+            fn_id: refl_c,
+            arg_id: b1,
+        });
+        let m1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: b0,
+            arg_id: b1,
+        });
+        k_arena.intern_expr(ExprInput::App {
+            fn_id: m1,
+            arg_id: r,
+        })
+    };
+    let rec_ty = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: b3,
+        });
+        let e2 = k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        let ret1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: b3,
+            arg_id: b1,
+        });
+        let ret = k_arena.intern_expr(ExprInput::App {
+            fn_id: ret1,
+            arg_id: b0,
+        });
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: e2,
+            body: ret,
+            binder_info: BinderInfo::Default,
+        });
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        });
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: min_ty,
+            body: t,
+            binder_info: BinderInfo::Default,
+        });
+        let t = k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: mot_ty,
+            body: t,
+            binder_info: BinderInfo::Default,
+        });
+        k_arena.intern_expr(ExprInput::ForallE {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let rec_rhs = {
+        let t = k_arena.intern_expr(ExprInput::Lam {
+            binder_name: nv,
+            domain_ty: min_ty,
+            body: b0,
+            binder_info: BinderInfo::Default,
+        });
+        let t = k_arena.intern_expr(ExprInput::Lam {
+            binder_name: nv,
+            domain_ty: mot_ty,
+            body: t,
+            binder_info: BinderInfo::Default,
+        });
+        k_arena.intern_expr(ExprInput::Lam {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    k_arena.push_inductive_block(
+        vec![InductiveInfo {
+            name: eq_n,
+            level_params: Box::new([]),
+            ty: eq_ty,
+            num_params: 1,
+            num_indices: 1,
+            all: Box::new([eq_n]),
+            ctors: Box::new([refl_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: refl_n,
+            level_params: Box::new([]),
+            ty: refl_ty,
+            indep_ind: eq_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: rec_n,
+            level_params: Box::new([nu]),
+            ty: rec_ty,
+            all: Box::new([eq_n]),
+            num_params: 1,
+            num_indices: 1,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: refl_n,
+                nfields: 0,
+                rhs: rec_rhs,
+            }]),
+            k: true,
+            is_unsafe: false,
+        }],
+    );
+
+    // Opaque proof `hx : EqA x x` so K-reduction inspects `known_type(hx)` and normalizes it.
+    let h_n = k_arena.intern_name_str(NameId::ANONYMOUS, "hx");
+    let eq_xx = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: x_c,
+        });
+        k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: x_c,
+        })
+    };
+    k_arena.push_decl(Decl::Axiom {
+        name: h_n,
+        level_params: Box::new([]),
+        ty: eq_xx,
+        is_unsafe: false,
+    });
+    let h_c = k_arena.intern_expr(ExprInput::Const {
+        name: h_n,
+        levels: &[],
+    });
+
+    let rec1 = k_arena.intern_expr(ExprInput::Const {
+        name: rec_n,
+        levels: &[l1],
+    });
+    let const_mot = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: x_c,
+        });
+        let e2 = k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: b0,
+        });
+        let t = k_arena.intern_expr(ExprInput::Lam {
+            binder_name: nv,
+            domain_ty: e2,
+            body: a_c,
+            binder_info: BinderInfo::Default,
+        });
+        k_arena.intern_expr(ExprInput::Lam {
+            binder_name: nv,
+            domain_ty: a_c,
+            body: t,
+            binder_info: BinderInfo::Default,
+        })
+    };
+    let mut k_chain = x_c;
+    for _ in 0..80 {
+        let r1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: rec1,
+            arg_id: x_c,
+        });
+        let r2 = k_arena.intern_expr(ExprInput::App {
+            fn_id: r1,
+            arg_id: const_mot,
+        });
+        let r3 = k_arena.intern_expr(ExprInput::App {
+            fn_id: r2,
+            arg_id: k_chain,
+        });
+        let r4 = k_arena.intern_expr(ExprInput::App {
+            fn_id: r3,
+            arg_id: x_c,
+        });
+        k_chain = k_arena.intern_expr(ExprInput::App {
+            fn_id: r4,
+            arg_id: h_c,
+        });
+    }
+    let mut lhs = k_chain;
+    let mut rhs = x_c;
+    for _ in 0..120 {
+        lhs = k_arena.intern_expr(ExprInput::App {
+            fn_id: g_c,
+            arg_id: lhs,
+        });
+        rhs = k_arena.intern_expr(ExprInput::App {
+            fn_id: g_c,
+            arg_id: rhs,
+        });
+    }
+    let thm_n = k_arena.intern_name_str(NameId::ANONYMOUS, "deepReduceIterK");
+    let thm_ty = {
+        let e1 = k_arena.intern_expr(ExprInput::App {
+            fn_id: eq_c,
+            arg_id: lhs,
+        });
+        k_arena.intern_expr(ExprInput::App {
+            fn_id: e1,
+            arg_id: rhs,
+        })
+    };
+    let thm_val = k_arena.intern_expr(ExprInput::App {
+        fn_id: refl_c,
+        arg_id: rhs,
+    });
+    k_arena.push_decl(Decl::Theorem {
+        name: thm_n,
+        level_params: Box::new([]),
+        ty: thm_ty,
+        val: thm_val,
+        all: Box::new([thm_n]),
+    });
+    k_arena.finalize_readonly();
+
+    let handle = std::thread::Builder::new()
+        .name("small-stack-issue316".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let cfg = CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 0,
+            };
+            let (out1, _) = check_arena_v2(&let_arena, cfg);
+            assert!(
+                matches!(out1, KernelOutcome::Accepted),
+                "deep left-nested let failed on 1 MiB stack: {out1:?}"
+            );
+            let (out2, _) = check_arena_v2(&k_arena, cfg);
+            assert!(
+                matches!(out2, KernelOutcome::Accepted),
+                "deep reduce_iter K-reduction failed on 1 MiB stack: {out2:?}"
+            );
+        })
+        .expect("spawn 1 MiB thread");
+    handle.join().expect("1 MiB thread panicked or overflowed");
 }

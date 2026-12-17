@@ -1,28 +1,37 @@
-//! Isolated demand-driven call-by-need scalar evaluator for closed `Nat`/`Bool`
-//! observations in `kernel_v2`.
+//! Isolated demand-driven call-by-need scalar evaluator and structural
+//! separator for `kernel_v2`.
 //!
 //! Soundness invariants:
-//! - Only returns concrete `Val::Small` / `Val::Big` or `Bool.true` / `Bool.false`.
+//! - Scalar evaluation only returns concrete `Val::Small` / `Val::Big` or `Bool.true` / `Bool.false`.
 //! - Any unfamiliar, open, stuck, erased-proof, or over-budget term cleanly returns `Ok(None)`,
 //!   handing control back to the general checker with zero state pollution.
-//! - Uses `crate::nat_fast` for big-integer arithmetic and enforces the
-//!   same `MAX_BITS` / `shift_count` / `power_count` limits as `nat.rs`.
+//! - Prelude shortcuts (`ite`, `dite`, `List.length`, `List.get`, `List.get?Internal`,
+//!   `List.get!Internal`, and binary typeclass wrappers like `HAdd.hAdd`) NEVER trust names alone:
+//!   every shortcut is dynamically verified via symbolic probes against the registered definitions
+//!   strictly below `self.limit`.
+//! - Structural separation (`separated`) ONLY returns `true` (provably unequal) when both sides
+//!   reduce in one shared GC'd machine to distinct `Nat` literals, distinct `Bool` constructors,
+//!   or distinct constructors of a syntactically non-`Prop` inductive (`returns_type == true`).
+//!   For open terms, substitution separation is ONLY permitted when EVERY reachable `Val::Local`
+//!   has closed type `Nat` or `Bool` (zero dependent hypotheses, sound by CIC substitution congruence).
+//! - Uses `crate::nat_fast` for big-integer arithmetic and enforces the same `MAX_BITS` /
+//!   `shift_count` / `power_count` limits as `nat.rs`.
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
 use num_bigint::BigUint;
-use num_traits::ToPrimitive;
-use rustc_hash::FxHashMap as Map;
+use num_traits::{One, ToPrimitive, Zero};
+use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
 use super::nat::{power_count, shift_count, NatOp, Primitives, MAX_BITS};
 use super::source::{
     DeclKind, Name, ProgramView, BVAR_MASK, E, HIGH_USE, NAT_COLD_BIG, NAT_INLINE_U32,
     NAT_TABLE_U64, OPEN_LEVELS, TAG_APP, TAG_BVAR, TAG_CONST, TAG_LAM, TAG_LET, TAG_NAT, TAG_PI,
-    TAG_PROJ, TAG_SORT,
+    TAG_PROJ, TAG_SORT, TAG_STR,
 };
-use super::{Check, Val, R, V};
+use super::{Check, Val, ABS, R, V};
 use crate::nat_fast::{self, NatVal};
 use crate::types::QuotKind;
 
@@ -45,26 +54,63 @@ const MAX_LIVE_CELLS: usize = 8_000_000;
 const MAX_CLOSED_CACHE: usize = 16_384;
 
 /// Cross-worker immutable cache for large closed `Nat` constants (optional).
-#[derive(Default)]
+///
+/// Uses a lock-free 1024-bit atomic Bloom filter ahead of a `RwLock` so 99.99% of
+/// 0-arg constant lookups never touch any lock.
 pub(crate) struct SharedNaturals {
     active: AtomicBool,
-    store: Mutex<(usize, Map<Name, Arc<NatVal>>)>,
+    bloom: [AtomicU64; 16],
+    store: RwLock<(usize, Map<Name, Arc<BigUint>>)>,
+}
+
+impl Default for SharedNaturals {
+    fn default() -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            bloom: std::array::from_fn(|_| AtomicU64::new(0)),
+            store: RwLock::new((0, Map::default())),
+        }
+    }
 }
 
 impl SharedNaturals {
-    fn get(&self, name: Name) -> Option<Arc<NatVal>> {
+    #[inline(always)]
+    fn bloom_slot(name: Name) -> (usize, u64) {
+        let h = name.wrapping_mul(0x9e37_79b1);
+        let word = (h & 15) as usize;
+        let b1 = (h >> 4) & 63;
+        let b2 = (h >> 10) & 63;
+        (word, (1u64 << b1) | (1u64 << b2))
+    }
+
+    fn rebuild_bloom(&self, map: &Map<Name, Arc<BigUint>>) {
+        let mut bits = [0u64; 16];
+        for &name in map.keys() {
+            let (w, m) = Self::bloom_slot(name);
+            bits[w] |= m;
+        }
+        for (slot, val) in self.bloom.iter().zip(bits) {
+            slot.store(val, Ordering::Release);
+        }
+    }
+
+    fn get(&self, name: Name) -> Option<Arc<BigUint>> {
         if !self.active.load(Ordering::Relaxed) {
             return None;
         }
-        self.store.lock().ok()?.1.get(&name).cloned()
+        let (word, mask) = Self::bloom_slot(name);
+        if (self.bloom[word].load(Ordering::Acquire) & mask) != mask {
+            return None;
+        }
+        self.store.read().ok()?.1.get(&name).cloned()
     }
 
-    fn save(&self, name: Name, n: &NatVal) {
-        let bytes = (n.bit_len() as usize).div_ceil(8);
+    fn save(&self, name: Name, n: &BigUint) {
+        let bytes = (n.bits() as usize).div_ceil(8);
         if bytes < 256 {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         if guard.0 + bytes > (64 << 20) || guard.1.contains_key(&name) {
@@ -72,7 +118,9 @@ impl SharedNaturals {
         }
         guard.0 += bytes;
         guard.1.insert(name, Arc::new(n.clone()));
-        self.active.store(true, Ordering::Relaxed);
+        let (word, mask) = Self::bloom_slot(name);
+        self.bloom[word].fetch_or(mask, Ordering::Release);
+        self.active.store(true, Ordering::Release);
     }
 
     /// Evict cached entries for ephemeral `NameId`s `>= cutoff` on transactional rollback
@@ -81,7 +129,7 @@ impl SharedNaturals {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         let mut removed_bytes = 0usize;
@@ -89,13 +137,14 @@ impl SharedNaturals {
             if name < cutoff {
                 true
             } else {
-                removed_bytes += (val.bit_len() as usize).div_ceil(8);
+                removed_bytes += (val.bits() as usize).div_ceil(8);
                 false
             }
         });
         guard.0 = guard.0.saturating_sub(removed_bytes);
+        self.rebuild_bloom(&guard.1);
         if guard.1.is_empty() {
-            self.active.store(false, Ordering::Relaxed);
+            self.active.store(false, Ordering::Release);
         }
     }
 
@@ -104,14 +153,15 @@ impl SharedNaturals {
         if !self.active.load(Ordering::Relaxed) {
             return;
         }
-        let Ok(mut guard) = self.store.lock() else {
+        let Ok(mut guard) = self.store.write() else {
             return;
         };
         if let Some(val) = guard.1.remove(&name) {
-            let bytes = (val.bit_len() as usize).div_ceil(8);
+            let bytes = (val.bits() as usize).div_ceil(8);
             guard.0 = guard.0.saturating_sub(bytes);
+            self.rebuild_bloom(&guard.1);
             if guard.1.is_empty() {
-                self.active.store(false, Ordering::Relaxed);
+                self.active.store(false, Ordering::Release);
             }
         }
     }
@@ -130,11 +180,11 @@ impl Fields {
     }
 
     #[inline]
-    fn append(packed: &mut Vec<T>, xs: &[T]) -> Self {
-        let start = u32::try_from(packed.len()).expect("scalar field offset overflow");
-        let len = u32::try_from(xs.len()).expect("scalar field count overflow");
+    fn append(packed: &mut Vec<T>, xs: &[T]) -> Option<Self> {
+        let start = u32::try_from(packed.len()).ok()?;
+        let len = u32::try_from(xs.len()).ok()?;
         packed.extend_from_slice(xs);
-        Self { start, len }
+        Some(Self { start, len })
     }
 }
 
@@ -145,11 +195,21 @@ enum Cell {
     App(T, T),
     Proj(u32, T),
     Data(Name, Fields),
+    Family(Name, T),
+    TypeConst(Name),
     Slot(T, T),
     Evacuated(T, T, T),
     Wide(u64),
     Big(u32),
     Saved(u32),
+    /// Symbolic bit-vector `base >> offset` (where `base` is `Cell::Big` or `Cell::Saved`).
+    Shifted(T, u32),
+    /// Symbolic exact power of two `1 << k`.
+    Power(u32),
+    /// Symbolic bitmask `(1 << k) - 1`.
+    Ones(u32),
+    /// Symbolic bitwise complement `((1 << width) - 1) ^ base`.
+    Inverted(T, u32),
     Alias(T),
     Moved(T),
     Busy,
@@ -165,9 +225,17 @@ enum Control {
 }
 
 #[derive(Clone, Copy, Debug)]
+enum IndexMode {
+    Plain,
+    Optional,
+    Inhabited(T),
+}
+
+#[derive(Clone, Copy, Debug)]
 enum Need {
     Update,
     Observe(Name),
+    Branch(bool),
     Succ,
     Left(NatOp),
     Right(NatOp, T),
@@ -175,7 +243,12 @@ enum Need {
     Rec(u32),
     Quot,
     KLeft,
+    FieldLeft(T),
     KRight(T),
+    Length(T, u32),
+    GetFin,
+    GetVal(IndexMode),
+    Index(u32, IndexMode),
 }
 
 struct Frame {
@@ -207,26 +280,77 @@ enum Scalar {
     Bool(bool),
 }
 
-/// Per-worker reusable buffers for `compute()` so repeated scalar observations
-/// (e.g., `grind-ring-5` with 400+ calls) avoid repeated heap alloc/free churn while
-/// releasing any large temporary spike immediately after the call returns.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DisjointStatus {
+    Disjoint,
+    Equal,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VerifiedEntry {
+    /// Minimum `limit` at which this shortcut is valid (strictly `>` max decl index probed).
+    min_limit: u32,
+    /// `true` iff verified against the actual definitions in this `ProgramView`.
+    ok: bool,
+}
+
+/// Per-worker cache of machine-checked prelude shortcuts & symbolic binary operators.
+/// Never trusts names alone; every shortcut is dynamically verified against the actual
+/// registered definitions strictly below `limit`.
+#[derive(Debug, Default)]
+struct VerifiedPrims {
+    dite: Option<VerifiedEntry>,
+    ite: Option<VerifiedEntry>,
+    list_brec_on: Option<VerifiedEntry>,
+    list_length: Option<VerifiedEntry>,
+    list_get: Option<VerifiedEntry>,
+    list_get_opt: Option<VerifiedEntry>,
+    list_get_bang: Option<VerifiedEntry>,
+    binary_ops: Map<E, (u32, Option<NatOp>)>,
+    /// Cached `nat_wrapper_fields` metadata per constructor `Name`:
+    /// `(min_limit, Some(reversed_data_field_idx) | None)`.
+    nat_wrappers: Map<Name, (u32, Option<usize>)>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ActivePrims {
+    ite: Name,
+    dite: Name,
+    list_length: Name,
+    list_get: Name,
+    list_get_opt: Name,
+    list_get_bang: Name,
+    list_nil: Name,
+    list_cons: Name,
+    fin_mk: Name,
+    option_none: Name,
+    option_some: Name,
+}
+
+/// Per-worker reusable buffers for `compute()` and `separated()` so repeated scalar
+/// observations avoid heap alloc/free churn while releasing large spikes immediately.
 pub(crate) struct ComputeScratch {
     cells: Vec<Cell>,
     packed: Vec<T>,
-    bigs: Vec<Option<NatVal>>,
+    bigs: Vec<Option<BigUint>>,
     alt_cells: Vec<Cell>,
     alt_packed: Vec<T>,
-    alt_bigs: Vec<Option<NatVal>>,
-    saved: Vec<Arc<NatVal>>,
+    alt_bigs: Vec<Option<BigUint>>,
+    saved: Vec<Arc<BigUint>>,
     args: Vec<T>,
     frames: Vec<Frame>,
+    extra_roots: Vec<T>,
     closed: Map<E, T>,
+    lengths: Map<T, u32>,
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
-    /// Direct-mapped L1 cache `(expr_id ^ 1, state)` for `is_erased_src_expr`:
-    /// `0` = empty, `1` = not erased, `2` = erased. Invalidated when `limit` changes.
-    erased_cache: Box<[(u32, u8); 4096]>,
+    prims: VerifiedPrims,
+    /// Direct-mapped L1 cache `(expr_id, (gen << 2) | state)` for `is_erased_src_expr`:
+    /// `state`: `0` = empty, `1` = not erased, `2` = erased. O(1) generation bump when `limit` changes.
+    erased_cache: Box<[(u32, u32); 4096]>,
     erased_limit: u32,
+    erased_gen: u32,
 }
 
 impl Default for ComputeScratch {
@@ -241,14 +365,18 @@ impl Default for ComputeScratch {
             saved: Vec::new(),
             args: Vec::new(),
             frames: Vec::new(),
+            extra_roots: Vec::new(),
             closed: Map::default(),
+            lengths: Map::default(),
             val_memo: Map::default(),
             mask_cache: Map::default(),
-            erased_cache: vec![(0u32, 0u8); 4096]
+            prims: VerifiedPrims::default(),
+            erased_cache: vec![(0u32, 0u32); 4096]
                 .into_boxed_slice()
                 .try_into()
                 .expect("fixed erased_cache size"),
             erased_limit: u32::MAX,
+            erased_gen: 1,
         }
     }
 }
@@ -265,60 +393,75 @@ impl ComputeScratch {
         self.saved.clear();
         self.args.clear();
         self.frames.clear();
+        self.extra_roots.clear();
         self.closed.clear();
+        self.lengths.clear();
         self.val_memo.clear();
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
         }
         if self.erased_limit != limit {
-            self.erased_cache.fill((0, 0));
+            self.erased_gen = self.erased_gen.wrapping_add(1) & 0x3fff_ffff;
+            if self.erased_gen == 0 {
+                self.erased_cache.fill((0, 0));
+                self.erased_gen = 1;
+            }
             self.erased_limit = limit;
         }
     }
 
     fn reset_and_shrink(&mut self) {
         self.cells.clear();
-        if self.cells.capacity() > 16_384 {
+        if self.cells.capacity() > 131_072 {
             self.cells = Vec::new();
         }
         self.packed.clear();
-        if self.packed.capacity() > 16_384 {
+        if self.packed.capacity() > 131_072 {
             self.packed = Vec::new();
         }
         self.bigs.clear();
-        if self.bigs.capacity() > 1_024 {
+        if self.bigs.capacity() > 4_096 {
             self.bigs = Vec::new();
         }
         self.alt_cells.clear();
-        if self.alt_cells.capacity() > 16_384 {
+        if self.alt_cells.capacity() > 131_072 {
             self.alt_cells = Vec::new();
         }
         self.alt_packed.clear();
-        if self.alt_packed.capacity() > 16_384 {
+        if self.alt_packed.capacity() > 131_072 {
             self.alt_packed = Vec::new();
         }
         self.alt_bigs.clear();
-        if self.alt_bigs.capacity() > 1_024 {
+        if self.alt_bigs.capacity() > 4_096 {
             self.alt_bigs = Vec::new();
         }
         self.saved.clear();
-        if self.saved.capacity() > 256 {
+        if self.saved.capacity() > 1_024 {
             self.saved = Vec::new();
         }
         self.args.clear();
-        if self.args.capacity() > 4_096 {
+        if self.args.capacity() > 16_384 {
             self.args = Vec::new();
         }
         self.frames.clear();
-        if self.frames.capacity() > 4_096 {
+        if self.frames.capacity() > 16_384 {
             self.frames = Vec::new();
         }
-        if self.closed.capacity() > 4_096 {
+        self.extra_roots.clear();
+        if self.extra_roots.capacity() > 16_384 {
+            self.extra_roots = Vec::new();
+        }
+        if self.closed.capacity() > 16_384 {
             self.closed = Map::default();
         } else {
             self.closed.clear();
         }
-        if self.val_memo.capacity() > 4_096 {
+        if self.lengths.capacity() > 16_384 {
+            self.lengths = Map::default();
+        } else {
+            self.lengths.clear();
+        }
+        if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
         } else {
             self.val_memo.clear();
@@ -326,7 +469,46 @@ impl ComputeScratch {
         if self.mask_cache.capacity() > 8_192 {
             self.mask_cache = Map::default();
         }
+        if self.prims.binary_ops.capacity() > 1_024 {
+            self.prims.binary_ops = Map::default();
+        }
     }
+}
+
+/// Extract `(a >> shift) & ((1 << width) - 1)` reading only the relevant limbs.
+fn slice_big_bits(a: &BigUint, shift: u64, width: u32) -> Option<BigUint> {
+    if width == 0 || shift >= a.bits() {
+        return Some(BigUint::zero());
+    }
+    if u64::from(width) > MAX_BITS {
+        return None;
+    }
+    let avail = a.bits() - shift;
+    let take_bits = avail.min(u64::from(width));
+    let n_u32 = take_bits.div_ceil(32) as usize;
+    let word_shift = usize::try_from(shift / 32).ok()?;
+    let bit_shift = (shift % 32) as u32;
+    let mut out = vec![0u32; n_u32];
+    let mut src = a.iter_u32_digits().skip(word_shift);
+    if bit_shift == 0 {
+        for dst in &mut out {
+            *dst = src.next().unwrap_or(0);
+        }
+    } else {
+        let mut lo = src.next().unwrap_or(0);
+        for dst in &mut out {
+            let hi = src.next().unwrap_or(0);
+            *dst = (lo >> bit_shift) | (hi << (32 - bit_shift));
+            lo = hi;
+        }
+    }
+    let rem_bits = (take_bits % 32) as u32;
+    if rem_bits != 0 {
+        if let Some(last) = out.last_mut() {
+            *last &= (1u32 << rem_bits) - 1;
+        }
+    }
+    Some(BigUint::new(out))
 }
 
 fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -> u32 {
@@ -376,16 +558,16 @@ fn refined_mask(p: &ProgramView<'_>, cache: &mut Map<E, u32>, e: E, depth: u8) -
 struct GcState<'a> {
     old_cells: &'a mut [Cell],
     old_packed: &'a [T],
-    old_bigs: &'a mut [Option<NatVal>],
+    old_bigs: &'a mut [Option<BigUint>],
     new_cells: Vec<Cell>,
     new_packed: Vec<T>,
-    new_bigs: Vec<Option<NatVal>>,
+    new_bigs: Vec<Option<BigUint>>,
     new_big_bytes: usize,
 }
 
 impl GcState<'_> {
     #[inline]
-    fn evacuate(&mut self, mut cur: T) -> T {
+    fn evacuate(&mut self, mut cur: T) -> Option<T> {
         while (cur & KIND) == 0 && cur != 0 {
             if let Cell::Alias(next) = self.old_cells[cur as usize] {
                 cur = next;
@@ -394,24 +576,27 @@ impl GcState<'_> {
             }
         }
         if cur == 0 || (cur & KIND) != 0 {
-            return cur;
+            return Some(cur);
         }
         if let Cell::Moved(dst) = self.old_cells[cur as usize] {
-            return dst;
+            return Some(dst);
         }
-        let dst = self.new_cells.len() as T;
+        let dst = u32::try_from(self.new_cells.len()).ok()?;
+        if dst > ID_MASK {
+            return None;
+        }
         let cell = self.old_cells[cur as usize];
         let copied = match cell {
             Cell::Data(name, fields) => {
-                let f = Fields::append(&mut self.new_packed, fields.slice(self.old_packed));
+                let f = Fields::append(&mut self.new_packed, fields.slice(self.old_packed))?;
                 Cell::Data(name, f)
             }
             Cell::Big(i) => {
                 let b = self.old_bigs[i as usize].take();
                 if let Some(ref big) = b {
-                    self.new_big_bytes += (big.bit_len() as usize).div_ceil(8);
+                    self.new_big_bytes += (big.bits() as usize).div_ceil(8);
                 }
-                let ni = self.new_bigs.len() as u32;
+                let ni = u32::try_from(self.new_bigs.len()).ok()?;
                 self.new_bigs.push(b);
                 Cell::Big(ni)
             }
@@ -419,10 +604,16 @@ impl GcState<'_> {
             | Cell::Lam(..)
             | Cell::App(..)
             | Cell::Proj(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Wide(_)
             | Cell::Saved(_)
+            | Cell::Shifted(..)
+            | Cell::Power(_)
+            | Cell::Ones(_)
+            | Cell::Inverted(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -430,7 +621,7 @@ impl GcState<'_> {
         };
         self.old_cells[cur as usize] = Cell::Moved(dst);
         self.new_cells.push(copied);
-        dst
+        Some(dst)
     }
 
     /// Evacuate a `Cell::Slot` lexical environment chain, copying ONLY slots whose bits are
@@ -457,9 +648,15 @@ impl GcState<'_> {
                 | Cell::App(..)
                 | Cell::Proj(..)
                 | Cell::Data(..)
+                | Cell::Family(..)
+                | Cell::TypeConst(_)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Saved(_)
+                | Cell::Shifted(..)
+                | Cell::Power(_)
+                | Cell::Ones(_)
+                | Cell::Inverted(..)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -487,7 +684,7 @@ impl GcState<'_> {
                 },
             );
             if (mask & 1) != 0 {
-                let nx = self.evacuate(x);
+                let nx = self.evacuate(x)?;
                 let Cell::Slot(ref mut v, _) = self.new_cells[idx as usize] else {
                     return None;
                 };
@@ -509,6 +706,7 @@ struct Machine<'a> {
     naturals: &'a SharedNaturals,
     limit: u32,
     s: &'a mut ComputeScratch,
+    active: ActivePrims,
     big_bytes: usize,
     byte_target: usize,
     threshold: usize,
@@ -516,6 +714,11 @@ struct Machine<'a> {
     update: T,
     fuel: u64,
     short_probe: bool,
+    string_canonical: bool,
+    last: Control,
+    max_decl_seen: u32,
+    found_binop: Option<NatOp>,
+    sparse_factors: nat_fast::SparseFactors,
 }
 
 impl<'a> Machine<'a> {
@@ -528,12 +731,14 @@ impl<'a> Machine<'a> {
         short_probe: bool,
     ) -> Self {
         s.prepare(limit);
+        let active = resolve_active_prims(p, prim, naturals, limit, &mut s.prims);
         Self {
             p,
             prim,
             naturals,
             limit,
             s,
+            active,
             big_bytes: 0,
             byte_target: 64 << 20,
             threshold: INITIAL_CELL_THRESHOLD,
@@ -541,6 +746,42 @@ impl<'a> Machine<'a> {
             update: 0,
             fuel: if short_probe { 4096 } else { 2_000_000_000 },
             short_probe,
+            string_canonical: false,
+            last: Control::Atom(0),
+            max_decl_seen: 0,
+            found_binop: None,
+            sparse_factors: nat_fast::SparseFactors::default(),
+        }
+    }
+
+    fn new_symbolic_probe(
+        p: &'a ProgramView<'a>,
+        prim: &'a Primitives,
+        naturals: &'a SharedNaturals,
+        limit: u32,
+        s: &'a mut ComputeScratch,
+        fuel: u64,
+    ) -> Self {
+        s.prepare(limit);
+        Self {
+            p,
+            prim,
+            naturals,
+            limit,
+            s,
+            active: ActivePrims::default(),
+            big_bytes: 0,
+            byte_target: 64 << 20,
+            threshold: INITIAL_CELL_THRESHOLD,
+            base: 0,
+            update: 0,
+            fuel,
+            short_probe: true,
+            string_canonical: false,
+            last: Control::Atom(0),
+            max_decl_seen: 0,
+            found_binop: None,
+            sparse_factors: nat_fast::SparseFactors::default(),
         }
     }
 
@@ -573,7 +814,7 @@ impl<'a> Machine<'a> {
         let bytes = (n.bits() as usize).div_ceil(8);
         self.big_bytes += bytes;
         let idx = u32::try_from(self.s.bigs.len()).ok()?;
-        self.s.bigs.push(Some(NatVal::Big(n)));
+        self.s.bigs.push(Some(n));
         self.alloc(Cell::Big(idx))
     }
 
@@ -596,6 +837,34 @@ impl<'a> Machine<'a> {
         t
     }
 
+    /// Returns `true` iff a `DeclKind::Thm` has a syntactic return head that is a
+    /// single-constructor inductive with `>= 1` field (e.g. `Acc`, `WellFounded`),
+    /// which may be forced by `Acc.rec` / `WellFounded.fix` in `compute`.
+    /// All other theorems (`Eq`, `LT`, `LE`, `Or`, `True`, etc.) can never be demanded
+    /// by non-K `Rec` elimination and are erased to `0` in O(1) without translating proofs.
+    #[inline]
+    fn thm_may_be_rec_major(&self, ty: E) -> bool {
+        let mut cur = ty;
+        for _ in 0..32 {
+            let node = self.p.expr(cur);
+            match node.tag() {
+                TAG_PI => cur = node.b(),
+                TAG_APP => cur = node.a(),
+                TAG_CONST => {
+                    let Some(ind) = self.p.ind(node.a()) else {
+                        return false;
+                    };
+                    if ind.ctors.len() != 1 {
+                        return false;
+                    }
+                    return self.p.ctor(ind.ctors[0]).is_some_and(|c| c.fields >= 1);
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+
     #[inline(always)]
     fn is_erased_const(&self, name: Name) -> bool {
         let Some(&ix) = self.p.by_name.get(name as usize) else {
@@ -604,18 +873,87 @@ impl<'a> Machine<'a> {
         if ix >= self.limit {
             return false;
         }
-        matches!(
-            self.p.decls[ix as usize].kind,
-            DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
-        )
+        let d = self.p.decls[ix as usize];
+        match d.kind {
+            DeclKind::Opaque(_) | DeclKind::Axiom => true,
+            DeclKind::Thm(_) => !self.thm_may_be_rec_major(d.ty),
+            DeclKind::Def { .. }
+            | DeclKind::Ind(_)
+            | DeclKind::Ctor(_)
+            | DeclKind::Rec(_)
+            | DeclKind::Quot(_) => false,
+        }
+    }
+
+    #[inline(always)]
+    fn is_syntactic_nat_type(&self, ty: E) -> bool {
+        let nat = self.prim.nat;
+        if nat == 0 {
+            return false;
+        }
+        let node = self.p.expr(ty);
+        node.tag() == TAG_CONST && node.a() == nat && node.b() == 0
+    }
+
+    /// Lower a canonical Lean 4 string literal (`Val::Str(idx)` / `TAG_STR(idx)`) to
+    /// `String.ofList (List.cons (Char.ofNat c_0) ... List.nil)` strictly under
+    /// verified canonical `String` / `List` / `Char` declarations.
+    fn build_string_literal(&mut self, str_idx: u32) -> Option<T> {
+        if !self.string_canonical {
+            return None;
+        }
+        let of_list = self.prim.string_of_list;
+        let char_of_nat = self.prim.char_of_nat;
+        let list_nil = self.prim.list_nil;
+        let list_cons = self.prim.list_cons;
+        if of_list == 0
+            || char_of_nat == 0
+            || list_nil == 0
+            || list_cons == 0
+            || of_list > ID_MASK
+            || char_of_nat > ID_MASK
+            || list_nil > ID_MASK
+            || list_cons > ID_MASK
+        {
+            return None;
+        }
+        for name in [of_list, char_of_nat, list_nil, list_cons] {
+            let ix = *self.p.by_name.get(name as usize)?;
+            if ix >= self.limit {
+                return None;
+            }
+        }
+        let nil_ctor = self.p.ctor(list_nil)?;
+        let cons_ctor = self.p.ctor(list_cons)?;
+        if nil_ctor.induct != self.prim.list
+            || nil_ctor.fields != 0
+            || cons_ctor.induct != self.prim.list
+            || cons_ctor.fields != 2
+        {
+            return None;
+        }
+        let text = self.p.strings.get(str_idx as usize)?.as_ref();
+        if text.len() > 4096 {
+            return None;
+        }
+        let mut list = DATA0_TAG | list_nil;
+        for ch in text.chars().rev() {
+            let n = self.num(u64::from(ch as u32))?;
+            let c_val = self.alloc(Cell::App(SYM_TAG | char_of_nat, n))?;
+            // `Cell::Data` stores constructor fields in reverse order: `[tail, head]`.
+            let fields = Fields::append(&mut self.s.packed, &[list, c_val])?;
+            list = self.alloc(Cell::Data(list_cons, fields))?;
+        }
+        self.alloc(Cell::App(SYM_TAG | of_list, list))
     }
 
     #[inline(always)]
     fn is_erased_src_expr(&mut self, e: E) -> bool {
         let slot = (e.wrapping_mul(0x9e37_79b1) >> 20) as usize;
-        let (k, state) = self.s.erased_cache[slot];
-        if state != 0 && k == e {
-            return state == 2;
+        let gen_prefix = self.s.erased_gen << 2;
+        let (k, tag) = self.s.erased_cache[slot];
+        if k == e && (tag & !3) == gen_prefix {
+            return (tag & 3) == 2;
         }
         let mut cur = e;
         let mut erased = false;
@@ -630,8 +968,38 @@ impl<'a> Machine<'a> {
                 _ => break,
             }
         }
-        self.s.erased_cache[slot] = (e, if erased { 2 } else { 1 });
+        self.s.erased_cache[slot] = (e, gen_prefix | if erased { 2 } else { 1 });
         erased
+    }
+
+    #[inline]
+    fn ctor_head(&self, t: T) -> Option<(Name, Fields)> {
+        let t = self.deref(t);
+        let kind = t & KIND;
+        if kind == DATA0_TAG {
+            let n = t & ID_MASK;
+            return (n != 0).then_some((n, Fields::default()));
+        }
+        if kind != 0 || t == 0 {
+            return None;
+        }
+        if let Cell::Data(n, f) = self.s.cells[t as usize] {
+            Some((n, f))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    fn data(&mut self, name: Name, reversed_fields: &[T]) -> Option<T> {
+        if reversed_fields.is_empty() {
+            if name == 0 || name > ID_MASK {
+                return None;
+            }
+            return Some(DATA0_TAG | name);
+        }
+        let fields = Fields::append(&mut self.s.packed, reversed_fields)?;
+        self.alloc(Cell::Data(name, fields))
     }
 
     fn as_u64(&self, t: T) -> Option<u64> {
@@ -649,15 +1017,23 @@ impl<'a> Machine<'a> {
         }
         match self.s.cells[t as usize] {
             Cell::Wide(k) => Some(k),
+            Cell::Power(k) if k < 64 => Some(1u64 << k),
+            Cell::Ones(k) if k <= 64 => Some(if k == 64 { u64::MAX } else { (1u64 << k) - 1 }),
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
             | Cell::Big(_)
             | Cell::Saved(_)
+            | Cell::Shifted(..)
+            | Cell::Power(_)
+            | Cell::Ones(_)
+            | Cell::Inverted(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
@@ -665,36 +1041,151 @@ impl<'a> Machine<'a> {
         }
     }
 
-    // Immediate numbers fit in the returned value. Large operands stay
-    // in the machine or shared cache until the arithmetic result is ready.
-    fn as_nat_val(&self, t: T) -> Option<Cow<'_, NatVal>> {
+    #[inline]
+    fn big_ref(&self, t: T) -> Option<(&BigUint, u32)> {
         let t = self.deref(t);
-        let kind = t & KIND;
-        if kind == NUM_TAG {
-            return Some(Cow::Owned(NatVal::Small(u64::from(t & ID_MASK))));
-        }
-        if kind == DATA0_TAG {
-            let name = t & ID_MASK;
-            return (name == self.prim.zero && name != 0).then_some(Cow::Owned(NatVal::Small(0)));
-        }
-        if kind != 0 || t == 0 {
+        if (t & KIND) != 0 || t == 0 {
             return None;
         }
-        match self.s.cells[t as usize] {
-            Cell::Wide(k) => Some(Cow::Owned(NatVal::Small(k))),
-            Cell::Big(i) => self.s.bigs[i as usize].as_ref().map(Cow::Borrowed),
-            Cell::Saved(i) => Some(Cow::Borrowed(&self.s.saved[i as usize])),
+        let (v, shift) = match self.s.cells[t as usize] {
+            Cell::Shifted(k, offset) => (self.deref(k), offset),
             Cell::Thunk(..)
             | Cell::Lam(..)
             | Cell::App(..)
             | Cell::Proj(..)
             | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
             | Cell::Slot(..)
             | Cell::Evacuated(..)
+            | Cell::Wide(_)
+            | Cell::Big(_)
+            | Cell::Saved(_)
+            | Cell::Power(_)
+            | Cell::Ones(_)
+            | Cell::Inverted(..)
+            | Cell::Alias(_)
+            | Cell::Moved(_)
+            | Cell::Busy
+            | Cell::Empty => (t, 0),
+        };
+        if (v & KIND) != 0 || v == 0 {
+            return None;
+        }
+        match self.s.cells[v as usize] {
+            Cell::Big(i) => self.s.bigs[i as usize].as_ref().map(|b| (b, shift)),
+            Cell::Saved(i) => Some((&self.s.saved[i as usize], shift)),
+            Cell::Thunk(..)
+            | Cell::Lam(..)
+            | Cell::App(..)
+            | Cell::Proj(..)
+            | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
+            | Cell::Slot(..)
+            | Cell::Evacuated(..)
+            | Cell::Wide(_)
+            | Cell::Shifted(..)
+            | Cell::Power(_)
+            | Cell::Ones(_)
+            | Cell::Inverted(..)
             | Cell::Alias(_)
             | Cell::Moved(_)
             | Cell::Busy
             | Cell::Empty => None,
+        }
+    }
+
+    fn materialize_bits(&self, t: T) -> Option<BigUint> {
+        let t = self.deref(t);
+        if let Some(n) = self.as_u64(t) {
+            return Some(BigUint::from(n));
+        }
+        if (t & KIND) != 0 || t == 0 {
+            return None;
+        }
+        match self.s.cells[t as usize] {
+            Cell::Big(i) => self.s.bigs[i as usize].clone(),
+            Cell::Saved(i) => Some((*self.s.saved[i as usize]).clone()),
+            Cell::Shifted(k, offset) => {
+                let (b, extra) = self.big_ref(k)?;
+                let total = u64::from(offset.checked_add(extra)?);
+                if total >= b.bits() {
+                    Some(BigUint::zero())
+                } else {
+                    Some(b >> (total as usize))
+                }
+            }
+            Cell::Power(k) => {
+                if u64::from(k) >= MAX_BITS {
+                    return None;
+                }
+                Some(BigUint::one() << (k as usize))
+            }
+            Cell::Ones(k) => {
+                if u64::from(k) > MAX_BITS {
+                    return None;
+                }
+                if k == 0 {
+                    Some(BigUint::zero())
+                } else {
+                    Some((BigUint::one() << (k as usize)) - BigUint::one())
+                }
+            }
+            Cell::Inverted(base, width) => {
+                if u64::from(width) > MAX_BITS {
+                    return None;
+                }
+                let mask = if width == 0 {
+                    BigUint::zero()
+                } else {
+                    (BigUint::one() << (width as usize)) - BigUint::one()
+                };
+                let inner = self.operand(base)?;
+                Some(mask ^ inner.as_ref())
+            }
+            Cell::Thunk(..)
+            | Cell::Lam(..)
+            | Cell::App(..)
+            | Cell::Proj(..)
+            | Cell::Data(..)
+            | Cell::Family(..)
+            | Cell::TypeConst(_)
+            | Cell::Slot(..)
+            | Cell::Evacuated(..)
+            | Cell::Wide(_)
+            | Cell::Alias(_)
+            | Cell::Moved(_)
+            | Cell::Busy
+            | Cell::Empty => None,
+        }
+    }
+
+    fn operand(&self, t: T) -> Option<Cow<'_, BigUint>> {
+        if let Some(x) = self.as_u64(t) {
+            return Some(Cow::Owned(BigUint::from(x)));
+        }
+        if let Some((b, shift)) = self.big_ref(t) {
+            return if shift == 0 {
+                Some(Cow::Borrowed(b))
+            } else if u64::from(shift) >= b.bits() {
+                Some(Cow::Owned(BigUint::zero()))
+            } else {
+                Some(Cow::Owned(b >> (shift as usize)))
+            };
+        }
+        self.materialize_bits(t).map(Cow::Owned)
+    }
+
+    fn as_nat_val(&self, t: T) -> Option<NatVal> {
+        if let Some(k) = self.as_u64(t) {
+            return Some(NatVal::Small(k));
+        }
+        let b = self.operand(t)?.into_owned();
+        if let Some(k) = b.to_u64() {
+            Some(NatVal::Small(k))
+        } else {
+            Some(NatVal::Big(b))
         }
     }
 
@@ -711,7 +1202,20 @@ impl<'a> Machine<'a> {
         Some(DATA0_TAG | n)
     }
 
-    fn translate_val(&mut self, c: &Check<'_>, root: V) -> Option<T> {
+    fn translate_val(&mut self, c: &Check<'_>, root: V, subst: Option<&[(V, T)]>) -> Option<T> {
+        self.translate_val_depth(c, root, subst, 256)
+    }
+
+    fn translate_val_depth(
+        &mut self,
+        c: &Check<'_>,
+        root: V,
+        subst: Option<&[(V, T)]>,
+        rem_depth: u32,
+    ) -> Option<T> {
+        if rem_depth == 0 {
+            return None;
+        }
         if let Some(&t) = self.s.val_memo.get(&root) {
             return Some(t);
         }
@@ -721,39 +1225,40 @@ impl<'a> Machine<'a> {
         let t = match c.node(root) {
             Val::Small(k) => self.num(k)?,
             Val::Big(i) => self.bigint(c.big(i).clone())?,
-            Val::Sort(_) | Val::Pi(..) => self.num(0)?,
+            // Erased types (`Sort`/`Pi`) MUST map to sentinel `0` (never `self.num(0)`),
+            // so `same_endpoint` can never equate distinct types or confuse them with `0 : Nat`.
+            Val::Sort(_) | Val::Pi(..) => 0,
             Val::Local(..) => {
-                if self.short_probe {
+                if let Some(map) = subst {
+                    map.iter().find(|&&(v, _)| v == root).map(|&(_, tv)| tv)?
+                } else if self.short_probe {
                     0
                 } else {
                     return None;
                 }
             }
-            Val::Str(_) => return None,
+            Val::Str(i) => self.build_string_literal(i)?,
             Val::Const(n, _) => {
                 let ix = *self.p.by_name.get(n as usize)?;
                 if ix >= self.limit || n > ID_MASK {
                     return None;
                 }
-                if matches!(
-                    self.p.decls[ix as usize].kind,
-                    DeclKind::Thm(_) | DeclKind::Opaque(_) | DeclKind::Axiom
-                ) {
+                if self.is_erased_const(n) {
                     0
                 } else {
                     SYM_TAG | n
                 }
             }
-            Val::Let(_, _, body) => self.translate_val(c, body)?,
+            Val::Let(_, _, body) => self.translate_val_depth(c, body, subst, rem_depth - 1)?,
             Val::Proj(_, idx, x) => {
-                let inner = self.translate_val(c, x)?;
+                let inner = self.translate_val_depth(c, x, subst, rem_depth - 1)?;
                 self.alloc(Cell::Proj(idx, inner))?
             }
             Val::Lam(_, scope) => {
-                if (scope.0 & super::ABS) != 0 {
+                if (scope.0 & ABS) != 0 {
                     return None;
                 }
-                let env_t = self.translate_env(c, scope.1)?;
+                let env_t = self.translate_env(c, scope.1, subst, rem_depth - 1)?;
                 self.alloc(Cell::Lam(scope.0, env_t))?
             }
             Val::App(head, _, _) => {
@@ -764,9 +1269,9 @@ impl<'a> Machine<'a> {
                     }
                 }
                 let args = c.slice(root);
-                let mut acc = self.translate_val(c, head)?;
+                let mut acc = self.translate_val_depth(c, head, subst, rem_depth - 1)?;
                 for &a in args {
-                    let at = self.translate_val(c, a)?;
+                    let at = self.translate_val_depth(c, a, subst, rem_depth - 1)?;
                     acc = self.alloc(Cell::App(acc, at))?;
                 }
                 acc
@@ -776,20 +1281,26 @@ impl<'a> Machine<'a> {
         Some(t)
     }
 
-    fn translate_env(&mut self, c: &Check<'_>, env: super::Env) -> Option<T> {
+    fn translate_env(
+        &mut self,
+        c: &Check<'_>,
+        env: super::Env,
+        subst: Option<&[(V, T)]>,
+        rem_depth: u32,
+    ) -> Option<T> {
         let mut slots = Vec::new();
         let mut cur = env;
         while c.h.env[cur as usize].slot != 0 {
             let row = c.h.env[cur as usize];
             slots.push(row.slot);
-            cur = row.jump[1];
+            cur = row.parent();
         }
         let mut t_env = 0u32;
         for &slot in slots.iter().rev() {
             let v = if slot == 1 {
-                self.num(0)?
+                0
             } else {
-                self.translate_val(c, slot)?
+                self.translate_val_depth(c, slot, subst, rem_depth)?
             };
             t_env = self.alloc(Cell::Slot(v, t_env))?;
         }
@@ -824,6 +1335,9 @@ impl<'a> Machine<'a> {
         if self.update != 0 {
             let u = self.update;
             self.update = 0;
+            if u == val {
+                return None;
+            }
             self.s.cells[u as usize] = Cell::Alias(val);
         }
         let Some(frame) = self.s.frames.pop() else {
@@ -843,17 +1357,31 @@ impl<'a> Machine<'a> {
                 }
                 Some(Control::Atom(val))
             }
-            Need::Succ => {
-                let res = if let Some(k) = self.as_u64(val) {
-                    if k != u64::MAX {
-                        self.num(k + 1)?
-                    } else {
-                        self.bigint(BigUint::from(k) + 1u32)?
-                    }
+            Need::Branch(dependent) => {
+                let proof = if dependent {
+                    Some(self.s.args.pop()?)
                 } else {
-                    let nv = self.as_nat_val(val)?;
-                    self.nat_val_to_t(nv.succ())?
+                    None
                 };
+                let yes = self.s.args.pop()?;
+                let no = self.s.args.pop()?;
+                let v = self.deref(val);
+                let bt = DATA0_TAG | self.prim.yes;
+                let bf = DATA0_TAG | self.prim.no;
+                let branch = if v == bt && self.prim.yes != 0 {
+                    yes
+                } else if v == bf && self.prim.no != 0 {
+                    no
+                } else {
+                    return None;
+                };
+                if let Some(p) = proof {
+                    self.s.args.push(p);
+                }
+                Some(Control::Atom(branch))
+            }
+            Need::Succ => {
+                let res = self.eval_nat_op(NatOp::Add, val, NUM_TAG | 1)?;
                 Some(Control::Atom(res))
             }
             Need::Left(op) => {
@@ -898,18 +1426,64 @@ impl<'a> Machine<'a> {
                         Cell::Wide(k) => (self.prim.succ, RecFields::One(self.num(k - 1)?)),
                         Cell::Big(i) => {
                             let b = self.s.bigs[i as usize].as_ref()?;
-                            let pred = self.nat_val_to_t(b.pred())?;
+                            let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(b, 1))?;
                             (self.prim.succ, RecFields::One(pred))
                         }
                         Cell::Saved(i) => {
-                            let pred = self.nat_val_to_t(self.s.saved[i as usize].pred())?;
+                            let pred = self.nat_val_to_t(nat_fast::sub_big_small_ref(
+                                &self.s.saved[i as usize],
+                                1,
+                            ))?;
                             (self.prim.succ, RecFields::One(pred))
+                        }
+                        Cell::Power(k) => {
+                            if k == 0 {
+                                (self.prim.succ, RecFields::One(NUM_TAG))
+                            } else if k <= 64 {
+                                let pred =
+                                    self.num(if k == 64 { u64::MAX } else { (1u64 << k) - 1 })?;
+                                (self.prim.succ, RecFields::One(pred))
+                            } else {
+                                let pred = self.alloc(Cell::Ones(k))?;
+                                (self.prim.succ, RecFields::One(pred))
+                            }
+                        }
+                        Cell::Ones(k) => {
+                            if k >= 65_536 {
+                                return None;
+                            }
+                            if k == 0 {
+                                (self.prim.zero, RecFields::Empty)
+                            } else if k <= 64 {
+                                let v = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+                                let pred = self.num(v - 1)?;
+                                (self.prim.succ, RecFields::One(pred))
+                            } else {
+                                let nv = self.as_nat_val(v)?;
+                                (
+                                    self.prim.succ,
+                                    RecFields::One(self.nat_val_to_t(nv.pred())?),
+                                )
+                            }
+                        }
+                        Cell::Shifted(..) | Cell::Inverted(..) => {
+                            let nv = self.as_nat_val(v)?;
+                            if nv.bit_len() == 0 {
+                                (self.prim.zero, RecFields::Empty)
+                            } else {
+                                (
+                                    self.prim.succ,
+                                    RecFields::One(self.nat_val_to_t(nv.pred())?),
+                                )
+                            }
                         }
                         Cell::Data(name, fields) => (name, RecFields::Packed(fields)),
                         Cell::Thunk(..)
                         | Cell::Lam(..)
                         | Cell::App(..)
                         | Cell::Proj(..)
+                        | Cell::Family(..)
+                        | Cell::TypeConst(_)
                         | Cell::Slot(..)
                         | Cell::Evacuated(..)
                         | Cell::Alias(_)
@@ -928,7 +1502,7 @@ impl<'a> Machine<'a> {
                 if self.s.args.len() < self.base + keep + drop_after_keep {
                     return None;
                 }
-                // Peel the `keep` prefix lambdas of `rule.rhs` directly into `env` (zero Vec allocs).
+                // Peel the `keep` prefix lambdas of `rule.rhs` directly into `env`.
                 let mut rhs = rule.rhs;
                 let mut env = 0u32;
                 let mut rem = keep;
@@ -963,9 +1537,8 @@ impl<'a> Machine<'a> {
                         }
                     }
                 } else {
-                    // Rare eta-contracted recursor rule fallback.
                     let prefix_start = self.s.args.len() - rem;
-                    let mut saved_prefix = super::SmallArgs::from_slice(&self.s.args[prefix_start..]);
+                    let saved_prefix = super::SmallArgs::from_slice(&self.s.args[prefix_start..]);
                     let new_len = prefix_start - drop_after_keep;
                     self.s.args.truncate(new_len);
                     match field_vals {
@@ -978,7 +1551,6 @@ impl<'a> Machine<'a> {
                         }
                     }
                     self.s.args.extend_from_slice(&saved_prefix);
-                    let _ = &mut saved_prefix;
                 }
                 Some(Control::Code(rhs, env))
             }
@@ -992,7 +1564,10 @@ impl<'a> Machine<'a> {
                 };
                 let ix = *self.p.by_name.get(name as usize)?;
                 if ix >= self.limit
-                    || !matches!(self.p.decls[ix as usize].kind, DeclKind::Quot(QuotKind::Ctor))
+                    || !matches!(
+                        self.p.decls[ix as usize].kind,
+                        DeclKind::Quot(QuotKind::Ctor)
+                    )
                 {
                     return None;
                 }
@@ -1006,17 +1581,272 @@ impl<'a> Machine<'a> {
                 self.push_frame(Need::KRight(val));
                 Some(Control::Atom(rhs))
             }
+            Need::FieldLeft(rhs) => {
+                self.push_frame(Need::KRight(val));
+                Some(Control::Atom(rhs))
+            }
             Need::KRight(lhs) => {
                 if !self.same_endpoint(lhs, val) {
-                    return None;
+                    let (fa, fb) = self.nat_wrapper_fields(lhs, val)?;
+                    self.push_frame(Need::FieldLeft(fb));
+                    return Some(Control::Atom(fa));
                 }
                 let minor = self.s.args.pop()?;
                 Some(Control::Atom(minor))
             }
+            Need::Length(first, n) => {
+                let v = self.deref(val);
+                let (h, span) = self.ctor_head(v)?;
+                let mut total = n;
+                if h == self.active.list_cons && h != 0 {
+                    if let Some(&m) = self.s.lengths.get(&v) {
+                        total = n.checked_add(m)?;
+                    } else {
+                        let head_key = if n == 0 { v } else { first };
+                        self.push_frame(Need::Length(head_key, n.checked_add(1)?));
+                        let tail = *span.slice(&self.s.packed).first()?;
+                        return Some(Control::Atom(tail));
+                    }
+                } else if h != self.active.list_nil || h == 0 {
+                    return None;
+                }
+                if n != 0 && self.s.lengths.len() < 131_072 {
+                    self.s.lengths.insert(first, total);
+                }
+                let res = self.num(u64::from(total))?;
+                Some(Control::Atom(res))
+            }
+            Need::GetFin => {
+                let (h, span) = self.ctor_head(val)?;
+                if h != self.active.fin_mk || h == 0 || span.len != 2 {
+                    return None;
+                }
+                // `Fin.mk val isLt`: field 0 (`val`) is at offset 1 in reversed order.
+                let idx_nat = span.slice(&self.s.packed)[1];
+                self.push_frame(Need::GetVal(IndexMode::Plain));
+                Some(Control::Atom(idx_nat))
+            }
+            Need::GetVal(mode) => {
+                let remaining = u32::try_from(self.as_u64(val)?).ok()?;
+                let xs = self.s.args.pop()?;
+                self.push_frame(Need::Index(remaining, mode));
+                Some(Control::Atom(xs))
+            }
+            Need::Index(remaining, mode) => {
+                let (h, span) = self.ctor_head(val)?;
+                if h == self.active.list_nil && h != 0 {
+                    match mode {
+                        IndexMode::Plain => None,
+                        IndexMode::Optional => {
+                            let none_n = self.active.option_none;
+                            if none_n == 0 || none_n > ID_MASK {
+                                return None;
+                            }
+                            Some(Control::Atom(DATA0_TAG | none_n))
+                        }
+                        IndexMode::Inhabited(inst) => {
+                            self.push_frame(Need::Project(0));
+                            Some(Control::Atom(inst))
+                        }
+                    }
+                } else if h != self.active.list_cons || h == 0 || span.len != 2 {
+                    None
+                } else if remaining == 0 {
+                    // `List.cons head tail`: field 0 (`head`) is at offset 1.
+                    let item = span.slice(&self.s.packed)[1];
+                    match mode {
+                        IndexMode::Optional => {
+                            let some_n = self.active.option_some;
+                            if some_n == 0 {
+                                return None;
+                            }
+                            let wrapped = self.data(some_n, &[item])?;
+                            Some(Control::Atom(wrapped))
+                        }
+                        IndexMode::Plain | IndexMode::Inhabited(_) => Some(Control::Atom(item)),
+                    }
+                } else {
+                    // `List.cons head tail`: field 1 (`tail`) is at offset 0.
+                    let tail = span.slice(&self.s.packed)[0];
+                    self.push_frame(Need::Index(remaining - 1, mode));
+                    Some(Control::Atom(tail))
+                }
+            }
         }
     }
 
+    /// True iff `self.prim.nat` has canonical `Nat : Type 0` inductive shape (`Nat.zero`, `Nat.succ`)
+    /// and all three declarations are already in scope (`< self.limit`).
+    #[inline]
+    fn has_canonical_nat(&self) -> bool {
+        if !self.prim.nat_canonical {
+            return false;
+        }
+        let in_scope = |n: Name| {
+            self.p
+                .by_name
+                .get(n as usize)
+                .is_some_and(|&ix| ix < self.limit)
+        };
+        in_scope(self.prim.nat) && in_scope(self.prim.zero) && in_scope(self.prim.succ)
+    }
+
+    /// Recognizes a fully applied constant whose registered type ends syntactically in `Sort 0` (`Prop`).
+    fn is_syntactic_prop_type(&self, mut ty: E) -> bool {
+        let mut args = 0usize;
+        loop {
+            let h = self.p.expr(ty);
+            if h.tag() == TAG_APP {
+                ty = h.a();
+                args += 1;
+                if args > 1024 {
+                    return false;
+                }
+            } else {
+                break;
+            }
+        }
+        let head = self.p.expr(ty);
+        if head.tag() != TAG_CONST {
+            return false;
+        }
+        let Some(&ix) = self.p.by_name.get(head.a() as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        let mut cur = self.p.decls[ix as usize].ty;
+        for _ in 0..args {
+            let h = self.p.expr(cur);
+            if h.tag() != TAG_PI {
+                return false;
+            }
+            cur = h.b();
+        }
+        let end = self.p.expr(cur);
+        end.tag() == TAG_SORT && end.b() == 0
+    }
+
+    /// Extracts the single `Nat` data field pair from two equal-head `Nat`-wrapper constructors
+    /// (e.g. `Fin.mk val isLt`, where all other fields are syntactically in `Prop`) or two
+    /// equal-head monomorphic `Nat -> Sort _` inductive families (e.g. `Fin n`).
+    fn nat_wrapper_fields(&mut self, x: T, y: T) -> Option<(T, T)> {
+        let x = self.deref(x);
+        let y = self.deref(y);
+        if x == 0 || y == 0 || (x & KIND) != 0 || (y & KIND) != 0 {
+            return None;
+        }
+        if !self.has_canonical_nat() {
+            return None;
+        }
+        if let (Cell::Family(n, a), Cell::Family(m, b)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        {
+            return (n == m).then_some((a, b));
+        }
+        let nat_n = self.prim.nat;
+        let (Cell::Data(n, fa), Cell::Data(m, fb)) =
+            (self.s.cells[x as usize], self.s.cells[y as usize])
+        else {
+            return None;
+        };
+        if n != m || fa.len != fb.len {
+            return None;
+        }
+        let cached = self
+            .s
+            .prims
+            .nat_wrappers
+            .get(&n)
+            .copied()
+            .filter(|&(min_lim, _)| self.limit >= min_lim);
+        let data_idx = if let Some((_, opt_idx)) = cached {
+            opt_idx
+        } else {
+            let ix = *self.p.by_name.get(n as usize)?;
+            if ix >= self.limit {
+                return None;
+            }
+            let ctor = self.p.ctor(n)?;
+            let mut t = self.p.decls[ix as usize].ty;
+            let mut found: Option<usize> = None;
+            let mut ok = true;
+            for _ in 0..ctor.params {
+                let h = self.p.expr(t);
+                if h.tag() != TAG_PI {
+                    ok = false;
+                    break;
+                }
+                t = h.b();
+            }
+            if ok {
+                for i in 0..ctor.fields {
+                    let h = self.p.expr(t);
+                    if h.tag() != TAG_PI {
+                        ok = false;
+                        break;
+                    }
+                    let dom = h.a();
+                    let dh = self.p.expr(dom);
+                    if found.is_none()
+                        && dh.tag() == TAG_CONST
+                        && dh.a() == nat_n
+                        && self.p.lists.get(dh.b()).is_empty()
+                    {
+                        // Fields in `Cell::Data` are stored in reverse order (last field at offset 0).
+                        found = (ctor.fields as usize).checked_sub(1 + i as usize);
+                    } else if !self.is_syntactic_prop_type(dom) {
+                        ok = false;
+                        break;
+                    }
+                    t = h.b();
+                }
+            }
+            let res = if ok { found } else { None };
+            if self.s.prims.nat_wrappers.len() < 4_096 {
+                self.s
+                    .prims
+                    .nat_wrappers
+                    .insert(n, (ix.saturating_add(1), res));
+            }
+            res
+        };
+        let idx = data_idx?;
+        let sa = fa.slice(&self.s.packed);
+        let sb = fb.slice(&self.s.packed);
+        Some((*sa.get(idx)?, *sb.get(idx)?))
+    }
+
     fn same_endpoint(&self, a: T, b: T) -> bool {
+        let mut work: Option<Vec<(T, T)>> = None;
+        let mut visited = 0usize;
+        let mut cur = (a, b);
+        loop {
+            let mut next = None;
+            if !self.same_endpoint_one(cur.0, cur.1, &mut next, &mut work, &mut visited) {
+                return false;
+            }
+            if let Some(pair) = next {
+                cur = pair;
+                continue;
+            }
+            let Some(pair) = work.as_mut().and_then(Vec::pop) else {
+                return true;
+            };
+            cur = pair;
+        }
+    }
+
+    fn same_endpoint_one(
+        &self,
+        a: T,
+        b: T,
+        next: &mut Option<(T, T)>,
+        work: &mut Option<Vec<(T, T)>>,
+        visited: &mut usize,
+    ) -> bool {
+        const MAX_PAIRS: usize = 4096;
         let a = self.deref(a);
         let b = self.deref(b);
         // Soundness guard: erased proof / empty sentinel `0` MUST NEVER equate with `0`.
@@ -1024,33 +1854,339 @@ impl<'a> Machine<'a> {
             return false;
         }
         if a == b {
+            if (a & KIND) == SYM_TAG {
+                // Unevaluated `SYM_TAG` drops universe arguments; only equate monomorphic constants.
+                let n = a & ID_MASK;
+                return self.p.by_name.get(n as usize).is_some_and(|&ix| {
+                    ix < self.limit
+                        && self
+                            .p
+                            .lists
+                            .get(self.p.decls[ix as usize].params)
+                            .is_empty()
+                });
+            }
             return true;
         }
-        if let (Some(x), Some(y)) = (self.as_u64(a), self.as_u64(b)) {
-            return x == y;
-        }
-        if let (Some(x), Some(y)) = (self.as_nat_val(a), self.as_nat_val(b)) {
-            return x.beq(&y);
+        if let Some(eq) = self.nat_eq_opt(a, b) {
+            return eq;
         }
         if (a & KIND) == 0 && (b & KIND) == 0 {
-            if let (Cell::Data(na, fa), Cell::Data(nb, fb)) =
-                (self.s.cells[a as usize], self.s.cells[b as usize])
-            {
-                if na == nb && fa.len == fb.len {
-                    if let Some(c) = self.p.ctor(na) {
+            return match (self.s.cells[a as usize], self.s.cells[b as usize]) {
+                (Cell::TypeConst(na), Cell::TypeConst(nb)) => na == nb,
+                (Cell::Data(na, fa), Cell::Data(nb, fb)) if na == nb && fa.len == fb.len => {
+                    let is_quot_ctor = self.p.by_name.get(na as usize).is_some_and(|&ix| {
+                        ix < self.limit
+                            && matches!(
+                                self.p.decls[ix as usize].kind,
+                                DeclKind::Quot(QuotKind::Ctor)
+                            )
+                    });
+                    if is_quot_ctor {
+                        let sa = fa.slice(&self.s.packed);
+                        let sb = fb.slice(&self.s.packed);
+                        if let (Some(&lx), Some(&ly)) = (sa.first(), sb.first()) {
+                            *visited += 1;
+                            if *visited > MAX_PAIRS {
+                                return false;
+                            }
+                            *next = Some((lx, ly));
+                            return true;
+                        }
+                        false
+                    } else if let Some(c) = self.p.ctor(na) {
                         if c.params == 0 {
                             let sa = fa.slice(&self.s.packed);
                             let sb = fb.slice(&self.s.packed);
-                            return sa.iter().zip(sb).all(|(&x, &y)| self.same_endpoint(x, y));
+                            let stack = work.get_or_insert_with(Vec::new);
+                            for (&fx, &fy) in sa.iter().zip(sb.iter()) {
+                                *visited += 1;
+                                if *visited > MAX_PAIRS {
+                                    return false;
+                                }
+                                stack.push((fx, fy));
+                            }
+                            true
+                        } else {
+                            false
                         }
+                    } else {
+                        false
                     }
                 }
-            }
+                _ => false,
+            };
         }
         false
     }
 
+    /// Fast symbolic/concrete equality check between two `Nat` values.
+    /// Returns `Some(true/false)` iff BOTH `a` and `b` are concrete `Nat` values.
+    fn nat_eq_opt(&self, a: T, b: T) -> Option<bool> {
+        let a = self.deref(a);
+        let b = self.deref(b);
+        if let (Some(x), Some(y)) = (self.as_u64(a), self.as_u64(b)) {
+            return Some(x == y);
+        }
+        let ca = ((a & KIND) == 0 && a != 0).then(|| self.s.cells[a as usize]);
+        let cb = ((b & KIND) == 0 && b != 0).then(|| self.s.cells[b as usize]);
+        match (ca, cb) {
+            (Some(Cell::Power(k1)), Some(Cell::Power(k2))) => return Some(k1 == k2),
+            (Some(Cell::Ones(k1)), Some(Cell::Ones(k2))) => return Some(k1 == k2),
+            (Some(Cell::Power(k)), _) if k >= 64 && self.as_u64(b).is_some() => return Some(false),
+            (_, Some(Cell::Power(k))) if k >= 64 && self.as_u64(a).is_some() => return Some(false),
+            (Some(Cell::Ones(k)), _) if k > 64 && self.as_u64(b).is_some() => return Some(false),
+            (_, Some(Cell::Ones(k))) if k > 64 && self.as_u64(a).is_some() => return Some(false),
+            _ => {}
+        }
+        let x = self.operand(a)?;
+        let y = self.operand(b)?;
+        Some(x.as_ref() == y.as_ref())
+    }
+
+    fn op_bits(&mut self, op: NatOp, a: T, b: T) -> Option<T> {
+        use NatOp::*;
+        let a = self.deref(a);
+        let b = self.deref(b);
+        let ca = ((a & KIND) == 0 && a != 0).then(|| self.s.cells[a as usize]);
+        let cb = ((b & KIND) == 0 && b != 0).then(|| self.s.cells[b as usize]);
+
+        // Constructing symbolic `Power(k)` = `1 << k`.
+        if matches!(op, Shl) {
+            if self.as_u64(a) == Some(1) {
+                if let Some(y) = self.as_u64(b) {
+                    if y < MAX_BITS {
+                        return self.alloc(Cell::Power(y as u32));
+                    }
+                    return None;
+                }
+            }
+            if let (Some(Cell::Power(k)), Some(y)) = (ca, self.as_u64(b)) {
+                let sum = u64::from(k).checked_add(y)?;
+                if sum < MAX_BITS {
+                    return self.alloc(Cell::Power(sum as u32));
+                }
+                return None;
+            }
+        }
+        if matches!(op, Pow) && self.as_u64(a) == Some(2) {
+            if let Some(y) = self.as_u64(b) {
+                if y < MAX_BITS {
+                    return self.alloc(Cell::Power(y as u32));
+                }
+                return None;
+            }
+        }
+        // `Power(k) - 1 == Ones(k)`, `Ones(k) + 1 == Power(k)`.
+        if matches!(op, Sub) {
+            if let (Some(Cell::Power(k)), Some(1)) = (ca, self.as_u64(b)) {
+                return if k <= 64 {
+                    self.num(if k == 64 { u64::MAX } else { (1u64 << k) - 1 })
+                } else {
+                    self.alloc(Cell::Ones(k))
+                };
+            }
+        }
+        if matches!(op, Add) {
+            if let (Some(Cell::Ones(k)), Some(1)) = (ca, self.as_u64(b)) {
+                return if k < 64 {
+                    self.num(1u64 << k)
+                } else if u64::from(k) < MAX_BITS {
+                    self.alloc(Cell::Power(k))
+                } else {
+                    None
+                };
+            }
+            if let (Some(1), Some(Cell::Ones(k))) = (self.as_u64(a), cb) {
+                return if k < 64 {
+                    self.num(1u64 << k)
+                } else if u64::from(k) < MAX_BITS {
+                    self.alloc(Cell::Power(k))
+                } else {
+                    None
+                };
+            }
+        }
+        // `Shr` on `Power(k)` / `Ones(k)`.
+        if matches!(op, Shr) {
+            if let Some(s) = self.as_u64(b) {
+                match ca {
+                    Some(Cell::Power(k)) => {
+                        if s > u64::from(k) {
+                            return Some(NUM_TAG);
+                        }
+                        let rem = u64::from(k) - s;
+                        return if rem < 64 {
+                            self.num(1u64 << rem)
+                        } else {
+                            self.alloc(Cell::Power(rem as u32))
+                        };
+                    }
+                    Some(Cell::Ones(k)) => {
+                        if s >= u64::from(k) {
+                            return Some(NUM_TAG);
+                        }
+                        let rem = u64::from(k) - s;
+                        return if rem <= 64 {
+                            self.num(if rem == 64 {
+                                u64::MAX
+                            } else {
+                                (1u64 << rem) - 1
+                            })
+                        } else {
+                            self.alloc(Cell::Ones(rem as u32))
+                        };
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // `Xor` with `Ones(w)` creates `Inverted(base, w)`.
+        if matches!(op, Xor) {
+            if let (Some(Cell::Ones(w)), Some(x)) = (ca, self.as_u64(b)) {
+                if w > 64 {
+                    return self.alloc(Cell::Inverted(b, w));
+                }
+                let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                return self.num(mask ^ x);
+            }
+            if let (Some(x), Some(Cell::Ones(w))) = (self.as_u64(a), cb) {
+                if w > 64 {
+                    return self.alloc(Cell::Inverted(a, w));
+                }
+                let mask = if w == 64 { u64::MAX } else { (1u64 << w) - 1 };
+                return self.num(mask ^ x);
+            }
+        }
+        // `And` on `Power(k)` / `Ones(k)`.
+        if matches!(op, And) {
+            if let (Some(Cell::Power(k)), Some(y)) = (ca, self.as_u64(b)) {
+                return if k >= 64 {
+                    Some(NUM_TAG)
+                } else {
+                    self.num((1u64 << k) & y)
+                };
+            }
+            if let (Some(x), Some(Cell::Power(k))) = (self.as_u64(a), cb) {
+                return if k >= 64 {
+                    Some(NUM_TAG)
+                } else {
+                    self.num(x & (1u64 << k))
+                };
+            }
+            if let (Some(Cell::Power(k)), Some(Cell::Ones(w))) = (ca, cb) {
+                return if k >= w { Some(NUM_TAG) } else { Some(a) };
+            }
+            if let (Some(Cell::Ones(w)), Some(Cell::Power(k))) = (ca, cb) {
+                return if k >= w { Some(NUM_TAG) } else { Some(b) };
+            }
+            if let Some(Cell::Ones(k)) = cb {
+                if let Some(x) = self.as_u64(a) {
+                    if k >= 64 {
+                        return Some(a);
+                    }
+                    return self.num(x & ((1u64 << k) - 1));
+                }
+                if let Some((x, offset)) = self.big_ref(a) {
+                    if k <= 64 {
+                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & mask);
+                    }
+                    if let Some(sliced) = slice_big_bits(x, u64::from(offset), k) {
+                        return self.bigint(sliced);
+                    }
+                }
+            }
+            if let Some(Cell::Ones(k)) = ca {
+                if let Some(y) = self.as_u64(b) {
+                    if k >= 64 {
+                        return Some(b);
+                    }
+                    return self.num(y & ((1u64 << k) - 1));
+                }
+                if let Some((y, offset)) = self.big_ref(b) {
+                    if k <= 64 {
+                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+                        return self.num(nat_fast::big_shr_to_u64(y, u64::from(offset)) & mask);
+                    }
+                    if let Some(sliced) = slice_big_bits(y, u64::from(offset), k) {
+                        return self.bigint(sliced);
+                    }
+                }
+            }
+        }
+        // `Mod` by `Power(k)` or `Power(k) % y`.
+        if matches!(op, Mod) {
+            if let (Some(Cell::Power(k)), Some(Cell::Power(w))) = (ca, cb) {
+                return if k >= w { Some(NUM_TAG) } else { Some(a) };
+            }
+            if let (Some(Cell::Power(k)), Some(y)) = (ca, self.as_u64(b)) {
+                if y == 0 {
+                    return Some(a);
+                }
+                if y.is_power_of_two() && k >= y.trailing_zeros() {
+                    return Some(NUM_TAG);
+                }
+            }
+            if let Some(Cell::Power(k)) = cb {
+                if let Some(x) = self.as_u64(a) {
+                    if k >= 64 {
+                        return Some(a);
+                    }
+                    return self.num(x & ((1u64 << k) - 1));
+                }
+                if let Some((x, offset)) = self.big_ref(a) {
+                    if k <= 64 {
+                        let mask = if k == 64 { u64::MAX } else { (1u64 << k) - 1 };
+                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & mask);
+                    }
+                    if let Some(sliced) = slice_big_bits(x, u64::from(offset), k) {
+                        return self.bigint(sliced);
+                    }
+                }
+            }
+        }
+        if matches!(op, Div) {
+            if let Some(Cell::Power(k)) = cb {
+                let shift_cell = self.num(u64::from(k))?;
+                return self.eval_nat_op(Shr, a, shift_cell);
+            }
+            if let (Some(Cell::Power(_)), Some(y)) = (ca, self.as_u64(b)) {
+                if y == 0 {
+                    return Some(NUM_TAG);
+                }
+                if y.is_power_of_two() {
+                    let shift_cell = self.num(u64::from(y.trailing_zeros()))?;
+                    return self.eval_nat_op(Shr, a, shift_cell);
+                }
+            }
+        }
+        // Fast `Beq`/`Ble` on `Power`/`Ones`.
+        match (op, ca, cb) {
+            (Beq, Some(Cell::Power(k1)), Some(Cell::Power(k2))) => return self.boolean(k1 == k2),
+            (Ble, Some(Cell::Power(k1)), Some(Cell::Power(k2))) => return self.boolean(k1 <= k2),
+            (Beq, Some(Cell::Ones(k1)), Some(Cell::Ones(k2))) => return self.boolean(k1 == k2),
+            (Ble, Some(Cell::Ones(k1)), Some(Cell::Ones(k2))) => return self.boolean(k1 <= k2),
+            (Beq, Some(Cell::Power(k)), _) if k >= 64 && self.as_u64(b).is_some() => {
+                return self.boolean(false);
+            }
+            (Beq, _, Some(Cell::Power(k))) if k >= 64 && self.as_u64(a).is_some() => {
+                return self.boolean(false);
+            }
+            (Ble, Some(Cell::Power(k)), _) if k >= 64 && self.as_u64(b).is_some() => {
+                return self.boolean(false);
+            }
+            (Ble, _, Some(Cell::Power(k))) if k >= 64 && self.as_u64(a).is_some() => {
+                return self.boolean(true);
+            }
+            _ => {}
+        }
+        None
+    }
+
     fn eval_nat_op(&mut self, op: NatOp, a: T, b: T) -> Option<T> {
+        let a = self.deref(a);
+        let b = self.deref(b);
         if let (Some(x), Some(y)) = (self.as_u64(a), self.as_u64(b)) {
             let small = match op {
                 NatOp::Add => x.checked_add(y),
@@ -1079,71 +2215,259 @@ impl<'a> Machine<'a> {
                 return self.num(z);
             }
         }
-        let lhs = self.as_nat_val(a)?;
-        let rhs = self.as_nat_val(b)?;
-        let (x, y) = (lhs.as_ref(), rhs.as_ref());
-        match op {
-            NatOp::Beq => self.boolean(x.beq(y)),
-            NatOp::Ble => self.boolean(x.ble(y)),
-            NatOp::Add => self.nat_val_to_t(x.add(y)),
-            NatOp::Sub => self.nat_val_to_t(x.sub(y)),
-            NatOp::Mul => self.nat_val_to_t(x.mul(y)),
-            NatOp::Div => self.nat_val_to_t(x.div(y)),
-            NatOp::Mod => self.nat_val_to_t(x.mod_(y)),
-            NatOp::Gcd => self.nat_val_to_t(x.gcd(y)),
-            NatOp::And => self.nat_val_to_t(x.land(y)),
-            NatOp::Or => self.nat_val_to_t(x.lor(y)),
-            NatOp::Xor => self.nat_val_to_t(x.xor(y)),
-            NatOp::Shr => self.nat_val_to_t(x.shift_right(y)),
-            NatOp::Shl => {
-                let xb = x.bit_len();
-                if xb == 0 {
-                    return self.num(0);
+        self.eval_nat_op_big(op, a, b)
+    }
+
+    #[cold]
+    fn eval_nat_op_big(&mut self, op: NatOp, a: T, b: T) -> Option<T> {
+        if let Some(v) = self.op_bits(op, a, b) {
+            return Some(v);
+        }
+        // Fast `(Big/Shifted, small)` shortcuts without copying shifted BigUints.
+        if let (Some((x, offset)), Some(y)) = (self.big_ref(a), self.as_u64(b)) {
+            let rem_bits = x.bits().saturating_sub(u64::from(offset));
+            match op {
+                NatOp::Shr => {
+                    if y >= rem_bits {
+                        return Some(NUM_TAG);
+                    }
+                    let shift = offset.checked_add(u32::try_from(y).ok()?)?;
+                    if x.bits().saturating_sub(u64::from(shift)) <= 64 {
+                        return self.num(nat_fast::big_shr_to_u64(x, u64::from(shift)));
+                    }
+                    let base = if let Cell::Shifted(k, _) = self.s.cells[a as usize] {
+                        k
+                    } else {
+                        a
+                    };
+                    return self.alloc(Cell::Shifted(base, shift));
                 }
-                let NatVal::Small(count) = y else {
+                NatOp::And => {
+                    return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & y);
+                }
+                NatOp::Mod if y == 0 => return Some(a),
+                NatOp::Mod if y.is_power_of_two() => {
+                    return self.num(nat_fast::big_shr_to_u64(x, u64::from(offset)) & (y - 1));
+                }
+                NatOp::Mod if offset == 0 => return self.num(nat_fast::big_rem_u64(x, y)),
+                NatOp::Div if y == 0 => return Some(NUM_TAG),
+                NatOp::Div if y.is_power_of_two() => {
+                    let amt = self.num(u64::from(y.trailing_zeros()))?;
+                    return self.eval_nat_op_big(NatOp::Shr, a, amt);
+                }
+                NatOp::Div if offset == 0 => {
+                    let nv = nat_fast::div_big_u64_ref(x, y);
+                    return self.nat_val_to_t(nv);
+                }
+                NatOp::Mul if y == 0 => return Some(NUM_TAG),
+                NatOp::Mul if y == 1 => return Some(a),
+                NatOp::Mul if offset == 0 => {
+                    let prod = nat_fast::mul_big_small_ref(x, y);
+                    return self.bigint(prod);
+                }
+                NatOp::Add if y == 0 => return Some(a),
+                NatOp::Add if offset == 0 => {
+                    let sum = nat_fast::add_big_small_ref(x, y);
+                    return self.bigint(sum);
+                }
+                NatOp::Sub if y == 0 => return Some(a),
+                NatOp::Sub if offset == 0 => {
+                    let diff = nat_fast::sub_big_small_ref(x, y);
+                    return self.nat_val_to_t(diff);
+                }
+                NatOp::Beq | NatOp::Ble if rem_bits > 64 => return self.boolean(false),
+                NatOp::Add
+                | NatOp::Sub
+                | NatOp::Mul
+                | NatOp::Pow
+                | NatOp::Div
+                | NatOp::Mod
+                | NatOp::Gcd
+                | NatOp::Beq
+                | NatOp::Ble
+                | NatOp::Or
+                | NatOp::Xor
+                | NatOp::Shl => {}
+            }
+        }
+        // Fast `(small, Big/Shifted)` shortcuts.
+        if let (Some(x), Some((y, offset))) = (self.as_u64(a), self.big_ref(b)) {
+            let rem_bits = y.bits().saturating_sub(u64::from(offset));
+            match op {
+                NatOp::Beq if rem_bits > 64 => return self.boolean(false),
+                NatOp::Ble if rem_bits > 64 => return self.boolean(true),
+                NatOp::Mod if rem_bits > 64 => return Some(a),
+                NatOp::Div | NatOp::Sub | NatOp::Shr if rem_bits > 64 => return Some(NUM_TAG),
+                NatOp::And => {
+                    return self.num(nat_fast::big_shr_to_u64(y, u64::from(offset)) & x);
+                }
+                NatOp::Mul if x == 0 => return Some(NUM_TAG),
+                NatOp::Mul if x == 1 => return Some(b),
+                NatOp::Mul if offset == 0 => {
+                    let prod = nat_fast::mul_big_small_ref(y, x);
+                    return self.bigint(prod);
+                }
+                NatOp::Add if x == 0 => return Some(b),
+                NatOp::Add if offset == 0 => {
+                    let sum = nat_fast::add_big_small_ref(y, x);
+                    return self.bigint(sum);
+                }
+                NatOp::Add
+                | NatOp::Sub
+                | NatOp::Mul
+                | NatOp::Pow
+                | NatOp::Div
+                | NatOp::Mod
+                | NatOp::Gcd
+                | NatOp::Beq
+                | NatOp::Ble
+                | NatOp::Or
+                | NatOp::Xor
+                | NatOp::Shl
+                | NatOp::Shr => {}
+            }
+        }
+
+        // Fast `(Shifted, Big)` masked right shift without copying unmasked upper limbs.
+        if matches!(op, NatOp::And) {
+            if let (Some((x, off_x)), Some((y, 0))) = (self.big_ref(a), self.big_ref(b)) {
+                if off_x > 0 {
+                    if let Some(res) = nat_fast::masked_shr(x, u64::from(off_x), y) {
+                        return self.bigint(res);
+                    }
+                    let res = nat_fast::shifted_land_big(x, u64::from(off_x), y);
+                    return self.bigint(res);
+                }
+            }
+            if let (Some((x, 0)), Some((y, off_y))) = (self.big_ref(a), self.big_ref(b)) {
+                if off_y > 0 {
+                    if let Some(res) = nat_fast::masked_shr(y, u64::from(off_y), x) {
+                        return self.bigint(res);
+                    }
+                    let res = nat_fast::shifted_land_big(y, u64::from(off_y), x);
+                    return self.bigint(res);
+                }
+            }
+        }
+
+        // Fast `(Big, Big)` sparse multiplication via `nat_fast::SparseFactors`.
+        if matches!(op, NatOp::Mul) && (a & KIND) == 0 && (b & KIND) == 0 && a != 0 && b != 0 {
+            if let (Cell::Big(ia), Cell::Big(ib)) =
+                (self.s.cells[a as usize], self.s.cells[b as usize])
+            {
+                if let (Some(xa), Some(xb)) = (
+                    self.s.bigs[ia as usize].as_ref(),
+                    self.s.bigs[ib as usize].as_ref(),
+                ) {
+                    if xa.bits().saturating_add(xb.bits()) > MAX_BITS {
+                        return None;
+                    }
+                    let prod = self.sparse_factors.mul_refs(xa, xb, ia, ib);
+                    return self.bigint(prod);
+                }
+            }
+        }
+
+        // General `BigUint` fallback borrowing operands via `Cow::Borrowed` (zero BigUint clones!).
+        let left = self.operand(a)?;
+        let right = self.operand(b)?;
+        let (x, y) = (left.as_ref(), right.as_ref());
+        match op {
+            NatOp::Beq => self.boolean(x == y),
+            NatOp::Ble => self.boolean(x <= y),
+            NatOp::Add => self.bigint(nat_fast::add_big_ref(x, y)),
+            NatOp::Sub => self.nat_val_to_t(nat_fast::sub_big_ref(x, y)),
+            NatOp::Mul => {
+                if x.bits().saturating_add(y.bits()) > MAX_BITS {
                     return None;
-                };
-                let bits = shift_count(xb, *count)?;
-                let res = match x {
-                    NatVal::Small(k) => {
-                        if bits < 64 && u64::from(bits) <= u64::from(k.leading_zeros()) {
-                            NatVal::Small(*k << bits)
-                        } else {
-                            NatVal::from_biguint(BigUint::from(*k) << (bits as usize))
-                        }
+                }
+                self.bigint(nat_fast::mul_big_ref(x, y))
+            }
+            NatOp::Div => self.nat_val_to_t(nat_fast::div_big_ref(x, y)),
+            NatOp::Mod => self.nat_val_to_t(nat_fast::rem_big_ref(x, y)),
+            NatOp::Gcd => self.nat_val_to_t(nat_fast::gcd_big_ref(x, y)),
+            NatOp::And => self.bigint(x & y),
+            NatOp::Or => self.bigint(x | y),
+            NatOp::Xor => self.bigint(x ^ y),
+            NatOp::Shr => {
+                if let Some(s) = y.to_u64() {
+                    if s >= x.bits() {
+                        Some(NUM_TAG)
+                    } else {
+                        self.bigint(x >> (s as usize))
                     }
-                    NatVal::Big(big) => {
-                        NatVal::from_biguint(nat_fast::shift_left_big_u32_checked(big, bits)?)
-                    }
-                };
-                self.nat_val_to_t(res)
+                } else {
+                    Some(NUM_TAG)
+                }
+            }
+            NatOp::Shl => {
+                let xb = x.bits();
+                if xb == 0 {
+                    return Some(NUM_TAG);
+                }
+                let count = y.to_u64()?;
+                let bits = shift_count(xb, count)?;
+                self.bigint(nat_fast::shift_left_big_u32_checked(x, bits)?)
             }
             NatOp::Pow => {
-                let xb = x.bit_len();
+                let xb = x.bits();
                 if xb == 0 {
-                    return self.num(u64::from(y.bit_len() == 0));
+                    return self.num(u64::from(y.is_zero()));
                 }
                 if xb == 1 {
-                    return self.num(1);
+                    return Some(NUM_TAG | 1);
                 }
-                let NatVal::Small(k) = y else {
-                    return None;
-                };
-                let exp = u32::try_from(*k).ok().and_then(|e| power_count(xb, e))?;
-                let res = x.checked_pow(&NatVal::Small(u64::from(exp)))?;
-                self.nat_val_to_t(res)
+                let k = y.to_u32()?;
+                let exp = power_count(xb, k)?;
+                self.bigint(nat_fast::pow_big_u32_ref(x, exp)?)
             }
         }
     }
 
-    fn drive(&mut self, mut ctrl: Control) -> Option<T> {
-        loop {
+    #[cold]
+    fn resolve_binary(&mut self, bin_fn: E) -> Option<NatOp> {
+        if let Some(&(min_l, op)) = self.s.prims.binary_ops.get(&bin_fn) {
+            if self.limit >= min_l {
+                return op;
+            }
+        }
+        if self.s.prims.binary_ops.len() >= 512 {
+            return None;
+        }
+        let mut probe_scratch = ComputeScratch::default();
+        let mut test = Machine::new_symbolic_probe(
+            self.p,
+            self.prim,
+            self.naturals,
+            self.limit,
+            &mut probe_scratch,
+            128,
+        );
+        // Reserve two opaque distinct cells `1` and `2`, push `[2, 1]` onto args
+        // (so first arg popped is `1`, second arg popped is `2`).
+        test.s.cells.push(Cell::Empty); // 1
+        test.s.cells.push(Cell::Empty); // 2
+        test.s.args.push(2);
+        test.s.args.push(1);
+        test.drive::<true>(Control::Code(bin_fn, 0));
+        let found = test.found_binop;
+        let min_l = test.max_decl_seen.saturating_add(1);
+        self.s.prims.binary_ops.insert(bin_fn, (min_l, found));
+        found
+    }
+
+    fn drive<const SYMBOLIC: bool>(&mut self, mut ctrl: Control) -> Option<T> {
+        'run: loop {
             if self.fuel == 0 {
                 return None;
             }
             self.fuel -= 1;
-
-            if self.s.cells.len() >= self.threshold
+            if SYMBOLIC {
+                if self.s.cells.len() > 2048 || self.big_bytes > 0 {
+                    return None;
+                }
+                self.last = ctrl;
+            } else if self.s.cells.len() >= self.threshold
                 || self.s.packed.len() >= self.threshold
                 || self.big_bytes >= self.byte_target
             {
@@ -1153,6 +2477,9 @@ impl<'a> Machine<'a> {
             match ctrl {
                 Control::Atom(t) => {
                     let t = self.deref(t);
+                    if SYMBOLIC {
+                        self.last = Control::Atom(t);
+                    }
                     let kind = t & KIND;
                     if kind == NUM_TAG || kind == DATA0_TAG {
                         if self.s.args.len() != self.base {
@@ -1165,14 +2492,23 @@ impl<'a> Machine<'a> {
                         continue;
                     }
                     if kind == SYM_TAG {
-                        ctrl = self.dispatch_const(t & ID_MASK)?;
+                        ctrl = self.dispatch_const::<SYMBOLIC>(t & ID_MASK)?;
                         continue;
                     }
                     if t == 0 {
                         return None;
                     }
                     match self.s.cells[t as usize] {
-                        Cell::Wide(_) | Cell::Big(_) | Cell::Saved(_) | Cell::Data(..) => {
+                        Cell::Wide(_)
+                        | Cell::Big(_)
+                        | Cell::Saved(_)
+                        | Cell::Shifted(..)
+                        | Cell::Power(_)
+                        | Cell::Ones(_)
+                        | Cell::Inverted(..)
+                        | Cell::Data(..)
+                        | Cell::Family(..)
+                        | Cell::TypeConst(_) => {
                             if self.s.args.len() != self.base {
                                 return None;
                             }
@@ -1247,12 +2583,64 @@ impl<'a> Machine<'a> {
                             ctrl = Control::Atom(val);
                         }
                         TAG_APP => {
-                            for _ in 0..8 {
-                                let arg = self.make_thunk(node.b(), env)?;
+                            // Binary typeclass wrapper shortcut (`HAdd.hAdd`, `HMul.hMul`, `HMod.hMod`, ...).
+                            if !SYMBOLIC && self.s.args.len() == self.base {
+                                let lh = self.p.expr(node.a());
+                                if lh.tag() == TAG_APP {
+                                    let bin_fn = lh.a();
+                                    if (self.p.uses[bin_fn as usize]
+                                        & (BVAR_MASK | HIGH_USE | OPEN_LEVELS))
+                                        == 0
+                                        && matches!(self.p.expr(bin_fn).tag(), TAG_APP | TAG_CONST)
+                                    {
+                                        if let Some(op) = self.resolve_binary(bin_fn) {
+                                            let right = self.make_thunk::<false>(node.b(), env)?;
+                                            self.s.args.push(right);
+                                            self.push_frame(Need::Left(op));
+                                            ctrl = Control::Code(lh.b(), env);
+                                            continue 'run;
+                                        }
+                                    }
+                                }
+                            }
+                            let steps = if SYMBOLIC { 1 } else { 8 };
+                            for _ in 0..steps {
+                                let arg = self.make_thunk::<SYMBOLIC>(node.b(), env)?;
                                 self.s.args.push(arg);
                                 e = node.a();
                                 node = self.p.expr(e);
                                 if node.tag() != TAG_APP {
+                                    if !SYMBOLIC {
+                                        if node.tag() == TAG_CONST {
+                                            ctrl = self.dispatch_const::<false>(node.a())?;
+                                            continue 'run;
+                                        }
+                                        if node.tag() == TAG_BVAR {
+                                            let mut idx = node.b();
+                                            let mut cur = env;
+                                            while idx > 0 {
+                                                if cur == 0 || (cur & KIND) != 0 {
+                                                    return None;
+                                                }
+                                                let Cell::Slot(_, prev) =
+                                                    self.s.cells[cur as usize]
+                                                else {
+                                                    return None;
+                                                };
+                                                cur = prev;
+                                                idx -= 1;
+                                            }
+                                            if cur == 0 || (cur & KIND) != 0 {
+                                                return None;
+                                            }
+                                            let Cell::Slot(val, _) = self.s.cells[cur as usize]
+                                            else {
+                                                return None;
+                                            };
+                                            ctrl = Control::Atom(val);
+                                            continue 'run;
+                                        }
+                                    }
                                     break;
                                 }
                             }
@@ -1260,7 +2648,8 @@ impl<'a> Machine<'a> {
                         }
                         TAG_LAM => {
                             if self.s.args.len() > self.base {
-                                for _ in 0..8 {
+                                let steps = if SYMBOLIC { 1 } else { 8 };
+                                for _ in 0..steps {
                                     let arg = self.s.args.pop()?;
                                     let body = node.b();
                                     let mask = self.p.uses[body as usize] & BVAR_MASK;
@@ -1278,13 +2667,14 @@ impl<'a> Machine<'a> {
                                     }
                                 }
                                 ctrl = Control::Code(e, env);
+                            } else if SYMBOLIC {
+                                return None;
                             } else {
-                                let lam_env =
-                                    if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
-                                        0
-                                    } else {
-                                        env
-                                    };
+                                let lam_env = if (self.p.uses[node.b() as usize] & BVAR_MASK) < 2 {
+                                    0
+                                } else {
+                                    env
+                                };
                                 let lam = self.alloc(Cell::Lam(node.b(), lam_env))?;
                                 ctrl = Control::Atom(lam);
                             }
@@ -1297,7 +2687,7 @@ impl<'a> Machine<'a> {
                                 self.alloc(Cell::Slot(0, env))?
                             } else {
                                 let (_, val_e) = self.p.lets[node.a() as usize];
-                                let val_t = self.make_thunk(val_e, env)?;
+                                let val_t = self.make_thunk::<SYMBOLIC>(val_e, env)?;
                                 self.alloc(Cell::Slot(val_t, env))?
                             };
                             ctrl = Control::Code(node.b(), next_env);
@@ -1311,17 +2701,33 @@ impl<'a> Machine<'a> {
                             let v = match node.a() {
                                 NAT_INLINE_U32 => self.num(u64::from(node.b()))?,
                                 NAT_TABLE_U64 => self.num(self.p.nat64s[node.b() as usize])?,
-                                NAT_COLD_BIG => self.bigint(self.p.big[node.b() as usize].clone())?,
+                                NAT_COLD_BIG if !SYMBOLIC => {
+                                    self.bigint(self.p.big[node.b() as usize].clone())?
+                                }
                                 _ => return None,
                             };
                             ctrl = Control::Atom(v);
                         }
+                        TAG_STR if !SYMBOLIC => {
+                            let v = self.build_string_literal(node.b())?;
+                            ctrl = Control::Atom(v);
+                        }
                         TAG_SORT | TAG_PI => {
-                            let z = self.num(0)?;
-                            ctrl = Control::Atom(z);
+                            if SYMBOLIC {
+                                return None;
+                            }
+                            ctrl = Control::Atom(0);
                         }
                         TAG_CONST => {
-                            ctrl = self.dispatch_const(node.a())?;
+                            if SYMBOLIC {
+                                let name = node.a();
+                                if name > ID_MASK {
+                                    return None;
+                                }
+                                ctrl = Control::Atom(SYM_TAG | name);
+                            } else {
+                                ctrl = self.dispatch_const::<false>(node.a())?;
+                            }
                         }
                         _ => return None,
                     }
@@ -1330,44 +2736,124 @@ impl<'a> Machine<'a> {
         }
     }
 
-    fn dispatch_const(&mut self, name: Name) -> Option<Control> {
+    fn dispatch_const<const SYMBOLIC: bool>(&mut self, name: Name) -> Option<Control> {
         let ix = *self.p.by_name.get(name as usize)?;
         if ix >= self.limit {
             return None;
         }
+        if SYMBOLIC && ix > self.max_decl_seen {
+            self.max_decl_seen = ix;
+        }
         let d = self.p.decls[ix as usize];
+        let arity = self.s.args.len().checked_sub(self.base)?;
+
+        // Verified prelude shortcuts (strictly disabled during symbolic verification probes!).
+        if !SYMBOLIC {
+            if arity >= 5 && (name == self.active.ite || name == self.active.dite) && name != 0 {
+                let is_dite = name == self.active.dite;
+                let drop_to = self.s.args.len() - 2;
+                self.s.args.truncate(drop_to);
+                let h = self.s.args.pop()?;
+                if is_dite {
+                    let proof = self.alloc(Cell::Proj(1, h))?;
+                    self.s.args.push(proof);
+                }
+                self.push_frame(Need::Branch(is_dite));
+                self.push_frame(Need::Project(0));
+                return Some(Control::Atom(h));
+            }
+            if arity == 2 && name == self.active.list_length && name != 0 {
+                let _alpha = self.s.args.pop()?;
+                let xs = self.s.args.pop()?;
+                self.push_frame(Need::Length(0, 0));
+                return Some(Control::Atom(xs));
+            }
+            if arity >= 3 && name == self.active.list_get && name != 0 {
+                let _alpha = self.s.args.pop()?;
+                let xs = self.s.args.pop()?;
+                let idx_fin = self.s.args.pop()?;
+                self.s.args.push(xs);
+                self.push_frame(Need::GetFin);
+                return Some(Control::Atom(idx_fin));
+            }
+            if arity >= 3 && name == self.active.list_get_opt && name != 0 {
+                let _alpha = self.s.args.pop()?;
+                let xs = self.s.args.pop()?;
+                let idx = self.s.args.pop()?;
+                self.s.args.push(xs);
+                self.push_frame(Need::GetVal(IndexMode::Optional));
+                return Some(Control::Atom(idx));
+            }
+            if arity >= 4 && name == self.active.list_get_bang && name != 0 {
+                let _alpha = self.s.args.pop()?;
+                let inst = self.s.args.pop()?;
+                let xs = self.s.args.pop()?;
+                let idx = self.s.args.pop()?;
+                self.s.args.push(xs);
+                self.push_frame(Need::GetVal(IndexMode::Inhabited(inst)));
+                return Some(Control::Atom(idx));
+            }
+        }
+
         match d.kind {
             DeclKind::Def { rhs, .. } => {
-                if self.s.args.len() >= self.base + 2 {
-                    if let Some(&op) = self.prim.ops.get(&name) {
+                if arity >= 2 {
+                    if let Some(op) = self.prim.nat_op(name) {
+                        if SYMBOLIC {
+                            if arity == 2
+                                && self.s.args == [2, 1]
+                                && self.base == 0
+                                && self.s.frames.is_empty()
+                                && self.update == 0
+                            {
+                                self.found_binop = Some(op);
+                            }
+                            return None;
+                        }
                         let a = self.s.args.pop()?;
                         let b = self.s.args.pop()?;
                         self.s.args.push(b);
                         self.push_frame(Need::Left(op));
                         return Some(Control::Atom(a));
                     }
-                } else if self.s.args.len() == self.base {
-                    if let Some(arc) = self.naturals.get(name) {
-                        let idx = u32::try_from(self.s.saved.len()).ok()?;
-                        self.s.saved.push(arc);
-                        let c = self.alloc(Cell::Saved(idx))?;
-                        return Some(Control::Atom(c));
+                } else if !SYMBOLIC && arity == 0 {
+                    let nat_ret = self.is_syntactic_nat_type(d.ty);
+                    if nat_ret {
+                        if let Some(arc) = self.naturals.get(name) {
+                            let idx = u32::try_from(self.s.saved.len()).ok()?;
+                            self.s.saved.push(arc);
+                            let c = self.alloc(Cell::Saved(idx))?;
+                            return Some(Control::Atom(c));
+                        }
                     }
-                    if !self.short_probe && self.p.lists.get(d.params).is_empty() {
-                        self.push_frame(Need::Observe(name));
+                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
+                        if let Some(&cached) = self.s.closed.get(&rhs) {
+                            return Some(Control::Atom(cached));
+                        }
+                        let t = self.alloc(Cell::Thunk(rhs, 0))?;
+                        if self.s.closed.len() < MAX_CLOSED_CACHE {
+                            self.s.closed.insert(rhs, t);
+                        }
+                        if nat_ret && !self.short_probe && self.p.lists.get(d.params).is_empty() {
+                            self.push_frame(Need::Observe(name));
+                        }
+                        return Some(Control::Atom(t));
                     }
                 }
                 Some(Control::Code(rhs, 0))
             }
             DeclKind::Ctor(ci) => {
-                if name == self.prim.succ && name != 0 && self.s.args.len() > self.base {
+                if name == self.prim.succ && name != 0 && arity >= 1 {
+                    if SYMBOLIC {
+                        return None;
+                    }
                     let a = self.s.args.pop()?;
                     self.push_frame(Need::Succ);
                     return Some(Control::Atom(a));
                 }
                 let ctor = self.p.ctors[ci as usize];
-                let arity = (ctor.params + ctor.fields) as usize;
-                if self.s.args.len() < self.base + arity {
+                let need_arity = (ctor.params + ctor.fields) as usize;
+                if arity < need_arity {
                     return None;
                 }
                 let drop_top = self.s.args.len() - ctor.params as usize;
@@ -1379,7 +2865,7 @@ impl<'a> Machine<'a> {
                     return Some(Control::Atom(DATA0_TAG | name));
                 }
                 let field_start = self.s.args.len() - ctor.fields as usize;
-                let fields = Fields::append(&mut self.s.packed, &self.s.args[field_start..]);
+                let fields = Fields::append(&mut self.s.packed, &self.s.args[field_start..])?;
                 self.s.args.truncate(field_start);
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
@@ -1387,11 +2873,12 @@ impl<'a> Machine<'a> {
             DeclKind::Rec(ri) => {
                 let rec = &self.p.recs[ri as usize];
                 let pos = rec.major();
-                if self.s.args.len() <= self.base + pos {
+                if arity <= pos {
                     return None;
                 }
                 let major_idx = self.s.args.len() - 1 - pos;
-                if rec.k
+                if !SYMBOLIC
+                    && rec.k
                     && rec.rules.len() == 1
                     && rec.rules[0].ctor == self.prim.eq_refl
                     && self.prim.eq_refl != 0
@@ -1410,25 +2897,27 @@ impl<'a> Machine<'a> {
                     self.push_frame(Need::KLeft);
                     return Some(Control::Atom(a));
                 }
-                // Leave `major` in place on `self.s.args`; `Need::Rec` truncates it in O(1).
                 let major = self.s.args[major_idx];
                 self.push_frame(Need::Rec(ri));
                 Some(Control::Atom(major))
             }
             DeclKind::Quot(QuotKind::Ctor) => {
-                if self.s.args.len() < self.base + 3 {
+                if SYMBOLIC || arity < 3 {
                     return None;
                 }
                 let top = self.s.args.len();
                 let val = self.s.args[top - 3];
                 self.s.args.truncate(top - 3);
-                let fields = Fields::append(&mut self.s.packed, &[val]);
+                let fields = Fields::append(&mut self.s.packed, &[val])?;
                 let data = self.alloc(Cell::Data(name, fields))?;
                 Some(Control::Atom(data))
             }
             DeclKind::Quot(qk @ (QuotKind::Lift | QuotKind::Ind)) => {
+                if SYMBOLIC {
+                    return None;
+                }
                 let pos = if qk == QuotKind::Lift { 5 } else { 4 };
-                if self.s.args.len() <= self.base + pos {
+                if arity <= pos {
                     return None;
                 }
                 let top = self.s.args.len();
@@ -1440,29 +2929,52 @@ impl<'a> Machine<'a> {
                 Some(Control::Atom(q))
             }
             DeclKind::Ind(_) => {
-                if self.s.args.len() != self.base {
+                if SYMBOLIC {
                     return None;
                 }
-                let z = self.num(0)?;
-                Some(Control::Atom(z))
+                if arity == 1 && self.has_canonical_nat() && self.p.lists.get(d.params).is_empty() {
+                    let th = self.p.expr(d.ty);
+                    if th.tag() == TAG_PI {
+                        let dh = self.p.expr(th.a());
+                        let ch = self.p.expr(th.b());
+                        if dh.tag() == TAG_CONST
+                            && dh.a() == self.prim.nat
+                            && self.p.lists.get(dh.b()).is_empty()
+                            && ch.tag() == TAG_SORT
+                        {
+                            let arg = self.s.args.pop()?;
+                            let fam = self.alloc(Cell::Family(name, arg))?;
+                            return Some(Control::Atom(fam));
+                        }
+                    }
+                }
+                if arity == 0 && self.p.lists.get(d.params).is_empty() {
+                    let tc = self.alloc(Cell::TypeConst(name))?;
+                    return Some(Control::Atom(tc));
+                }
+                None
             }
-            DeclKind::Axiom
-            | DeclKind::Thm(_)
-            | DeclKind::Opaque(_)
-            | DeclKind::Quot(QuotKind::Type) => None,
+            DeclKind::Thm(rhs) => {
+                if SYMBOLIC {
+                    return None;
+                }
+                Some(Control::Code(rhs, 0))
+            }
+            DeclKind::Axiom | DeclKind::Opaque(_) | DeclKind::Quot(QuotKind::Type) => None,
         }
     }
 
     #[inline(always)]
-    fn make_thunk(&mut self, e: E, env: T) -> Option<T> {
+    fn make_thunk<const SYMBOLIC: bool>(&mut self, e: E, env: T) -> Option<T> {
         let node = self.p.expr(e);
         match node.tag() {
             TAG_NAT => match node.a() {
                 NAT_INLINE_U32 => self.num(u64::from(node.b())),
                 NAT_TABLE_U64 => self.num(self.p.nat64s[node.b() as usize]),
-                NAT_COLD_BIG => self.bigint(self.p.big[node.b() as usize].clone()),
+                NAT_COLD_BIG if !SYMBOLIC => self.bigint(self.p.big[node.b() as usize].clone()),
                 _ => None,
             },
+            TAG_STR if !SYMBOLIC => self.build_string_literal(node.b()),
             TAG_BVAR => {
                 let mut idx = node.b();
                 let mut cur = env;
@@ -1484,7 +2996,7 @@ impl<'a> Machine<'a> {
                 };
                 Some(val)
             }
-            TAG_SORT | TAG_PI => self.num(0),
+            TAG_SORT | TAG_PI => Some(0),
             TAG_CONST => {
                 let name = node.a();
                 if self.is_erased_const(name) {
@@ -1499,16 +3011,19 @@ impl<'a> Machine<'a> {
                 if node.tag() == TAG_APP && self.is_erased_src_expr(e) {
                     return Some(0);
                 }
-                let uses = self.p.uses[e as usize] & BVAR_MASK;
+                let uses = self.p.uses[e as usize] & (BVAR_MASK | HIGH_USE);
                 if uses == 0 {
-                    if let Some(&cached) = self.s.closed.get(&e) {
-                        return Some(cached);
+                    if !SYMBOLIC {
+                        if let Some(&cached) = self.s.closed.get(&e) {
+                            return Some(cached);
+                        }
+                        let t = self.alloc(Cell::Thunk(e, 0))?;
+                        if self.s.closed.len() < MAX_CLOSED_CACHE {
+                            self.s.closed.insert(e, t);
+                        }
+                        return Some(t);
                     }
-                    let t = self.alloc(Cell::Thunk(e, 0))?;
-                    if self.s.closed.len() < MAX_CLOSED_CACHE {
-                        self.s.closed.insert(e, t);
-                    }
-                    return Some(t);
+                    return self.alloc(Cell::Thunk(e, 0));
                 }
                 self.alloc(Cell::Thunk(e, env))
             }
@@ -1516,17 +3031,17 @@ impl<'a> Machine<'a> {
     }
 
     /// Copying garbage collector with uses-mask lexical environment trimming:
-    /// evacuates only live cells reachable from `ctrl`, `args`, `frames`, `update`, and
-    /// (on non-bigint GC) `closed`, dropping dead closures, unused bindings, and dead bigints.
+    /// evacuates only live cells reachable from `ctrl`, `args`, `frames`, `extra_roots`,
+    /// `update`, and (on non-bigint GC) `closed`.
     #[cold]
     fn gc(&mut self, ctrl: Control) -> Option<Control> {
+        self.s.lengths.clear();
+        self.sparse_factors.invalidate();
         let big_gc = self.big_bytes >= self.byte_target;
         let mut old_cells = std::mem::take(&mut self.s.cells);
         let old_packed = std::mem::take(&mut self.s.packed);
         let mut old_bigs = std::mem::take(&mut self.s.bigs);
 
-        // Reuse ping-pong `alt_*` buffers pre-sized to `self.threshold` to avoid
-        // repeated `memmove` Vec doublings and page-fault churn across GCs.
         let mut new_cells = std::mem::take(&mut self.s.alt_cells);
         new_cells.clear();
         if new_cells.capacity() < self.threshold {
@@ -1535,7 +3050,7 @@ impl<'a> Machine<'a> {
         new_cells.push(Cell::Empty);
         let mut new_packed = std::mem::take(&mut self.s.alt_packed);
         new_packed.clear();
-        if new_packed.capacity() < (old_packed.len().max(1024)) {
+        if new_packed.capacity() < old_packed.len().max(1024) {
             new_packed.reserve(old_packed.len().max(1024));
         }
         let mut new_bigs = std::mem::take(&mut self.s.alt_bigs);
@@ -1552,7 +3067,7 @@ impl<'a> Machine<'a> {
         };
 
         let new_ctrl = match ctrl {
-            Control::Atom(t) => Control::Atom(gc.evacuate(t)),
+            Control::Atom(t) => Control::Atom(gc.evacuate(t)?),
             Control::Code(e, env) => {
                 let mask = refined_mask(self.p, &mut self.s.mask_cache, e, 16);
                 let nenv = gc.copy_env(env, mask)?;
@@ -1560,33 +3075,45 @@ impl<'a> Machine<'a> {
             }
         };
         for a in &mut self.s.args {
-            *a = gc.evacuate(*a);
+            *a = gc.evacuate(*a)?;
         }
-        self.update = gc.evacuate(self.update);
+        for r in &mut self.s.extra_roots {
+            *r = gc.evacuate(*r)?;
+        }
+        self.update = gc.evacuate(self.update)?;
         for f in &mut self.s.frames {
-            f.update = gc.evacuate(f.update);
+            f.update = gc.evacuate(f.update)?;
             match &mut f.need {
-                Need::Right(_, lhs) => *lhs = gc.evacuate(*lhs),
-                Need::KRight(lhs) => *lhs = gc.evacuate(*lhs),
+                Need::Right(_, lhs)
+                | Need::FieldLeft(lhs)
+                | Need::KRight(lhs)
+                | Need::Length(lhs, _)
+                | Need::GetVal(IndexMode::Inhabited(lhs))
+                | Need::Index(_, IndexMode::Inhabited(lhs)) => {
+                    *lhs = gc.evacuate(*lhs)?;
+                }
                 Need::Update
                 | Need::Observe(_)
+                | Need::Branch(_)
                 | Need::Succ
                 | Need::Left(_)
                 | Need::Project(_)
                 | Need::Rec(_)
                 | Need::Quot
-                | Need::KLeft => {}
+                | Need::KLeft
+                | Need::GetFin
+                | Need::GetVal(IndexMode::Plain | IndexMode::Optional)
+                | Need::Index(_, IndexMode::Plain | IndexMode::Optional) => {}
             }
         }
         if big_gc {
             self.s.closed.clear();
         } else {
             for t in self.s.closed.values_mut() {
-                *t = gc.evacuate(*t);
+                *t = gc.evacuate(*t)?;
             }
         }
 
-        // Cheney scan over newly copied cells, trimming closure environments by free-bvar masks.
         let mut scan = 1usize;
         while scan < gc.new_cells.len() {
             match gc.new_cells[scan] {
@@ -1602,28 +3129,42 @@ impl<'a> Machine<'a> {
                     gc.new_cells[scan] = Cell::Lam(e, nenv);
                 }
                 Cell::App(f, x) => {
-                    let nf = gc.evacuate(f);
-                    let nx = gc.evacuate(x);
+                    let nf = gc.evacuate(f)?;
+                    let nx = gc.evacuate(x)?;
                     gc.new_cells[scan] = Cell::App(nf, nx);
                 }
                 Cell::Proj(idx, x) => {
-                    let nx = gc.evacuate(x);
+                    let nx = gc.evacuate(x)?;
                     gc.new_cells[scan] = Cell::Proj(idx, nx);
+                }
+                Cell::Shifted(k, off) => {
+                    let nk = gc.evacuate(k)?;
+                    gc.new_cells[scan] = Cell::Shifted(nk, off);
+                }
+                Cell::Inverted(base, w) => {
+                    let nb = gc.evacuate(base)?;
+                    gc.new_cells[scan] = Cell::Inverted(nb, w);
                 }
                 Cell::Data(_, fields) => {
                     let start = fields.start as usize;
                     let end = start + fields.len as usize;
                     for slot_idx in start..end {
                         let old_v = gc.new_packed[slot_idx];
-                        gc.new_packed[slot_idx] = gc.evacuate(old_v);
+                        gc.new_packed[slot_idx] = gc.evacuate(old_v)?;
                     }
                 }
-                // `Cell::Slot` entries are evacuated directly by `gc.copy_env`.
-                Cell::Slot(..)
+                Cell::Family(name, arg) => {
+                    let narg = gc.evacuate(arg)?;
+                    gc.new_cells[scan] = Cell::Family(name, narg);
+                }
+                Cell::TypeConst(_)
+                | Cell::Slot(..)
                 | Cell::Evacuated(..)
                 | Cell::Wide(_)
                 | Cell::Big(_)
                 | Cell::Saved(_)
+                | Cell::Power(_)
+                | Cell::Ones(_)
                 | Cell::Alias(_)
                 | Cell::Moved(_)
                 | Cell::Busy
@@ -1638,7 +3179,6 @@ impl<'a> Machine<'a> {
         self.s.bigs = gc.new_bigs;
         self.big_bytes = gc.new_big_bytes;
 
-        // Return old buffers to ping-pong slots (dropping if oversized from a temporary spike).
         old_cells.clear();
         self.s.alt_cells = if old_cells.capacity() <= (self.threshold * 2).max(2 << 20) {
             old_cells
@@ -1663,8 +3203,6 @@ impl<'a> Machine<'a> {
             return None;
         }
         let used = live_cells.max(self.s.packed.len());
-        // Ramp GC threshold smoothly from 128K -> 1M cells across GCs so normal `.olean`
-        // workers stay within ~2 MiB while heavy compute workloads avoid frequent GC cycles.
         let ramped = self.threshold.saturating_mul(2).min(RAMP_CELL_THRESHOLD);
         self.threshold = (used + used.min(MAX_GC_GROWTH_STEP)).max(ramped);
         self.byte_target = (self.big_bytes * 2).max(64 << 20);
@@ -1673,10 +3211,10 @@ impl<'a> Machine<'a> {
 
     fn extract_scalar(&self, t: T) -> Option<Scalar> {
         let t = self.deref(t);
-        let kind = t & KIND;
-        if kind == NUM_TAG {
-            return Some(Scalar::Small(u64::from(t & ID_MASK)));
+        if let Some(k) = self.as_u64(t) {
+            return Some(Scalar::Small(k));
         }
+        let kind = t & KIND;
         if kind == DATA0_TAG {
             let n = t & ID_MASK;
             if n == 0 {
@@ -1693,36 +3231,1271 @@ impl<'a> Machine<'a> {
             }
             return None;
         }
-        if kind != 0 || t == 0 {
-            return None;
+        let b = self.operand(t)?.into_owned();
+        if let Some(k) = b.to_u64() {
+            Some(Scalar::Small(k))
+        } else {
+            Some(Scalar::Big(b))
         }
-        match self.s.cells[t as usize] {
-            Cell::Wide(k) => Some(Scalar::Small(k)),
-            Cell::Big(_) | Cell::Saved(_) => match self.as_nat_val(t)?.as_ref() {
-                NatVal::Small(k) => Some(Scalar::Small(*k)),
-                NatVal::Big(n) => Some(Scalar::Big(n.clone())),
-            },
-            Cell::Thunk(..)
-            | Cell::Lam(..)
-            | Cell::App(..)
-            | Cell::Proj(..)
-            | Cell::Data(..)
-            | Cell::Slot(..)
-            | Cell::Evacuated(..)
-            | Cell::Alias(_)
-            | Cell::Moved(_)
-            | Cell::Busy
-            | Cell::Empty => None,
+    }
+
+    /// Structural disjointness probe inside one shared GC'd machine.
+    ///
+    /// Returns `DisjointStatus::Disjoint` ONLY when both terms reduce to provably unequal
+    /// concrete `Nat`s, `Bool`s, or distinct constructors of a syntactically non-`Prop`
+    /// inductive (`returns_type(fam.ty) == true`). Never claims disjointness on `0`/erased
+    /// proofs, `Prop` inductives, `Quot.mk`, or lambdas.
+    fn disjoint(&mut self, ta: T, tb: T, max_pairs: usize) -> DisjointStatus {
+        self.s.extra_roots.clear();
+        self.s.extra_roots.push(ta);
+        self.s.extra_roots.push(tb);
+        let mut saw_unknown = false;
+        let mut pairs = 0usize;
+
+        while self.s.extra_roots.len() >= 2 {
+            if pairs >= max_pairs {
+                return DisjointStatus::Unknown;
+            }
+            pairs += 1;
+            let y = self.s.extra_roots.pop().unwrap();
+            let x = self.s.extra_roots.pop().unwrap();
+            let x = self.deref(x);
+            let y = self.deref(y);
+            if x == y {
+                continue;
+            }
+
+            // Keep `y` GC-rooted across `drive(x)`.
+            self.s.extra_roots.push(y);
+            self.base = self.s.args.len();
+            self.update = 0;
+            let Some(vx) = self.drive::<false>(Control::Atom(x)) else {
+                self.s.extra_roots.clear();
+                return DisjointStatus::Unknown;
+            };
+            let y = self.s.extra_roots.pop().unwrap();
+
+            // Keep `vx` GC-rooted across `drive(y)`.
+            self.s.extra_roots.push(vx);
+            self.base = self.s.args.len();
+            self.update = 0;
+            let Some(vy) = self.drive::<false>(Control::Atom(y)) else {
+                self.s.extra_roots.clear();
+                return DisjointStatus::Unknown;
+            };
+            let vx = self.s.extra_roots.pop().unwrap();
+
+            let vx = self.deref(vx);
+            let vy = self.deref(vy);
+            if vx == vy {
+                continue;
+            }
+            if vx == 0 || vy == 0 {
+                saw_unknown = true;
+                continue;
+            }
+
+            // 1. Concrete / symbolic `Nat` comparison.
+            if let Some(eq) = self.nat_eq_opt(vx, vy) {
+                if !eq {
+                    self.s.extra_roots.clear();
+                    return DisjointStatus::Disjoint;
+                }
+                continue;
+            }
+
+            // 2. Concrete `Bool` comparison.
+            if self.prim.yes != 0 && self.prim.no != 0 {
+                let bt = DATA0_TAG | self.prim.yes;
+                let bf = DATA0_TAG | self.prim.no;
+                if (vx == bt || vx == bf) && (vy == bt || vy == bf) {
+                    if vx != vy {
+                        self.s.extra_roots.clear();
+                        return DisjointStatus::Disjoint;
+                    }
+                    continue;
+                }
+            }
+
+            // 3. Constructor comparison on syntactically non-`Prop` inductives (`returns_type`).
+            if let (Some((n1, f1)), Some((n2, f2))) = (self.ctor_head(vx), self.ctor_head(vy)) {
+                if let (Some(c1), Some(c2)) = (self.p.ctor(n1), self.p.ctor(n2)) {
+                    if c1.induct == c2.induct
+                        && self
+                            .p
+                            .get(c1.induct)
+                            .is_some_and(|fam| self.p.returns_type(fam.ty))
+                    {
+                        if n1 != n2 {
+                            self.s.extra_roots.clear();
+                            return DisjointStatus::Disjoint;
+                        }
+                        if f1.len == f2.len {
+                            // `Fields` are stored in reversed stack order (`f[len-1]` is field 0).
+                            // Pushing `i = 0..len` leaves field 0 on top of `extra_roots` so it is
+                            // checked first (e.g., `List.cons.head` before `List.cons.tail`).
+                            let len = f1.len as usize;
+                            let s1 = f1.start as usize;
+                            let s2 = f2.start as usize;
+                            for i in 0..len {
+                                let a_i = self.s.packed[s1 + i];
+                                let b_i = self.s.packed[s2 + i];
+                                if a_i != b_i {
+                                    self.s.extra_roots.push(a_i);
+                                    self.s.extra_roots.push(b_i);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            saw_unknown = true;
+        }
+
+        self.s.extra_roots.clear();
+        if saw_unknown {
+            DisjointStatus::Unknown
+        } else {
+            DisjointStatus::Equal
         }
     }
 }
 
+// ============================================================================
+// Machine-Checked Prelude Shortcut Verifiers (Never Trust Names Alone!)
+// ============================================================================
+
+#[inline]
+fn is_registered(p: &ProgramView<'_>, limit: u32, name: Name) -> Option<u32> {
+    if name == 0 {
+        return None;
+    }
+    let &ix = p.by_name.get(name as usize)?;
+    (ix < limit).then_some(ix)
+}
+
+#[inline]
+fn wk_id(opt: Option<crate::types::NameId>) -> Name {
+    opt.map_or(0, |n| n.0)
+}
+
+fn resolve_active_prims(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> ActivePrims {
+    let mut act = ActivePrims::default();
+    let wk = &p.well_known;
+
+    if ensure_verified_ite(p, prim, naturals, limit, cache) {
+        act.ite = wk_id(wk.ite);
+    }
+    if ensure_verified_dite(p, prim, naturals, limit, cache) {
+        act.dite = wk_id(wk.dite);
+    }
+
+    let list_nil = prim.list_nil;
+    let list_cons = prim.list_cons;
+    let valid_list_ctors = (|| -> Option<()> {
+        let nil_ix = is_registered(p, limit, list_nil)?;
+        let cons_ix = is_registered(p, limit, list_cons)?;
+        let DeclKind::Ctor(nci) = p.decls[nil_ix as usize].kind else {
+            return None;
+        };
+        let DeclKind::Ctor(cci) = p.decls[cons_ix as usize].kind else {
+            return None;
+        };
+        let nc = p.ctors[nci as usize];
+        let cc = p.ctors[cci as usize];
+        if nc.induct != cc.induct
+            || nc.params != 1
+            || nc.fields != 0
+            || cc.params != 1
+            || cc.fields != 2
+        {
+            return None;
+        }
+        Some(())
+    })()
+    .is_some();
+
+    if valid_list_ctors && ensure_verified_list_brec_on(p, prim, naturals, limit, cache) {
+        act.list_nil = list_nil;
+        act.list_cons = list_cons;
+        if ensure_verified_list_length(p, prim, naturals, limit, cache) {
+            act.list_length = wk_id(wk.list_length);
+        }
+        let fin_mk = wk_id(wk.fin_mk);
+        if is_registered(p, limit, fin_mk).is_some()
+            && p.ctor(fin_mk)
+                .is_some_and(|c| c.params == 1 && c.fields == 2)
+            && ensure_verified_list_get(p, prim, naturals, limit, cache, fin_mk)
+        {
+            act.list_get = wk_id(wk.list_get);
+            act.fin_mk = fin_mk;
+        }
+        let opt_none = wk_id(wk.option_none);
+        let opt_some = wk_id(wk.option_some);
+        if is_registered(p, limit, opt_none).is_some()
+            && is_registered(p, limit, opt_some).is_some()
+            && p.ctor(opt_none)
+                .is_some_and(|c| c.params == 1 && c.fields == 0)
+            && p.ctor(opt_some)
+                .is_some_and(|c| c.params == 1 && c.fields == 1)
+            && ensure_verified_list_get_opt(p, prim, naturals, limit, cache, opt_none, opt_some)
+        {
+            act.list_get_opt = wk_id(wk.list_get_opt_internal);
+            act.option_none = opt_none;
+            act.option_some = opt_some;
+        }
+        if ensure_verified_list_get_bang(p, prim, naturals, limit, cache) {
+            act.list_get_bang = wk_id(wk.list_get_bang_internal);
+        }
+    }
+    act
+}
+
+fn check_single_ctor_decidable(p: &ProgramView<'_>, limit: u32) -> Option<(Name, u32)> {
+    let dec_n = wk_id(p.well_known.decidable);
+    let dec_ix = is_registered(p, limit, dec_n)?;
+    let DeclKind::Ind(ii) = p.decls[dec_ix as usize].kind else {
+        return None;
+    };
+    let ind = &p.inds[ii as usize];
+    if ind.params != 1 || ind.indices != 0 || ind.ctors.len() != 1 {
+        return None;
+    }
+    let ctor_n = ind.ctors[0];
+    let ctor_ix = is_registered(p, limit, ctor_n)?;
+    let ctor = p.ctor(ctor_n)?;
+    if ctor.params != 1 || ctor.fields != 2 {
+        return None;
+    }
+    Some((ctor_n, dec_ix.max(ctor_ix)))
+}
+
+#[cold]
+fn ensure_verified_dite(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> bool {
+    if let Some(v) = cache.dite {
+        return v.ok && limit >= v.min_limit;
+    }
+    let dite_n = wk_id(p.well_known.dite);
+    let Some(dite_ix) = is_registered(p, limit, dite_n) else {
+        return false;
+    };
+    if !matches!(p.decls[dite_ix as usize].kind, DeclKind::Def { .. }) {
+        cache.dite = Some(VerifiedEntry {
+            min_limit: dite_ix + 1,
+            ok: false,
+        });
+        return false;
+    }
+    if is_registered(p, limit, prim.yes).is_none() || is_registered(p, limit, prim.no).is_none() {
+        return false;
+    }
+    let Some((dec_ctor, dec_max)) = check_single_ctor_decidable(p, limit) else {
+        cache.dite = Some(VerifiedEntry {
+            min_limit: dite_ix + 1,
+            ok: false,
+        });
+        return false;
+    };
+    let (ok, max_d) = verify_branch_def(p, prim, naturals, limit, dite_n, dec_ctor, true);
+    let min_limit = max_d.max(dec_max).max(dite_ix).saturating_add(1);
+    cache.dite = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+#[cold]
+fn ensure_verified_ite(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> bool {
+    if let Some(v) = cache.ite {
+        return v.ok && limit >= v.min_limit;
+    }
+    let ite_n = wk_id(p.well_known.ite);
+    let Some(ite_ix) = is_registered(p, limit, ite_n) else {
+        return false;
+    };
+    if !matches!(p.decls[ite_ix as usize].kind, DeclKind::Def { .. }) {
+        cache.ite = Some(VerifiedEntry {
+            min_limit: ite_ix + 1,
+            ok: false,
+        });
+        return false;
+    }
+    if is_registered(p, limit, prim.yes).is_none() || is_registered(p, limit, prim.no).is_none() {
+        return false;
+    }
+    let Some((dec_ctor, dec_max)) = check_single_ctor_decidable(p, limit) else {
+        cache.ite = Some(VerifiedEntry {
+            min_limit: ite_ix + 1,
+            ok: false,
+        });
+        return false;
+    };
+    let (ok, max_d) = verify_branch_def(p, prim, naturals, limit, ite_n, dec_ctor, false);
+    let min_limit = max_d.max(dec_max).max(ite_ix).saturating_add(1);
+    cache.ite = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+fn verify_branch_def(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    fn_name: Name,
+    dec_ctor: Name,
+    dependent: bool,
+) -> (bool, u32) {
+    if fn_name > ID_MASK || prim.yes > ID_MASK || prim.no > ID_MASK {
+        return (false, 0);
+    }
+    let fn_sym = SYM_TAG | fn_name;
+    let bt_val = DATA0_TAG | prim.yes;
+    let bf_val = DATA0_TAG | prim.no;
+    let mut max_seen = 0u32;
+
+    for (b_val, expected_branch) in [(bt_val, 1u32), (bf_val, 2u32)] {
+        let mut s = ComputeScratch::default();
+        let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
+        // Reserve 5 opaque distinct cells: 1=t, 2=e, 3=proof, 4=c, 5=alpha.
+        for _ in 0..5 {
+            m.s.cells.push(Cell::Empty);
+        }
+        // `Decidable.intro` fields in reversed stack order: `[field1=proof(3), field0=b_val]`.
+        let Some(dec_val) = m.data(dec_ctor, &[3, b_val]) else {
+            return (false, 0);
+        };
+        // Args in stack order (last arg pushed first): `[e=2, t=1, h=dec_val, c=4, alpha=5]`.
+        m.s.args.extend([2, 1, dec_val, 4, 5]);
+        m.drive::<true>(Control::Atom(fn_sym));
+        max_seen = max_seen.max(m.max_decl_seen);
+        let matches_expected = if dependent {
+            if matches!(m.last, Control::Atom(x) if x == expected_branch)
+                && m.s.frames.is_empty()
+                && m.s.args.len() == 1
+            {
+                let proof_arg = m.deref(m.s.args[0]);
+                if proof_arg == 3 {
+                    true
+                } else if proof_arg == 0 {
+                    verify_dite_proof_proj_ast(p, limit, fn_name, dec_ctor, &mut max_seen)
+                } else {
+                    m.s.args.clear();
+                    m.base = 0;
+                    m.update = 0;
+                    m.drive::<true>(Control::Atom(proof_arg));
+                    max_seen = max_seen.max(m.max_decl_seen);
+                    matches!(m.last, Control::Atom(3))
+                        && m.s.frames.is_empty()
+                        && m.s.args.is_empty()
+                }
+            } else {
+                false
+            }
+        } else {
+            matches!(m.last, Control::Atom(x) if x == expected_branch)
+                && m.s.frames.is_empty()
+                && m.s.args.is_empty()
+        };
+        if !matches_expected {
+            return (false, max_seen);
+        }
+    }
+    (true, max_seen)
+}
+
+fn verify_dite_proof_proj_ast(
+    p: &ProgramView<'_>,
+    limit: u32,
+    dite_name: Name,
+    dec_ctor: Name,
+    max_seen: &mut u32,
+) -> bool {
+    let Some(dec_ind) = p.ctor(dec_ctor).map(|c| c.induct) else {
+        return false;
+    };
+    let Some(dite_ix) = is_registered(p, limit, dite_name) else {
+        return false;
+    };
+    let DeclKind::Def { rhs, .. } = p.decls[dite_ix as usize].kind else {
+        return false;
+    };
+    let mut body = rhs;
+    for _ in 0..5 {
+        let node = p.expr(body);
+        if node.tag() != TAG_LAM {
+            return false;
+        }
+        body = node.b();
+    }
+    let app_h = p.expr(body);
+    if app_h.tag() != TAG_APP {
+        return false;
+    }
+    let proof_e = app_h.b();
+    let ph = p.expr(proof_e);
+    if ph.tag() == TAG_PROJ {
+        let (pn, pidx) = p.projs[ph.a() as usize];
+        let inner = p.expr(ph.b());
+        return pn == dec_ind && pidx == 1 && inner.tag() == TAG_BVAR && inner.b() == 2;
+    }
+    if ph.tag() != TAG_APP {
+        return false;
+    }
+    let last_arg = p.expr(ph.b());
+    if last_arg.tag() != TAG_BVAR || last_arg.b() != 2 {
+        return false;
+    }
+    let mut fn_e = ph.a();
+    let mut n_args = 1usize;
+    while p.expr(fn_e).tag() == TAG_APP {
+        fn_e = p.expr(fn_e).a();
+        n_args += 1;
+    }
+    let ch = p.expr(fn_e);
+    if ch.tag() != TAG_CONST {
+        return false;
+    }
+    let Some(thm_ix) = is_registered(p, limit, ch.a()) else {
+        return false;
+    };
+    *max_seen = (*max_seen).max(thm_ix);
+    let thm_val = match p.decls[thm_ix as usize].kind {
+        DeclKind::Thm(v) | DeclKind::Def { rhs: v, .. } => v,
+        DeclKind::Axiom
+        | DeclKind::Opaque(_)
+        | DeclKind::Quot(_)
+        | DeclKind::Ind(_)
+        | DeclKind::Ctor(_)
+        | DeclKind::Rec(_) => return false,
+    };
+    let mut tbody = thm_val;
+    for _ in 0..n_args {
+        let lh = p.expr(tbody);
+        if lh.tag() != TAG_LAM {
+            return false;
+        }
+        tbody = lh.b();
+    }
+    let proj_h = p.expr(tbody);
+    if proj_h.tag() != TAG_PROJ {
+        return false;
+    }
+    let (pn, pidx) = p.projs[proj_h.a() as usize];
+    let inner = p.expr(proj_h.b());
+    pn == dec_ind && pidx == 1 && inner.tag() == TAG_BVAR && inner.b() == 0
+}
+
+fn unwrap_src_apps(p: &ProgramView<'_>, mut e: E) -> (E, Vec<E>) {
+    let mut sp = Vec::new();
+    while p.expr(e).tag() == TAG_APP {
+        let node = p.expr(e);
+        sp.push(node.b());
+        e = node.a();
+    }
+    sp.reverse();
+    (e, sp)
+}
+
+#[inline]
+fn src_is_bvar(p: &ProgramView<'_>, e: E, idx: u32) -> bool {
+    let node = p.expr(e);
+    node.tag() == TAG_BVAR && node.b() == idx
+}
+
+#[cold]
+fn ensure_verified_list_brec_on(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> bool {
+    if let Some(v) = cache.list_brec_on {
+        return v.ok && limit >= v.min_limit;
+    }
+    let wk = &p.well_known;
+    let brec_n = wk_id(wk.list_brec_on);
+    let rec_n = wk_id(wk.list_rec);
+    let nil_n = prim.list_nil;
+    let cons_n = prim.list_cons;
+    let pprod_mk_n = wk_id(wk.pprod_mk);
+    let punit_u_n = wk_id(wk.punit_unit);
+    let (Some(brec_ix), Some(rec_ix), Some(pprod_ix), Some(punit_ix)) = (
+        is_registered(p, limit, brec_n),
+        is_registered(p, limit, rec_n),
+        is_registered(p, limit, pprod_mk_n),
+        is_registered(p, limit, punit_u_n),
+    ) else {
+        return false;
+    };
+    let mut max_d = brec_ix.max(rec_ix).max(pprod_ix).max(punit_ix);
+    let ok = (|| -> Option<bool> {
+        let DeclKind::Def { rhs: brec_val, .. } = p.decls[brec_ix as usize].kind else {
+            return Some(false);
+        };
+        let DeclKind::Rec(ri) = p.decls[rec_ix as usize].kind else {
+            return Some(false);
+        };
+        let rec = &p.recs[ri as usize];
+        if rec.k
+            || rec.params != 1
+            || rec.motives != 1
+            || rec.minors != 2
+            || rec.indices != 0
+            || rec.rules.len() != 2
+        {
+            return Some(false);
+        }
+        let pprod_ctor = p.ctor(pprod_mk_n)?;
+        if pprod_ctor.params != 2 || pprod_ctor.fields != 2 {
+            return Some(false);
+        }
+        let punit_ctor = p.ctor(punit_u_n)?;
+        if punit_ctor.params != 0 || punit_ctor.fields != 0 {
+            return Some(false);
+        }
+
+        // Peel 4 leading lambdas `(α=#3, motive=#2, t=#1, F=#0)` of `List.brecOn`.
+        let mut body = brec_val;
+        for _ in 0..4 {
+            let h = p.expr(body);
+            if h.tag() != TAG_LAM {
+                return Some(false);
+            }
+            body = h.b();
+        }
+        let ph = p.expr(body);
+        if ph.tag() != TAG_PROJ {
+            return Some(false);
+        }
+        let (pn, pidx) = p.projs[ph.a() as usize];
+        if pidx != 0 || pn != pprod_ctor.induct {
+            return Some(false);
+        }
+        let (mut cur, mut spine) = unwrap_src_apps(p, ph.b());
+        let mut head = p.expr(cur);
+        if head.tag() == TAG_CONST && head.a() != rec_n && spine.len() == 4 {
+            if !src_is_bvar(p, spine[0], 3)
+                || !src_is_bvar(p, spine[1], 2)
+                || !src_is_bvar(p, spine[2], 1)
+                || !src_is_bvar(p, spine[3], 0)
+            {
+                return Some(false);
+            }
+            let go_ix = is_registered(p, limit, head.a())?;
+            max_d = max_d.max(go_ix);
+            let DeclKind::Def { rhs: go_val, .. } = p.decls[go_ix as usize].kind else {
+                return Some(false);
+            };
+            let mut go_body = go_val;
+            for _ in 0..4 {
+                let h = p.expr(go_body);
+                if h.tag() != TAG_LAM {
+                    return Some(false);
+                }
+                go_body = h.b();
+            }
+            let (nc, ns) = unwrap_src_apps(p, go_body);
+            cur = nc;
+            spine = ns;
+            head = p.expr(cur);
+        }
+        if head.tag() != TAG_CONST || head.a() != rec_n || spine.len() != 5 {
+            return Some(false);
+        }
+        if !src_is_bvar(p, spine[0], 3) || !src_is_bvar(p, spine[4], 1) {
+            return Some(false);
+        }
+        if brec_n > ID_MASK {
+            return Some(false);
+        }
+        let brec_sym = SYM_TAG | brec_n;
+
+        // Probe 1: `List.brecOn α m (List.nil α) F` -> `F (List.nil α) PUnit.unit`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
+            for _ in 0..3 {
+                m.s.cells.push(Cell::Empty); // 1=F, 2=m, 3=alpha
+            }
+            let nil_val = m.data(nil_n, &[])?;
+            m.s.args.extend([1, nil_val, 2, 3]);
+            m.drive::<true>(Control::Atom(brec_sym));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
+            {
+                return Some(false);
+            }
+            let below_arg = m.deref(m.s.args[0]);
+            let nil_arg = m.deref(m.s.args[1]);
+            m.s.args.clear();
+            m.base = 0;
+            m.update = 0;
+            m.drive::<true>(Control::Atom(nil_arg));
+            max_d = max_d.max(m.max_decl_seen);
+            let Control::Atom(nil_forced) = m.last else {
+                return Some(false);
+            };
+            if m.ctor_head(nil_forced).map(|(n, _)| n) != Some(nil_n) {
+                return Some(false);
+            }
+            m.s.args.clear();
+            m.base = 0;
+            m.update = 0;
+            m.drive::<true>(Control::Atom(below_arg));
+            max_d = max_d.max(m.max_decl_seen);
+            let Control::Atom(unit_forced) = m.last else {
+                return Some(false);
+            };
+            if m.ctor_head(unit_forced).map(|(n, _)| n) != Some(punit_u_n) {
+                return Some(false);
+            }
+        }
+
+        // Probe 2: `minor_cons` (`spine[3]`) on `(h=5, tl=6, ih=7)`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
+            for _ in 0..7 {
+                m.s.cells.push(Cell::Empty); // 1=F, 2=m, 3=alpha, 4=t, 5=h, 6=tl, 7=ih
+            }
+            let mut env_c = 0u32;
+            for v in [3u32, 2, 4, 1] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            m.push_frame(Need::Project(0));
+            m.s.args.extend([7, 6, 5]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
+            {
+                return Some(false);
+            }
+            let below_arg = m.deref(m.s.args[0]);
+            let cons_arg = m.deref(m.s.args[1]);
+            m.s.args.clear();
+            m.drive::<true>(Control::Atom(cons_arg));
+            let Control::Atom(cons_val) = m.last else {
+                return Some(false);
+            };
+            let (cn, cspan) = m.ctor_head(cons_val)?;
+            let slice = cspan.slice(&m.s.packed);
+            if cn != cons_n || slice.len() != 2 || m.deref(slice[0]) != 6 || m.deref(slice[1]) != 5
+            {
+                return Some(false);
+            }
+            if below_arg != 7 {
+                m.s.args.clear();
+                m.push_frame(Need::Project(0));
+                m.drive::<true>(Control::Atom(below_arg));
+                if !matches!(m.last, Control::Atom(7))
+                    || m.s.frames.len() != 1
+                    || !matches!(m.s.frames[0].need, Need::Project(0))
+                {
+                    return Some(false);
+                }
+            }
+        }
+        Some(true)
+    })()
+    .unwrap_or(false);
+
+    let min_limit = max_d.saturating_add(1);
+    cache.list_brec_on = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+#[cold]
+fn ensure_verified_list_length(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> bool {
+    if let Some(v) = cache.list_length {
+        return v.ok && limit >= v.min_limit;
+    }
+    let wk = &p.well_known;
+    let len_n = wk_id(wk.list_length);
+    let brec_n = wk_id(wk.list_brec_on);
+    let nil_n = prim.list_nil;
+    let cons_n = prim.list_cons;
+    let pprod_mk_n = wk_id(wk.pprod_mk);
+    let punit_u_n = wk_id(wk.punit_unit);
+    let Some(len_ix) = is_registered(p, limit, len_n) else {
+        return false;
+    };
+    let mut max_d = len_ix;
+    let ok = (|| -> Option<bool> {
+        let DeclKind::Def { rhs, .. } = p.decls[len_ix as usize].kind else {
+            return Some(false);
+        };
+        let mut body = rhs;
+        for _ in 0..2 {
+            let h = p.expr(body);
+            if h.tag() != TAG_LAM {
+                return Some(false);
+            }
+            body = h.b();
+        }
+        let (cur, spine) = unwrap_src_apps(p, body);
+        let head = p.expr(cur);
+        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 4 {
+            return Some(false);
+        }
+        if !src_is_bvar(p, spine[0], 1) || !src_is_bvar(p, spine[2], 0) {
+            return Some(false);
+        }
+        let u = p.uses[spine[3] as usize];
+        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 1)) != 0 {
+            return Some(false);
+        }
+
+        // Probe 1: `step` on `(nil, PUnit.unit)` -> `0`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
+            m.s.cells.push(Cell::Empty); // 1=alpha
+            m.s.cells.push(Cell::Empty); // 2=dummy_xs
+            let mut env_c = 0u32;
+            env_c = m.alloc(Cell::Slot(1, env_c))?;
+            env_c = m.alloc(Cell::Slot(2, env_c))?;
+            let nil_val = m.data(nil_n, &[])?;
+            let unit_val = m.data(punit_u_n, &[])?;
+            m.s.args.extend([unit_val, nil_val]);
+            let res = m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if res.and_then(|v| m.as_u64(v)) != Some(0) {
+                return Some(false);
+            }
+        }
+
+        // Probe 2: `step` on `(cons h tl, PProd.mk ih rest)` -> `Nat.succ ih` or `Nat.add ih 1` / `1 + ih`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..6 {
+                m.s.cells.push(Cell::Empty); // 1=alpha, 2=dummy, 3=h, 4=tl, 5=ih, 6=rest
+            }
+            let mut env_c = 0u32;
+            env_c = m.alloc(Cell::Slot(1, env_c))?;
+            env_c = m.alloc(Cell::Slot(2, env_c))?;
+            let cons_val = m.data(cons_n, &[4, 3])?;
+            let below_val = m.data(pprod_mk_n, &[6, 5])?;
+            m.s.args.extend([below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !m.s.frames.is_empty() || m.base != 0 || m.update != 0 {
+                return Some(false);
+            }
+            let head_name = match m.last {
+                Control::Atom(t) if (t & KIND) == SYM_TAG => t & ID_MASK,
+                Control::Atom(_) | Control::Code(..) => return Some(false),
+            };
+            let is_ih_cell = |m: &mut Machine<'_>, cell: T| -> bool {
+                m.s.frames.clear();
+                m.s.args.clear();
+                m.base = 0;
+                m.update = 0;
+                m.drive::<true>(Control::Atom(cell));
+                matches!(m.last, Control::Atom(5)) && m.s.frames.is_empty() && m.s.args.is_empty()
+            };
+            let is_one_cell = |m: &mut Machine<'_>, cell: T| -> bool {
+                m.s.frames.clear();
+                m.s.args.clear();
+                m.base = 0;
+                m.update = 0;
+                m.drive::<true>(Control::Atom(cell))
+                    .and_then(|v| m.as_u64(v))
+                    == Some(1)
+            };
+            let step_ok = if head_name == prim.succ && prim.succ != 0 && m.s.args.len() == 1 {
+                let a0 = m.s.args[0];
+                let ok_ih = is_ih_cell(&mut m, a0);
+                max_d = max_d.max(m.max_decl_seen);
+                ok_ih
+            } else if prim.nat_op(head_name) == Some(NatOp::Add) && m.s.args.len() == 2 {
+                let a0 = m.s.args[1]; // lhs
+                let a1 = m.s.args[0]; // rhs
+                let ok1 = is_ih_cell(&mut m, a0) && is_one_cell(&mut m, a1);
+                let ok2 = !ok1 && is_one_cell(&mut m, a0) && is_ih_cell(&mut m, a1);
+                max_d = max_d.max(m.max_decl_seen);
+                ok1 || ok2
+            } else {
+                false
+            };
+            if !step_ok {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })()
+    .unwrap_or(false);
+
+    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
+    let min_limit = max_d.saturating_add(1).max(brec_min);
+    cache.list_length = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+#[cold]
+fn ensure_verified_list_get(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+    fin_n: Name,
+) -> bool {
+    if let Some(v) = cache.list_get {
+        return v.ok && limit >= v.min_limit;
+    }
+    let wk = &p.well_known;
+    let get_n = wk_id(wk.list_get);
+    let brec_n = wk_id(wk.list_brec_on);
+    let cons_n = prim.list_cons;
+    let pprod_mk_n = wk_id(wk.pprod_mk);
+    let succ_n = prim.succ;
+    let Some(get_ix) = is_registered(p, limit, get_n) else {
+        return false;
+    };
+    if succ_n == 0 {
+        return false;
+    }
+    let mut max_d = get_ix;
+    let ok = (|| -> Option<bool> {
+        let DeclKind::Def { rhs, .. } = p.decls[get_ix as usize].kind else {
+            return Some(false);
+        };
+        let mut body = rhs;
+        for _ in 0..3 {
+            let h = p.expr(body);
+            if h.tag() != TAG_LAM {
+                return Some(false);
+            }
+            body = h.b();
+        }
+        let (cur, spine) = unwrap_src_apps(p, body);
+        let head = p.expr(cur);
+        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
+            return Some(false);
+        }
+        if !src_is_bvar(p, spine[0], 2)
+            || !src_is_bvar(p, spine[2], 1)
+            || !src_is_bvar(p, spine[4], 0)
+        {
+            return Some(false);
+        }
+        let u = p.uses[spine[3] as usize];
+        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 2)) != 0 {
+            return Some(false);
+        }
+
+        // Probe 1: `(cons h tl, PProd.mk ih rest, Fin.mk 0 p)` -> `h`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..8 {
+                m.s.cells.push(Cell::Empty); // 1=alpha, 2=d1, 3=d0, 4=h, 5=tl, 6=ih, 7=rest, 8=p
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[5, 4])?;
+            let below_val = m.data(pprod_mk_n, &[7, 6])?;
+            let fin0 = m.data(fin_n, &[8, NUM_TAG])?;
+            m.s.args.extend([fin0, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(4)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
+            {
+                return Some(false);
+            }
+        }
+
+        // Probe 2: `(cons h tl, PProd.mk ih rest, Fin.mk (Nat.succ k) p)` -> `ih (Fin.mk k _)`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..9 {
+                m.s.cells.push(Cell::Empty); // 1..8 + 9=k
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[5, 4])?;
+            let below_val = m.data(pprod_mk_n, &[7, 6])?;
+            let succ_k = m.data(succ_n, &[9])?;
+            let fin_sk = m.data(fin_n, &[8, succ_k])?;
+            m.s.args.extend([fin_sk, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(6)) || !m.s.frames.is_empty() || m.s.args.len() != 1
+            {
+                return Some(false);
+            }
+            let next_fin = m.s.args[0];
+            m.s.args.clear();
+            m.base = 0;
+            m.update = 0;
+            m.push_frame(Need::Project(0));
+            m.drive::<true>(Control::Atom(next_fin));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(9)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })()
+    .unwrap_or(false);
+
+    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
+    let min_limit = max_d.saturating_add(1).max(brec_min);
+    cache.list_get = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+#[cold]
+fn ensure_verified_list_get_opt(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+    none_n: Name,
+    some_n: Name,
+) -> bool {
+    if let Some(v) = cache.list_get_opt {
+        return v.ok && limit >= v.min_limit;
+    }
+    let wk = &p.well_known;
+    let opt_n = wk_id(wk.list_get_opt_internal);
+    let brec_n = wk_id(wk.list_brec_on);
+    let nil_n = prim.list_nil;
+    let cons_n = prim.list_cons;
+    let pprod_mk_n = wk_id(wk.pprod_mk);
+    let punit_u_n = wk_id(wk.punit_unit);
+    let succ_n = prim.succ;
+    let Some(opt_ix) = is_registered(p, limit, opt_n) else {
+        return false;
+    };
+    if succ_n == 0 {
+        return false;
+    }
+    let mut max_d = opt_ix;
+    let ok = (|| -> Option<bool> {
+        let DeclKind::Def { rhs, .. } = p.decls[opt_ix as usize].kind else {
+            return Some(false);
+        };
+        let mut body = rhs;
+        for _ in 0..3 {
+            let h = p.expr(body);
+            if h.tag() != TAG_LAM {
+                return Some(false);
+            }
+            body = h.b();
+        }
+        let (cur, spine) = unwrap_src_apps(p, body);
+        let head = p.expr(cur);
+        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
+            return Some(false);
+        }
+        if !src_is_bvar(p, spine[0], 2)
+            || !src_is_bvar(p, spine[2], 1)
+            || !src_is_bvar(p, spine[4], 0)
+        {
+            return Some(false);
+        }
+        let u = p.uses[spine[3] as usize];
+        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 2)) != 0 {
+            return Some(false);
+        }
+
+        // Probe 1: `(nil, PUnit.unit, 0/succ k)` -> `Option.none`.
+        for idx_is_succ in [false, true] {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..4 {
+                m.s.cells.push(Cell::Empty); // 1=alpha, 2=d1, 3=d0, 4=k
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let nil_val = m.data(nil_n, &[])?;
+            let unit_val = m.data(punit_u_n, &[])?;
+            let idx_val = if idx_is_succ {
+                m.data(succ_n, &[4])?
+            } else {
+                NUM_TAG
+            };
+            m.s.args.extend([idx_val, unit_val, nil_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            let Control::Atom(res_v) = m.last else {
+                return Some(false);
+            };
+            if m.ctor_head(res_v).map(|(n, _)| n) != Some(none_n) || !m.s.frames.is_empty() {
+                return Some(false);
+            }
+        }
+
+        // Probe 2: `(cons h tl, PProd.mk ih rest, 0)` -> `Option.some h`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..7 {
+                m.s.cells.push(Cell::Empty); // 1=alpha,2=d1,3=d0,4=h,5=tl,6=ih,7=rest
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[5, 4])?;
+            let below_val = m.data(pprod_mk_n, &[7, 6])?;
+            m.s.args.extend([NUM_TAG, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            let Control::Atom(res_v) = m.last else {
+                return Some(false);
+            };
+            let (sn, span) = m.ctor_head(res_v)?;
+            let slice = span.slice(&m.s.packed);
+            if sn != some_n || slice.len() != 1 || m.deref(slice[0]) != 4 {
+                return Some(false);
+            }
+        }
+
+        // Probe 3: `(cons h tl, PProd.mk ih rest, Nat.succ k)` -> `ih k`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..8 {
+                m.s.cells.push(Cell::Empty); // 1..7 + 8=k
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[5, 4])?;
+            let below_val = m.data(pprod_mk_n, &[7, 6])?;
+            let succ_k = m.data(succ_n, &[8])?;
+            m.s.args.extend([succ_k, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(6))
+                || !m.s.frames.is_empty()
+                || m.s.args.len() != 1
+                || m.deref(m.s.args[0]) != 8
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })()
+    .unwrap_or(false);
+
+    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
+    let min_limit = max_d.saturating_add(1).max(brec_min);
+    cache.list_get_opt = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+#[cold]
+fn ensure_verified_list_get_bang(
+    p: &ProgramView<'_>,
+    prim: &Primitives,
+    naturals: &SharedNaturals,
+    limit: u32,
+    cache: &mut VerifiedPrims,
+) -> bool {
+    if let Some(v) = cache.list_get_bang {
+        return v.ok && limit >= v.min_limit;
+    }
+    let wk = &p.well_known;
+    let bang_n = wk_id(wk.list_get_bang_internal);
+    let brec_n = wk_id(wk.list_brec_on);
+    let nil_n = prim.list_nil;
+    let cons_n = prim.list_cons;
+    let pprod_mk_n = wk_id(wk.pprod_mk);
+    let punit_u_n = wk_id(wk.punit_unit);
+    let succ_n = prim.succ;
+    let Some(bang_ix) = is_registered(p, limit, bang_n) else {
+        return false;
+    };
+    if succ_n == 0 {
+        return false;
+    }
+    let mut max_d = bang_ix;
+    let ok = (|| -> Option<bool> {
+        let DeclKind::Def { rhs, .. } = p.decls[bang_ix as usize].kind else {
+            return Some(false);
+        };
+        let mut body = rhs;
+        for _ in 0..4 {
+            let h = p.expr(body);
+            if h.tag() != TAG_LAM {
+                return Some(false);
+            }
+            body = h.b();
+        }
+        let (cur, spine) = unwrap_src_apps(p, body);
+        let head = p.expr(cur);
+        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
+            return Some(false);
+        }
+        if !src_is_bvar(p, spine[0], 3)
+            || !src_is_bvar(p, spine[2], 1)
+            || !src_is_bvar(p, spine[4], 0)
+        {
+            return Some(false);
+        }
+        let u = p.uses[spine[3] as usize];
+        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !((1u16 << 2) | (1u16 << 3))) != 0 {
+            return Some(false);
+        }
+
+        // Probe 1: `(nil, PUnit.unit, 0/succ k)` -> `Proj(0)` on `inst` (cell 2).
+        for idx_is_succ in [false, true] {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..5 {
+                m.s.cells.push(Cell::Empty); // 1=alpha, 2=inst, 3=d1, 4=d0, 5=k
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3, 4] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let nil_val = m.data(nil_n, &[])?;
+            let unit_val = m.data(punit_u_n, &[])?;
+            let idx_val = if idx_is_succ {
+                m.data(succ_n, &[5])?
+            } else {
+                NUM_TAG
+            };
+            m.s.args.extend([idx_val, unit_val, nil_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(2))
+                || m.s.frames.len() != 1
+                || !matches!(m.s.frames[0].need, Need::Project(0))
+                || !m.s.args.is_empty()
+            {
+                return Some(false);
+            }
+        }
+
+        // Probe 2: `(cons h tl, PProd.mk ih rest, 0)` -> `h`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..8 {
+                m.s.cells.push(Cell::Empty); // 1=alpha,2=inst,3=d1,4=d0,5=h,6=tl,7=ih,8=rest
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3, 4] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[6, 5])?;
+            let below_val = m.data(pprod_mk_n, &[8, 7])?;
+            m.s.args.extend([NUM_TAG, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(5)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
+            {
+                return Some(false);
+            }
+        }
+
+        // Probe 3: `(cons h tl, PProd.mk ih rest, Nat.succ k)` -> `ih k`.
+        {
+            let mut s = ComputeScratch::default();
+            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
+            for _ in 0..9 {
+                m.s.cells.push(Cell::Empty); // 1..8 + 9=k
+            }
+            let mut env_c = 0u32;
+            for v in [1u32, 2, 3, 4] {
+                env_c = m.alloc(Cell::Slot(v, env_c))?;
+            }
+            let cons_val = m.data(cons_n, &[6, 5])?;
+            let below_val = m.data(pprod_mk_n, &[8, 7])?;
+            let succ_k = m.data(succ_n, &[9])?;
+            m.s.args.extend([succ_k, below_val, cons_val]);
+            m.drive::<true>(Control::Code(spine[3], env_c));
+            max_d = max_d.max(m.max_decl_seen);
+            if !matches!(m.last, Control::Atom(7))
+                || !m.s.frames.is_empty()
+                || m.s.args.len() != 1
+                || m.deref(m.s.args[0]) != 9
+            {
+                return Some(false);
+            }
+        }
+        Some(true)
+    })()
+    .unwrap_or(false);
+
+    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
+    let min_limit = max_d.saturating_add(1).max(brec_min);
+    cache.list_get_bang = Some(VerifiedEntry { min_limit, ok });
+    ok && limit >= min_limit
+}
+
+// ============================================================================
+// Check Entry Points (`compute` & `separated`)
+// ============================================================================
+
 impl Check<'_> {
+    #[inline]
+    fn has_canonical_string_for_compute(&mut self) -> bool {
+        if self.limit > self.string_valid_after {
+            return true;
+        }
+        let s = self.prim.string;
+        if s == 0 {
+            return false;
+        }
+        let Some(&ix) = self.p.by_name.get(s as usize) else {
+            return false;
+        };
+        if ix >= self.limit {
+            return false;
+        }
+        self.validate_string().is_ok()
+    }
+
     /// Attempt to evaluate a closed (or short-probed numeric) `Val` to a concrete
     /// scalar (`Nat` literal or `Bool` constructor). Returns `Ok(None)` if stuck or unsupported.
     pub(crate) fn compute(&mut self, root: V) -> R<Option<V>> {
+        if self.transparency != crate::TransparencyMode::All {
+            return Ok(None);
+        }
         let short_probe = self.top(root) != 0;
-        let mut scratch = std::mem::take(&mut self.compute);
+        let string_canonical = self.has_canonical_string_for_compute();
+        let mut scratch = self.compute.take().unwrap_or_default();
         let scalar_opt = {
             let mut machine = Machine::new(
                 self.p,
@@ -1732,13 +4505,14 @@ impl Check<'_> {
                 &mut scratch,
                 short_probe,
             );
+            machine.string_canonical = string_canonical;
             machine
-                .translate_val(self, root)
-                .and_then(|entry| machine.drive(Control::Atom(entry)))
+                .translate_val(self, root, None)
+                .and_then(|entry| machine.drive::<false>(Control::Atom(entry)))
                 .and_then(|final_t| machine.extract_scalar(final_t))
         };
         scratch.reset_and_shrink();
-        self.compute = scratch;
+        self.compute = Some(scratch);
 
         let Some(scalar) = scalar_opt else {
             return Ok(None);
@@ -1754,65 +4528,237 @@ impl Check<'_> {
         Ok(Some(v))
     }
 
-    /// Fast structure separator: checks if two closed non-recursive structure terms
-    /// provably differ on a scalar field without expanding both full structures in `Heap`.
+    /// Collect all distinct `Val::Local`s reachable anywhere in `(a, b)`.
+    /// Returns `Some(locals)` (`(local_v, is_bool)`) ONLY if EVERY reachable `Val::Local`
+    /// has closed registered type `Nat` or `Bool` (zero dependent hypotheses, <= 8 locals,
+    /// <= 4096 DAG nodes). Otherwise returns `None`.
+    fn collect_closed_scalar_locals(&self, a: V, b: V) -> Option<Vec<(V, bool)>> {
+        let nat_ok = is_registered(self.p, self.limit, self.prim.nat).is_some()
+            && is_registered(self.p, self.limit, self.prim.zero).is_some()
+            && is_registered(self.p, self.limit, self.prim.succ).is_some()
+            && self.p.ind(self.prim.nat).is_some();
+        let bool_ok = is_registered(self.p, self.limit, self.prim.bool_ty).is_some()
+            && is_registered(self.p, self.limit, self.prim.yes).is_some()
+            && is_registered(self.p, self.limit, self.prim.no).is_some()
+            && self.p.ind(self.prim.bool_ty).is_some();
+
+        let mut seen: Set<V> = Set::default();
+        let mut todo: Vec<V> = vec![a, b];
+        let mut locals: Vec<(V, bool)> = Vec::new();
+
+        while let Some(v) = todo.pop() {
+            if !seen.insert(v) {
+                continue;
+            }
+            if seen.len() > 4_096 {
+                return None;
+            }
+            match self.node(v) {
+                Val::Local(_, ty) => {
+                    let is_bool = match self.node(ty) {
+                        Val::Const(n, 0) if nat_ok && n == self.prim.nat => false,
+                        Val::Const(n, 0) if bool_ok && n == self.prim.bool_ty => true,
+                        Val::Sort(_)
+                        | Val::Local(..)
+                        | Val::Const(..)
+                        | Val::App(..)
+                        | Val::Pi(..)
+                        | Val::Lam(..)
+                        | Val::Let(..)
+                        | Val::Proj(..)
+                        | Val::Small(_)
+                        | Val::Big(_)
+                        | Val::Str(_) => return None,
+                    };
+                    if !locals.iter().any(|&(lv, _)| lv == v) {
+                        if locals.len() >= 8 {
+                            return None;
+                        }
+                        locals.push((v, is_bool));
+                    }
+                }
+                Val::App(f, ..) => {
+                    todo.push(f);
+                    todo.extend_from_slice(self.slice(v));
+                }
+                Val::Proj(_, _, x) => todo.push(x),
+                Val::Let(d, x, body) => {
+                    todo.push(d);
+                    todo.push(x);
+                    todo.push(body);
+                }
+                Val::Lam(d, s) | Val::Pi(d, s) => {
+                    if (s.0 & ABS) != 0 {
+                        return None;
+                    }
+                    todo.push(d);
+                    let mut env = s.1;
+                    while self.h.env[env as usize].slot != 0 {
+                        let row = self.h.env[env as usize];
+                        if row.slot != 1 {
+                            todo.push(row.slot);
+                        }
+                        env = row.parent();
+                    }
+                }
+                Val::Str(_) | Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) => {}
+            }
+        }
+        Some(locals)
+    }
+
+    /// Sound structural & scalar-substitution separator in one shared GC'd machine.
+    ///
+    /// Returns `true` ONLY when `a` and `b` are mathematically guaranteed NOT definitionally
+    /// equal in Lean 4:
+    /// - For closed terms (`top(a) == 0 && top(b) == 0`): evaluates both in one shared machine
+    ///   (sharing all closed subterms/definitions) and recursively compares `Nat`, `Bool`, and
+    ///   non-`Prop` (`returns_type == true`) constructors until finding a witness mismatch.
+    /// - For open terms whose EVERY free `Val::Local` has closed type `Nat` or `Bool`:
+    ///   tests up to 2 concrete closed substitutions (small distinct values, then high-bit
+    ///   symbolic `Power(65536 + i)` if Probe 1 evaluates equal), sound by CIC substitution
+    ///   congruence.
     pub(crate) fn separated(&mut self, a: V, b: V) -> bool {
-        let Ok(t) = self.known_type(a) else {
-            return false;
-        };
-        let Val::Const(ind, _) = self.node(self.head(t)) else {
-            return false;
-        };
-        let Some((_, nfields)) = self.structure(ind) else {
-            return false;
-        };
-        if nfields == 0 || nfields > 16 {
+        if self.transparency != crate::TransparencyMode::All {
             return false;
         }
-        let mut scratch = std::mem::take(&mut self.compute);
-        let mut diff = false;
-        for i in 0..nfields {
-            let pa = self.v(Val::Proj(ind, i, a));
-            let pb = self.v(Val::Proj(ind, i, b));
+        let is_closed = self.top(a) == 0 && self.top(b) == 0;
+        let string_canonical = self.has_canonical_string_for_compute();
+        let mut scratch = self.compute.take().unwrap_or_default();
+        let separated = if is_closed {
             let mut m = Machine::new(
                 self.p,
                 &self.prim,
                 self.naturals,
                 self.limit,
                 &mut scratch,
-                true,
+                false,
             );
-            let (Some(ta), Some(tb)) = (m.translate_val(self, pa), m.translate_val(self, pb))
-            else {
-                continue;
-            };
-            let Some(ra) = m.drive(Control::Atom(ta)) else {
-                continue;
-            };
-            let Some(sa) = m.extract_scalar(ra) else {
-                continue;
-            };
-            m.fuel = 4096;
-            let Some(rb) = m.drive(Control::Atom(tb)) else {
-                continue;
-            };
-            let Some(sb) = m.extract_scalar(rb) else {
-                continue;
-            };
-            let same = match (sa, sb) {
-                (Scalar::Small(x), Scalar::Small(y)) => x == y,
-                (Scalar::Big(x), Scalar::Big(y)) => x == y,
-                (Scalar::Bool(x), Scalar::Bool(y)) => x == y,
-                _ => continue,
-            };
-            if !same {
-                diff = true;
-                break;
+            m.string_canonical = string_canonical;
+            m.fuel = 12_000_000;
+            if let (Some(ta), Some(tb)) = (
+                m.translate_val(self, a, None),
+                m.translate_val(self, b, None),
+            ) {
+                m.disjoint(ta, tb, 8_192) == DisjointStatus::Disjoint
+            } else {
+                false
             }
-        }
+        } else if let Some(locals) = self.collect_closed_scalar_locals(a, b) {
+            if locals.is_empty() {
+                false
+            } else {
+                // Probe 1: small distinct closed values (`Nat`: 0, 1, 2, ...; `Bool`: false, true, ...).
+                let status1 = {
+                    let mut m = Machine::new(
+                        self.p,
+                        &self.prim,
+                        self.naturals,
+                        self.limit,
+                        &mut scratch,
+                        false,
+                    );
+                    m.string_canonical = string_canonical;
+                    m.fuel = 30_000_000;
+                    let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
+                    let mut nat_idx = 0u64;
+                    let mut bool_idx = 0usize;
+                    let mut ok = true;
+                    for &(lv, is_bool) in &locals {
+                        let tv = if is_bool {
+                            let val = (bool_idx & 1) != 0;
+                            bool_idx += 1;
+                            m.boolean(val)
+                        } else {
+                            let val = nat_idx;
+                            nat_idx += 1;
+                            m.num(val)
+                        };
+                        if let Some(t) = tv {
+                            subst.push((lv, t));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let (Some(ta), Some(tb)) = (
+                            m.translate_val(self, a, Some(&subst)),
+                            m.translate_val(self, b, Some(&subst)),
+                        ) {
+                            m.disjoint(ta, tb, 4_096)
+                        } else {
+                            DisjointStatus::Unknown
+                        }
+                    } else {
+                        DisjointStatus::Unknown
+                    }
+                };
+                if status1 == DisjointStatus::Disjoint {
+                    true
+                } else if status1 == DisjointStatus::Equal
+                    && locals.iter().any(|&(_, is_bool)| !is_bool)
+                {
+                    // Probe 2: high-bit symbolic `Power(65536 + i)` (O(1) arithmetic, zero BigUint
+                    // allocation, O(1) bailout on `Nat.rec`) to refute finite bit-width truncations.
+                    let n_nat = locals.iter().filter(|&&(_, is_bool)| !is_bool).count();
+                    let mut m = Machine::new(
+                        self.p,
+                        &self.prim,
+                        self.naturals,
+                        self.limit,
+                        &mut scratch,
+                        false,
+                    );
+                    m.string_canonical = string_canonical;
+                    m.fuel = 30_000_000;
+                    let mut subst: Vec<(V, T)> = Vec::with_capacity(locals.len());
+                    let mut nat_idx = 0u32;
+                    let mut bool_idx = 0usize;
+                    let mut ok = true;
+                    for &(lv, is_bool) in &locals {
+                        let tv = if is_bool {
+                            let val = (bool_idx & 1) == 0;
+                            bool_idx += 1;
+                            m.boolean(val)
+                        } else {
+                            let tv = if n_nat >= 2 && nat_idx == 0 {
+                                m.num(0)
+                            } else {
+                                m.alloc(Cell::Power(65_536 + nat_idx))
+                            };
+                            nat_idx += 1;
+                            tv
+                        };
+                        if let Some(t) = tv {
+                            subst.push((lv, t));
+                        } else {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if ok {
+                        if let (Some(ta), Some(tb)) = (
+                            m.translate_val(self, a, Some(&subst)),
+                            m.translate_val(self, b, Some(&subst)),
+                        ) {
+                            m.disjoint(ta, tb, 4_096) == DisjointStatus::Disjoint
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+        } else {
+            false
+        };
         scratch.reset_and_shrink();
-        self.compute = scratch;
-        diff
+        self.compute = Some(scratch);
+        separated
     }
 }
 
@@ -1827,7 +4773,7 @@ mod tests {
     #[test]
     fn shared_naturals_retains_base_entries() {
         let sn = SharedNaturals::default();
-        let big = NatVal::Big(BigUint::from(1u32) << 2100usize);
+        let big = BigUint::from(1u32) << 2100usize;
         sn.save(10, &big);
         sn.retain_names_below(15);
         assert_eq!(sn.get(10).as_deref(), Some(&big));
@@ -1836,8 +4782,8 @@ mod tests {
     #[test]
     fn shared_naturals_retain_names_below_evicts_ephemeral() {
         let sn = SharedNaturals::default();
-        let big_base = NatVal::Big(BigUint::from(1u32) << 2100usize);
-        let big_ephem = NatVal::Big(BigUint::from(3u32) << 2100usize);
+        let big_base = BigUint::from(1u32) << 2100usize;
+        let big_ephem = BigUint::from(3u32) << 2100usize;
         sn.save(10, &big_base);
         sn.save(20, &big_ephem);
         sn.retain_names_below(15);
@@ -1909,47 +4855,1228 @@ mod tests {
         let r = m.eval_nat_op(NatOp::Div, x, z).unwrap();
         assert_eq!(m.as_u64(r), Some(0));
     }
-}
-
-#[cfg(test)]
-mod operand_tests {
-    use super::*;
-    use crate::arena::intern::GlobalArena;
-    use crate::CheckPolicy;
-    use crate::source::OwnedProgram;
 
     #[test]
-    fn borrowed_nat_operands_survive_shared_use_and_collection() {
-        let arena = GlobalArena::new();
-        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
-        let p = owned.view(&arena);
-        let prim = Primitives::new(&p);
-        let ns = SharedNaturals::default();
-        let mut scratch = ComputeScratch::default();
-        let mut m = Machine::new(&p, &prim, &ns, 0, &mut scratch, false);
-        let x = (BigUint::from(1u32) << 2050usize) + 13u32;
-        let a = m.bigint(x.clone()).unwrap();
-        let b = m.num(3).unwrap();
-        assert!(matches!(m.as_nat_val(a), Some(Cow::Borrowed(_))));
-        let square = m.eval_nat_op(NatOp::Mul, a, a).unwrap();
-        assert_eq!(
-            m.as_nat_val(square).unwrap().as_ref(),
-            &NatVal::Big(&x * &x)
-        );
-        let zero = m.eval_nat_op(NatOp::Xor, a, a).unwrap();
-        assert_eq!(m.as_u64(zero), Some(0));
-        let shift = m.eval_nat_op(NatOp::Shl, a, b).unwrap();
-        let restored = m.eval_nat_op(NatOp::Shr, shift, b).unwrap();
-        assert!(m.same_endpoint(restored, a));
-        ns.save(7, m.as_nat_val(a).unwrap().as_ref());
-        m.s.saved.push(ns.get(7).unwrap());
-        let saved = m.alloc(Cell::Saved(0)).unwrap();
-        assert!(matches!(m.as_nat_val(saved), Some(Cow::Borrowed(_))));
-        let sum = m.eval_nat_op(NatOp::Add, saved, a).unwrap();
-        let Control::Atom(live) = m.gc(Control::Atom(sum)).unwrap() else {
-            panic!("lost result during collection");
+    fn op_bits_power_ones_and_shr_semantics() {
+        use crate::types::{
+            ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule,
         };
-        assert_eq!(m.as_nat_val(live).unwrap().as_ref(), &NatVal::Big(&x + &x));
-        assert_eq!(m.big_bytes, ((&x + &x).bits() as usize).div_ceil(8));
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nbool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let ntrue = a.intern_name_str(nbool, "true");
+        let nfalse = a.intern_name_str(nbool, "false");
+        let nbrec = a.intern_name_str(nbool, "rec");
+        let bty = a.intern_const(nbool, &[]);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nbool,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nbool]),
+                ctors: Box::new([nfalse, ntrue]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nfalse,
+                    level_params: Box::new([]),
+                    ty: bty,
+                    indep_ind: nbool,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: ntrue,
+                    level_params: Box::new([]),
+                    ty: bty,
+                    indep_ind: nbool,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nbrec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([nbool]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nfalse,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                    RecursorRule {
+                        ctor: ntrue,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+
+        let p65536 = m.alloc(Cell::Power(65_536)).unwrap();
+        let ten = m.num(10).unwrap();
+        let mask1023 = m.num(1023).unwrap();
+        let zero = m.num(0).unwrap();
+
+        let shifted = m.eval_nat_op(NatOp::Shr, p65536, ten).unwrap();
+        assert!(matches!(m.s.cells[shifted as usize], Cell::Power(65_526)));
+        let low = m.eval_nat_op(NatOp::And, shifted, mask1023).unwrap();
+        assert_eq!(m.as_u64(low), Some(0));
+        let eq0 = m.eval_nat_op(NatOp::Beq, zero, p65536).unwrap();
+        assert_eq!(eq0, DATA0_TAG | prim.no);
+        let le0 = m.eval_nat_op(NatOp::Ble, zero, p65536).unwrap();
+        assert_eq!(le0, DATA0_TAG | prim.yes);
+        let p100 = m.alloc(Cell::Power(100)).unwrap();
+        let one = m.num(1).unwrap();
+        let ones100 = m.eval_nat_op(NatOp::Sub, p100, one).unwrap();
+        assert!(matches!(m.s.cells[ones100 as usize], Cell::Ones(100)));
+    }
+
+    #[test]
+    fn disjoint_never_separates_prop_inductive_ctors_and_separates_type_ctors() {
+        use crate::types::{
+            ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo, RecursorRule,
+        };
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+
+        // 1. A `Prop`-valued 2-constructor inductive (proof-irrelevant: c1 == c2 in Lean 4!).
+        let np = a.intern_name_str(NameId::ANONYMOUS, "MyPropOr");
+        let np1 = a.intern_name_str(np, "inl");
+        let np2 = a.intern_name_str(np, "inr");
+        let nprec = a.intern_name_str(np, "rec");
+        let pty = a.intern_const(np, &[]);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: np,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([np]),
+                ctors: Box::new([np1, np2]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: np1,
+                    level_params: Box::new([]),
+                    ty: pty,
+                    indep_ind: np,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: np2,
+                    level_params: Box::new([]),
+                    ty: pty,
+                    indep_ind: np,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nprec,
+                level_params: Box::new([]),
+                ty: prop,
+                all: Box::new([np]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: np1,
+                        nfields: 0,
+                        rhs: pty,
+                    },
+                    RecursorRule {
+                        ctor: np2,
+                        nfields: 0,
+                        rhs: pty,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 2. A `Type`-valued 2-constructor inductive (`returns_type == true`: c1 != c2!).
+        let nt = a.intern_name_str(NameId::ANONYMOUS, "MyTypeSum");
+        let nt1 = a.intern_name_str(nt, "left");
+        let nt2 = a.intern_name_str(nt, "right");
+        let ntrec = a.intern_name_str(nt, "rec");
+        let tty = a.intern_const(nt, &[]);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nt,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nt]),
+                ctors: Box::new([nt1, nt2]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nt1,
+                    level_params: Box::new([]),
+                    ty: tty,
+                    indep_ind: nt,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: nt2,
+                    level_params: Box::new([]),
+                    ty: tty,
+                    indep_ind: nt,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: ntrec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([nt]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nt1,
+                        nfields: 0,
+                        rhs: tty,
+                    },
+                    RecursorRule {
+                        ctor: nt2,
+                        nfields: 0,
+                        rhs: tty,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let p1 = c.v(Val::Const(np1.0, 0));
+        let p2 = c.v(Val::Const(np2.0, 0));
+        assert!(
+            !c.separated(p1, p2),
+            "Prop-valued inductive constructors must NEVER be declared disjoint (proof irrelevance!)"
+        );
+
+        let t1 = c.v(Val::Const(nt1.0, 0));
+        let t2 = c.v(Val::Const(nt2.0, 0));
+        assert!(
+            c.separated(t1, t2),
+            "Distinct constructors of a Type-valued inductive must be separated"
+        );
+        assert!(!c.separated(t1, t1));
+    }
+
+    #[test]
+    fn verified_ite_rejects_forged_definition() {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+        let mut a = GlobalArena::new();
+        let prop = a.intern_sort(LevelId::ZERO);
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+
+        let nbool = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let nfalse = a.intern_name_str(nbool, "false");
+        let ntrue = a.intern_name_str(nbool, "true");
+        let nbrec = a.intern_name_str(nbool, "rec");
+        let bty = a.intern_const(nbool, &[]);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nbool,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nbool]),
+                ctors: Box::new([nfalse, ntrue]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nfalse,
+                    level_params: Box::new([]),
+                    ty: bty,
+                    indep_ind: nbool,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: ntrue,
+                    level_params: Box::new([]),
+                    ty: bty,
+                    indep_ind: nbool,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nbrec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([nbool]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nfalse,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                    RecursorRule {
+                        ctor: ntrue,
+                        nfields: 0,
+                        rhs: bty,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let ndec = a.intern_name_str(NameId::ANONYMOUS, "Decidable");
+        let ndec_intro = a.intern_name_str(ndec, "intro");
+        let ndec_rec = a.intern_name_str(ndec, "rec");
+        let dec_ty = a.intern_forall(nx, prop, type0, BinderInfo::Default);
+        let dec_c = a.intern_const(ndec, &[]);
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: ndec,
+                level_params: Box::new([]),
+                ty: dec_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([ndec]),
+                ctors: Box::new([ndec_intro]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ndec_intro,
+                level_params: Box::new([]),
+                ty: dec_ty,
+                indep_ind: ndec,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ndec_rec,
+                level_params: Box::new([]),
+                ty: dec_ty,
+                all: Box::new([ndec]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([RecursorRule {
+                    ctor: ndec_intro,
+                    nfields: 2,
+                    rhs: dec_c,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Forged `ite` that ALWAYS returns the `else` branch `#0` regardless of condition!
+        let nite = a.intern_name_str(NameId::ANONYMOUS, "ite");
+        let mut forged = b0;
+        for _ in 0..5 {
+            forged = a.intern_lam(nx, type0, forged, BinderInfo::Default);
+        }
+        a.push_decl(Decl::Definition {
+            name: nite,
+            level_params: Box::new([]),
+            ty: type0,
+            val: forged,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nite]),
+        });
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut cache = VerifiedPrims::default();
+        assert!(
+            !ensure_verified_ite(&view, &prim, &nats, view.decls.len() as u32, &mut cache),
+            "forged ite definition must be rejected by symbolic verification probe"
+        );
+    }
+
+    struct KComputeFixture {
+        arena: GlobalArena,
+        nat: crate::types::NameId,
+        bool_ty: crate::types::NameId,
+        btrue: crate::types::NameId,
+        eq_rec: crate::types::NameId,
+        intro: crate::types::NameId,
+        quot_mk: crate::types::NameId,
+        fin: crate::types::NameId,
+        fin_mk: crate::types::NameId,
+        nat_add: crate::types::NameId,
+        phantom: crate::types::NameId,
+    }
+
+    /// Build a minimal arena with canonical `Nat`, `Bool`, `True`, `Eq`, `Quot`, `Fin`, and `Nat.add`
+    /// for direct `Check::compute` / `Machine` K-reduction and Cheney GC testing.
+    fn build_k_compute_arena() -> KComputeFixture {
+        use crate::types::{
+            BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
+            NameId, RecursorInfo, RecursorRule, ReducibilityHints,
+        };
+        let mut a = GlobalArena::new();
+        let l0 = LevelId::ZERO;
+        let l1 = a.intern_level(LevelNode::Succ(l0));
+        let prop = a.intern_sort(l0);
+        let type0 = a.intern_sort(l1);
+        let nu = a.intern_name_str(NameId::ANONYMOUS, "u");
+        let nv = a.intern_name_str(NameId::ANONYMOUS, "v");
+        let lu = a.intern_level(LevelNode::Param(nu));
+        let lv = a.intern_level(LevelNode::Param(nv));
+        let sort_u = a.intern_sort(lu);
+        let sort_v = a.intern_sort(lv);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let b0 = a.intern_bvar(0);
+        let b1 = a.intern_bvar(1);
+        let b2 = a.intern_bvar(2);
+        let b3 = a.intern_bvar(3);
+        let b4 = a.intern_bvar(4);
+
+        // 1. Canonical Nat
+        let nat_n = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let zero_n = a.intern_name_str(nat_n, "zero");
+        let succ_n = a.intern_name_str(nat_n, "succ");
+        let nat_rec_n = a.intern_name_str(nat_n, "rec");
+        let nat_c = a.intern_const(nat_n, &[]);
+        let zero_c = a.intern_const(zero_n, &[]);
+        let succ_c = a.intern_const(succ_n, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let nat_mot_ty = a.intern_forall(nx, nat_c, sort_u, BinderInfo::Default);
+        let nat_min_z = a.intern_app(b0, zero_c);
+        let nat_min_s = {
+            let sb1 = a.intern_app(succ_c, b1);
+            let m_sb1 = a.intern_app(b3, sb1);
+            let m_b0 = a.intern_app(b2, b0);
+            let arr = a.intern_forall(nx, m_b0, m_sb1, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, arr, BinderInfo::Default)
+        };
+        let nat_rec_ty = {
+            let ret = a.intern_app(b3, b0);
+            let t = a.intern_forall(nx, nat_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_z = {
+            let t = a.intern_lam(nx, nat_min_s, b1, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        let nat_rhs_s = {
+            let rec_u = a.intern_const(nat_rec_n, &[lu]);
+            let r1 = a.intern_app(rec_u, b3);
+            let r2 = a.intern_app(r1, b2);
+            let r3 = a.intern_app(r2, b1);
+            let ih = a.intern_app(r3, b0);
+            let s1 = a.intern_app(b1, b0);
+            let body = a.intern_app(s1, ih);
+            let t = a.intern_lam(nx, nat_c, body, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_s, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_min_z, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_mot_ty, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nat_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nat_n]),
+                ctors: Box::new([zero_n, succ_n]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: zero_n,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: nat_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: succ_n,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nat_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nat_rec_n,
+                level_params: Box::new([nu]),
+                ty: nat_rec_ty,
+                all: Box::new([nat_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: zero_n,
+                        nfields: 0,
+                        rhs: nat_rhs_z,
+                    },
+                    RecursorRule {
+                        ctor: succ_n,
+                        nfields: 1,
+                        rhs: nat_rhs_s,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // Nat.add (simple Peano def so compute's native NatOp::Add triggers)
+        let add_n = a.intern_name_str(nat_n, "add");
+        let add_ty = {
+            let t = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let add_val = {
+            let rec1 = a.intern_const(nat_rec_n, &[l1]);
+            let mot = a.intern_lam(nx, nat_c, nat_c, BinderInfo::Default);
+            let step = {
+                let s = a.intern_app(succ_c, b0);
+                let t = a.intern_lam(nx, nat_c, s, BinderInfo::Default);
+                a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+            };
+            let r1 = a.intern_app(rec1, mot);
+            let r2 = a.intern_app(r1, b1);
+            let r3 = a.intern_app(r2, step);
+            let r4 = a.intern_app(r3, b0);
+            let t = a.intern_lam(nx, nat_c, r4, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Definition {
+            name: add_n,
+            level_params: Box::new([]),
+            ty: add_ty,
+            val: add_val,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([add_n]),
+        });
+
+        // 2. Bool
+        let bool_n = a.intern_name_str(NameId::ANONYMOUS, "Bool");
+        let bfalse_n = a.intern_name_str(bool_n, "false");
+        let btrue_n = a.intern_name_str(bool_n, "true");
+        let brec_n = a.intern_name_str(bool_n, "rec");
+        let bool_c = a.intern_const(bool_n, &[]);
+        let bfalse_c = a.intern_const(bfalse_n, &[]);
+        let btrue_c = a.intern_const(btrue_n, &[]);
+        let bmot = a.intern_forall(nx, bool_c, sort_u, BinderInfo::Default);
+        let bmin_f = a.intern_app(b0, bfalse_c);
+        let bmin_t = a.intern_app(b1, btrue_c);
+        let brec_ty = {
+            let ret = a.intern_app(b3, b0);
+            let t = a.intern_forall(nx, bool_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, bmin_t, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_forall(nx, bmot, t, BinderInfo::Default)
+        };
+        let brhs_f = {
+            let t = a.intern_lam(nx, bmin_t, b1, BinderInfo::Default);
+            let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_lam(nx, bmot, t, BinderInfo::Default)
+        };
+        let brhs_t = {
+            let t = a.intern_lam(nx, bmin_t, b0, BinderInfo::Default);
+            let t = a.intern_lam(nx, bmin_f, t, BinderInfo::Default);
+            a.intern_lam(nx, bmot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: bool_n,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([bool_n]),
+                ctors: Box::new([bfalse_n, btrue_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: bfalse_n,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: bool_n,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: btrue_n,
+                    level_params: Box::new([]),
+                    ty: bool_c,
+                    indep_ind: bool_n,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: brec_n,
+                level_params: Box::new([nu]),
+                ty: brec_ty,
+                all: Box::new([bool_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 2,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: bfalse_n,
+                        nfields: 0,
+                        rhs: brhs_f,
+                    },
+                    RecursorRule {
+                        ctor: btrue_n,
+                        nfields: 0,
+                        rhs: brhs_t,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 3. True
+        let true_n = a.intern_name_str(NameId::ANONYMOUS, "True");
+        let intro_n = a.intern_name_str(true_n, "intro");
+        let trec_n = a.intern_name_str(true_n, "rec");
+        let true_c = a.intern_const(true_n, &[]);
+        let intro_c = a.intern_const(intro_n, &[]);
+        let tmot = a.intern_forall(nx, true_c, sort_u, BinderInfo::Default);
+        let tmin = a.intern_app(b0, intro_c);
+        let trec_ty = {
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, tmin, t, BinderInfo::Default);
+            a.intern_forall(nx, tmot, t, BinderInfo::Default)
+        };
+        let trhs = {
+            let t = a.intern_lam(nx, tmin, b0, BinderInfo::Default);
+            a.intern_lam(nx, tmot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: true_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([true_n]),
+                ctors: Box::new([intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: intro_n,
+                level_params: Box::new([]),
+                ty: true_c,
+                indep_ind: true_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: trec_n,
+                level_params: Box::new([nu]),
+                ty: trec_ty,
+                all: Box::new([true_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: intro_n,
+                    nfields: 0,
+                    rhs: trhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 4. Eq
+        let eq_n = a.intern_name_str(NameId::ANONYMOUS, "Eq");
+        let eq_refl_n = a.intern_name_str(eq_n, "refl");
+        let eq_rec_n = a.intern_name_str(eq_n, "rec");
+        let eq_u = a.intern_const(eq_n, &[lu]);
+        let refl_u = a.intern_const(eq_refl_n, &[lu]);
+        let eq_ty = {
+            let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_refl_ty = {
+            let r1 = a.intern_app(eq_u, b1);
+            let r2 = a.intern_app(r1, b0);
+            let r3 = a.intern_app(r2, b0);
+            let t = a.intern_forall(nx, b0, r3, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_mot_ty = {
+            let e1 = a.intern_app(eq_u, b2);
+            let e2 = a.intern_app(e1, b1);
+            let e3 = a.intern_app(e2, b0);
+            let t = a.intern_forall(nx, e3, sort_v, BinderInfo::Default);
+            a.intern_forall(nx, b1, t, BinderInfo::Default)
+        };
+        let eq_minor_ty = {
+            let r1 = a.intern_app(refl_u, b2);
+            let r2 = a.intern_app(r1, b1);
+            let m1 = a.intern_app(b0, b1);
+            a.intern_app(m1, r2)
+        };
+        let eq_rec_ty = {
+            let e1 = a.intern_app(eq_u, b4);
+            let e2 = a.intern_app(e1, b3);
+            let e3 = a.intern_app(e2, b0);
+            let ret1 = a.intern_app(b3, b1);
+            let ret = a.intern_app(ret1, b0);
+            let t = a.intern_forall(nx, e3, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, b3, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, eq_minor_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, eq_mot_ty, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, b0, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let eq_rhs = {
+            let t = a.intern_lam(nx, eq_minor_ty, b0, BinderInfo::Default);
+            let t = a.intern_lam(nx, eq_mot_ty, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, b0, t, BinderInfo::Default);
+            a.intern_lam(nx, sort_u, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: eq_n,
+                level_params: Box::new([nu]),
+                ty: eq_ty,
+                num_params: 2,
+                num_indices: 1,
+                all: Box::new([eq_n]),
+                ctors: Box::new([eq_refl_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: eq_refl_n,
+                level_params: Box::new([nu]),
+                ty: eq_refl_ty,
+                indep_ind: eq_n,
+                cidx: 0,
+                num_params: 2,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: eq_rec_n,
+                level_params: Box::new([nv, nu]),
+                ty: eq_rec_ty,
+                all: Box::new([eq_n]),
+                num_params: 2,
+                num_indices: 1,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: eq_refl_n,
+                    nfields: 0,
+                    rhs: eq_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        // 5. Quot / Quot.mk
+        let quot_n = a.intern_name_str(NameId::ANONYMOUS, "Quot");
+        let quot_mk_n = a.intern_name_str(quot_n, "mk");
+        let rel_ty = {
+            let t = a.intern_forall(nx, b1, prop, BinderInfo::Default);
+            a.intern_forall(nx, b0, t, BinderInfo::Default)
+        };
+        let quot_ty = {
+            let t = a.intern_forall(nx, rel_ty, sort_u, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        let quot_u = a.intern_const(quot_n, &[lu]);
+        let quot_mk_ty = {
+            let q1 = a.intern_app(quot_u, b2);
+            let q2 = a.intern_app(q1, b1);
+            let t = a.intern_forall(nx, b1, q2, BinderInfo::Default);
+            let t = a.intern_forall(nx, rel_ty, t, BinderInfo::Default);
+            a.intern_forall(nx, sort_u, t, BinderInfo::Default)
+        };
+        a.push_decl(Decl::Quot {
+            name: quot_n,
+            level_params: Box::new([nu]),
+            ty: quot_ty,
+            kind: QuotKind::Type,
+        });
+        a.push_decl(Decl::Quot {
+            name: quot_mk_n,
+            level_params: Box::new([nu]),
+            ty: quot_mk_ty,
+            kind: QuotKind::Ctor,
+        });
+
+        // 6. Fin (Nat -> Type 0) with Fin.mk (n : Nat) (val : Nat) (isLt : True) : Fin n
+        let fin_n = a.intern_name_str(NameId::ANONYMOUS, "Fin");
+        let fin_mk_n = a.intern_name_str(fin_n, "mk");
+        let fin_rec_n = a.intern_name_str(fin_n, "rec");
+        let fin_c = a.intern_const(fin_n, &[]);
+        let fin_mk_c = a.intern_const(fin_mk_n, &[]);
+        let fin_ty = a.intern_forall(nx, nat_c, type0, BinderInfo::Default);
+        let fin_mk_ty = {
+            let f_b2 = a.intern_app(fin_c, b2);
+            let t = a.intern_forall(nx, true_c, f_b2, BinderInfo::Default);
+            let t = a.intern_forall(nx, nat_c, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_mot = {
+            let f_b0 = a.intern_app(fin_c, b0);
+            a.intern_forall(nx, f_b0, sort_u, BinderInfo::Default)
+        };
+        let fin_min = {
+            let m1 = a.intern_app(fin_mk_c, b3);
+            let m2 = a.intern_app(m1, b1);
+            let m3 = a.intern_app(m2, b0);
+            let ret = a.intern_app(b2, m3);
+            let t = a.intern_forall(nx, true_c, ret, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_rec_ty = {
+            let f_b2 = a.intern_app(fin_c, b2);
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, f_b2, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, fin_min, t, BinderInfo::Default);
+            let t = a.intern_forall(nx, fin_mot, t, BinderInfo::Default);
+            a.intern_forall(nx, nat_c, t, BinderInfo::Default)
+        };
+        let fin_rhs = {
+            let c1 = a.intern_app(b2, b1);
+            let c2 = a.intern_app(c1, b0);
+            let t = a.intern_lam(nx, true_c, c2, BinderInfo::Default);
+            let t = a.intern_lam(nx, nat_c, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, fin_min, t, BinderInfo::Default);
+            let t = a.intern_lam(nx, fin_mot, t, BinderInfo::Default);
+            a.intern_lam(nx, nat_c, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: fin_n,
+                level_params: Box::new([]),
+                ty: fin_ty,
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([fin_n]),
+                ctors: Box::new([fin_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: fin_mk_n,
+                level_params: Box::new([]),
+                ty: fin_mk_ty,
+                indep_ind: fin_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: fin_rec_n,
+                level_params: Box::new([nu]),
+                ty: fin_rec_ty,
+                all: Box::new([fin_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: fin_mk_n,
+                    nfields: 2,
+                    rhs: fin_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        // 7. Universe-polymorphic 0-arg `Phantom.{u} : Type 0`
+        let ph_n = a.intern_name_str(NameId::ANONYMOUS, "Phantom");
+        let ph_mk_n = a.intern_name_str(ph_n, "mk");
+        let ph_rec_n = a.intern_name_str(ph_n, "rec");
+        let ph_u = a.intern_const(ph_n, &[lu]);
+        let ph_mk_u = a.intern_const(ph_mk_n, &[lu]);
+        let ph_mot = a.intern_forall(nx, ph_u, sort_v, BinderInfo::Default);
+        let ph_min = a.intern_app(b0, ph_mk_u);
+        let ph_rec_ty = {
+            let ret = a.intern_app(b2, b0);
+            let t = a.intern_forall(nx, ph_u, ret, BinderInfo::Default);
+            let t = a.intern_forall(nx, ph_min, t, BinderInfo::Default);
+            a.intern_forall(nx, ph_mot, t, BinderInfo::Default)
+        };
+        let ph_rhs = {
+            let t = a.intern_lam(nx, ph_min, b0, BinderInfo::Default);
+            a.intern_lam(nx, ph_mot, t, BinderInfo::Default)
+        };
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: ph_n,
+                level_params: Box::new([nu]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ph_n]),
+                ctors: Box::new([ph_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ph_mk_n,
+                level_params: Box::new([nu]),
+                ty: ph_u,
+                indep_ind: ph_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ph_rec_n,
+                level_params: Box::new([nv, nu]),
+                ty: ph_rec_ty,
+                all: Box::new([ph_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ph_mk_n,
+                    nfields: 0,
+                    rhs: ph_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        a.finalize_readonly();
+        let _ = (eq_n, true_n, quot_n);
+        KComputeFixture {
+            arena: a,
+            nat: nat_n,
+            bool_ty: bool_n,
+            btrue: btrue_n,
+            eq_rec: eq_rec_n,
+            intro: intro_n,
+            quot_mk: quot_mk_n,
+            fin: fin_n,
+            fin_mk: fin_mk_n,
+            nat_add: add_n,
+            phantom: ph_n,
+        }
+    }
+
+    #[test]
+    fn compute_k_reduction_fin_wrapper_family_quot_and_typeconst() {
+        let KComputeFixture {
+            arena: a,
+            nat: nat_n,
+            bool_ty: bool_n,
+            btrue: btrue_n,
+            eq_rec: eq_rec_n,
+            intro: intro_n,
+            quot_mk: quot_mk_n,
+            fin: fin_n,
+            fin_mk: fin_mk_n,
+            nat_add: add_n,
+            phantom: ph_n,
+        } = build_k_compute_arena();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        assert!(prim.nat_canonical, "canonical Nat must be recognized");
+        let nats = SharedNaturals::default();
+        let limit = view.decls.len() as u32;
+
+        let run_eq_rec = |build_endpoints: &dyn Fn(&mut Machine<'_>) -> (T, T), force_gc: bool| {
+            let mut scratch = ComputeScratch::default();
+            let mut m = Machine::new(&view, &prim, &nats, limit, &mut scratch, false);
+            if force_gc {
+                m.threshold = 2;
+            }
+            let (lhs, rhs) = build_endpoints(&mut m);
+            let rec = SYM_TAG | eq_rec_n.0;
+            let minor = DATA0_TAG | btrue_n.0;
+            let mut app = m.alloc(Cell::App(rec, 0)).unwrap();
+            app = m.alloc(Cell::App(app, lhs)).unwrap();
+            app = m.alloc(Cell::App(app, 0)).unwrap();
+            app = m.alloc(Cell::App(app, minor)).unwrap();
+            app = m.alloc(Cell::App(app, rhs)).unwrap();
+            app = m.alloc(Cell::App(app, 0)).unwrap();
+            m.drive::<false>(Control::Atom(app))
+                .and_then(|res| m.extract_scalar(res))
+        };
+
+        // 1. Fin.mk (Nat-wrapper with Prop field): Fin.mk 10 (2 + 3) True.intro == Fin.mk 10 5 True.intro
+        let fin_res = run_eq_rec(
+            &|m| {
+                let n10 = m.num(10).unwrap();
+                let n2 = m.num(2).unwrap();
+                let n3 = m.num(3).unwrap();
+                let n5 = m.num(5).unwrap();
+                let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+                let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+                let mk = SYM_TAG | fin_mk_n.0;
+                let intro = DATA0_TAG | intro_n.0;
+                let l1 = m.alloc(Cell::App(mk, n10)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, add_2_3)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, intro)).unwrap();
+                let r1 = m.alloc(Cell::App(mk, n10)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, n5)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, intro)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(matches!(fin_res, Some(Scalar::Bool(true))));
+
+        // 2. Fin n (Nat -> Sort _ family) WITH forced Cheney GC while Cell::Family & Need::FieldLeft are live!
+        let fam_res = run_eq_rec(
+            &|m| {
+                let n2 = m.num(2).unwrap();
+                let n3 = m.num(3).unwrap();
+                let n5 = m.num(5).unwrap();
+                let add_2 = m.alloc(Cell::App(SYM_TAG | add_n.0, n2)).unwrap();
+                let add_2_3 = m.alloc(Cell::App(add_2, n3)).unwrap();
+                let lhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, add_2_3)).unwrap();
+                let rhs = m.alloc(Cell::App(SYM_TAG | fin_n.0, n5)).unwrap();
+                (lhs, rhs)
+            },
+            true,
+        );
+        assert!(matches!(fam_res, Some(Scalar::Bool(true))));
+
+        // 3. Quot.mk on equal Nat values succeeds; Quot.mk on erased Sort/Pi (0) MUST abort (None).
+        let quot_ok = run_eq_rec(
+            &|m| {
+                let n5 = m.num(5).unwrap();
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, n5)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, n5)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(matches!(quot_ok, Some(Scalar::Bool(true))));
+
+        let quot_erased = run_eq_rec(
+            &|m| {
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, 0)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, 0)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(
+            quot_erased.is_none(),
+            "Quot.mk with erased payload 0 must never K-reduce"
+        );
+
+        // 4. Monomorphic 0-arg Ind: Nat == Nat succeeds; Nat == Bool & polymorphic Phantom MUST abort.
+        let nat_eq_nat = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | nat_n.0), false);
+        assert!(matches!(nat_eq_nat, Some(Scalar::Bool(true))));
+
+        let nat_eq_bool = run_eq_rec(&|_| (SYM_TAG | nat_n.0, SYM_TAG | bool_n.0), false);
+        assert!(
+            nat_eq_bool.is_none(),
+            "Nat and Bool must never equate in compute"
+        );
+
+        let poly_quot = run_eq_rec(
+            &|m| {
+                let qmk = SYM_TAG | quot_mk_n.0;
+                let l1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let l2 = m.alloc(Cell::App(l1, 0)).unwrap();
+                let lhs = m.alloc(Cell::App(l2, SYM_TAG | ph_n.0)).unwrap();
+                let r1 = m.alloc(Cell::App(qmk, 0)).unwrap();
+                let r2 = m.alloc(Cell::App(r1, 0)).unwrap();
+                let rhs = m.alloc(Cell::App(r2, SYM_TAG | ph_n.0)).unwrap();
+                (lhs, rhs)
+            },
+            false,
+        );
+        assert!(
+            poly_quot.is_none(),
+            "Quot.mk with universe-polymorphic SYM_TAG must never K-reduce"
+        );
+    }
+
+    #[test]
+    fn same_endpoint_handles_deep_nested_quot_without_stack_overflow() {
+        let fx = build_k_compute_arena();
+        let a = fx.arena;
+        let quot_mk_n = fx.quot_mk;
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        let mut lhs = m.num(1).unwrap();
+        let mut rhs = m.num(1).unwrap();
+        for _ in 0..6000 {
+            let fl = Fields::append(&mut m.s.packed, &[lhs]).unwrap();
+            lhs = m.alloc(Cell::Data(quot_mk_n.0, fl)).unwrap();
+            let fr = Fields::append(&mut m.s.packed, &[rhs]).unwrap();
+            rhs = m.alloc(Cell::Data(quot_mk_n.0, fr)).unwrap();
+        }
+        assert!(
+            !m.same_endpoint(lhs, rhs),
+            "exceeding MAX_PAIRS must cleanly return false without overflowing OS stack"
+        );
     }
 }

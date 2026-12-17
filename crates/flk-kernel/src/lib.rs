@@ -6,10 +6,10 @@
 //! - **Unified persistent `Val` domain**: Zero `ExprPool <-> NbeArena` readback
 //!   or rollback churn; `infer`, `check`, `whnf`, `eq`, `quot`, and `inductive`
 //!   all execute in one hash-consed `Val` space.
-//! - **Zero-hash flat `Memo[v]`**: 20-byte parallel array storing
-//!   `{ty, core, wh, delta, top}` indexed directly by `V = u32`.
+//! - **Zero-hash flat `Memo[v]`**: 16-byte cache-line-aligned parallel array storing
+//!   `{ty, core, wh, delta}` alongside a dense `top[v]` bitset indexed directly by `V = u32`.
 //! - **Hybrid stack execution**: Inline telescope/chain peeling (`Let`/`Lam`/`Pi`/`App`)
-//!   plus native recursion for shallow depths (`< 256`) and heap-backed iterative
+//!   plus native recursion for shallow depths and heap-backed iterative
 //!   fallback for deep trees, keeping stack usage safe on Windows and WASM32.
 //! - **Parallel inductive & declaration verification**: Lock-free group chunk
 //!   scheduler over immutable `ProgramView<'a>` with zero serial Stage 1 bottleneck.
@@ -18,11 +18,10 @@
 #![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
 pub(crate) use flk_ir::arena;
-pub(crate) use flk_ir::types;
 pub use flk_ir::nat_fast;
+pub(crate) use flk_ir::types;
 
 pub use self::readback::{format_level, pretty_print_expr, PrettyPrinter};
-pub mod builtins_pin;
 mod capture;
 mod compute;
 pub mod decl;
@@ -60,6 +59,22 @@ pub enum CheckPolicy {
     OleanLibrary,
 }
 
+/// Delta-unfolding transparency mode for `V2Transaction` elaborator / LSP queries.
+///
+/// Kernel declaration verification always executes in `TransparencyMode::All`.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum TransparencyMode {
+    /// Full kernel transparency: unfold all definitions (`Abbrev`, `Regular`, `Opaque`-hint defs) and theorems.
+    #[default]
+    All,
+    /// Default elaborator transparency: unfold `Abbrev` and `Regular` definitions, keeping `Opaque`-hint defs and theorems opaque.
+    Default,
+    /// Instance transparency: unfold `Abbrev` and `Regular` definitions, keeping `Opaque`-hint defs and theorems opaque.
+    Instances,
+    /// Reducible-only transparency: unfold only `ReducibilityHints::Abbrev` (`height == u32::MAX`) definitions.
+    Reducible,
+}
+
 use std::ops::{Deref, DerefMut};
 #[cfg(feature = "native-io")]
 use std::sync::{
@@ -73,13 +88,13 @@ use std::time::Instant;
 use num_bigint::BigUint;
 use rustc_hash::{FxHashMap as Map, FxHashSet as Set};
 
-use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use self::decl::{
     check_header_without_dup, check_reexport_and_upgrade_cycles, check_wave_theorem_cycles,
-    collect_unit_direct_deps, decl_unit_span, map_kernel_outcome, prefix_decl_name,
-    validate_extra_theorems_against_arena, CacheStats, CheckConfig, CheckStats,
-    ElidedDepsCheckpoint, ElidedProofDepGraph,
+    check_wave_theorem_cycles_with_deps, collect_unit_direct_deps, collect_wave_theorem_deps,
+    decl_unit_span, map_kernel_outcome, prefix_decl_name, validate_extra_theorems_against_arena,
+    CacheStats, CheckConfig, CheckStats, ElidedDepsCheckpoint, ElidedProofDepGraph,
 };
+use crate::arena::intern::{ArenaCheckpoint, GlobalArena, InductiveBlockSpan};
 use crate::types::{
     ConstructorInfo, Decl, DeclId, ExprId, ExprTag, FVarId, InductiveInfo, KernelError,
     KernelOutcome, NameId, RecursorInfo,
@@ -110,11 +125,30 @@ pub(crate) type Env = u32;
 pub(crate) const ABS: u32 = 1 << 31;
 
 /// Maximum native Rust recursion depth before switching to heap-backed iteration.
-/// Unoptimized builds switch earlier to accommodate larger stack frames.
-#[cfg(debug_assertions)]
+/// Keeps peak stack usage well under 1 MiB in release (Windows/WASM-safe) and
+/// under 2 MiB in unoptimized debug test threads.
+/// Under `--features force-iter`, pinned to `0` so every recursive/iterative
+/// dual path exercises the heap-backed iterative driver (differential gate).
+#[cfg(feature = "force-iter")]
+pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 0;
+#[cfg(all(not(feature = "force-iter"), debug_assertions))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 20;
-#[cfg(not(debug_assertions))]
+#[cfg(all(not(feature = "force-iter"), not(debug_assertions)))]
 pub(crate) const NATIVE_DEPTH_LIMIT: u32 = 96;
+
+/// Soft capacity thresholds leaving 1 Mi-entry headroom before 31/32-bit index limits
+/// so untrusted huge inputs decline cleanly instead of aborting on table overflow.
+const MAX_HEAP_VALS: usize = (ABS as usize) - (1 << 20);
+const MAX_HEAP_ARGS: usize = (u32::MAX as usize) - (1 << 20);
+const MAX_HEAP_ENVS: usize = (u32::MAX as usize) - (1 << 20);
+const MAX_CALL_ARITY: usize = 1 << 24;
+
+/// Hard cap on native OS-stack recursion (`self.depth`) to prevent `SIGABRT` stack
+/// overflow across mutually recursive subsystems even under default 1–8 MiB stacks.
+#[cfg(debug_assertions)]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 128;
+#[cfg(not(debug_assertions))]
+pub(crate) const MAX_NATIVE_OS_DEPTH: u32 = 1024;
 
 /// Hard semantic depth cap (even on heap-backed iteration) to guard pathological inputs.
 pub(crate) const MAX_SEMANTIC_DEPTH: u32 = 65_536;
@@ -335,9 +369,9 @@ pub(crate) enum Val {
     Str(u32),
 }
 
-/// Four ancestor links in a 32-byte row. Distances 1..=4 are indexed
-/// modulo four, so jump[1] is the parent and jump[0] skips four rows.
-/// Roots point to themselves at every distance.
+/// Persistent lexical environment node with 4-way inline jump table (`jump[0] = parent`,
+/// `jump[1] = 2nd ancestor`, ..., `jump[3] = 4th ancestor`) for O(1) near `BVar` lookup
+/// in an exact 32-byte half-cache-line layout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct Binding {
     pub(crate) slot: V,
@@ -347,36 +381,36 @@ pub(crate) struct Binding {
     pub(crate) top: u32,
 }
 
+impl Binding {
+    #[inline(always)]
+    pub(crate) fn parent(self) -> Env {
+        self.jump[0]
+    }
+}
+
 const _: () = assert!(std::mem::size_of::<Binding>() == 32);
 
-/// 24-byte zero-hash flat per-value memoization slot indexed directly by `V`.
-/// `src` records the first-seen enclosing `Lam`/`Pi` `ExprId` (`u32::MAX` if none)
-/// for cold-path binder diagnostics without breaking `Val` alpha-equivalence hash-consing.
-#[derive(Clone, Copy, Debug)]
+/// 16-byte cache-line-aligned zero-hash flat per-value memoization slot indexed directly by `V`
+/// (4 slots per 64B cache line, zero cache-line splits).
+#[repr(C, align(16))]
+#[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Memo {
     pub(crate) ty: V,
     pub(crate) core: V,
     pub(crate) wh: V,
     pub(crate) delta: V,
-    pub(crate) top: u32,
-    pub(crate) src: E,
 }
 
-impl Default for Memo {
-    #[inline(always)]
-    fn default() -> Self {
-        Self {
-            ty: 0,
-            core: 0,
-            wh: 0,
-            delta: 0,
-            top: 0,
-            src: u32::MAX,
-        }
-    }
-}
+const _: () = assert!(std::mem::size_of::<Memo>() == 16);
 
-const _: () = assert!(std::mem::size_of::<Memo>() == 24);
+pub(crate) const MAX_EQUAL_CACHE: usize = 262_144;
+pub(crate) const MAX_CHECKED_BINDERS: usize = 65_536;
+
+#[inline(always)]
+pub(crate) fn eq_key(a: V, b: V) -> u64 {
+    let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
+    (u64::from(lo) << 32) | u64::from(hi)
+}
 
 enum EvalFrame {
     App {
@@ -437,17 +471,20 @@ pub(crate) struct Heap {
     pub(crate) val: Vec<Val>,
     pub(crate) args: Vec<V>,
     pub(crate) memo: Vec<Memo>,
+    pub(crate) top: Vec<u32>,
+    /// Cold lazy binder source map (`Val` -> enclosing `Lam`/`Pi` `ExprId`, `u32::MAX` if absent),
+    /// kept out of hot `Memo` cache lines and only grown on `Lam`/`Pi` evaluation.
+    pub(crate) memo_src: Vec<E>,
     pub(crate) ids: Index,
     pub(crate) env: Vec<Binding>,
     pub(crate) roots: Vec<Env>,
     pub(crate) captures: Captures,
     pub(crate) eids: Index,
-    indexed_envs: usize,
     pub(crate) eval: ValueCache,
     pub(crate) replaced: Map<(V, V, V), V>,
     pub(crate) big: Vec<BigUint>,
     pub(crate) big_bytes: usize,
-    pub(crate) equal: Map<(V, V), bool>,
+    pub(crate) equal: Map<u64, bool>,
     pub(crate) checked_binders: Map<V, V>,
     pub(crate) levels: Levels,
     pub(crate) unique: u32,
@@ -460,25 +497,19 @@ impl Default for Heap {
 }
 
 impl Heap {
-    // Clears occur between groups, after the value count crosses the
-    // threshold. Leave one sixteenth of a batch for that final group so
-    // the value and memo arrays rarely double immediately before reset.
-    const BATCH: usize = 1 << 18;
-    const VALUE_CAP: usize = Self::BATCH + Self::BATCH / 16;
-    const ARG_CAP: usize = Self::BATCH * 5 / 2;
-
     pub(crate) fn new() -> Self {
         let mut s = Self {
             deep_eval: EvalScratch::default(),
-            val: Vec::with_capacity(Self::VALUE_CAP / 64),
-            args: Vec::with_capacity(Self::ARG_CAP / 64),
-            memo: Vec::with_capacity(Self::VALUE_CAP / 64),
+            val: Vec::with_capacity(4096),
+            args: Vec::with_capacity(8192),
+            memo: Vec::with_capacity(4096),
+            top: Vec::with_capacity(4096),
+            memo_src: Vec::new(),
             ids: Index::default(),
             env: Vec::with_capacity(2048),
             roots: Vec::with_capacity(64),
             captures: Captures::default(),
             eids: Index::default(),
-            indexed_envs: 0,
             eval: ValueCache::default(),
             replaced: Map::default(),
             big: Vec::new(),
@@ -496,10 +527,12 @@ impl Heap {
         // ID 0: reserved empty sentinel (`Sort(0)` never returned by `v()`).
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
+        self.top.push(0);
         // ID 1: canonical `Sort(0)` (`Prop`), also used as the closed unused-slot pad.
         let _ = self.ids.insert(&self.val, Val::Sort(0));
         self.val.push(Val::Sort(0));
         self.memo.push(Memo::default());
+        self.top.push(0);
         // Env 0: empty root environment with empty universe substitution `sub = 0`.
         self.roots.push(0);
         self.env.push(Binding {
@@ -512,31 +545,36 @@ impl Heap {
     }
 
     pub(crate) fn clear(&mut self) {
-        if self.val.len() > 524_288 || self.env.len() > 524_288 {
+        if self.val.len() > 1_048_576 || self.env.len() > 1_048_576 {
             *self = Self::new();
             return;
         }
-        // Keep at most one typical batch of backing storage per worker.
-        // Oversized groups still take the shrink or full reset path.
         self.env.clear();
-        if self.env.capacity() > Self::BATCH {
-            self.env.shrink_to(16_384);
+        if self.env.capacity() > 524_288 {
+            self.env.shrink_to(32_768);
         }
         self.val.clear();
-        if self.val.capacity() > Self::VALUE_CAP {
-            self.val.shrink_to(Self::VALUE_CAP / 8);
+        if self.val.capacity() > 524_288 {
+            self.val.shrink_to(65_536);
         }
         self.memo.clear();
-        if self.memo.capacity() > Self::VALUE_CAP {
-            self.memo.shrink_to(Self::VALUE_CAP / 8);
+        if self.memo.capacity() > 524_288 {
+            self.memo.shrink_to(65_536);
+        }
+        self.top.clear();
+        if self.top.capacity() > 524_288 {
+            self.top.shrink_to(65_536);
+        }
+        self.memo_src.clear();
+        if self.memo_src.capacity() > 524_288 {
+            self.memo_src = Vec::new();
         }
         self.args.clear();
-        if self.args.capacity() > Self::ARG_CAP {
-            self.args.shrink_to(Self::ARG_CAP / 8);
+        if self.args.capacity() > 524_288 {
+            self.args.shrink_to(65_536);
         }
-        self.ids.clear_and_shrink(Self::BATCH * 2);
-        self.eids.clear_and_shrink(Self::BATCH * 2);
-        self.indexed_envs = 0;
+        self.ids.clear_and_shrink(524_288);
+        self.eids.clear_and_shrink(524_288);
         self.eval.clear();
         self.roots.clear();
         if self.roots.capacity() > 1_024 {
@@ -553,28 +591,24 @@ impl Heap {
         if self.big.capacity() > 1_024 {
             self.big.shrink_to(64);
         }
-        if self.equal.capacity() > 4_096 {
+        if self.equal.capacity() > 8_192 {
             self.equal = Map::default();
         } else {
             self.equal.clear();
         }
-        if self.checked_binders.capacity() > 4_096 {
+        if self.checked_binders.capacity() > 8_192 {
             self.checked_binders = Map::default();
         } else {
             self.checked_binders.clear();
         }
-        self.levels = Levels::new();
+        self.levels.clear();
         self.unique = 0;
         self.init();
     }
 
     #[inline]
     pub(crate) fn maybe_clear(&mut self) {
-        if self.val.len() > Self::BATCH
-            || self.env.len() > Self::BATCH
-            || self.eval.len() > 650_000
-            || self.big_bytes > (16 << 20)
-        {
+        if self.val.len() > 262_144 || self.env.len() > 262_144 || self.big_bytes > (16 << 20) {
             self.clear();
         }
     }
@@ -583,33 +617,72 @@ impl Heap {
 pub(crate) struct Check<'a> {
     pub(crate) p: &'a ProgramView<'a>,
     pub(crate) h: Heap,
-    pub(crate) compute: ComputeScratch,
+    pub(crate) compute: Option<ComputeScratch>,
     pub(crate) limit: u32,
     pub(crate) allow_partials: bool,
     pub(crate) prim: Primitives,
+    pub(crate) nat_valid_after: u32,
+    pub(crate) string_valid_after: u32,
     pub(crate) naturals: &'a SharedNaturals,
     pub(crate) depth: u32,
     pub(crate) steps: u64,
     pub(crate) budget: u64,
+    pub(crate) transparency: TransparencyMode,
     /// Cold free-variable environment bound ONLY during `V2Transaction` elaborator/LSP queries.
     /// Always `None` during declaration/module checking so `TAG_FVAR` strictly fails with `LOOSE_FVAR`.
     pub(crate) fvar_vals: Option<Map<u32, V>>,
 }
 
 impl<'a> Check<'a> {
-    pub(crate) fn new(p: &'a ProgramView<'a>, prim: Primitives, naturals: &'a SharedNaturals) -> Self {
+    pub(crate) fn new(
+        p: &'a ProgramView<'a>,
+        prim: Primitives,
+        naturals: &'a SharedNaturals,
+    ) -> Self {
+        Self::with_heap(p, prim, naturals, Heap::new(), None)
+    }
+
+    pub(crate) fn with_heap(
+        p: &'a ProgramView<'a>,
+        prim: Primitives,
+        naturals: &'a SharedNaturals,
+        h: Heap,
+        compute: Option<ComputeScratch>,
+    ) -> Self {
         Self {
             p,
-            h: Heap::new(),
-            compute: ComputeScratch::default(),
+            h,
+            compute,
             limit: 0,
             allow_partials: false,
             prim,
+            nat_valid_after: u32::MAX,
+            string_valid_after: u32::MAX,
             naturals,
             depth: 0,
             steps: 0,
             budget: u64::MAX,
+            transparency: TransparencyMode::All,
             fvar_vals: None,
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn can_unfold_kind(&self, kind: DeclKind) -> bool {
+        match self.transparency {
+            TransparencyMode::All => matches!(kind, DeclKind::Def { .. } | DeclKind::Thm(_)),
+            TransparencyMode::Default | TransparencyMode::Instances => {
+                matches!(kind, DeclKind::Def { height, .. } if height > 0)
+            }
+            TransparencyMode::Reducible => {
+                matches!(
+                    kind,
+                    DeclKind::Def {
+                        height: u32::MAX,
+                        ..
+                    }
+                )
+            }
         }
     }
 
@@ -629,7 +702,23 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn top(&self, v: V) -> u32 {
-        self.h.memo[v as usize].top
+        self.h.top[v as usize]
+    }
+
+    #[inline(always)]
+    pub(crate) fn memo_src(&self, v: V) -> E {
+        self.h.memo_src.get(v as usize).copied().unwrap_or(u32::MAX)
+    }
+
+    #[inline]
+    pub(crate) fn record_memo_src(&mut self, v: V, e: E) {
+        let idx = v as usize;
+        if idx >= self.h.memo_src.len() {
+            self.h.memo_src.resize(idx + 1, u32::MAX);
+        }
+        if self.h.memo_src[idx] == u32::MAX {
+            self.h.memo_src[idx] = e;
+        }
     }
 
     #[inline(always)]
@@ -656,10 +745,8 @@ impl<'a> Check<'a> {
             Val::Let(d, x, b) => merge(merge(self.top(d), self.top(x)), self.top(b)),
             Val::Sort(_) | Val::Const(..) | Val::Small(_) | Val::Big(_) | Val::Str(_) => 0,
         };
-        self.h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
         self.h.val.push(t);
         id as V
     }
@@ -714,11 +801,105 @@ impl<'a> Check<'a> {
         let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
         self.h.args.extend_from_slice(xs);
         self.h.val.push(Val::App(f, start, n));
-        self.h.memo.push(Memo {
-            top,
-            ..Memo::default()
-        });
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
         id as V
+    }
+
+    /// Zero-copy `Val::App` registration when arguments already live at `self.h.args[span_start..span_start+span_len]`.
+    #[inline]
+    pub(crate) fn reg_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        let mut h = f;
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            h = fold(h, x);
+        }
+        let n = u32::try_from(span_len).expect("application arity overflow");
+        let vals = &self.h.val;
+        let args = &self.h.args;
+        let id = vals.len();
+        if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+            matches!(vals[j], Val::App(g, start, k)
+                if f == g && n == k && args[span_start..span_start + span_len] == args[start as usize..][..k as usize])
+        }) {
+            return existing;
+        }
+        let mut top = self.top(f);
+        for &x in &self.h.args[span_start..span_start + span_len] {
+            top = merge(top, self.top(x));
+        }
+        assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+        let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+        self.h
+            .args
+            .extend_from_within(span_start..span_start + span_len);
+        self.h.val.push(Val::App(f, start, n));
+        self.h.memo.push(Memo::default());
+        self.h.top.push(top);
+        id as V
+    }
+
+    /// Zero-copy `apps` appending `self.h.args[span_start..span_start+span_len]` to `f`
+    /// without allocating a temporary `SmallArgs` / `Vec` when `len > 8`.
+    #[inline]
+    pub(crate) fn apps_from_span(&mut self, f: V, span_start: usize, span_len: usize) -> V {
+        if span_len == 0 {
+            return f;
+        }
+        if let Val::App(g, f_start, f_len) = self.node(f) {
+            let f_s = f_start as usize;
+            let f_n = f_len as usize;
+            let total = f_n + span_len;
+            let mut h = g;
+            for &x in &self.h.args[f_s..f_s + f_n] {
+                h = fold(h, x);
+            }
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                h = fold(h, x);
+            }
+            let n = u32::try_from(total).expect("application arity overflow");
+            let vals = &self.h.val;
+            let args = &self.h.args;
+            let id = vals.len();
+            if let Some(existing) = self.h.ids.register(id, mix(h, n), |j| {
+                matches!(vals[j], Val::App(h_g, start, k)
+                    if g == h_g && n == k
+                        && args[f_s..f_s + f_n] == args[start as usize..][..f_n]
+                        && args[span_start..span_start + span_len] == args[start as usize + f_n..][..span_len])
+            }) {
+                return existing;
+            }
+            let mut top = self.top(f);
+            for &x in &self.h.args[span_start..span_start + span_len] {
+                top = merge(top, self.top(x));
+            }
+            assert!(id < ABS as usize, "value ID overlaps abstraction tag");
+            let start = u32::try_from(self.h.args.len()).expect("argument slice offset overflow");
+            self.h.args.reserve(total);
+            self.h.args.extend_from_within(f_s..f_s + f_n);
+            self.h
+                .args
+                .extend_from_within(span_start..span_start + span_len);
+            self.h.val.push(Val::App(g, start, n));
+            self.h.memo.push(Memo::default());
+            self.h.top.push(top);
+            return id as V;
+        }
+        self.reg_from_span(f, span_start, span_len)
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_span(&self, v: V) -> (usize, usize) {
+        if let Val::App(_, start, n) = self.node(v) {
+            (start as usize, n as usize)
+        } else {
+            (0, 0)
+        }
+    }
+
+    #[inline(always)]
+    pub(crate) fn arg_at(&self, v: V, idx: usize) -> Option<V> {
+        let (start, len) = self.arg_span(v);
+        (idx < len).then(|| self.h.args[start + idx])
     }
 
     #[inline(always)]
@@ -747,8 +928,27 @@ impl<'a> Check<'a> {
     /// Allocate an unconditionally unique local variable (inductive/alpha paths).
     #[inline]
     pub(crate) fn local(&mut self, ty: V) -> V {
-        self.h.unique = self.h.unique.checked_add(1).expect("unique local counter overflow");
-        self.v(Val::Local(ABS | self.h.unique, ty))
+        let next = self
+            .h
+            .unique
+            .checked_add(1)
+            .expect("unique local counter overflow");
+        assert!(next < ABS, "unique local counter exceeded 31-bit tag space");
+        self.h.unique = next;
+        self.v(Val::Local(ABS | next, ty))
+    }
+
+    /// Fallible unique local allocation returning `Declined` instead of panicking on 31-bit exhaustion.
+    #[inline]
+    pub(crate) fn try_local(&mut self, ty: V) -> R<V> {
+        let Some(next) = self.h.unique.checked_add(1) else {
+            return Err(V2Error::declined("unique local counter limit"));
+        };
+        if next >= ABS {
+            return Err(V2Error::declined("unique local counter limit"));
+        }
+        self.h.unique = next;
+        Ok(self.v(Val::Local(ABS | next, ty)))
     }
 
     /// Allocate a deterministic reusable eigen-variable avoiding all slots in `top` and `domain`.
@@ -832,17 +1032,15 @@ impl<'a> Check<'a> {
             let key = u64::from(x) | (u64::from(env) << 32);
             let hash = (key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 32) as u32;
             let nodes = &self.h.env;
-            let used = self.h.indexed_envs;
-            if let Some(id) = self.h.eids.register_at(nodes.len(), used, hash, |i| {
-                nodes[i].jump[1] == env && nodes[i].slot == x
+            if let Some(id) = self.h.eids.register(nodes.len(), hash, |i| {
+                nodes[i].jump[0] == env && nodes[i].slot == x
             }) {
                 return id;
             }
-            self.h.indexed_envs += 1;
         }
         let next_id = self.h.env.len() as Env;
         let parent = self.h.env[env as usize];
-        let jump = [parent.jump[3], env, parent.jump[1], parent.jump[2]];
+        let jump = [env, parent.jump[0], parent.jump[1], parent.jump[2]];
         let b = Binding {
             slot: x,
             sub: parent.sub,
@@ -875,16 +1073,75 @@ impl<'a> Check<'a> {
     }
 
     #[inline(always)]
+    pub(crate) fn check_heap_capacity(&self) -> R<()> {
+        if (self.steps & 0x3fff) == 0 {
+            return self.check_heap_capacity_slow();
+        }
+        Ok(())
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_heap_capacity_slow(&self) -> R<()> {
+        if self.h.val.len() >= MAX_HEAP_VALS
+            || self.h.args.len() >= MAX_HEAP_ARGS
+            || self.h.env.len() >= MAX_HEAP_ENVS
+        {
+            return Err(V2Error::declined("checker heap capacity limit"));
+        }
+        Ok(())
+    }
+
+    #[inline(always)]
     pub(crate) fn start(&mut self) -> R<()> {
         self.steps += 1;
         if self.steps >= self.budget {
             return Err(V2Error::BudgetExhausted);
         }
-        if self.depth >= MAX_SEMANTIC_DEPTH {
+        self.check_heap_capacity()?;
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            if self.budget != u64::MAX {
+                return Err(V2Error::BudgetExhausted);
+            }
             return Err(V2Error::declined("checker recursion depth limit"));
         }
         self.depth += 1;
         Ok(())
+    }
+
+    /// Account for one native OS-stack frame AND one logical step (for recursive `eval`/`replace`/`infer`).
+    #[inline]
+    pub(crate) fn with_native_frame<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        self.start()?;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Account for one native OS-stack frame WITHOUT inflating `self.steps`, so speculative
+    /// step budgets remain calibrated while mutual recursion stays bounded by `MAX_NATIVE_OS_DEPTH`.
+    #[inline(always)]
+    pub(crate) fn with_depth_guard<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        if self.depth >= MAX_NATIVE_OS_DEPTH {
+            return Err(self.semantic_depth_exceeded());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
+    /// Error returned when an iterative driver reaches `MAX_SEMANTIC_DEPTH`.
+    /// Under a speculative budget (`self.budget != u64::MAX`), cleanly aborts speculation
+    /// via `BudgetExhausted` instead of declining the enclosing declaration.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn semantic_depth_exceeded(&self) -> V2Error {
+        if self.budget != u64::MAX {
+            V2Error::BudgetExhausted
+        } else {
+            V2Error::declined("checker recursion depth limit")
+        }
     }
 
     #[inline(always)]
@@ -921,14 +1178,15 @@ impl<'a> Check<'a> {
 
     #[inline(always)]
     pub(crate) fn outer(&self, mut env: Env, mut n: u32) -> Env {
-        if n == 0 {
-            return env;
-        }
-        while n > 4 {
-            env = self.h.env[env as usize].jump[0];
+        while n >= 4 {
+            env = self.h.env[env as usize].jump[3];
             n -= 4;
         }
-        self.h.env[env as usize].jump[(n & 3) as usize]
+        if n == 0 {
+            env
+        } else {
+            self.h.env[env as usize].jump[(n - 1) as usize]
+        }
     }
 
     #[inline(always)]
@@ -1000,8 +1258,9 @@ impl<'a> Check<'a> {
     #[inline(never)]
     fn eval_app(&mut self, e: E, env: Env, key: Env, node: source::SrcExpr) -> R<V> {
         self.start()?;
-        let v = self.eval_call(node, env)?;
+        let res = self.eval_call(node, env);
         self.depth -= 1;
+        let v = res?;
         self.h.eval.put(e, key, v);
         Ok(v)
     }
@@ -1053,6 +1312,9 @@ impl<'a> Check<'a> {
         let mut tail = SmallArgs::from_slice(&stack);
         tail.reverse();
         loop {
+            if tail.len() >= MAX_CALL_ARITY {
+                return Err(V2Error::declined("application arity limit exceeded"));
+            }
             tail.push(self.eval(call.b(), env)?);
             let next_f = call.a();
             call = self.p.expr(next_f);
@@ -1070,71 +1332,63 @@ impl<'a> Check<'a> {
         if node.tag() == TAG_LET {
             return self.eval_let_chain(e, env, key);
         }
+        if node.tag() == TAG_FVAR {
+            if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
+                self.h.eval.put(e, key, v);
+                return Ok(v);
+            }
+            return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
+        }
         self.start()?;
-        let val = match node.tag() {
+        let res: R<Val> = (|| match node.tag() {
             TAG_CONST => {
                 let d = self.decl(a)?;
                 let sub = self.h.env[env as usize].sub;
                 if self.p.lists.get(d.params).len() != self.p.lists.get(b).len() {
-                    self.depth -= 1;
                     return Err(V2Error::invalid(
                         "LEVEL_ARITY",
                         format!("incorrect universe arity for {}", self.p.display_name(a)),
                     ));
                 }
                 let us = self.h.levels.apply(self.p, b, sub)?;
-                Val::Const(a, us)
+                Ok(Val::Const(a, us))
             }
             TAG_SORT => {
                 let u = self
                     .h
                     .levels
                     .instantiate(self.p, b, self.h.env[env as usize].sub)?;
-                Val::Sort(u)
+                Ok(Val::Sort(u))
             }
             TAG_LAM => {
                 let dom = self.eval(a, env)?;
                 let scope = self.capture(b, env)?;
-                Val::Lam(dom, scope)
+                Ok(Val::Lam(dom, scope))
             }
             TAG_PI => {
                 let dom = self.eval(a, env)?;
                 let scope = self.capture(b, env)?;
-                Val::Pi(dom, scope)
+                Ok(Val::Pi(dom, scope))
             }
             TAG_NAT => match a {
-                NAT_INLINE_U32 => Val::Small(u64::from(b)),
-                NAT_TABLE_U64 => Val::Small(self.p.nat64s[b as usize]),
-                NAT_COLD_BIG => Val::Big(b | ABS),
-                _ => {
-                    self.depth -= 1;
-                    return Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding"));
-                }
+                NAT_INLINE_U32 => Ok(Val::Small(u64::from(b))),
+                NAT_TABLE_U64 => Ok(Val::Small(self.p.nat64s[b as usize])),
+                NAT_COLD_BIG => Ok(Val::Big(b | ABS)),
+                _ => Err(V2Error::invalid("INVALID_NAT", "invalid nat encoding")),
             },
-            TAG_STR => Val::Str(b),
+            TAG_STR => Ok(Val::Str(b)),
             TAG_PROJ => {
                 let (n, idx) = self.p.projs[a as usize];
                 let inner = self.eval(b, env)?;
-                Val::Proj(n, idx, inner)
+                Ok(Val::Proj(n, idx, inner))
             }
-            TAG_FVAR => {
-                if let Some(v) = self.fvar_vals.as_ref().and_then(|m| m.get(&b).copied()) {
-                    self.depth -= 1;
-                    self.h.eval.put(e, key, v);
-                    return Ok(v);
-                }
-                self.depth -= 1;
-                return Err(V2Error::invalid("LOOSE_FVAR", "unexpected FVar in source"));
-            }
-            _ => {
-                self.depth -= 1;
-                return Err(V2Error::invalid("INVALID_EXPR", "missing expression"));
-            }
-        };
+            _ => Err(V2Error::invalid("INVALID_EXPR", "missing expression")),
+        })();
         self.depth -= 1;
+        let val = res?;
         let v = self.v(val);
-        if matches!(node.tag(), TAG_LAM | TAG_PI) && self.h.memo[v as usize].src == u32::MAX {
-            self.h.memo[v as usize].src = e;
+        if matches!(node.tag(), TAG_LAM | TAG_PI) {
+            self.record_memo_src(v, e);
         }
         self.h.eval.put(e, key, v);
         Ok(v)
@@ -1142,7 +1396,9 @@ impl<'a> Check<'a> {
 
     /// Peel arbitrary-length `let x := v in body` chains iteratively in O(1) OS stack.
     fn eval_let_chain(&mut self, first_e: E, first_env: Env, first_key: Env) -> R<V> {
-        let mut chain: Vec<(E, Env, V, V)> = Vec::new();
+        let mut inline: [(E, Env, V, V); 16] = [(0, 0, 0, 0); 16];
+        let mut inline_len = 0usize;
+        let mut spill: Vec<(E, Env, V, V)> = Vec::new();
         let mut cur_e = first_e;
         let mut cur_env = first_env;
         let mut cur_key = first_key;
@@ -1151,7 +1407,7 @@ impl<'a> Check<'a> {
             if node.tag() != TAG_LET {
                 break self.eval(cur_e, cur_env)?;
             }
-            if !chain.is_empty() {
+            if inline_len > 0 {
                 cur_key = self.eval_cache_key(cur_e, cur_env);
                 let cached = self.h.eval.get(cur_e, cur_key);
                 if cached != 0 {
@@ -1159,16 +1415,30 @@ impl<'a> Check<'a> {
                 }
             }
             self.start()?;
-            let (ty_e, val_e) = self.p.lets[node.a() as usize];
-            let ty_v = self.eval(ty_e, cur_env)?;
-            let val_v = self.eval(val_e, cur_env)?;
+            let res: R<(V, V)> = (|| {
+                let (ty_e, val_e) = self.p.lets[node.a() as usize];
+                let ty_v = self.eval(ty_e, cur_env)?;
+                let val_v = self.eval(val_e, cur_env)?;
+                Ok((ty_v, val_v))
+            })();
             self.depth -= 1;
-            chain.push((cur_e, cur_key, ty_v, val_v));
+            let (ty_v, val_v) = res?;
+            let entry = (cur_e, cur_key, ty_v, val_v);
+            if inline_len < inline.len() {
+                inline[inline_len] = entry;
+                inline_len += 1;
+            } else {
+                spill.push(entry);
+            }
             cur_env = self.push(cur_env, val_v);
             cur_e = node.b();
         };
         let mut acc = tail_val;
-        for (e, k, ty_v, val_v) in chain.into_iter().rev() {
+        for (e, k, ty_v, val_v) in spill.into_iter().rev() {
+            acc = self.v(Val::Let(ty_v, val_v, acc));
+            self.h.eval.put(e, k, acc);
+        }
+        for &(e, k, ty_v, val_v) in inline[..inline_len].iter().rev() {
             acc = self.v(Val::Let(ty_v, val_v, acc));
             self.h.eval.put(e, k, acc);
         }
@@ -1178,6 +1448,11 @@ impl<'a> Check<'a> {
     /// Heap-backed iterative `eval` fallback triggered only when `self.depth >= NATIVE_DEPTH_LIMIT`.
     #[cold]
     fn eval_iter(&mut self, root_e: E, root_env: Env) -> R<V> {
+        self.with_depth_guard(|this| this.eval_iter_inner(root_e, root_env))
+    }
+
+    #[cold]
+    fn eval_iter_inner(&mut self, root_e: E, root_env: Env) -> R<V> {
         use EvalFrame as Frame;
         // Nested applications append disjoint suffixes. Each expression ID
         // is overwritten by its result, in head-to-tail evaluation order.
@@ -1192,7 +1467,7 @@ impl<'a> Check<'a> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("checker recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -1324,8 +1599,10 @@ impl<'a> Check<'a> {
                             result = v;
                         }
                         TAG_FVAR => {
-                            if let Some(v) =
-                                self.fvar_vals.as_ref().and_then(|m| m.get(&node.b()).copied())
+                            if let Some(v) = self
+                                .fvar_vals
+                                .as_ref()
+                                .and_then(|m| m.get(&node.b()).copied())
                             {
                                 self.h.eval.put(cur_e, key, v);
                                 result = v;
@@ -1375,18 +1652,14 @@ impl<'a> Check<'a> {
                     Frame::Lam { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Lam(result, scope));
-                        if self.h.memo[v as usize].src == u32::MAX {
-                            self.h.memo[v as usize].src = e;
-                        }
+                        self.record_memo_src(v, e);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
                     Frame::Pi { e, key, env, body } => {
                         let scope = self.capture(body, env)?;
                         let v = self.v(Val::Pi(result, scope));
-                        if self.h.memo[v as usize].src == u32::MAX {
-                            self.h.memo[v as usize].src = e;
-                        }
+                        self.record_memo_src(v, e);
                         self.h.eval.put(e, key, v);
                         result = v;
                     }
@@ -1470,50 +1743,53 @@ impl<'a> Check<'a> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return self.replace_iter(v, local, arg);
         }
-        self.start()?;
-        let r = match self.node(v) {
+        let r = self.with_native_frame(|this| match this.node(v) {
             Val::App(f, ..) => {
-                let mut xs = self.args(v);
-                let g = self.replace(f, local, arg)?;
+                let mut xs = this.args(v);
+                let g = this.replace(f, local, arg)?;
                 for x in xs.iter_mut() {
-                    *x = self.replace(*x, local, arg)?;
+                    *x = this.replace(*x, local, arg)?;
                 }
-                self.apps(g, &xs)
+                Ok(this.apps(g, &xs))
             }
             Val::Proj(n, i, x) => {
-                let nx = self.replace(x, local, arg)?;
-                self.v(Val::Proj(n, i, nx))
+                let nx = this.replace(x, local, arg)?;
+                Ok(this.v(Val::Proj(n, i, nx)))
             }
             Val::Lam(d, s) => {
-                let nd = self.replace(d, local, arg)?;
-                let ns = self.replace_scope(s, local, arg)?;
-                self.v(Val::Lam(nd, ns))
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg)?;
+                Ok(this.v(Val::Lam(nd, ns)))
             }
             Val::Pi(d, s) => {
-                let nd = self.replace(d, local, arg)?;
-                let ns = self.replace_scope(s, local, arg)?;
-                self.v(Val::Pi(nd, ns))
+                let nd = this.replace(d, local, arg)?;
+                let ns = this.replace_scope(s, local, arg)?;
+                Ok(this.v(Val::Pi(nd, ns)))
             }
             Val::Let(d, x, b) => {
-                let nd = self.replace(d, local, arg)?;
-                let nx = self.replace(x, local, arg)?;
-                let nb = self.replace(b, local, arg)?;
-                self.v(Val::Let(nd, nx, nb))
+                let nd = this.replace(d, local, arg)?;
+                let nx = this.replace(x, local, arg)?;
+                let nb = this.replace(b, local, arg)?;
+                Ok(this.v(Val::Let(nd, nx, nb)))
             }
             Val::Sort(_)
             | Val::Local(..)
             | Val::Const(..)
             | Val::Small(_)
             | Val::Big(_)
-            | Val::Str(_) => v,
-        };
-        self.depth -= 1;
+            | Val::Str(_) => Ok(v),
+        })?;
         self.h.replaced.insert((v, local, arg), r);
         Ok(r)
     }
 
     #[cold]
     fn replace_iter(&mut self, root: V, local: V, arg: V) -> R<V> {
+        self.with_depth_guard(|this| this.replace_iter_inner(root, local, arg))
+    }
+
+    #[cold]
+    fn replace_iter_inner(&mut self, root: V, local: V, arg: V) -> R<V> {
         enum Frame {
             App {
                 orig: V,
@@ -1582,7 +1858,7 @@ impl<'a> Check<'a> {
 
         'dispatch: loop {
             if stack.len() as u32 + self.depth >= MAX_SEMANTIC_DEPTH {
-                return Err(V2Error::declined("replace recursion depth limit"));
+                return Err(self.semantic_depth_exceeded());
             }
             self.steps += 1;
             if self.steps >= self.budget {
@@ -1684,7 +1960,11 @@ impl<'a> Check<'a> {
                         result = r;
                     }
                     Frame::Let1 { orig, x, b } => {
-                        stack.push(Frame::Let2 { orig, nd: result, b });
+                        stack.push(Frame::Let2 {
+                            orig,
+                            nd: result,
+                            b,
+                        });
                         cur = x;
                         continue 'dispatch;
                     }
@@ -1742,7 +2022,7 @@ impl<'a> Check<'a> {
                             while self.h.env[env as usize].slot != 0 {
                                 let row = self.h.env[env as usize];
                                 slots.push(row.slot);
-                                env = row.jump[1];
+                                env = row.parent();
                             }
                             if let Some(first_slot) = slots.pop() {
                                 let cap = slots.len() + 1;
@@ -1869,7 +2149,7 @@ impl<'a> Check<'a> {
                         while self.h.env[env as usize].slot != 0 {
                             let row = self.h.env[env as usize];
                             todo.push(row.slot);
-                            env = row.jump[1];
+                            env = row.parent();
                         }
                     }
                 }
@@ -1906,7 +2186,7 @@ impl<'a> Check<'a> {
         while self.h.env[env as usize].slot != 0 {
             let row = self.h.env[env as usize];
             args.push(self.replace(row.slot, x, a)?);
-            env = row.jump[1];
+            env = row.parent();
         }
         for &k in args.iter().rev() {
             env = self.push(env, k);
@@ -2156,9 +2436,7 @@ pub fn check_arena_v2_consuming(
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
-        if let Err(outcome) =
-            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
-        {
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
@@ -2218,9 +2496,7 @@ pub fn check_arena_v2(arena: &GlobalArena, config: CheckConfig) -> (KernelOutcom
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
-        if let Err(outcome) =
-            check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems)
-        {
+        if let Err(outcome) = check_reexport_and_upgrade_cycles(arena, &[], &arena.extra_theorems) {
             stats.dag_time = setup_start.elapsed();
             return (outcome, stats);
         }
@@ -2401,12 +2677,79 @@ impl Drop for BarrierAbortGuard<'_> {
     }
 }
 
+#[cfg(feature = "native-io")]
+#[derive(Clone, Copy, Default)]
+struct HeavyProofHeads {
+    eq_refl: Option<u32>,
+    of_decide: Option<u32>,
+    decide: Option<u32>,
+    bv_verify: Option<u32>,
+}
+
+#[cfg(feature = "native-io")]
+impl HeavyProofHeads {
+    fn from_program(program: &ProgramView<'_>) -> Self {
+        Self {
+            eq_refl: program.well_known.eq_refl.map(|n| n.0),
+            of_decide: program
+                .arena
+                .lookup_name_path(&["of_decide_eq_true"])
+                .map(|n| n.0),
+            decide: program
+                .arena
+                .lookup_name_path(&["Decidable", "decide"])
+                .map(|n| n.0),
+            bv_verify: program
+                .arena
+                .lookup_name_path(&["Std", "Tactic", "BVDecide", "Reflect", "Bool", "verifyCert"])
+                .map(|n| n.0),
+        }
+    }
+
+    #[inline]
+    fn is_compute_proof_root(&self, program: &ProgramView<'_>, mut rhs: E) -> bool {
+        if self.eq_refl.is_none()
+            && self.of_decide.is_none()
+            && self.decide.is_none()
+            && self.bv_verify.is_none()
+        {
+            return false;
+        }
+        // Peel up to 8 outer lambdas, then up to 8 app spines to inspect the proof root head.
+        for _ in 0..8 {
+            let n = program.expr(rhs);
+            if n.tag() == TAG_LAM {
+                rhs = n.b();
+            } else {
+                break;
+            }
+        }
+        let mut cur = rhs;
+        for _ in 0..8 {
+            let n = program.expr(cur);
+            match n.tag() {
+                TAG_APP => cur = n.a(),
+                TAG_CONST => {
+                    let k = Some(n.a());
+                    return k == self.eq_refl
+                        || k == self.of_decide
+                        || k == self.decide
+                        || k == self.bv_verify;
+                }
+                _ => return false,
+            }
+        }
+        false
+    }
+}
+
 /// O(1)-amortized static cost estimate for a verification group (inductive block or decl).
 #[cfg(feature = "native-io")]
 fn estimate_group_weight(
     program: &ProgramView<'_>,
     g: source::Group,
     prev_max_e: &mut u32,
+    heavy_heads: &HeavyProofHeads,
 ) -> u64 {
     let span = (g.end - g.first) as u64;
     let first = program.decls[g.first as usize];
@@ -2419,7 +2762,11 @@ fn estimate_group_weight(
         }
         DeclKind::Thm(rhs) | DeclKind::Opaque(rhs) => {
             cur_max_e = cur_max_e.max(rhs);
-            bonus = 4;
+            bonus = if heavy_heads.is_compute_proof_root(program, rhs) {
+                4096
+            } else {
+                4
+            };
         }
         DeclKind::Ind(ind_idx) => {
             for ix in (g.first + 1)..g.end {
@@ -2468,8 +2815,9 @@ impl DualQueuePlan {
         let mut weights = Vec::with_capacity(n);
         let mut prev_max_e = 0u32;
         let mut sum = 0u64;
+        let heavy_heads = HeavyProofHeads::from_program(program);
         for &g in groups {
-            let w = estimate_group_weight(program, g, &mut prev_max_e);
+            let w = estimate_group_weight(program, g, &mut prev_max_e, &heavy_heads);
             weights.push(w);
             sum = sum.saturating_add(w);
         }
@@ -2556,7 +2904,7 @@ fn run_dual_queue_worker(
             if g.first < h_max_decl {
                 checker.h.clear();
             }
-            h_max_decl = h_max_decl.max(g.first);
+            h_max_decl = g.first;
             ran_q1 = true;
             match checker.check_group(g) {
                 Ok(n) => checked += n,
@@ -2580,9 +2928,9 @@ fn run_dual_queue_worker(
     } else if q2_len < 16_384 {
         64
     } else {
-        2048
+        512
     };
-    let denom = workers.saturating_mul(4).max(1);
+    let denom = workers.saturating_mul(16).max(1);
     loop {
         let cur = q2_next.load(Ordering::Relaxed);
         if cur >= q2_len {
@@ -3052,8 +3400,7 @@ fn partition_work_levels(arena: &GlobalArena, item_units: &[usize]) -> Vec<Vec<u
     if n == 1 {
         return vec![vec![0]];
     }
-    let mut unit_to_item: Map<usize, usize> =
-        Map::with_capacity_and_hasher(n, Default::default());
+    let mut unit_to_item: Map<usize, usize> = Map::with_capacity_and_hasher(n, Default::default());
     let mut min_unit = usize::MAX;
     for (idx, &u) in item_units.iter().enumerate() {
         unit_to_item.insert(u, idx);
@@ -3387,7 +3734,12 @@ impl V2Session {
 
     /// Begin an RAII transaction over `(self, arena)` that automatically rolls back both
     /// `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
+    ///
+    /// If `self` already has an uncommitted `pending_delta`, the returned transaction is marked
+    /// unusable (`ensure_tx_ready` / `verify_delta_with_policy` fail with `PENDING_DELTA`,
+    /// `commit()` becomes a safe no-op rollback, and `Drop` preserves the pre-existing session delta).
     pub fn begin_tx<'a>(&'a mut self, arena: &'a mut GlobalArena) -> V2Transaction<'a> {
+        let preexisting_pending_delta = self.pending_delta.is_some();
         let arena_ckpt = arena.checkpoint();
         let v2_ckpt = self.checkpoint(arena);
         V2Transaction {
@@ -3397,8 +3749,29 @@ impl V2Session {
             v2_ckpt,
             by_name_undo: Vec::new(),
             decl_upgrade_undo: Vec::new(),
+            preexisting_pending_delta,
+            tx_delta_verified: false,
+            tx_delta_failed: false,
             committed: false,
+            transparency: TransparencyMode::All,
+            step_budget: u64::MAX,
+            query_cache: TxQueryCache::default(),
         }
+    }
+
+    /// Fallible variant of `begin_tx` that immediately rejects starting a transaction
+    /// while `self` holds an uncommitted `pending_delta`.
+    pub fn try_begin_tx<'a>(
+        &'a mut self,
+        arena: &'a mut GlobalArena,
+    ) -> Result<V2Transaction<'a>, KernelError> {
+        if self.pending_delta.is_some() {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot begin V2Transaction while session has an uncommitted pending delta; call rollback_delta() first",
+            ));
+        }
+        Ok(self.begin_tx(arena))
     }
 
     /// Convenience wrapper over `check_delta_with_policy` using the session's configured policy.
@@ -3561,7 +3934,10 @@ impl V2Session {
             self.failed = true;
             return err.into_outcome();
         }
-        let delta = match self.owned.sync_decls(arena, wave_decl_start, self.config.policy) {
+        let delta = match self
+            .owned
+            .sync_decls(arena, wave_decl_start, self.config.policy)
+        {
             Ok(d) => d,
             Err(err) => {
                 self.stats.dag_time += setup_start.elapsed();
@@ -3715,6 +4091,7 @@ impl V2Session {
             }
         }
 
+        let workers = resolve_threads(self.config.num_threads);
         if let Err(outcome) =
             validate_extra_theorems_against_arena(arena, extra_theorems, durable_end)
         {
@@ -3722,11 +4099,12 @@ impl V2Session {
             self.failed = true;
             return outcome;
         }
-        if let Err(outcome) = check_wave_theorem_cycles(
+        let wave_deps =
+            collect_wave_theorem_deps(arena, materialized_theorem_slots, extra_theorems, workers);
+        if let Err(outcome) = check_wave_theorem_cycles_with_deps(
             arena,
-            wave_decl_start,
-            materialized_theorem_slots,
             extra_theorems,
+            &wave_deps,
             &self.elided_proof_deps,
         ) {
             self.stats.dag_time += setup_start.elapsed();
@@ -3743,9 +4121,8 @@ impl V2Session {
         }
 
         let mut seen_v2: Set<usize> = Set::default();
-        let mut slots_work: Vec<(usize, usize, DeclEntry)> =
-            Vec::with_capacity(materialized_theorem_slots.len());
-        let mut extra_entries: Vec<DeclEntry> = Vec::with_capacity(extra_theorems.len());
+        let mut ranked_entries: Vec<(usize, bool, DeclEntry)> =
+            Vec::with_capacity(materialized_theorem_slots.len() + extra_theorems.len());
 
         let prep_res: R<()> = (|| {
             for &slot in materialized_theorem_slots {
@@ -3773,77 +4150,53 @@ impl V2Session {
                 let entry = self.owned.translate_theorem_decl(arena, decl)?;
                 let mut target_entry = self.owned.decls[v2_idx];
                 target_entry.kind = entry.kind;
-                slots_work.push((slot, v2_idx, target_entry));
+                ranked_entries.push((v2_idx, false, target_entry));
             }
             for td in extra_theorems {
+                let raw = self
+                    .owned
+                    .by_name
+                    .get(td.name().0 as usize)
+                    .copied()
+                    .unwrap_or(u32::MAX);
+                let v2_idx = if raw < PARTIAL_BIT {
+                    raw as usize
+                } else {
+                    usize::MAX
+                };
                 let entry = self.owned.translate_theorem_decl(arena, td)?;
-                extra_entries.push(entry);
+                ranked_entries.push((v2_idx, true, entry));
             }
             Ok(())
         })();
-        let slot_units: Vec<usize> = slots_work.iter().map(|&(slot, _, _)| slot).collect();
-        let levels = if prep_res.is_ok() {
-            partition_work_levels(arena, &slot_units)
-        } else {
-            Vec::new()
-        };
+        // Sort in deterministic ascending topological declaration order (`v2_idx`, primaries before
+        // extra re-exports) so error reporting is independent of caller slot ordering and earlier
+        // failing theorems deterministically preempt dependent sibling theorems.
+        ranked_entries.sort_by_key(|&(v2_idx, is_extra, _)| (v2_idx, is_extra));
+        let all_entries: Vec<DeclEntry> = ranked_entries.into_iter().map(|(_, _, e)| e).collect();
         self.stats.dag_time += setup_start.elapsed();
 
         let check_start = Timer::now();
-        let mut swapped: Vec<(usize, DeclKind)> = Vec::with_capacity(slots_work.len());
+        // Theorems live in `Prop` and remain opaque (`DeclKind::Axiom` stubs in `self.owned.decls`,
+        // matching all earlier demoted waves), so every theorem proof in this wave is independent
+        // and runs in ONE parallel `run_theorems` pool without sequential topological level barriers.
         let check_res: R<()> = match prep_res {
             Ok(()) => {
-                let workers = resolve_threads(self.config.num_threads);
-                let mut run_res: R<()> = Ok(());
-                for level in levels {
-                    let level_entries: Vec<DeclEntry> =
-                        level.iter().map(|&idx| slots_work[idx].2).collect();
-                    let lvl_ok = {
-                        let program = self.owned.view(arena);
-                        let prim = Primitives::new(&program);
-                        run_theorems(&program, &level_entries, &prim, &self.naturals, workers)
-                            .map(|_| ())
-                    };
-                    if let Err(e) = lvl_ok {
-                        run_res = Err(e);
-                        break;
-                    }
-                    // Expose verified theorem bodies ONLY after their topological level passes
-                    // so no dependent theorem can ever unfold an unverified (possibly diverging) body.
-                    for idx in level {
-                        let (_, v2_idx, entry) = slots_work[idx];
-                        let old_kind = self.owned.decls[v2_idx].kind;
-                        self.owned.decls[v2_idx].kind = entry.kind;
-                        swapped.push((v2_idx, old_kind));
-                    }
-                }
-                if run_res.is_ok() && !extra_entries.is_empty() {
-                    let program = self.owned.view(arena);
-                    let prim = Primitives::new(&program);
-                    run_res = run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)
-                        .map(|_| ());
-                }
-                run_res
+                let program = self.owned.view(arena);
+                let prim = Primitives::new(&program);
+                run_theorems(&program, &all_entries, &prim, &self.naturals, workers).map(|_| ())
             }
             Err(e) => Err(e),
         };
         self.stats.check_time += check_start.elapsed();
 
-        // Unconditionally restore swapped kinds and roll back ephemeral proof expressions
-        // before Phase-D arena rollback.
-        for (v2_idx, old_kind) in swapped.into_iter().rev() {
-            self.owned.decls[v2_idx].kind = old_kind;
-        }
+        // Unconditionally roll back ephemeral proof expressions before Phase-D arena rollback.
         self.owned.rollback_ephemeral(ckpt);
 
         match check_res {
             Ok(()) => {
                 self.stats.safe_checked += extra_theorems.len();
-                self.elided_proof_deps.record_theorem_vals(
-                    arena,
-                    materialized_theorem_slots,
-                    extra_theorems,
-                );
+                self.elided_proof_deps.record_precomputed(&wave_deps);
                 self.waves_verified += 1;
                 KernelOutcome::Accepted
             }
@@ -4075,8 +4428,8 @@ impl V2Session {
         // the caller in Phase D (`arena.rollback(proof_ckpt)`). Sync durable expressions first,
         // checkpoint before syncing ephemeral proof expressions, and unconditionally roll back
         // ephemeral expressions + restore theorem stubs after verification.
-        let reclaim_ephemeral =
-            poison_on_error && (!materialized_theorem_slots.is_empty() || !extra_theorems.is_empty());
+        let reclaim_ephemeral = poison_on_error
+            && (!materialized_theorem_slots.is_empty() || !extra_theorems.is_empty());
         let ephem_set_opt = if wave_materialized_set.is_empty() {
             None
         } else {
@@ -4355,8 +4708,7 @@ impl V2Session {
             if !extra_entries.is_empty() {
                 let program = self.owned.view(arena);
                 let prim = Primitives::new(&program);
-                checked +=
-                    run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)?;
+                checked += run_theorems(&program, &extra_entries, &prim, &self.naturals, workers)?;
             }
             if self.owned.first_decline.is_none()
                 && delta.partials_start < self.owned.compiler_partials.len()
@@ -4557,46 +4909,40 @@ fn validate_tx_expr(arena: &GlobalArena, expr: ExprId) -> R<()> {
     Ok(())
 }
 
-impl Check<'_> {
-    fn prepare_local_ctx(
-        &mut self,
-        ctx: &LocalCtx,
-        root_env: Env,
-    ) -> R<Map<u32, FVarId>> {
-        self.steps = 0;
-        self.depth = 0;
-        self.budget = u64::MAX;
-        self.limit = self.p.decls.len() as u32;
-        self.allow_partials = false;
-        let mut local_to_fvar: Map<u32, FVarId> = Map::default();
-        self.fvar_vals = Some(Map::default());
-        for decl in ctx.decls() {
-            validate_tx_expr(self.p.arena, decl.ty)?;
-            let ty_v = self.eval(decl.ty.0, root_env)?;
-            let _ = self.sort(ty_v)?;
-            if let Some(val_e) = decl.let_val {
-                validate_tx_expr(self.p.arena, val_e)?;
-                let val_v = self.eval(val_e.0, root_env)?;
-                self.check(val_v, ty_v)?;
-                self.fvar_vals
-                    .as_mut()
-                    .expect("fvar_vals initialized")
-                    .insert(decl.fvar_id.0, val_v);
-            } else {
-                let lv = self.local(ty_v);
-                let Val::Local(raw_id, _) = self.node(lv) else {
-                    unreachable!("local returns Val::Local")
-                };
-                local_to_fvar.insert(raw_id, decl.fvar_id);
-                self.fvar_vals
-                    .as_mut()
-                    .expect("fvar_vals initialized")
-                    .insert(decl.fvar_id.0, lv);
-            }
+struct CachedLocalCtx {
+    decls: Vec<LocalDecl>,
+    level_params: Vec<NameId>,
+    root_env: Env,
+    fvar_vals: Map<u32, V>,
+    local_to_fvar: Map<u32, FVarId>,
+}
+
+#[derive(Default)]
+struct TxQueryCache {
+    heap: Option<Heap>,
+    compute: Option<ComputeScratch>,
+    prim: Option<(usize, Primitives)>,
+    local_ctx: Option<CachedLocalCtx>,
+}
+
+impl TxQueryCache {
+    fn invalidate(&mut self) {
+        if let Some(h) = self.heap.as_mut() {
+            h.clear();
         }
-        Ok(local_to_fvar)
+        self.prim = None;
+        self.local_ctx = None;
     }
 
+    fn invalidate_heap_and_ctx(&mut self) {
+        if let Some(h) = self.heap.as_mut() {
+            h.clear();
+        }
+        self.local_ctx = None;
+    }
+}
+
+impl Check<'_> {
     fn bind_query_level_params(&mut self, params: List) -> Env {
         if params == 0 {
             return 0;
@@ -4609,6 +4955,113 @@ impl Check<'_> {
         let args = self.h.levels.lists.intern(&xs);
         self.root(params, args)
     }
+
+    /// Incrementally synchronize `cached` with `(ctx, level_params)`, reusing the longest common
+    /// prefix of already typechecked locals in O(1) for unchanged contexts and O(delta) on pushes.
+    fn sync_local_ctx(
+        &mut self,
+        ctx: &LocalCtx,
+        level_params: &[NameId],
+        params_list: List,
+        cached_slot: &mut Option<CachedLocalCtx>,
+    ) -> R<Env> {
+        let needs_reset = match cached_slot.as_ref() {
+            Some(c) => c.level_params.as_slice() != level_params,
+            None => true,
+        };
+        if needs_reset {
+            self.h.clear();
+            let root_env = self.bind_query_level_params(params_list);
+            *cached_slot = Some(CachedLocalCtx {
+                decls: Vec::with_capacity(ctx.len()),
+                level_params: level_params.to_vec(),
+                root_env,
+                fvar_vals: Map::default(),
+                local_to_fvar: Map::default(),
+            });
+        }
+
+        let cached = cached_slot.as_mut().expect("cached local ctx initialized");
+        let lcp = cached
+            .decls
+            .iter()
+            .zip(ctx.decls().iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+
+        if lcp < cached.decls.len() {
+            for removed in cached.decls.drain(lcp..) {
+                if let Some(old_v) = cached.fvar_vals.remove(&removed.fvar_id.0) {
+                    if removed.let_val.is_none() {
+                        if let Val::Local(raw_id, _) = self.node(old_v) {
+                            cached.local_to_fvar.remove(&raw_id);
+                        }
+                    }
+                }
+            }
+            // Clear `ExprId -> Val` cache so removed or replaced FVars cannot hit stale entries.
+            self.h.eval.clear();
+        }
+
+        let root_env = cached.root_env;
+        let tail = &ctx.decls()[lcp..];
+        let mut fvar_vals = std::mem::take(&mut cached.fvar_vals);
+
+        if tail.is_empty() {
+            self.fvar_vals = Some(fvar_vals);
+            return Ok(root_env);
+        }
+
+        self.fvar_vals = Some(fvar_vals);
+        let mut pushed_decls: Vec<LocalDecl> = Vec::with_capacity(tail.len());
+        let mut pushed_locals: Vec<u32> = Vec::new();
+
+        let res: R<()> = (|| {
+            for &decl in tail {
+                validate_tx_expr(self.p.arena, decl.ty)?;
+                let ty_v = self.eval(decl.ty.0, root_env)?;
+                let _ = self.sort(ty_v)?;
+                if let Some(val_e) = decl.let_val {
+                    validate_tx_expr(self.p.arena, val_e)?;
+                    let val_v = self.eval(val_e.0, root_env)?;
+                    self.check(val_v, ty_v)?;
+                    self.fvar_vals
+                        .as_mut()
+                        .expect("fvar_vals initialized")
+                        .insert(decl.fvar_id.0, val_v);
+                } else {
+                    let lv = self.try_local(ty_v)?;
+                    let Val::Local(raw_id, _) = self.node(lv) else {
+                        unreachable!("local returns Val::Local")
+                    };
+                    cached.local_to_fvar.insert(raw_id, decl.fvar_id);
+                    pushed_locals.push(raw_id);
+                    self.fvar_vals
+                        .as_mut()
+                        .expect("fvar_vals initialized")
+                        .insert(decl.fvar_id.0, lv);
+                }
+                pushed_decls.push(decl);
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = res {
+            fvar_vals = self.fvar_vals.take().unwrap_or_default();
+            for d in &pushed_decls {
+                fvar_vals.remove(&d.fvar_id.0);
+            }
+            for raw_id in pushed_locals {
+                cached.local_to_fvar.remove(&raw_id);
+            }
+            self.h.eval.clear();
+            cached.fvar_vals = fvar_vals;
+            return Err(err);
+        }
+
+        cached.decls.extend(pushed_decls);
+        Ok(root_env)
+    }
 }
 
 /// RAII transactional guard over `(V2Session, GlobalArena)`.
@@ -4620,7 +5073,13 @@ pub struct V2Transaction<'a> {
     v2_ckpt: V2Checkpoint,
     by_name_undo: Vec<(u32, u32)>,
     decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+    preexisting_pending_delta: bool,
+    tx_delta_verified: bool,
+    tx_delta_failed: bool,
     committed: bool,
+    transparency: TransparencyMode,
+    step_budget: u64,
+    query_cache: TxQueryCache,
 }
 
 impl<'a> V2Transaction<'a> {
@@ -4634,7 +5093,126 @@ impl<'a> V2Transaction<'a> {
         self.arena
     }
 
+    /// Return the current delta-unfolding transparency mode for local queries.
+    #[inline]
+    pub fn transparency(&self) -> TransparencyMode {
+        self.transparency
+    }
+
+    /// Set the delta-unfolding transparency mode for `infer_expr` / `check_expr` / `is_def_eq` / `whnf`.
+    /// Invalidates cached query reduction memos when the mode changes.
+    #[inline]
+    pub fn set_transparency(&mut self, mode: TransparencyMode) {
+        if self.transparency != mode {
+            self.transparency = mode;
+            self.query_cache.invalidate_heap_and_ctx();
+        }
+    }
+
+    /// Return the configured step budget per local query (`u64::MAX` = unlimited).
+    #[inline]
+    pub fn step_budget(&self) -> u64 {
+        self.step_budget
+    }
+
+    /// Set a per-query step budget for `infer_expr` / `check_expr` / `is_def_eq` / `whnf`.
+    /// Queries exceeding this budget cleanly return `Err(KernelError { code: "BUDGET", .. })`
+    /// without poisoning the transaction.
+    #[inline]
+    pub fn set_step_budget(&mut self, budget: u64) {
+        self.step_budget = budget.max(1);
+    }
+
+    #[inline]
+    fn invalidate_query_cache(&mut self) {
+        self.query_cache.invalidate();
+    }
+
+    fn run_tx_query<T>(
+        &mut self,
+        ctx: &LocalCtx,
+        level_params: &[NameId],
+        f: impl FnOnce(&mut Check<'_>, Env, &Map<u32, FVarId>) -> R<T>,
+    ) -> Result<T, KernelError> {
+        self.ensure_tx_ready()?;
+        self.session
+            .owned
+            .sync_exprs(self.arena)
+            .map_err(V2Error::into_kernel_error)?;
+        let params_list = self.intern_query_level_params(level_params)?;
+
+        let decl_len = self.session.owned.decls.len();
+        let program = self.session.owned.view(self.arena);
+        let prim = match self.query_cache.prim.take() {
+            Some((cached_len, p)) if cached_len == decl_len => p,
+            _ => {
+                self.query_cache.invalidate_heap_and_ctx();
+                Primitives::new(&program)
+            }
+        };
+
+        let mut heap = self.query_cache.heap.take().unwrap_or_default();
+        if heap.val.len() > 262_144 || heap.env.len() > 262_144 || heap.big_bytes > (16 << 20) {
+            heap.clear();
+            self.query_cache.local_ctx = None;
+        }
+        let compute = self.query_cache.compute.take();
+        let mut checker = Check::with_heap(&program, prim, &self.session.naturals, heap, compute);
+        checker.limit = decl_len as u32;
+        checker.allow_partials = false;
+        checker.transparency = self.transparency;
+        checker.steps = 0;
+        checker.depth = 0;
+        checker.budget = self.step_budget;
+
+        let mut cached_ctx = self.query_cache.local_ctx.take();
+        let res = match checker.sync_local_ctx(ctx, level_params, params_list, &mut cached_ctx) {
+            Ok(root_env) => {
+                let local_to_fvar = &cached_ctx
+                    .as_ref()
+                    .expect("cached local ctx populated")
+                    .local_to_fvar;
+                let out = f(&mut checker, root_env, local_to_fvar);
+                if let Some(c) = cached_ctx.as_mut() {
+                    c.fvar_vals = checker.fvar_vals.take().unwrap_or_default();
+                }
+                out
+            }
+            Err(e) => Err(e),
+        };
+
+        let reset_heap = match &res {
+            Err(V2Error::BudgetExhausted) => true,
+            Err(V2Error::Boxed(kind)) => matches!(kind.as_ref(), V2ErrorKind::Declined(_)),
+            Ok(_) => false,
+        };
+        self.query_cache.prim = Some((decl_len, checker.prim));
+        self.query_cache.compute = checker.compute;
+        if reset_heap {
+            checker.h.clear();
+            self.query_cache.heap = Some(checker.h);
+            self.query_cache.local_ctx = None;
+        } else {
+            self.query_cache.heap = Some(checker.h);
+            self.query_cache.local_ctx = cached_ctx;
+        }
+
+        res.map_err(V2Error::into_kernel_error)
+    }
+
     fn ensure_tx_ready(&mut self) -> Result<(), KernelError> {
+        if self.preexisting_pending_delta {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot use V2Transaction while session has an uncommitted pending delta; call rollback_delta() first",
+            ));
+        }
+        if self.tx_delta_failed {
+            return Err(KernelError::new(
+                "TX_DELTA_FAILED",
+                "transaction delta verification failed; roll back this transaction before retrying",
+            ));
+        }
         if self.session.failed {
             return Err(KernelError::new(
                 "SESSION_FAILED",
@@ -4683,29 +5261,13 @@ impl<'a> V2Transaction<'a> {
         expr: ExprId,
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
-        self.ensure_tx_ready()?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        self.session
-            .owned
-            .sync_exprs(self.arena)
-            .map_err(V2Error::into_kernel_error)?;
-        let params_list = self.intern_query_level_params(level_params)?;
-        let readback = {
-            let program = self.session.owned.view(self.arena);
-            let prim = Primitives::new(&program);
-            let mut checker = Check::new(&program, prim, &self.session.naturals);
-            let root_env = checker.bind_query_level_params(params_list);
-            let local_to_fvar = checker
-                .prepare_local_ctx(ctx, root_env)
-                .map_err(V2Error::into_kernel_error)?;
-            let v = checker
-                .eval(expr.0, root_env)
-                .map_err(V2Error::into_kernel_error)?;
-            let ty = checker.infer(v).map_err(V2Error::into_kernel_error)?;
-            checker
-                .readback_val(ty, level_params, &local_to_fvar)
-                .map_err(V2Error::into_kernel_error)?
-        };
+        let readback =
+            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+                let v = checker.eval(expr.0, root_env)?;
+                let ty = checker.infer(v)?;
+                checker.readback_val(ty, level_params, local_to_fvar)
+            })?;
         Ok(readback.intern_into(self.arena))
     }
 
@@ -4718,29 +5280,14 @@ impl<'a> V2Transaction<'a> {
         expected_ty: ExprId,
         level_params: &[NameId],
     ) -> Result<(), KernelError> {
-        self.ensure_tx_ready()?;
         validate_tx_expr(self.arena, expected_ty).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        self.session
-            .owned
-            .sync_exprs(self.arena)
-            .map_err(V2Error::into_kernel_error)?;
-        let params_list = self.intern_query_level_params(level_params)?;
-        let program = self.session.owned.view(self.arena);
-        let prim = Primitives::new(&program);
-        let mut checker = Check::new(&program, prim, &self.session.naturals);
-        let root_env = checker.bind_query_level_params(params_list);
-        let _ = checker
-            .prepare_local_ctx(ctx, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        let exp_v = checker
-            .eval(expected_ty.0, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        let _ = checker.sort(exp_v).map_err(V2Error::into_kernel_error)?;
-        let v = checker
-            .eval(expr.0, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        checker.check(v, exp_v).map_err(V2Error::into_kernel_error)
+        self.run_tx_query(ctx, level_params, |checker, root_env, _| {
+            let exp_v = checker.eval(expected_ty.0, root_env)?;
+            let _ = checker.sort(exp_v)?;
+            let v = checker.eval(expr.0, root_env)?;
+            checker.check(v, exp_v)
+        })
     }
 
     /// Decide definitional equality `lhs ≡ rhs` under `ctx` and `level_params`.
@@ -4751,28 +5298,13 @@ impl<'a> V2Transaction<'a> {
         rhs: ExprId,
         level_params: &[NameId],
     ) -> Result<bool, KernelError> {
-        self.ensure_tx_ready()?;
         validate_tx_expr(self.arena, lhs).map_err(V2Error::into_kernel_error)?;
         validate_tx_expr(self.arena, rhs).map_err(V2Error::into_kernel_error)?;
-        self.session
-            .owned
-            .sync_exprs(self.arena)
-            .map_err(V2Error::into_kernel_error)?;
-        let params_list = self.intern_query_level_params(level_params)?;
-        let program = self.session.owned.view(self.arena);
-        let prim = Primitives::new(&program);
-        let mut checker = Check::new(&program, prim, &self.session.naturals);
-        let root_env = checker.bind_query_level_params(params_list);
-        let _ = checker
-            .prepare_local_ctx(ctx, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        let lv = checker
-            .eval(lhs.0, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        let rv = checker
-            .eval(rhs.0, root_env)
-            .map_err(V2Error::into_kernel_error)?;
-        checker.eq(lv, rv).map_err(V2Error::into_kernel_error)
+        self.run_tx_query(ctx, level_params, |checker, root_env, _| {
+            let lv = checker.eval(lhs.0, root_env)?;
+            let rv = checker.eval(rhs.0, root_env)?;
+            checker.eq(lv, rv)
+        })
     }
 
     /// Reduce `expr` to weak-head normal form under `ctx` and `level_params`,
@@ -4783,40 +5315,26 @@ impl<'a> V2Transaction<'a> {
         expr: ExprId,
         level_params: &[NameId],
     ) -> Result<ExprId, KernelError> {
-        self.ensure_tx_ready()?;
         validate_tx_expr(self.arena, expr).map_err(V2Error::into_kernel_error)?;
-        self.session
-            .owned
-            .sync_exprs(self.arena)
-            .map_err(V2Error::into_kernel_error)?;
-        let params_list = self.intern_query_level_params(level_params)?;
-        let readback = {
-            let program = self.session.owned.view(self.arena);
-            let prim = Primitives::new(&program);
-            let mut checker = Check::new(&program, prim, &self.session.naturals);
-            let root_env = checker.bind_query_level_params(params_list);
-            let local_to_fvar = checker
-                .prepare_local_ctx(ctx, root_env)
-                .map_err(V2Error::into_kernel_error)?;
-            let v = checker
-                .eval(expr.0, root_env)
-                .map_err(V2Error::into_kernel_error)?;
-            let w = checker.whnf(v).map_err(V2Error::into_kernel_error)?;
-            checker
-                .readback_val(w, level_params, &local_to_fvar)
-                .map_err(V2Error::into_kernel_error)?
-        };
+        let readback =
+            self.run_tx_query(ctx, level_params, |checker, root_env, local_to_fvar| {
+                let v = checker.eval(expr.0, root_env)?;
+                let w = checker.whnf(v)?;
+                checker.readback_val(w, level_params, local_to_fvar)
+            })?;
         Ok(readback.intern_into(self.arena))
     }
 
     fn verify_appended_tx_slice(
         &mut self,
         decl_start: usize,
+        sub_names_cutoff: u32,
         sub_arena_ckpt: ArenaCheckpoint,
         sub_owned_ckpt: OwnedFullCheckpoint,
         sub_by_name_len: usize,
         sub_stats: CheckStats,
     ) -> Result<(), KernelError> {
+        self.invalidate_query_cache();
         let policy = self.session.config.policy;
         let res: Result<(), KernelError> = (|| {
             self.session
@@ -4877,11 +5395,17 @@ impl<'a> V2Transaction<'a> {
         })();
 
         if res.is_err() {
+            for decl in &self.arena.decls[decl_start..] {
+                self.session.naturals.remove_name(decl.name().0);
+            }
+            self.session.naturals.retain_names_below(sub_names_cutoff);
             let mut tail_by_name = self.by_name_undo.split_off(sub_by_name_len);
             let mut empty_upgrades = Vec::new();
-            self.session
-                .owned
-                .rollback_full(sub_owned_ckpt, &mut tail_by_name, &mut empty_upgrades);
+            self.session.owned.rollback_full(
+                sub_owned_ckpt,
+                &mut tail_by_name,
+                &mut empty_upgrades,
+            );
             self.session.stats = sub_stats;
             self.session.verified_decl_len = decl_start;
             self.arena.rollback(sub_arena_ckpt);
@@ -4909,6 +5433,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         let decl_start = self.arena.decls.len();
+        let sub_names_cutoff = self.arena.names.len() as u32;
         let sub_arena_ckpt = self.arena.checkpoint();
         let sub_owned_ckpt = self.session.owned.full_checkpoint();
         let sub_by_name_len = self.by_name_undo.len();
@@ -4917,6 +5442,7 @@ impl<'a> V2Transaction<'a> {
         let id = self.arena.push_decl(decl);
         self.verify_appended_tx_slice(
             decl_start,
+            sub_names_cutoff,
             sub_arena_ckpt,
             sub_owned_ckpt,
             sub_by_name_len,
@@ -4947,6 +5473,7 @@ impl<'a> V2Transaction<'a> {
             ));
         }
         let decl_start = self.arena.decls.len();
+        let sub_names_cutoff = self.arena.names.len() as u32;
         let sub_arena_ckpt = self.arena.checkpoint();
         let sub_owned_ckpt = self.session.owned.full_checkpoint();
         let sub_by_name_len = self.by_name_undo.len();
@@ -4979,6 +5506,7 @@ impl<'a> V2Transaction<'a> {
 
         self.verify_appended_tx_slice(
             decl_start,
+            sub_names_cutoff,
             sub_arena_ckpt,
             sub_owned_ckpt,
             sub_by_name_len,
@@ -4994,20 +5522,74 @@ impl<'a> V2Transaction<'a> {
         upgraded_indices: &[usize],
         wave_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
-        self.session.check_delta_with_policy(
+        if let Err(err) = self.ensure_tx_ready() {
+            return (KernelOutcome::Rejected(err), CheckStats::default());
+        }
+        if self.tx_delta_verified || self.session.pending_delta.is_some() {
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "PENDING_DELTA",
+                    "verify_delta_with_policy already called in this transaction; commit or roll back first",
+                )),
+                CheckStats::default(),
+            );
+        }
+        self.invalidate_query_cache();
+        let (outcome, stats) = self.session.check_delta_with_policy(
             self.arena,
             num_threads,
             extra_theorems,
             upgraded_indices,
             wave_policy,
-        )
+        );
+        if matches!(outcome, KernelOutcome::Accepted) {
+            self.tx_delta_verified = true;
+        } else {
+            // Immediately undo session mutations so rejected/declined declarations can never
+            // linger in `session.owned` or be committed by a subsequent `commit()`.
+            self.session.rollback_delta();
+            self.tx_delta_failed = true;
+        }
+        (outcome, stats)
     }
 
-    pub fn commit(mut self) {
+    /// Commit verified transaction mutations, returning an error (and rolling back on `Drop`)
+    /// if the transaction failed delta verification, has unverified arena declarations, or
+    /// started on a session with an uncommitted `pending_delta`.
+    pub fn try_commit(mut self) -> Result<(), KernelError> {
+        if self.preexisting_pending_delta {
+            return Err(KernelError::new(
+                "PENDING_DELTA",
+                "cannot commit V2Transaction created over an uncommitted pending delta",
+            ));
+        }
+        if self.tx_delta_failed {
+            return Err(KernelError::new(
+                "TX_DELTA_FAILED",
+                "cannot commit V2Transaction after rejected or declined delta verification",
+            ));
+        }
+        if self.arena.decls.len() != self.session.verified_decl_len {
+            return Err(KernelError::new(
+                "UNVERIFIED_TX_DECLS",
+                format!(
+                    "cannot commit V2Transaction with unverified arena declarations (arena={}, verified={})",
+                    self.arena.decls.len(),
+                    self.session.verified_decl_len
+                ),
+            ));
+        }
         self.session.pending_delta = None;
         self.by_name_undo.clear();
         self.decl_upgrade_undo.clear();
         self.committed = true;
+        Ok(())
+    }
+
+    /// Commit verified transaction mutations; safely rolls back on `Drop` if any delta failed
+    /// or unverified declarations are present in the arena.
+    pub fn commit(self) {
+        let _ = self.try_commit();
     }
 
     pub fn rollback(self) {
@@ -5018,11 +5600,21 @@ impl<'a> V2Transaction<'a> {
 impl Drop for V2Transaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
+            if self.preexisting_pending_delta {
+                // Preserve the pre-existing session delta untouched; only restore arena mutations
+                // made inside this invalid transaction handle.
+                self.arena.rollback(self.arena_ckpt);
+                return;
+            }
             if self.session.pending_delta.is_some() {
                 self.session.rollback_delta();
             }
             for &(_, old_entry) in &self.decl_upgrade_undo {
                 self.session.naturals.remove_name(old_entry.name);
+            }
+            let base_decls = self.v2_ckpt.verified_decl_len.min(self.arena.decls.len());
+            for decl in &self.arena.decls[base_decls..] {
+                self.session.naturals.remove_name(decl.name().0);
             }
             self.session
                 .naturals
@@ -5040,6 +5632,273 @@ impl Drop for V2Transaction<'_> {
             self.session.stats = self.v2_ckpt.stats;
             self.session.failed = false;
             self.arena.rollback(self.arena_ckpt);
+        }
+    }
+}
+
+/// Thin internal adapter allowing the non-TCB `flk-builtins-audit` crate to run pure non-native
+/// symbolic reduction and `Eq`/quotient verification without exposing kernel internals.
+#[doc(hidden)]
+pub mod audit_support {
+    use super::{
+        Check, DeclId, ExprId, GlobalArena, KernelError, Map, NameId, OwnedProgram, Primitives,
+        Scope, SharedNaturals, Val, ABS, E, V,
+    };
+
+    pub use super::level::{Levels, U};
+    pub use super::nat::NatOp;
+
+    pub fn format_name(arena: &GlobalArena, name: NameId) -> String {
+        super::readback::format_name(arena, name)
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub struct AuditVal(V);
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct AuditScope(Scope);
+
+    pub struct AuditProgram {
+        owned: OwnedProgram,
+        uses: Vec<u16>,
+        expr_map: Map<u32, E>,
+    }
+
+    impl AuditProgram {
+        pub fn from_arena_subset(
+            arena: &GlobalArena,
+            ordered_decls: &[DeclId],
+        ) -> Result<Self, KernelError> {
+            let (owned, uses, expr_map) = OwnedProgram::from_arena_subset(arena, ordered_decls)
+                .map_err(super::V2Error::into_kernel_error)?;
+            Ok(Self {
+                owned,
+                uses,
+                expr_map,
+            })
+        }
+
+        pub fn with_eval<R>(&self, arena: &GlobalArena, f: impl FnOnce(AuditEval<'_>) -> R) -> R {
+            let view = self.owned.view_with_uses(arena, &self.uses);
+            let mut prim = Primitives::new(&view);
+            prim.clear_ops();
+            let naturals = SharedNaturals::default();
+            let mut c = Check::new(&view, prim, &naturals);
+            c.limit = u32::MAX;
+            c.allow_partials = false;
+            let eval = AuditEval {
+                c,
+                expr_map: &self.expr_map,
+                next_token: 1,
+            };
+            f(eval)
+        }
+    }
+
+    pub struct AuditEval<'a> {
+        c: Check<'a>,
+        expr_map: &'a Map<u32, E>,
+        next_token: u32,
+    }
+
+    impl AuditEval<'_> {
+        pub fn check_quotient_eq(&mut self) -> Result<(), KernelError> {
+            self.c.quotient_eq().map(|_| ()).map_err(|e| {
+                KernelError::new("BUILTINS_PIN_ERROR", format!("{:?}", e.into_outcome()))
+            })
+        }
+
+        pub fn check_quot_decl(
+            &mut self,
+            name: NameId,
+            kind: crate::types::QuotKind,
+            label: &str,
+        ) -> Result<(), KernelError> {
+            let d_entry = self.c.p.get(name.0).ok_or_else(|| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("`{label}` missing from scoped program"),
+                )
+            })?;
+            let (_, env) = self.c.fresh(d_entry);
+            let ty_v = self.c.eval(d_entry.ty, env).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("`{label}` type eval failed: {:?}", e.into_outcome()),
+                )
+            })?;
+            self.c.quotient(d_entry, kind, ty_v).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("`{label}` failed pin check: {:?}", e.into_outcome()),
+                )
+            })
+        }
+
+        pub fn enable_nat_op(&mut self, name: NameId, op: NatOp) {
+            self.c.prim.insert_op(name.0, op);
+        }
+
+        pub fn clear_heap(&mut self) {
+            self.c.h.clear();
+        }
+
+        #[inline]
+        pub fn level_one(&mut self) -> U {
+            self.c.h.levels.succ(0)
+        }
+
+        #[inline]
+        pub fn mk_sort(&mut self, u: U) -> AuditVal {
+            AuditVal(self.c.v(Val::Sort(u)))
+        }
+
+        #[inline]
+        pub fn mk_const(&mut self, name: NameId, levels: &[U]) -> AuditVal {
+            let us = if levels.is_empty() {
+                0
+            } else {
+                self.c.h.levels.lists.intern(levels)
+            };
+            AuditVal(self.c.v(Val::Const(name.0, us)))
+        }
+
+        #[inline]
+        pub fn mk_app(&mut self, f: AuditVal, a: AuditVal) -> AuditVal {
+            AuditVal(self.c.app(f.0, a.0))
+        }
+
+        #[inline]
+        pub fn mk_proj(&mut self, struct_n: NameId, idx: u32, obj: AuditVal) -> AuditVal {
+            AuditVal(self.c.v(Val::Proj(struct_n.0, idx, obj.0)))
+        }
+
+        #[inline]
+        pub fn mk_nat_u64(&mut self, k: u64) -> AuditVal {
+            AuditVal(self.c.v(Val::Small(k)))
+        }
+
+        #[inline]
+        pub fn push_local(&mut self, ty: AuditVal) -> AuditVal {
+            let tok = self.next_token;
+            self.next_token = self.next_token.wrapping_add(1).max(1);
+            AuditVal(self.c.v(Val::Local(ABS | tok, ty.0)))
+        }
+
+        #[inline]
+        pub fn mk_pi(&mut self, local_v: AuditVal, body: AuditVal) -> AuditVal {
+            AuditVal(self.c.abstract_pi(local_v.0, body.0))
+        }
+
+        #[inline]
+        pub fn mk_lam(&mut self, local_v: AuditVal, body: AuditVal) -> AuditVal {
+            AuditVal(self.c.abstract_lam(local_v.0, body.0))
+        }
+
+        #[inline]
+        pub fn expect_forall(&self, ty: AuditVal) -> Option<(AuditVal, AuditScope)> {
+            if let Val::Pi(d, s) = self.c.node(ty.0) {
+                Some((AuditVal(d), AuditScope(s)))
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        pub fn inst(&mut self, scope: AuditScope, arg: AuditVal) -> Result<AuditVal, KernelError> {
+            self.c.inst(scope.0, arg.0).map(AuditVal).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("instantiation failed: {:?}", e.into_outcome()),
+                )
+            })
+        }
+
+        #[inline]
+        pub fn eval_expr(&mut self, clean_expr: ExprId) -> Result<AuditVal, KernelError> {
+            let &src_e = self.expr_map.get(&clean_expr.0).ok_or_else(|| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    "built-in expression missing from scoped program",
+                )
+            })?;
+            self.c.eval(src_e, 0).map(AuditVal).map_err(|err| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("expr eval failed: {:?}", err.into_outcome()),
+                )
+            })
+        }
+
+        #[inline]
+        pub fn whnf(&mut self, v: AuditVal) -> Result<AuditVal, KernelError> {
+            self.c.steps = 0;
+            self.c.depth = 0;
+            self.c.budget = u64::MAX;
+            self.c.whnf(v.0).map(AuditVal).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("whnf failed: {:?}", e.into_outcome()),
+                )
+            })
+        }
+
+        #[inline]
+        pub fn infer_type(&mut self, v: AuditVal) -> Result<AuditVal, KernelError> {
+            self.c.steps = 0;
+            self.c.depth = 0;
+            self.c.budget = u64::MAX;
+            self.c.known_type(v.0).map(AuditVal).map_err(|e| {
+                KernelError::new(
+                    "BUILTINS_PIN_ERROR",
+                    format!("infer_type failed: {:?}", e.into_outcome()),
+                )
+            })
+        }
+
+        #[inline]
+        pub fn is_prop_type(&mut self, ty: AuditVal) -> bool {
+            self.c.steps = 0;
+            self.c.depth = 0;
+            self.c.budget = u64::MAX;
+            self.c.prop(ty.0).unwrap_or(false)
+        }
+
+        #[inline]
+        pub fn def_eq_ok(&mut self, lhs: AuditVal, rhs: AuditVal) -> bool {
+            self.c.steps = 0;
+            self.c.depth = 0;
+            self.c.budget = u64::MAX;
+            self.c.eq(lhs.0, rhs.0).unwrap_or(false)
+        }
+
+        #[inline]
+        pub fn unwrap_spine(&self, v: AuditVal, out: &mut Vec<AuditVal>) -> AuditVal {
+            out.clear();
+            if let Val::App(f, ..) = self.c.node(v.0) {
+                out.extend(self.c.slice(v.0).iter().copied().map(AuditVal));
+                AuditVal(f)
+            } else {
+                v
+            }
+        }
+
+        #[inline]
+        pub fn head_const_name(&self, v: AuditVal) -> Option<NameId> {
+            if let Val::Const(n, _) = self.c.node(v.0) {
+                Some(NameId(n))
+            } else {
+                None
+            }
+        }
+
+        #[inline]
+        pub fn head_const_no_levels(&self, v: AuditVal) -> Option<NameId> {
+            if let Val::Const(n, 0) = self.c.node(v.0) {
+                Some(NameId(n))
+            } else {
+                None
+            }
         }
     }
 }
@@ -5087,7 +5946,11 @@ mod tests {
         let body = c.app(f, x);
         let scope = Scope(ABS | y, body);
         let replaced = c.replace_scope(scope, x, y).unwrap();
-        assert_ne!(replaced.0, ABS | y, "binder y must be alpha-renamed to avoid capture");
+        assert_ne!(
+            replaced.0,
+            ABS | y,
+            "binder y must be alpha-renamed to avoid capture"
+        );
         let inst = c.inst(replaced, w).unwrap();
         assert_eq!(
             inst,
@@ -5531,9 +6394,9 @@ mod tests {
             let b1 = tx.arena_mut().intern_bvar(1);
             let b3 = tx.arena_mut().intern_bvar(3);
 
-            let motive_ty =
-                tx.arena_mut()
-                    .intern_forall(t_name, mb_c, sort_u, BinderInfo::Default);
+            let motive_ty = tx
+                .arena_mut()
+                .intern_forall(t_name, mb_c, sort_u, BinderInfo::Default);
             // Recursor type: `∀ (motive : MyBool → Sort u) (h_false : motive MyBool.false)
             //   (h_true : motive MyBool.true) (t : MyBool), motive t`
             let m_t = tx.arena_mut().intern_app(b3, b0);
@@ -5548,9 +6411,9 @@ mod tests {
             let pi_hf = tx
                 .arena_mut()
                 .intern_forall(mf_name, m_false, pi_ht, BinderInfo::Default);
-            let rec_ty = tx
-                .arena_mut()
-                .intern_forall(m_name, motive_ty, pi_hf, BinderInfo::Implicit);
+            let rec_ty =
+                tx.arena_mut()
+                    .intern_forall(m_name, motive_ty, pi_hf, BinderInfo::Implicit);
 
             // Rule rhs for `false`: `fun motive h_false h_true => h_false` (b1)
             let rhs_f2 = tx
@@ -5631,7 +6494,15 @@ mod tests {
                 k: false,
                 is_unsafe: false,
             };
-            (mb, mb_f, mb_t, mb_rec, vec![ind], vec![c_false, c_true], vec![rec])
+            (
+                mb,
+                mb_f,
+                mb_t,
+                mb_rec,
+                vec![ind],
+                vec![c_false, c_true],
+                vec![rec],
+            )
         };
 
         // 1. Add inductive block + valid decl + failed decl inside a rolled-back transaction.
@@ -5644,9 +6515,9 @@ mod tests {
             // Add valid definition `my_id : MyBool → MyBool := fun b => b`.
             let mb_c = tx.arena_mut().intern_const(mb, &[]);
             let b_name = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "b");
-            let mb_to_mb =
-                tx.arena_mut()
-                    .intern_forall(b_name, mb_c, mb_c, BinderInfo::Default);
+            let mb_to_mb = tx
+                .arena_mut()
+                .intern_forall(b_name, mb_c, mb_c, BinderInfo::Default);
             let b0 = tx.arena_mut().intern_bvar(0);
             let id_body = tx
                 .arena_mut()
@@ -5711,41 +6582,155 @@ mod tests {
         assert_eq!(arena.decls.len(), 4);
         assert_eq!(session.verified_decl_len(), 4);
     }
+
+    #[test]
+    fn issue321_v2_tx_rollback_naturals_rejected_delta_commit_and_unique_limit() {
+        use crate::types::{DefinitionSafety, LevelId, LevelNode, ReducibilityHints};
+
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_sort(l1);
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let a_n = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+        arena.push_decl(Decl::Axiom {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let (session_res, _) = V2Session::from_arena(
+            &arena,
+            CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            },
+        );
+        let mut session = session_res.expect("base session valid");
+
+        // 1. Failed `add_decl` rolls back cleanly and `try_commit` rejects unverified decls.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let bad_n = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadDef");
+            let err = tx
+                .add_decl(Decl::Definition {
+                    name: bad_n,
+                    level_params: Box::new([]),
+                    ty: type0,
+                    val: type0, // ill-typed: Type 0 : Type 1 != Type 0
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([bad_n]),
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "TYPE_MISMATCH");
+            let unverified_n = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, "Unverified");
+            tx.arena_mut().push_decl(Decl::Axiom {
+                name: unverified_n,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let err = tx.try_commit().unwrap_err();
+            assert_eq!(err.code, "UNVERIFIED_TX_DECLS");
+        }
+        assert_eq!(arena.decls.len(), 1);
+        assert_eq!(session.verified_decl_len(), 1);
+
+        // 2. Rejected `verify_delta_with_policy` must immediately roll back `session` and block `commit()`.
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let bad_delta = tx
+                .arena_mut()
+                .intern_name_str(NameId::ANONYMOUS, "BadDelta");
+            tx.arena_mut().push_decl(Decl::Definition {
+                name: bad_delta,
+                level_params: Box::new([]),
+                ty: prop,
+                val: type0, // invalid!
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([bad_delta]),
+            });
+            let (out, _) = tx.verify_delta_with_policy(1, &[], &[], CheckPolicy::StrictArena);
+            assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
+            // Calling `commit()` after rejection MUST NOT commit the rejected decl!
+            tx.commit();
+        }
+        assert_eq!(
+            arena.decls.len(),
+            1,
+            "rejected delta must not survive commit()"
+        );
+        assert_eq!(session.verified_decl_len(), 1);
+        assert!(session.pending_delta.is_none());
+
+        // 3. `begin_tx` / `try_begin_tx` while `session.pending_delta.is_some()` must refuse cleanly
+        //    without corrupting the pre-existing delta.
+        let ok_n = arena.intern_name_str(NameId::ANONYMOUS, "PendingOk");
+        let ckpt = arena.checkpoint();
+        arena.push_decl(Decl::Axiom {
+            name: ok_n,
+            level_params: Box::new([]),
+            ty: prop,
+            is_unsafe: false,
+        });
+        let (out, _) =
+            session.check_delta_with_policy(&arena, 1, &[], &[], CheckPolicy::StrictArena);
+        assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+        assert!(session.pending_delta.is_some());
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "PENDING_DELTA"
+        );
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            let err = tx
+                .add_decl(Decl::Axiom {
+                    name: a_n,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    is_unsafe: false,
+                })
+                .unwrap_err();
+            assert_eq!(err.code, "PENDING_DELTA");
+            tx.commit();
+        }
+        // Pre-existing pending delta is preserved untouched until explicit `rollback_delta()`.
+        assert!(session.pending_delta.is_some());
+        session.rollback_delta();
+        arena.rollback(ckpt);
+        assert_eq!(arena.decls.len(), 1);
+        assert_eq!(session.verified_decl_len(), 1);
+
+        // 4. `try_local` rejects 31-bit tag-space exhaustion cleanly without wrapping into `ABS | 0`.
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let p_val = c.v(Val::Sort(0));
+        c.h.unique = ABS - 1;
+        let err = c.try_local(p_val).unwrap_err();
+        assert!(matches!(err.into_outcome(), KernelOutcome::Declined(_)));
+
+        // 5. Error paths in `evaluate` / `eval_app` must never leak `self.depth`.
+        let bad_fvar = arena.intern_fvar(FVarId(777));
+        let owned2 = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view2 = owned2.view(&arena);
+        let prim2 = Primitives::new(&view2);
+        let mut c2 = Check::new(&view2, prim2, &nats);
+        assert!(c2.eval(bad_fvar.0, 0).is_err());
+        assert_eq!(c2.depth, 0, "eval error must not leak Check::depth");
+    }
 }
 
 #[cfg(test)]
 mod eval_workspace_tests {
     use super::*;
     use crate::arena::intern::ExprInput;
-
-    #[test]
-    fn environment_index_counts_only_interned_bindings() {
-        let arena = GlobalArena::new();
-        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
-        let p = owned.view(&arena);
-        let ns = SharedNaturals::default();
-        let mut c = Check::new(&p, Primitives::new(&p), &ns);
-        let mut env = 0;
-        for _ in 0..13_000 {
-            env = c.push(env, 1);
-        }
-        assert_eq!(c.h.indexed_envs, 0);
-        let x = c.v(Val::Small(17));
-        let first = c.push(env, x);
-        assert_eq!(c.push(env, x), first);
-        assert_eq!(c.h.indexed_envs, 1);
-        let mut next = first;
-        for _ in 0..13_000 {
-            next = c.push(next, x);
-        }
-        assert_eq!(c.h.indexed_envs, 13_001);
-        assert_eq!(c.push(env, x), first);
-        c.h.clear();
-        assert_eq!(c.h.indexed_envs, 0);
-        assert_eq!(c.h.env.len(), 1);
-        let x = c.v(Val::Small(17));
-        assert_eq!(c.push(0, x), 1);
-    }
 
     #[test]
     fn compact_capture_trims_all_low_masks_and_preserves_shared_suffixes() {
@@ -5817,9 +6802,9 @@ mod eval_workspace_tests {
             b = c.push(b, 1);
         }
         let v = c.eval(single.0, a).unwrap();
-        let writes = c.h.eval.len();
+        let key = c.eval_cache_key(single.0, b);
+        assert_eq!(c.h.eval.get(single.0, key), v);
         assert_eq!(c.eval(single.0, b).unwrap(), v);
-        assert_eq!(c.h.eval.len(), writes);
         assert!(c.eval(single.0, 0).is_err());
         assert_ne!(c.eval(high.0, a).unwrap(), c.eval(high.0, b).unwrap());
     }

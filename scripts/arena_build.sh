@@ -3,10 +3,11 @@
 #
 # Builds the release binary with `-C target-cpu=native` (unless overridden in RUSTFLAGS)
 # and optional LLVM Profile-Guided Optimization trained solely on Lean's standard `Init`
-# module exported by the host Lean toolchain (`lean --print-prefix`). If `leanexport` or
-# a matching `llvm-profdata` is unavailable in the container, falls back cleanly to a
-# native release build.
+# module exported by the host Lean toolchain (`lean --print-prefix`). If `lean4export`
+# (or legacy `leanexport`), a matching `llvm-profdata`, or any PGO stage fails in the
+# container, falls back cleanly to a native release build.
 set -euo pipefail
+shopt -s nullglob
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
@@ -25,7 +26,8 @@ if [[ "${RUSTFLAGS:-}" != *"target-cpu="* ]]; then
 fi
 
 BUILD_CMD=(cargo build --release --locked)
-BINARY="$REPO_ROOT/target/release/fast-lean-kernel"
+TARGET_DIR="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+BINARY="$TARGET_DIR/release/fast-lean-kernel"
 
 find_matching_profdata() {
   local sysroot candidate ver
@@ -49,18 +51,21 @@ find_matching_profdata() {
 }
 
 find_leanexport() {
+  local prefix=""
   if command -v lean >/dev/null 2>&1; then
-    local prefix
     prefix="$(lean --print-prefix 2>/dev/null || true)"
-    if [[ -n "$prefix" && -x "$prefix/bin/leanexport" ]]; then
-      printf '%s\n' "$prefix/bin/leanexport"
+  fi
+  local tool
+  for tool in lean4export leanexport; do
+    if [[ -n "$prefix" && -x "$prefix/bin/$tool" ]]; then
+      printf '%s\n' "$prefix/bin/$tool"
       return 0
     fi
-  fi
-  if command -v leanexport >/dev/null 2>&1; then
-    command -v leanexport
-    return 0
-  fi
+    if command -v "$tool" >/dev/null 2>&1; then
+      command -v "$tool"
+      return 0
+    fi
+  done
   return 1
 }
 
@@ -72,21 +77,27 @@ if [[ "$TRAIN_INIT" == "1" ]]; then
     trap 'rm -rf -- "$PROFILE_DIR"' EXIT
     mkdir -p "$PROFILE_DIR/raw"
     INIT_NDJSON="$PROFILE_DIR/init.ndjson"
-    if "$LEANEXPORT" Init > "$INIT_NDJSON" && [[ -s "$INIT_NDJSON" ]]; then
-      # Keep -pgo-instr-select=false in both Stage 1 and Stage 3 to avoid LLVM 23
-      # select-counter corruption while retaining full block/edge/call PGO.
-      PGO_COMMON="-Cllvm-args=-pgo-instr-select=false"
-      RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-generate=$PROFILE_DIR/raw" "${BUILD_CMD[@]}"
-      LLVM_PROFILE_FILE="$PROFILE_DIR/raw/%p-%m.profraw" \
-        "$BINARY" --strict-arena -j 4 -- "$INIT_NDJSON" >/dev/null
-      if "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "$PROFILE_DIR"/raw/*.profraw; then
-        RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"
-        exit 0
+    # Keep -pgo-instr-select=false in both Stage 1 and Stage 3 to avoid LLVM 23
+    # select-counter corruption while retaining full block/edge/call PGO.
+    PGO_COMMON="-Cllvm-args=-pgo-instr-select=false"
+    if "$LEANEXPORT" Init > "$INIT_NDJSON" 2>/dev/null && [[ -s "$INIT_NDJSON" ]]; then
+      if RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-generate=$PROFILE_DIR/raw" "${BUILD_CMD[@]}"; then
+        # Lean's full `Init` includes unsafe/partial/compiler-trust declarations; train
+        # under `--allow-unsafe` and treat any non-zero exit as a safe fallback trigger.
+        if LLVM_PROFILE_FILE="$PROFILE_DIR/raw/%p-%m.profraw" \
+          "$BINARY" --allow-unsafe -j 4 -- "$INIT_NDJSON" >/dev/null 2>&1; then
+          profraws=("$PROFILE_DIR"/raw/*.profraw)
+          if [[ ${#profraws[@]} -gt 0 ]] \
+            && "$PROFDATA" merge -o "$PROFILE_DIR/merged.profdata" "${profraws[@]}" 2>/dev/null \
+            && RUSTFLAGS="$RUSTFLAGS $PGO_COMMON -Cprofile-use=$PROFILE_DIR/merged.profdata" "${BUILD_CMD[@]}"; then
+            exit 0
+          fi
+        fi
       fi
     fi
-    echo "[arena_build] PGO training skipped; falling back to native release build" >&2
+    echo "[arena_build] PGO training skipped or failed; falling back to native release build" >&2
   else
-    echo "[arena_build] matching llvm-profdata or leanexport unavailable; building native release" >&2
+    echo "[arena_build] matching llvm-profdata or lean4export/leanexport unavailable; building native release" >&2
   fi
 fi
 

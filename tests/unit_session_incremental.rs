@@ -1,17 +1,17 @@
 use fast_lean_kernel::{
     arena::intern::{ExprInput, GlobalArena},
+    builtins_pin::{verify_builtins, BuiltinsPinWatchlist},
     kernel::{
-        builtins_pin::verify_builtins,
         decl::{topo_sort_arena_range, topo_sort_olean_arena, CheckConfig},
-        CheckPolicy, V2Session,
+        CheckPolicy, LocalCtx, TransparencyMode, V2Session,
     },
     parse::{
         olean_loader::{LoadOptions, OleanSearchPath},
         olean_private::load_module_closure_with_private,
     },
     types::{
-        BinderInfo, Decl, DeclId, DefinitionSafety, KernelOutcome, LevelId, NameId,
-        ReducibilityHints,
+        BinderInfo, Decl, DeclId, DefinitionSafety, FVarId, InductiveInfo, KernelOutcome, LevelId,
+        LevelNode, NameId, ReducibilityHints,
     },
 };
 
@@ -463,14 +463,241 @@ fn verify_builtins_accepts_real_lean4_prelude_if_present() {
         return;
     }
     let search = OleanSearchPath::new([&lp]);
-    let (mut arena, _) = load_module_closure_with_private(
-        &search,
-        &["Init.Prelude"],
-        LoadOptions::default(),
-        2,
-    )
-    .unwrap();
+    let (mut arena, _) =
+        load_module_closure_with_private(&search, &["Init.Prelude"], LoadOptions::default(), 2)
+            .unwrap();
     topo_sort_olean_arena(&mut arena).unwrap();
     let report = verify_builtins(&arena).expect("real Lean 4 Init.Prelude must pass");
     assert!(report.verified_count >= 30);
+}
+
+#[test]
+fn issue328_v2_tx_persistent_cache_transparency_modes_and_step_budget() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(l1));
+    let n_t = arena.intern_name_str(NameId::ANONYMOUS, "T");
+    let n_c0 = arena.intern_name_str(NameId::ANONYMOUS, "c0");
+    let n_x = arena.intern_name_str(NameId::ANONYMOUS, "x");
+    let n_abbr = arena.intern_name_str(NameId::ANONYMOUS, "my_abbrev");
+    let n_reg = arena.intern_name_str(NameId::ANONYMOUS, "my_regular");
+    let n_opaq = arena.intern_name_str(NameId::ANONYMOUS, "my_opaque_hint");
+    let n_f = arena.intern_name_str(NameId::ANONYMOUS, "f_end");
+
+    let e_t = arena.intern_expr(ExprInput::Const {
+        name: n_t,
+        levels: &[],
+    });
+    let e_c0 = arena.intern_expr(ExprInput::Const {
+        name: n_c0,
+        levels: &[],
+    });
+    let e_t_to_t = arena.intern_expr(ExprInput::ForallE {
+        binder_name: n_x,
+        domain_ty: e_t,
+        body: e_t,
+        binder_info: BinderInfo::Default,
+    });
+    let e_b0 = arena.intern_expr(ExprInput::BVar(0));
+    let e_id = arena.intern_expr(ExprInput::Lam {
+        binder_name: n_x,
+        domain_ty: e_t,
+        body: e_b0,
+        binder_info: BinderInfo::Default,
+    });
+
+    arena.push_decl(Decl::Axiom {
+        name: n_t,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_c0,
+        level_params: Box::default(),
+        ty: e_t,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_f,
+        level_params: Box::default(),
+        ty: e_t_to_t,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_abbr,
+        level_params: Box::default(),
+        ty: e_t_to_t,
+        val: e_id,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_abbr].into(),
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_reg,
+        level_params: Box::default(),
+        ty: e_t_to_t,
+        val: e_id,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: vec![n_reg].into(),
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_opaq,
+        level_params: Box::default(),
+        ty: e_t_to_t,
+        val: e_id,
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_opaq].into(),
+    });
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 16,
+    };
+    let (session_res, _) = V2Session::from_arena(&arena, cfg);
+    let mut session = session_res.expect("base session valid");
+    let mut tx = session.begin_tx(&mut arena);
+
+    let e_abbr_c0 = {
+        let a = tx.arena_mut().intern_expr(ExprInput::Const {
+            name: n_abbr,
+            levels: &[],
+        });
+        tx.arena_mut().intern_app(a, e_c0)
+    };
+    let e_reg_c0 = {
+        let a = tx.arena_mut().intern_expr(ExprInput::Const {
+            name: n_reg,
+            levels: &[],
+        });
+        tx.arena_mut().intern_app(a, e_c0)
+    };
+    let e_opaq_c0 = {
+        let a = tx.arena_mut().intern_expr(ExprInput::Const {
+            name: n_opaq,
+            levels: &[],
+        });
+        tx.arena_mut().intern_app(a, e_c0)
+    };
+
+    // 1. TransparencyMode semantics: Reducible / Default / All
+    let empty_ctx = LocalCtx::new();
+    tx.set_transparency(TransparencyMode::Reducible);
+    assert_eq!(tx.transparency(), TransparencyMode::Reducible);
+    assert!(tx.is_def_eq(&empty_ctx, e_abbr_c0, e_c0, &[]).unwrap());
+    assert!(!tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
+    assert!(!tx.is_def_eq(&empty_ctx, e_opaq_c0, e_c0, &[]).unwrap());
+
+    tx.set_transparency(TransparencyMode::Default);
+    assert!(tx.is_def_eq(&empty_ctx, e_abbr_c0, e_c0, &[]).unwrap());
+    assert!(tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
+    assert!(!tx.is_def_eq(&empty_ctx, e_opaq_c0, e_c0, &[]).unwrap());
+
+    tx.set_transparency(TransparencyMode::All);
+    assert!(tx.is_def_eq(&empty_ctx, e_abbr_c0, e_c0, &[]).unwrap());
+    assert!(tx.is_def_eq(&empty_ctx, e_reg_c0, e_c0, &[]).unwrap());
+    assert!(tx.is_def_eq(&empty_ctx, e_opaq_c0, e_c0, &[]).unwrap());
+
+    // 2. 1,000 consecutive local queries under a 50-local LocalCtx reusing warm Heap + LCP cache
+    let mut ctx = LocalCtx::new();
+    let e_f = tx.arena_mut().intern_const(n_f, &[]);
+    let mut fvars = Vec::with_capacity(50);
+    for i in 0..50u32 {
+        let fv = FVarId(100 + i);
+        let nm = tx
+            .arena_mut()
+            .intern_name_str(NameId::ANONYMOUS, &format!("h_{i}"));
+        if i % 5 == 4 {
+            let prev_fv = tx.arena_mut().intern_fvar(FVarId(100 + i - 1));
+            let rhs = tx.arena_mut().intern_app(e_f, prev_fv);
+            ctx.push_let(fv, nm, e_t, rhs).unwrap();
+        } else {
+            ctx.push_local(fv, nm, e_t).unwrap();
+        }
+        fvars.push(tx.arena_mut().intern_fvar(fv));
+    }
+
+    for q in 0..1000usize {
+        let target = fvars[q % fvars.len()];
+        let term = tx.arena_mut().intern_app(e_f, target);
+        tx.check_expr(&ctx, term, e_t, &[]).unwrap();
+    }
+
+    // Incremental push + rollback LCP verification:
+    let ckpt = ctx.checkpoint();
+    let extra_fv = FVarId(999);
+    let extra_nm = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "h_extra");
+    let extra_expr = tx.arena_mut().intern_fvar(extra_fv);
+    ctx.push_local(extra_fv, extra_nm, e_t).unwrap();
+    tx.check_expr(&ctx, extra_expr, e_t, &[]).unwrap();
+    ctx.rollback(ckpt);
+    assert_eq!(
+        tx.infer_expr(&ctx, extra_expr, &[]).unwrap_err().code,
+        "LOOSE_FVAR"
+    );
+
+    // 3. Per-query step_budget rejects cleanly with BUDGET without poisoning the transaction
+    let mut deep_term = e_c0;
+    let e_reg_const = tx.arena_mut().intern_const(n_reg, &[]);
+    for _ in 0..40 {
+        deep_term = tx.arena_mut().intern_app(e_reg_const, deep_term);
+    }
+    tx.set_step_budget(5);
+    assert_eq!(tx.step_budget(), 5);
+    let budget_err = tx.whnf(&empty_ctx, deep_term, &[]).unwrap_err();
+    assert_eq!(budget_err.code, "BUDGET");
+
+    // Restoring unlimited budget succeeds on the exact same transaction!
+    tx.set_step_budget(u64::MAX);
+    let reduced = tx.whnf(&empty_ctx, deep_term, &[]).unwrap();
+    assert!(tx.is_def_eq(&empty_ctx, reduced, e_c0, &[]).unwrap());
+}
+
+#[test]
+fn issue328_builtins_watchlist_tracks_inductive_recursor_and_prewatched_proj() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let type0 = arena.intern_expr(ExprInput::Sort(l1));
+    let n_nat = arena.intern_name_str(NameId::ANONYMOUS, "Nat");
+    let n_helper = arena.intern_name_str(NameId::ANONYMOUS, "CustomHelperInd");
+    let n_helper_rec = arena.intern_name_str(n_helper, "rec");
+    let n_helper_ctor = arena.intern_name_str(n_helper, "mk");
+    let e_helper = arena.intern_const(n_helper, &[]);
+    let e_proj = arena.intern_proj(n_helper, 0, e_helper);
+
+    arena.push_decl(Decl::Inductive(InductiveInfo {
+        name: n_helper,
+        level_params: Box::default(),
+        ty: type0,
+        num_params: 0,
+        num_indices: 0,
+        all: vec![n_helper].into(),
+        ctors: vec![n_helper_ctor].into(),
+        num_nested: 0,
+        is_rec: false,
+        is_unsafe: false,
+        is_reflexive: false,
+    }));
+    arena.push_decl(Decl::Axiom {
+        name: n_nat,
+        level_params: Box::default(),
+        ty: e_proj,
+        is_unsafe: false,
+    });
+
+    let wl = BuiltinsPinWatchlist::from_arena(&arena);
+    let base_len = arena.decls.len();
+    arena.push_decl(Decl::Axiom {
+        name: n_helper_rec,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+    assert!(
+        wl.delta_touches_builtins(&arena, base_len, &[], &[]),
+        "watchlist must track `<Ind>.rec` of any inductive reachable via Proj from a watched builtin"
+    );
 }

@@ -1,8 +1,11 @@
 # `lean-kernel-arena` 官方提交与合规检查清单 (`SUBMISSION_CHECKLIST.md`)
 
-> **适用目标**：向 [`leanprover/lean-kernel-arena`](https://github.com/leanprover/lean-kernel-arena) 提交或更新 `checkers/fast-lean-kernel.yaml` PR 前的**强制 10 项机械门禁**。  
-> **配置文件真源**：[`docs/arena/fast-lean-kernel.yaml`](./fast-lean-kernel.yaml)  
-> **默认约定**：以下所有命令均在仓库根目录执行；`~/arena-assets`（或 `/root/fast-lean-kernel-assets`）为本地 Arena 语料库根目录，`$ARENA_REPO` 为本地 `leanprover/lean-kernel-arena` 克隆路径。
+> [!WARNING]
+> **当前禁止递交上游升级 PR（`2026-12-17`）**：上游 `leanprover/lean-kernel-arena` 已收录本项目为 **`checkers/sieve.yaml`**（PR `#443` / `#448`，锁定 v1 `41d90a1`）。在 [`docs/INDUSTRIALIZATION_DISPATCH.md`](../INDUSTRIALIZATION_DISPATCH.md) 的 **Phase 0（`IND-001`–`IND-008`）与 Phase 1（`IND-101`–`IND-103`）** 全部通过前，**不得**将 `docs/arena/sieve.yaml` 的 `rev` 升至 `HEAD` 或向上游发 bump PR。
+
+> **适用目标**：向 [`leanprover/lean-kernel-arena`](https://github.com/leanprover/lean-kernel-arena) 更新 `checkers/sieve.yaml` PR 前的**强制 10 项机械门禁**。  
+> **配置文件真源**：[`docs/arena/sieve.yaml`](./sieve.yaml)（对应仓库 `https://github.com/goldbach-proofs-resources/sieve`，原 `fast-lean-kernel`）  
+> **默认约定**：以下所有命令均在仓库根目录执行；`~/arena-assets`（或 `/root/fast-lean-kernel-assets`）为本地 Arena 语料库根目录，`$ARENA_REPO` 为本地 `leanprover/lean-kernel-arena` 克隆路径。Cargo/二进制名在 `IND-302` 完成前暂保留 `fast-lean-kernel`。
 
 ---
 
@@ -14,12 +17,12 @@
 | 2 | Correctness 全覆盖与退出码契约 | `scripts/arena_manifest.py`, `scripts/check_arena_266_parity.py`, `tests/cli_e2e.rs`, Arena `lka` | `140/140 good` + 全量 266 `.ndjson` 冻结清单 + `trustCompiler` 严格退出码 `2` |
 | 3 | Schema 静态校验 | `scripts/verify_arena_yaml.py`, `schemas/checker.json` | `additionalProperties: false`、`oneOf` 命中 Git 检查器、40 位 `rev`、`threads == -j`、含 `"$IN"` |
 | 4 | 干净环境可复现构建 | `Cargo.toml`, `Cargo.lock`, `cargo build --release --locked` | `Cargo.lock` 同步、`0` 外部非 Cargo 依赖、`clippy -D warnings` 与 `fmt --check` 全绿 |
-| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈、`src/kernel/nat_fast.rs`, `src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
+| 5 | 栈深度与防 OOM 边界 | 显式堆工作栈（`force-iter` 门禁）、`crates/flk-ir/src/nat_fast.rs`, `crates/flk-frontend/src/parse/kproof.rs`, `panic = "abort"` | 深嵌套/超大 `pow`/`shl`（`MAX_NAT_RESULT_BITS = 1 << 24`）无 `SIGSEGV`、无 OOM 误报 exit `1` |
 | 6 | 性能基线与 Top-K 回归 | `scripts/flywheel_run.py`, `scripts/bench_diff.py`, `scripts/compare_arena_leaderboard.py` | 零退化（`bench_diff` exit `0`）、无超时/崩溃、预算达标、全 10 家 Heavy/Tiny 披露 |
 | 7 | `.olean` / `--lazy-proofs` 一致性 | `scripts/bench_leck_baseline.py`, `scripts/bench_olean_suite.py`, `scripts/render_olean_vs_leck.py`, `scripts/render_lazy_rss_report.py` | 与官方 `leanchecker --fresh` 同线程口径一致，真证明 `--lazy-proofs` 全绿 |
-| 8 | PGO / LTO 构建与容器兼容性 | `Cargo.toml` (`lto = "fat"`), `scripts/pgo.sh`, Arena `flake.nix` | Arena `build` 不依赖 `rustup`/`llvm-profdata`/外网下载 |
-| 9 | 文档、Schema 与仓库卫生门禁 | `scripts/audit_repo_hygiene.py`, `scripts/check_repo_docs.py`, `scripts/validate_baselines_schema.py`, `scripts/run_scripts_selftest.py`, `scripts/check_release_readiness.py` | Hygiene `--strict` 5/5 PASS；全仓 `0` 缺失引用；`bench_data` schema 全绿；脚本自检全绿 |
-| 10 | 官方 PR 模板与版本更新流程 | `docs/arena/fast-lean-kernel.yaml`, `docs/BENCHMARK_HISTORY.md` | `rev` 与 `git rev-parse HEAD` 对齐、PR 附实测成绩单 |
+| 8 | 构建与容器兼容性 | `Cargo.toml` (`lto = "fat"`), `scripts/arena_build.sh`, Arena `flake.nix` | `docs/arena/sieve.yaml` 的 `build` 在缺少 `lean4export`/`llvm-profdata` 时干净回退，不依赖 `rustup` 或外网下载 |
+| 9 | 文档、Schema 与仓库卫生门禁 | `scripts/audit_repo_hygiene.py`, `scripts/check_repo_docs.py`, `scripts/validate_baselines_schema.py`, `scripts/run_scripts_selftest.py`, `scripts/check_release_readiness.py`, `NOTICE` | Hygiene `--strict` 5/5 PASS；`NOTICE` 保留 `Goldbach-Proofs/leck` 归属；全仓 `0` 缺失引用；`bench_data` schema 全绿；脚本自检全绿 |
+| 10 | 官方 PR 模板与版本更新流程 | `docs/arena/sieve.yaml`, `docs/BENCHMARK_HISTORY.md` | `rev` 与 `git rev-parse HEAD` 对齐、PR 附 v2 同机实测（含 10 大库）与 `leck` 致谢 |
 
 ---
 
@@ -91,12 +94,12 @@ done
 
 若本机已安装 `lean-kernel-arena` 依赖（`uv` 或 Nix `devShell`），在 `$ARENA_REPO` 中执行真实检查器端到端验收：
 ```bash
-cp docs/arena/fast-lean-kernel.yaml "$ARENA_REPO/checkers/fast-lean-kernel.yaml"
+cp docs/arena/sieve.yaml "$ARENA_REPO/checkers/sieve.yaml"
 (
   cd "$ARENA_REPO"
-  ./lka.py build-checker fast-lean-kernel
+  ./lka.py build-checker sieve
   ./lka.py build-test
-  ./lka.py run --checker fast-lean-kernel
+  ./lka.py run --checker sieve
 )
 ```
 
@@ -110,15 +113,15 @@ cp docs/arena/fast-lean-kernel.yaml "$ARENA_REPO/checkers/fast-lean-kernel.yaml"
 
 ## 3. Schema 静态校验（`schemas/checker.json`）
 
-**目的**：确保 `docs/arena/fast-lean-kernel.yaml` 100% 满足 `lean-kernel-arena` 的 `schemas/checker.json`（Draft-07 Schema、`additionalProperties: false`、`oneOf`、`rev` 格式、`threads` 槽位与 `$IN` 变量）。
+**目的**：确保 `docs/arena/sieve.yaml` 100% 满足 `lean-kernel-arena` 的 `schemas/checker.json`（Draft-07 Schema、`additionalProperties: false`、`oneOf`、`rev` 格式、`threads` 槽位与 `$IN` 变量）。
 
 ### 执行命令
 ```bash
 # 1) 本仓离线 YAML 校验器（CI 必跑）
-python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
+python3 scripts/verify_arena_yaml.py docs/arena/sieve.yaml
 
 # 2) 上游 schemas/checker.json Draft-07 全量校验
-python3 - "$ARENA_REPO/schemas/checker.json" docs/arena/fast-lean-kernel.yaml <<'PY'
+python3 - "$ARENA_REPO/schemas/checker.json" docs/arena/sieve.yaml <<'PY'
 import json, re, sys, yaml
 from pathlib import Path
 
@@ -183,7 +186,7 @@ rm -rf "$TMP_ARENA_SRC"
 ```
 
 ### 通过标准
-- `Cargo.toml` 仅声明 6 个纯 Rust/系统绑定依赖（`memmap2`、`memchr`、`rustc-hash`、`num-bigint`、`num-traits`、`crossbeam-deque`），`0` 外部非 Cargo 工具链依赖，不含 `serde` / `serde_json`。
+- `Cargo.toml` 为 7-Crate 工作区（`Cargo.lock` 共 19 个包，含 8 个工作区 crate）；核心 `--no-default-features` 仅依赖 4 个纯 Rust crate（`memchr`、`rustc-hash`、`num-bigint`、`num-traits`，零 `serde` / `memmap2` / `libc` / `proc-macro`）；native CLI 可选启用 `mimalloc`（`libmimalloc-sys`）。
 - `cargo build --release --locked` 在干净浅克隆目录中退出码 `0`，不修改 `Cargo.lock`。
 
 ---
@@ -192,9 +195,9 @@ rm -rf "$TMP_ARENA_SRC"
 
 **目的**：Arena 测试集包含深度嵌套表达树、`Nat.pow` / `Nat.shiftLeft` 巨指数攻击与大体积 `.ndjson` / `.olean`。提交前必须核实不会因系统栈溢出触发 `SIGSEGV` 或因无界分配触发 OOM 并被误记为拒收（exit `1`）。
 
-### 架构不变量核对
-- **显式堆工作栈（零内核 OS 栈递归）**：`src/kernel/{whnf,infer,defeq,inductive,level,expr_pool}.rs` 全程使用 `Vec` 显式栈迭代；`src/parse/ndjson.rs` 跳过未知字段强制受限于 `MAX_SKIP_DEPTH = 1024`。
-- **算术与内存 DoS 防护**：`NatVal::checked_pow` 与 `NatVal::checked_shift_left`（`src/kernel/nat_fast.rs`）强制施加 `MAX_NAT_RESULT_BITS = 1 << 24`（`#237`），拒绝超大指数/移位展开防爆内存；`src/parse/kproof.rs` 限制 `DEFAULT_MAX_KPROOF_FILE_BYTES = 256 MiB` 与 `MAX_PREALLOC_ELEMS = 65_536`（`#241`）；`TcState::shrink_if_bloated()`（`src/kernel/mod.rs`）在大声明后回收超阈值工作区缓冲。
+### 架构不变量核对（v2）
+- **混合栈与堆迭代回退**：`crates/flk-kernel/src/{lib,infer,reduce,equality,nat,inductive,level}.rs` 采用浅层原生递归 + 深层堆续延迭代；`crates/flk-frontend/src/parse/ndjson.rs` 跳过未知字段受限于 `MAX_SKIP_DEPTH = 1024`。**注意**：`--features force-iter`（`NATIVE_DEPTH_LIMIT = 0`）会跳过原生递归入口路径，**必须同时在默认特性 + 1 MiB 线程栈下**验证深嵌套回归（见 `IND-004`、`IND-006`）。
+- **算术与内存 DoS 防护**：`NatVal::checked_pow` / `checked_shift_left`（`crates/flk-ir/src/nat_fast.rs`）与 `crates/flk-kernel/src/nat.rs` 的位数上限须保持一致（见 `IND-205`，超限须返回 `Declined` exit `2` 而非误报 `Rejected` exit `1`）；`crates/flk-frontend/src/parse/kproof.rs` 限制 `DEFAULT_MAX_KPROOF_FILE_BYTES = 256 MiB`。
 - **OOM 安全退出契约**：`Cargo.toml` 设置 `[profile.release]` `panic = "abort"`，任何不可恢复 Panic 或 OOM 中止均走 `SIGABRT`（非 exit `0/1/2`），绝不会伪装成 `exit 1`（误拒收合法证明）。
 
 ### 执行命令
@@ -319,15 +322,14 @@ python3 scripts/render_lazy_rss_report.py \
 
 ---
 
-## 8. PGO / LTO 生产构建说明与 Arena 容器兼容边界
+## 8. 构建与 Arena 容器兼容边界（`arena_build.sh` vs 便携构建）
 
-**目的**：明确区分 **Arena CI 容器构建** 与 **本地 PGO 极限优化构建**，防止把本机路径/工具链耦合进官方 YAML。
+**目的**：确保 `docs/arena/sieve.yaml` 的 `build` 命令在 Arena 构建机中可稳定复现、无外网下载，并明确说明是否启用 `target-cpu=native` / Init-PGO。
 
 ### 关键边界核对
-1. **Arena 构建命令固定为 `cargo build --release --locked`**：
-   - `Cargo.toml` 已内置 `[profile.release]`：`opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`。
-   - 上游 Arena `flake.nix` 仅提供 `rustc`、`cargo`、`llvmPackages_21.libllvm`，**不包含 `rustup`**，且 CI 构建容器需要可移植、无额外外部资源拉取。
-   - **禁止**在 `docs/arena/fast-lean-kernel.yaml` 中直接调用 `scripts/pgo.sh`（该脚本依赖 `rustup` 的 `llvm-tools` / `llvm-profdata` 与本地 `.ndjson` 语料路径，且 Stage 3 使用 `-C target-cpu=native` 仅适合同机压测）。
+1. **当前 YAML 构建命令**：`docs/arena/sieve.yaml` 使用 `bash scripts/arena_build.sh --train-init`（启用 `-C target-cpu=native` 并在宿主机同时存在 `lean4export` 与匹配 LLVM 版本的 `llvm-profdata` 时仅用标准库 `Init` 训练 PGO，任一条件缺失时自动回退至 `cargo build --release --locked`）。若上游要求纯便携构建或 A/B 证明 `-C target-cpu=native` 在目标 CPU 上回退，可随时切回 `cargo build --release --locked`（`[profile.release]` 已内置 `opt-level = 3`、`lto = "fat"`、`codegen-units = 1`、`panic = "abort"`）。
+   - **禁止**在 `docs/arena/sieve.yaml` 中直接调用 `scripts/pgo.sh`（该脚本依赖本地 Arena `.ndjson` 语料路径）。
+   - 上游 Arena `flake.nix` 不包含 `rustup`，构建过程不得依赖 `rustup` 或外网下载。
 2. **Runner 执行契约兼容性**：
    - Arena 的 lka.py 在克隆目录 `src/` 下以 `/bin/sh -c` 执行 `build` 与 `run`，并通过环境变量 `IN` 传入 `.ndjson` 路径；`run` 必须双引号包裹 `"$IN"`。
    - `run` 不附加 `--stats` 或 `--json`（避免额外统计打印与 `BoundedOutput` 8 KiB / 100 行截断干扰，且 Arena 通过 `GNU time` + `perf stat` 外置采集墙钟、CPU、指令数与峰值 RSS）。
@@ -338,7 +340,7 @@ bash scripts/pgo.sh --ab-compare --tests ~/arena-assets --offline
 ```
 
 ### 通过标准
-- 确认 `docs/arena/fast-lean-kernel.yaml` 的 `build` 仅使用 POSIX `/bin/sh` 兼容的 `cargo build --release --locked`，无 `rustup`、`curl`、硬编码绝对路径或 `-C target-cpu=native`。
+- 确认 `docs/arena/sieve.yaml` 的 `build` 在无 `rustup` / 无外网 / 无本地 `arena-assets` 条件下能成功构建（`scripts/arena_build.sh --train-init` 回退路径经实测）。
 
 ---
 
@@ -350,13 +352,13 @@ bash scripts/pgo.sh --ab-compare --tests ~/arena-assets --offline
 ```bash
 python3 scripts/audit_repo_hygiene.py --strict
 python3 scripts/check_repo_docs.py
-python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
+python3 scripts/verify_arena_yaml.py docs/arena/sieve.yaml
 python3 scripts/validate_baselines_schema.py --root bench_data --strict
 python3 scripts/run_scripts_selftest.py --strict
 python3 scripts/check_release_readiness.py \
   --arena bench_data/baselines/m5_head_32c_arena238.json \
   --profile bench_data/baselines/m5_head_32c_profile238_4t.json \
-  --yaml docs/arena/fast-lean-kernel.yaml \
+  --yaml docs/arena/sieve.yaml \
   --lazy-rss bench_data/baselines/m5_head_32c_olean_lazy_rss.json
 ```
 
@@ -376,10 +378,10 @@ python3 scripts/check_release_readiness.py \
 RELEASE_REV="$(git rev-parse HEAD)"
 echo "Target 40-char SHA: $RELEASE_REV"
 
-# 2) 更新 docs/arena/fast-lean-kernel.yaml 中的 rev 字段（如打 tag 则同步更新 ref）
+# 2) 更新 docs/arena/sieve.yaml 中的 rev 字段（如打 tag 则同步更新 ref）
 #    验证该 commit 在 GitHub 远端可达：git ls-remote origin main
-# 3) 复制到 lean-kernel-arena fork 仓库的 checkers/fast-lean-kernel.yaml 并重跑第 3 项 Schema 校验
-cp docs/arena/fast-lean-kernel.yaml "$ARENA_REPO/checkers/fast-lean-kernel.yaml"
+# 3) 复制到 lean-kernel-arena fork 仓库的 checkers/sieve.yaml 并重跑第 3 项 Schema 校验
+cp docs/arena/sieve.yaml "$ARENA_REPO/checkers/sieve.yaml"
 ```
 
 ### 10.2 上游 `leanprover/lean-kernel-arena` PR 描述模板
@@ -387,39 +389,28 @@ cp docs/arena/fast-lean-kernel.yaml "$ARENA_REPO/checkers/fast-lean-kernel.yaml"
 ```markdown
 ## Summary
 
-Add `fast-lean-kernel` (`checkers/fast-lean-kernel.yaml`), an independent Lean 4 kernel proof checker written in pure Rust (`zero unsafe` in the typechecking kernel; only a single read-only `Mmap::map` at the file loader boundary).
+Update `sieve` (`checkers/sieve.yaml`, repository [`goldbach-proofs-resources/sieve`](https://github.com/goldbach-proofs-resources/sieve), formerly `fast-lean-kernel`) from `41d90a1` (v1) to `<40-char-SHA>` (v2). Developed with AI assistance under human supervision.
 
-- **Checking architecture**: lazy explicit-stack NbE (`whnf`, `infer_type`, `is_def_eq`), structural hash-consing (`GlobalArena` + worker-local pools), and a dependency-aware declaration DAG work-stealing scheduler (`--threads 4`, matching `threads: 4`).
-- **Frontend & exit contract**: zero-copy `mmap` parser for `lean4export` v3.1.0 NDJSON (no `serde`, no preprocessor). Under `--strict-arena`, exits `0` on accept, `1` on reject (including `unsafe` and `partial` declarations), and `2` on decline (`Lean.trustCompiler`, `Lean.ofReduceBool`, `Lean.ofReduceNat`). Release profile uses `panic = "abort"` so OOM/abort exits via `SIGABRT` instead of colliding with exit `1`.
-- **Self-contained build**: `cargo build --release --locked` with `Cargo.lock` pinned (6 direct pure-Rust/mmap crates, 0 external non-Cargo dependencies).
+### Attribution & Lineage (Apache-2.0)
+The v2 unified single-value-domain `Val` kernel core (`crates/flk-kernel`) is derived from and adapted from [Leck (`leck-kernel`)](https://github.com/Goldbach-Proofs/leck) (Apache-2.0; see root `NOTICE` for details). Key changes include hybrid native/iterative stack execution (`force-iter`, avoiding a 192 MiB worker stack and supporting `wasm32`), pure-Rust core builds without `serde`/`memmap2`/`smallvec`/`dashu`/`malachite`, and standalone `.olean`/`--lazy-proofs`/`KPRF\x01`/sandbox/receipt tooling.
 
-## Verification (Measured on `fast-lean-kernel` before PR pin)
-
-> Replace commit SHA & re-run checklist items 1–3 on the final pinned `rev` before merging upstream.
-
-- **Arena 238 corpus (`run_arena_bench.py`, `48c-xeon-5118-linux-x86_64` @ `33a5b6d`)**:
-  - `bad/`: **98 / 98 rejected** (`0` unsound false accepts, `0` crashes/timeouts)
-  - `good/`: **140 / 140 accepted** (`0` false rejects/crashes/timeouts)
-  - Full Arena 238 (`--threads 4 --jobs 8 --timeout 120`): `21.66s` wall (`20.47s` under `ulimit -s 8192`); sequential 4T latency profile (`m5_head_48c_profile238_4t.json`, 238 cases): `53.91s` total wall, `p50 = 3.64 ms`, `p90 = 15.16 ms`, `p99 = 3.540 s`, `max = 19.26 s`
-- **RedTeam, Unit & CLI suites**: `tests/redteam_soundness_m4.rs` (`45 / 45 PASS`), `tests/cli_e2e.rs` (`10 / 10 PASS`, including `Lean.trustCompiler` -> exit `2`), `cargo test --release --locked --lib` (`251 / 251 PASS`), full 266 `.ndjson` (`140 good + 98 bad + 28 static`) exit-code contract verified
-- **4-way local NDJSON comparison (`m4_infra_48c_4way_pk.json` + `33a5b6d` 4T verification)**:
-  - `good/init-prelude.ndjson`: `0.047s` (4T @ `33a5b6d`) / `0.076s` (4T M4 ref) vs `con-ron` 4T (`0.793s`) / `con-leche` 4T (`0.676s`)
-  - `good/perf/short-circuit-and.ndjson`: `0.228s` (4T) vs `con-ron` / `con-leche` (`TIMEOUT` at `15.3s`)
-- **Lean 4.36.0 `.olean` + `.olean.private` vs `leanchecker --fresh` & Streaming Lazy RSS**:
-  - `Init.Prelude` (2,352 consts): `0.090s` / `14.8 MiB` (8T) vs `0.715s` / `101.5 MiB`
-  - `Init.Core` (4,487 consts): `0.137s` / `24.7 MiB` (8T) vs `1.064s` / `108.2 MiB`
-  - Full-closure streaming lazy proofs (`m5_cp08_olean_lazy_rss.json`, 4T): `Init` `-47.1%` RSS (`197.4 MiB`), `Std` `-47.1%` (`282.1 MiB`), `Lean` `-60.4%` (`418.4 MiB`), all `ACCEPTED`
+### Verification (Replace placeholders with actual post-Phase-1 measurements)
+- **Arena 238/266 (`--strict-arena -j 4`)**: `bad 98/98`, `good 140/140`, `0` unsound, `0` crashes/timeouts.
+- **Large external NDJSON inputs** (explicitly covering `41d90a1` failures: `navier-stokes-euler`, `cedar`, `mathlib`, `con-leche`, `cslib`, plus `init`, `std`, `reachability`, `magma-string-n4`, `magma-string-pair-n9`): `<attach exact outcomes, virtual times, wall times, peak RSS>`.
+- **Gates**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --locked -- -D warnings`, `wasm32-unknown-unknown --no-default-features`, `cargo test --workspace --release --locked`, `--features force-iter`, default-stack 1 MiB deep-nesting tests, Guard-Mutation CI, and `check_release_readiness.py` (`GO`).
 
 ## Schema & Checklist
 
-- [x] Validated `checkers/fast-lean-kernel.yaml` against `schemas/checker.json` (`additionalProperties: false`, `oneOf` Git repository checker).
-- [x] `threads: 4` matches `-j 4` in `run` and passes `"$IN"` under `--strict-arena`.
-- [x] Verified clean release build with `cargo build --release --locked` and `cargo clippy --all-targets --locked -- -D warnings`.
+- [ ] Validated `checkers/sieve.yaml` against `schemas/checker.json`.
+- [ ] Confirmed `threads: 4` matches `-j 4` in `run`, `url` points to `goldbach-proofs-resources/sieve`, and `NOTICE` attribution is intact.
+- [ ] Verified clean release build with `build` command in a shallow clone without `rustup` or network access.
 ```
 
 ---
 
-## 11. Measured Verification & LLVM 23.1.1 PGO A/B Record
+## 11. Historical v1 Verification & LLVM 23.1.1 PGO A/B Record (Archived)
+
+> **注**：以下第 11 节记录为 **v1（`33a5b6d` / `2292476`）时期**的历史实测，仅作追溯（`fast-lean-kernel.yaml` 已重命名为 `sieve.yaml`）。v2 最新实测见 `IND-101`–`IND-103` 与 [`docs/BENCHMARK_HISTORY.md`](../BENCHMARK_HISTORY.md)。
 
 - **Host & Toolchain**: `48c-xeon-5118-linux-x86_64`, `rustc 1.99.1 (58cf8f9c3 2026-10-13)` (`LLVM version: 23.1.1`), `llvm-profdata` (`LLVM version 23.1.1-rust-1.99.1-stable` via `rustup component add llvm-tools`).
 - **Verified Code Commit (`docs/arena/fast-lean-kernel.yaml` `rev`)**: `33a5b6d717488dd4a20bebd224b11878c0d2539e`.

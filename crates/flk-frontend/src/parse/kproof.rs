@@ -130,7 +130,9 @@ impl<'a> Cursor<'a> {
     #[inline]
     fn capped_prealloc(&self, requested: usize, min_bytes_per_elem: usize) -> usize {
         let by_stream = self.remaining() / min_bytes_per_elem.max(1);
-        requested.min(by_stream.saturating_add(1)).min(MAX_PREALLOC_ELEMS)
+        requested
+            .min(by_stream.saturating_add(1))
+            .min(MAX_PREALLOC_ELEMS)
     }
 
     #[inline]
@@ -287,10 +289,7 @@ impl<'a> Cursor<'a> {
             .ok_or_else(|| {
                 self.err(
                     "kproof_format",
-                    format!(
-                        "out-of-bounds {label} index {idx} (size {})",
-                        table.len()
-                    ),
+                    format!("out-of-bounds {label} index {idx} (size {})", table.len()),
                 )
             })
     }
@@ -465,12 +464,8 @@ pub fn load_kproof_overlay_daemon_with_demoted_bytes(
     };
     root_names.extend(arena.decls[before..].iter().map(Decl::name));
     let delta = if before > 0 {
-        match merge_reexports_daemon_with_demoted(
-            arena,
-            before,
-            first_block,
-            demoted_theorem_slots,
-        ) {
+        match merge_reexports_daemon_with_demoted(arena, before, first_block, demoted_theorem_slots)
+        {
             Ok(delta) => delta,
             Err(err) => {
                 arena.rollback(ckpt);
@@ -515,7 +510,10 @@ pub fn load_kproof_overlay_daemon(
 /// Validates the entire stream before modifying an empty `arena`, interns all
 /// `Name`, `Level`, and `Expr` DAG nodes via structural hash-consing, and
 /// registers `InductiveBlockSpan`s for inductive/constructor/recursor groups.
-pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProofStats, KernelError> {
+pub fn load_kproof_bytes(
+    bytes: &[u8],
+    arena: &mut GlobalArena,
+) -> Result<KProofStats, KernelError> {
     let start = ParseClock::now();
     if bytes.len() < KPROOF_MAGIC.len() || &bytes[..KPROOF_MAGIC.len()] != KPROOF_MAGIC {
         return Err(KernelError::new(
@@ -543,7 +541,11 @@ pub fn load_kproof_bytes(bytes: &[u8], arena: &mut GlobalArena) -> Result<KProof
         let est_exprs = (bytes.len() / 8).clamp(16, 1 << 22);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
         let est_decls = (est_exprs / 32).min(1 << 18);
-        let mut staged = GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls);
+        let mut staged = if arena.is_uninterned_exprs() {
+            GlobalArena::with_capacity_uninterned_exprs(est_names, est_levels, est_exprs, est_decls)
+        } else {
+            GlobalArena::with_capacity(est_names, est_levels, est_exprs, est_decls)
+        };
         staged.copy_arena_id_from(arena);
         let stats = load_kproof_into(&mut cursor, n_names, bytes.len(), &mut staged, start)?;
         staged.format_version = arena.format_version.take();
@@ -568,7 +570,11 @@ fn load_kproof_into(
     arena: &mut GlobalArena,
     start: ParseClock,
 ) -> Result<KProofStats, KernelError> {
-    if arena.num_names().checked_add(n_names).is_none_or(|n| n > u32::MAX as usize) {
+    if arena
+        .num_names()
+        .checked_add(n_names)
+        .is_none_or(|n| n > u32::MAX as usize)
+    {
         return Err(cursor.err("kproof_limit", "GlobalArena NameId space exhausted"));
     }
 
@@ -641,34 +647,65 @@ fn load_kproof_into(
     }
     let mut exprs = Vec::with_capacity(cursor.capped_prealloc(n_exprs, 2));
     let mut levels_scratch: Vec<LevelId> = Vec::with_capacity(16);
+    let uninterned = arena.is_uninterned_exprs();
     for _ in 0..n_exprs {
         let tag = cursor.read_byte()?;
         let eid = match tag {
-            0 => arena.intern_bvar(cursor.read_var_u32()?),
-            1 => arena.intern_sort(cursor.read_level_idx(&levels, "sort level")?),
+            0 => {
+                let idx = cursor.read_var_u32()?;
+                if uninterned {
+                    arena.push_uninterned_bvar(idx)
+                } else {
+                    arena.intern_bvar(idx)
+                }
+            }
+            1 => {
+                let lv = cursor.read_level_idx(&levels, "sort level")?;
+                if uninterned {
+                    arena.push_uninterned_sort(lv)
+                } else {
+                    arena.intern_sort(lv)
+                }
+            }
             2 => {
                 let nm = cursor.read_name_idx(&names, "const name")?;
                 cursor.read_indexed_list(&levels, "const level", &mut levels_scratch)?;
-                arena.intern_const(nm, &levels_scratch)
+                if uninterned {
+                    arena.push_uninterned_const(nm, &levels_scratch)
+                } else {
+                    arena.intern_const(nm, &levels_scratch)
+                }
             }
             3 => {
                 let f = cursor.read_expr_idx(&exprs, "app fn")?;
                 let a = cursor.read_expr_idx(&exprs, "app arg")?;
-                arena.intern_app(f, a)
+                if uninterned {
+                    arena.push_uninterned_app(f, a)
+                } else {
+                    arena.intern_app(f, a)
+                }
             }
             4 => {
                 let nm = cursor.read_name_idx(&names, "lam binder")?;
                 let ty = cursor.read_expr_idx(&exprs, "lam type")?;
                 let bd = cursor.read_expr_idx(&exprs, "lam body")?;
                 let bi = cursor.read_binder_info()?;
-                arena.intern_lam(nm, ty, bd, bi)
+                if uninterned {
+                    arena.push_uninterned_lam(nm, ty, bd, bi)
+                } else {
+                    arena.intern_lam(nm, ty, bd, bi)
+                }
             }
             5 => {
                 let nm = cursor.read_name_idx(&names, "forall binder")?;
                 let ty = cursor.read_expr_idx(&exprs, "forall type")?;
                 let bd = cursor.read_expr_idx(&exprs, "forall body")?;
                 let bi = cursor.read_binder_info()?;
-                arena.intern_forall(nm, ty, bd, bi)
+                if uninterned {
+                    arena.push_uninterned_forall(nm, ty, bd, bi)
+                } else {
+                    arena.intern_forall(nm, ty, bd, bi)
+                }
             }
             6 => {
                 let nm = cursor.read_name_idx(&names, "let binder")?;
@@ -676,18 +713,45 @@ fn load_kproof_into(
                 let vl = cursor.read_expr_idx(&exprs, "let val")?;
                 let bd = cursor.read_expr_idx(&exprs, "let body")?;
                 let nd = cursor.read_bool()?;
-                arena.intern_let(nm, ty, vl, bd, nd)
+                if uninterned {
+                    arena.push_uninterned_let(nm, ty, vl, bd, nd)
+                } else {
+                    arena.intern_let(nm, ty, vl, bd, nd)
+                }
             }
             7 => match cursor.read_big_nat()? {
-                BigNatVal::U64(v) => arena.intern_nat_u64(v),
-                BigNatVal::Big(big) => arena.intern_nat_big(&big),
+                BigNatVal::U64(v) => {
+                    if uninterned {
+                        arena.push_uninterned_nat_u64(v)
+                    } else {
+                        arena.intern_nat_u64(v)
+                    }
+                }
+                BigNatVal::Big(big) => {
+                    if uninterned {
+                        arena.push_uninterned_nat_big(&big)
+                    } else {
+                        arena.intern_nat_big(&big)
+                    }
+                }
             },
-            8 => arena.intern_str(cursor.read_str()?),
+            8 => {
+                let s = cursor.read_str()?;
+                if uninterned {
+                    arena.push_uninterned_str(s)
+                } else {
+                    arena.intern_str(s)
+                }
+            }
             9 => {
                 let tn = cursor.read_name_idx(&names, "proj type")?;
                 let idx = cursor.read_var_u32()?;
                 let st = cursor.read_expr_idx(&exprs, "proj struct")?;
-                arena.intern_proj(tn, idx, st)
+                if uninterned {
+                    arena.push_uninterned_proj(tn, idx, st)
+                } else {
+                    arena.intern_proj(tn, idx, st)
+                }
             }
             _ => {
                 return Err(cursor.err(
@@ -763,10 +827,8 @@ fn load_kproof_into(
                         ReducibilityHints::Regular(height)
                     }
                     _ => {
-                        return Err(cursor.err(
-                            "kproof_format",
-                            format!("invalid reducibility hint {htag}"),
-                        ));
+                        return Err(cursor
+                            .err("kproof_format", format!("invalid reducibility hint {htag}")));
                     }
                 };
                 let safety = match cursor.read_byte()? {
@@ -774,10 +836,9 @@ fn load_kproof_into(
                     1 => DefinitionSafety::Safe,
                     2 => DefinitionSafety::Partial,
                     s => {
-                        return Err(cursor.err(
-                            "kproof_format",
-                            format!("invalid definition safety {s}"),
-                        ));
+                        return Err(
+                            cursor.err("kproof_format", format!("invalid definition safety {s}"))
+                        );
                     }
                 };
                 cursor.read_indexed_list(&names, "defn all", &mut names_scratch)?;
@@ -912,7 +973,10 @@ fn load_kproof_into(
     if cursor.remaining() != 0 {
         return Err(cursor.err(
             "kproof_format",
-            format!("trailing bytes in kproof ({} extra bytes)", cursor.remaining()),
+            format!(
+                "trailing bytes in kproof ({} extra bytes)",
+                cursor.remaining()
+            ),
         ));
     }
 
@@ -959,7 +1023,10 @@ fn append_decls_with_inductive_blocks(
             let first = *ind.all.first().ok_or_else(|| {
                 KernelError::new(
                     "kproof_format",
-                    format!("empty mutual inductive group for {}", arena.format_name(ind.name)),
+                    format!(
+                        "empty mutual inductive group for {}",
+                        arena.format_name(ind.name)
+                    ),
                 )
             })?;
             if !ind.all.contains(&ind.name) {
@@ -974,7 +1041,10 @@ fn append_decls_with_inductive_blocks(
             if owners.insert(ind.name, first).is_some() {
                 return Err(KernelError::new(
                     "kproof_format",
-                    format!("duplicate inductive declaration {}", arena.format_name(ind.name)),
+                    format!(
+                        "duplicate inductive declaration {}",
+                        arena.format_name(ind.name)
+                    ),
                 ));
             }
         }
@@ -993,7 +1063,11 @@ fn append_decls_with_inductive_blocks(
                     format!("empty recursor group for {}", arena.format_name(rec.name)),
                 )
             })?,
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => {
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. } => {
                 order.push(Ok(decl));
                 continue;
             }
@@ -1016,7 +1090,11 @@ fn append_decls_with_inductive_blocks(
             Decl::Inductive(ind) => block.types.push(ind),
             Decl::Constructor(ctor) => block.ctors.push(ctor),
             Decl::Recursor(rec) => block.recs.push(rec),
-            Decl::Axiom { .. } | Decl::Definition { .. } | Decl::Theorem { .. } | Decl::Opaque { .. } | Decl::Quot { .. } => unreachable!("non-inductive decl already pushed to order"),
+            Decl::Axiom { .. }
+            | Decl::Definition { .. }
+            | Decl::Theorem { .. }
+            | Decl::Opaque { .. }
+            | Decl::Quot { .. } => unreachable!("non-inductive decl already pushed to order"),
         }
     }
 
@@ -1032,8 +1110,11 @@ fn append_decls_with_inductive_blocks(
                         .first()
                         .map(|ind| ind.all.as_ref())
                         .unwrap_or_default();
-                    let rank: FxHashMap<NameId, usize> =
-                        members.iter().enumerate().map(|(idx, &nm)| (nm, idx)).collect();
+                    let rank: FxHashMap<NameId, usize> = members
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, &nm)| (nm, idx))
+                        .collect();
                     block.types.sort_by_key(|ind| rank.get(&ind.name).copied());
                     block
                         .ctors
@@ -1472,7 +1553,19 @@ mod tests {
             1, // Safe
             &[n_def],
         );
-        b.decl_induct(n_ind, &[n_u], e_type, 0, 0, &[n_ind], &[n_ctor0, n_ctor1], 0, false, false, false);
+        b.decl_induct(
+            n_ind,
+            &[n_u],
+            e_type,
+            0,
+            0,
+            &[n_ind],
+            &[n_ctor0, n_ctor1],
+            0,
+            false,
+            false,
+            false,
+        );
         b.decl_opaque(n_op, &[], e_type, e_nat_big, false, &[n_op]);
         b.decl_ctor(n_ctor0, &[n_u], e_type, n_ind, 0, 0, 1, false);
         b.decl_thm(n_thm, &[], e_prop, e_let_nd, &[n_thm]);
@@ -1575,7 +1668,9 @@ mod tests {
             .get_decl_id(arena.lookup_name_path(&["TestMod", "def_ab"]).unwrap())
             .unwrap();
         match arena.get_decl(ab_def_id) {
-            Decl::Definition { hints, safety, val, .. } => {
+            Decl::Definition {
+                hints, safety, val, ..
+            } => {
                 assert_eq!(*hints, ReducibilityHints::Abbrev);
                 assert_eq!(*safety, DefinitionSafety::Unsafe);
                 assert_eq!(arena.get_expr(*val).tag, ExprTag::Proj);
@@ -1587,10 +1682,8 @@ mod tests {
         topo_sort_olean_arena(&mut arena).expect("inductive block spans must validate");
 
         // Verify file loading API round-trip too.
-        let tmp_path = std::env::temp_dir().join(format!(
-            "flk_kproof_test_{}.kproof",
-            std::process::id()
-        ));
+        let tmp_path =
+            std::env::temp_dir().join(format!("flk_kproof_test_{}.kproof", std::process::id()));
         std::fs::write(&tmp_path, &bytes).unwrap();
         let mut arena_file = GlobalArena::new();
         let stats_file = load_kproof_file(&tmp_path, &mut arena_file).unwrap();
@@ -1643,7 +1736,19 @@ mod tests {
         let n_rec = b1.name_str(n_ind, "rec");
         let l1 = b1.level_succ(0);
         let e_type = b1.expr_sort(l1);
-        b1.decl_induct(n_ind, &[], e_type, 0, 0, &[n_ind], &[n_ctor], 0, false, false, false);
+        b1.decl_induct(
+            n_ind,
+            &[],
+            e_type,
+            0,
+            0,
+            &[n_ind],
+            &[n_ctor],
+            0,
+            false,
+            false,
+            false,
+        );
         b1.decl_ctor(n_ctor, &[], e_type, n_ind, 0, 0, 0, false);
         b1.decl_rec(n_rec, &[], e_type, &[n_ind], 0, 0, 1, 1, &[], false, false);
         let bytes1 = b1.finish(n_mod1, &[]);
@@ -1713,13 +1818,19 @@ mod tests {
         buf.extend_from_slice(&[0x80; 9]);
         buf.push(0x02);
         let mut arena = GlobalArena::new();
-        assert_eq!(load_kproof_bytes(&buf, &mut arena).unwrap_err().code, "kproof_overflow");
+        assert_eq!(
+            load_kproof_bytes(&buf, &mut arena).unwrap_err().code,
+            "kproof_overflow"
+        );
 
         // 2. u64 varint exceeding 10 bytes
         let mut buf = Vec::from(*KPROOF_MAGIC);
         buf.extend_from_slice(&[0x80; 11]);
         buf.push(0x00);
-        assert_eq!(load_kproof_bytes(&buf, &mut arena).unwrap_err().code, "kproof_overflow");
+        assert_eq!(
+            load_kproof_bytes(&buf, &mut arena).unwrap_err().code,
+            "kproof_overflow"
+        );
 
         // 3. u32 overflow on Expr::BVar
         let mut b = KProofBuilder::new();
@@ -1763,7 +1874,9 @@ mod tests {
         put_var_u64(&mut over_levels, 1);
         put_var_u64(&mut over_levels, (MAX_LEVELS + 1) as u64);
         assert_eq!(
-            load_kproof_bytes(&over_levels, &mut arena).unwrap_err().code,
+            load_kproof_bytes(&over_levels, &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_limit"
         );
 
@@ -1805,7 +1918,9 @@ mod tests {
         put_var_u64(&mut over_consts, 0);
         put_var_u64(&mut over_consts, (MAX_CONSTANTS + 1) as u64);
         assert_eq!(
-            load_kproof_bytes(&over_consts, &mut arena).unwrap_err().code,
+            load_kproof_bytes(&over_consts, &mut arena)
+                .unwrap_err()
+                .code,
             "kproof_limit"
         );
     }
@@ -1882,7 +1997,11 @@ mod tests {
         let orphan_bytes = b_orphan.finish(n_mod, &[]);
         let err = load_kproof_bytes(&orphan_bytes, &mut arena).unwrap_err();
         assert_eq!(err.code, "kproof_format");
-        assert!(err.detail.contains("missing inductive owner"), "{}", err.detail);
+        assert!(
+            err.detail.contains("missing inductive owner"),
+            "{}",
+            err.detail
+        );
     }
 
     #[test]

@@ -252,10 +252,7 @@ impl<'a> JsonCursor<'a> {
                 "expected '{}', found byte 0x{b:02x}",
                 expected as char
             ))),
-            None => Err(self.err(format!(
-                "unexpected EOF, expected '{}'",
-                expected as char
-            ))),
+            None => Err(self.err(format!("unexpected EOF, expected '{}'", expected as char))),
         }
     }
 
@@ -363,8 +360,7 @@ impl<'a> JsonCursor<'a> {
                             self.pos = cur;
                             return Err(self.err("invalid UTF-16 low surrogate"));
                         }
-                        let cp =
-                            0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                        let cp = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                         let ch = char::from_u32(cp)
                             .ok_or_else(|| self.err("invalid unicode scalar from surrogate"))?;
                         scratch.push(ch);
@@ -432,7 +428,9 @@ impl<'a> JsonCursor<'a> {
             return Err(self.err("unexpected EOF, expected unsigned integer"));
         };
         if !first.is_ascii_digit() {
-            return Err(self.err(format!("expected unsigned integer, found byte 0x{first:02x}")));
+            return Err(self.err(format!(
+                "expected unsigned integer, found byte 0x{first:02x}"
+            )));
         }
         if first == b'0' {
             self.pos += 1;
@@ -541,10 +539,7 @@ impl<'a> JsonCursor<'a> {
         }
 
         enum Frame<'a> {
-            Obj {
-                first: bool,
-                seen: SeenKeys<'a>,
-            },
+            Obj { first: bool, seen: SeenKeys<'a> },
             ArrStart,
             ArrNext,
         }
@@ -635,9 +630,9 @@ impl<'a> JsonCursor<'a> {
                                 let key_cow = key_ref.into_cow(scratch);
                                 if !seen.insert(key_cow) {
                                     let dup = key_ref.as_str(scratch);
-                                    return Err(self.err(format!(
-                                        "duplicate field '{dup}' in JSON object"
-                                    )));
+                                    return Err(
+                                        self.err(format!("duplicate field '{dup}' in JSON object"))
+                                    );
                                 }
                                 self.expect_byte(b':')?;
                                 break;
@@ -946,20 +941,18 @@ struct NdjsonParser {
 
 impl NdjsonParser {
     fn with_input_len(byte_len: usize) -> Self {
-        // Heuristic pre-sizing: lean4export NDJSON averages ~52 bytes per expression line.
-        // Cap at `1 << 28` (~268M) so Mathlib (~107M exprs) reserves once without mid-parse
-        // doubling + `shrink_to_fit()` peak RSS spikes.
-        let est_exprs = (byte_len / 52).min(1 << 28);
-        let est_names = (est_exprs / 8).min(1 << 20);
+        // Heuristic pre-sizing: lean4export NDJSON averages ~59 bytes per expression line
+        // on large corpora (Mathlib: 59.1 B/expr). Using `/ 59` avoids triggering a 2+ GiB
+        // synchronous `shrink_to_fit` copy while capping `est_names` at 16M avoids 3 rounds
+        // of name-table doubling on Mathlib (4.27M names).
+        let est_exprs = (byte_len / 59).min(1 << 28);
+        let est_names = (est_exprs / 24).clamp(16, 1 << 24);
         let est_levels = (est_exprs / 64).clamp(16, 1 << 16);
-        let est_decls = (est_exprs / 32).min(1 << 19);
+        let est_decls = (est_exprs / 32).min(1 << 20);
 
         Self {
             arena: GlobalArena::with_capacity_uninterned_exprs(
-                est_names,
-                est_levels,
-                est_exprs,
-                est_decls,
+                est_names, est_levels, est_exprs, est_decls,
             ),
             name_map: IdMap::new("name", est_names, Some(NameId::ANONYMOUS.0)),
             level_map: IdMap::new("level", est_levels, Some(LevelId::ZERO.0)),
@@ -1068,94 +1061,94 @@ impl NdjsonParser {
                 c.take(br#"{"thm":{"#)?;
                 self.names_scratch.clear();
                 let mut first_err: Option<KernelError> = None;
-                let (name, ty, value, params_range, all_range) =
-                    if c.take(br#""all":["#).is_some() {
-                        // Canonical `lean4export` v3.1.0 alphabetical key order:
-                        // `{"thm":{"all":[...],"levelParams":[...],"name":N,"type":T,"value":V}}`
-                        if !c.0.starts_with(b"]") {
-                            loop {
-                                let external = c.number()?;
-                                if first_err.is_none() {
-                                    match self.get_name(external, line) {
-                                        Ok(n) => self.names_scratch.push(n),
-                                        Err(error) => first_err = Some(error),
-                                    }
-                                }
-                                if c.take(b",").is_none() {
-                                    break;
+                let (name, ty, value, params_range, all_range) = if c.take(br#""all":["#).is_some()
+                {
+                    // Canonical `lean4export` v3.1.0 alphabetical key order:
+                    // `{"thm":{"all":[...],"levelParams":[...],"name":N,"type":T,"value":V}}`
+                    if !c.0.starts_with(b"]") {
+                        loop {
+                            let external = c.number()?;
+                            if first_err.is_none() {
+                                match self.get_name(external, line) {
+                                    Ok(n) => self.names_scratch.push(n),
+                                    Err(error) => first_err = Some(error),
                                 }
                             }
-                        }
-                        let all_end = self.names_scratch.len();
-                        c.take(br#"],"levelParams":["#)?;
-                        if !c.0.starts_with(b"]") {
-                            loop {
-                                let external = c.number()?;
-                                if first_err.is_none() {
-                                    match self.get_name(external, line) {
-                                        Ok(n) => self.names_scratch.push(n),
-                                        Err(error) => first_err = Some(error),
-                                    }
-                                }
-                                if c.take(b",").is_none() {
-                                    break;
-                                }
+                            if c.take(b",").is_none() {
+                                break;
                             }
                         }
-                        let params_end = self.names_scratch.len();
-                        c.take(br#"],"name":"#)?;
-                        let name = c.number()?;
-                        c.take(br#","type":"#)?;
-                        let ty = c.number()?;
-                        c.take(br#","value":"#)?;
-                        let value = c.number()?;
-                        c.take(b"}")?;
-                        c.end()?;
-                        (name, ty, value, all_end..params_end, 0..all_end)
-                    } else {
-                        // Legacy order: `{"thm":{"name":N,"levelParams":[...],"type":T,"value":V,"all":[...]}}`
-                        c.take(br#""name":"#)?;
-                        let name = c.number()?;
-                        c.take(br#","levelParams":["#)?;
-                        if !c.0.starts_with(b"]") {
-                            loop {
-                                let external = c.number()?;
-                                if first_err.is_none() {
-                                    match self.get_name(external, line) {
-                                        Ok(n) => self.names_scratch.push(n),
-                                        Err(error) => first_err = Some(error),
-                                    }
-                                }
-                                if c.take(b",").is_none() {
-                                    break;
+                    }
+                    let all_end = self.names_scratch.len();
+                    c.take(br#"],"levelParams":["#)?;
+                    if !c.0.starts_with(b"]") {
+                        loop {
+                            let external = c.number()?;
+                            if first_err.is_none() {
+                                match self.get_name(external, line) {
+                                    Ok(n) => self.names_scratch.push(n),
+                                    Err(error) => first_err = Some(error),
                                 }
                             }
-                        }
-                        c.take(br#"],"type":"#)?;
-                        let ty = c.number()?;
-                        c.take(br#","value":"#)?;
-                        let value = c.number()?;
-                        c.take(br#","all":["#)?;
-                        let params_end = self.names_scratch.len();
-                        if !c.0.starts_with(b"]") {
-                            loop {
-                                let external = c.number()?;
-                                if first_err.is_none() {
-                                    match self.get_name(external, line) {
-                                        Ok(n) => self.names_scratch.push(n),
-                                        Err(error) => first_err = Some(error),
-                                    }
-                                }
-                                if c.take(b",").is_none() {
-                                    break;
-                                }
+                            if c.take(b",").is_none() {
+                                break;
                             }
                         }
-                        let all_end = self.names_scratch.len();
-                        c.take(b"]}")?;
-                        c.end()?;
-                        (name, ty, value, 0..params_end, params_end..all_end)
-                    };
+                    }
+                    let params_end = self.names_scratch.len();
+                    c.take(br#"],"name":"#)?;
+                    let name = c.number()?;
+                    c.take(br#","type":"#)?;
+                    let ty = c.number()?;
+                    c.take(br#","value":"#)?;
+                    let value = c.number()?;
+                    c.take(b"}")?;
+                    c.end()?;
+                    (name, ty, value, all_end..params_end, 0..all_end)
+                } else {
+                    // Legacy order: `{"thm":{"name":N,"levelParams":[...],"type":T,"value":V,"all":[...]}}`
+                    c.take(br#""name":"#)?;
+                    let name = c.number()?;
+                    c.take(br#","levelParams":["#)?;
+                    if !c.0.starts_with(b"]") {
+                        loop {
+                            let external = c.number()?;
+                            if first_err.is_none() {
+                                match self.get_name(external, line) {
+                                    Ok(n) => self.names_scratch.push(n),
+                                    Err(error) => first_err = Some(error),
+                                }
+                            }
+                            if c.take(b",").is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    c.take(br#"],"type":"#)?;
+                    let ty = c.number()?;
+                    c.take(br#","value":"#)?;
+                    let value = c.number()?;
+                    c.take(br#","all":["#)?;
+                    let params_end = self.names_scratch.len();
+                    if !c.0.starts_with(b"]") {
+                        loop {
+                            let external = c.number()?;
+                            if first_err.is_none() {
+                                match self.get_name(external, line) {
+                                    Ok(n) => self.names_scratch.push(n),
+                                    Err(error) => first_err = Some(error),
+                                }
+                            }
+                            if c.take(b",").is_none() {
+                                break;
+                            }
+                        }
+                    }
+                    let all_end = self.names_scratch.len();
+                    c.take(b"]}")?;
+                    c.end()?;
+                    (name, ty, value, 0..params_end, params_end..all_end)
+                };
                 if let Some(error) = first_err {
                     return Some(Err(error));
                 }
@@ -1700,10 +1693,7 @@ impl NdjsonParser {
     }
 
     #[inline]
-    fn ensure_no_payload(
-        payload: &TopPayload,
-        cursor: &JsonCursor<'_>,
-    ) -> Result<(), KernelError> {
+    fn ensure_no_payload(payload: &TopPayload, cursor: &JsonCursor<'_>) -> Result<(), KernelError> {
         if !matches!(payload, TopPayload::None) {
             return Err(cursor.err("duplicate top-level payload key"));
         }
@@ -2061,9 +2051,7 @@ impl NdjsonParser {
                     "regular" => set_once(&mut reg, c.parse_u32()?, "regular", c),
                     other => Err(c.err(format!("unknown field '{other}' in hints object"))),
                 })?;
-                Ok(ReducibilityHints::Regular(require(
-                    reg, "regular", cursor,
-                )?))
+                Ok(ReducibilityHints::Regular(require(reg, "regular", cursor)?))
             }
             _ => Err(cursor.err("invalid reducibility hints")),
         }
@@ -2633,8 +2621,8 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
         }
 
         let remaining_plus_one = max_bytes.saturating_sub(total_bytes).saturating_add(1);
-        let max_read = (buf.len() - valid)
-            .min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX));
+        let max_read =
+            (buf.len() - valid).min(usize::try_from(remaining_plus_one).unwrap_or(usize::MAX));
         let n = match reader.read(&mut buf[valid..valid + max_read]) {
             Ok(0) => break,
             Ok(n) => n,
@@ -2670,12 +2658,9 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
         let start = valid - n;
         if let Some(last_nl) = memrchr(b'\n', &buf[start..valid]) {
             let split = start + last_nl + 1;
-            if let Err(err) = parse_complete_slice(
-                &mut parser,
-                &buf[..split],
-                &mut line_no,
-                &mut saw_non_ws,
-            ) {
+            if let Err(err) =
+                parse_complete_slice(&mut parser, &buf[..split], &mut line_no, &mut saw_non_ws)
+            {
                 if hasher.is_some() {
                     parse_err = Some(err);
                     valid = 0;
@@ -2707,12 +2692,9 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     }
 
     if parse_err.is_none() && valid > 0 {
-        if let Err(err) = parse_complete_slice(
-            &mut parser,
-            &buf[..valid],
-            &mut line_no,
-            &mut saw_non_ws,
-        ) {
+        if let Err(err) =
+            parse_complete_slice(&mut parser, &buf[..valid], &mut line_no, &mut saw_non_ws)
+        {
             parse_err = Some(err);
         }
     }
@@ -2724,10 +2706,7 @@ fn parse_ndjson_reader_inner<R: std::io::Read>(
     };
     let result = match parse_err {
         Some(err) => Err(err),
-        None => {
-            parser.arena.shrink_excess_capacity();
-            Ok(parser.arena)
-        }
+        None => Ok(parser.arena),
     };
     Ok((result, summary))
 }
@@ -2986,10 +2965,7 @@ mod tests {
         assert_eq!(err.code, "PARSE_ERROR");
 
         // Unsupported NDJSON format version
-        let err = parse_ndjson(
-            b"{\"meta\":{\"format\":{\"version\":\"2.0.0\"}}}\n",
-        )
-        .unwrap_err();
+        let err = parse_ndjson(b"{\"meta\":{\"format\":{\"version\":\"2.0.0\"}}}\n").unwrap_err();
         assert_eq!(err.code, "UNSUPPORTED_FORMAT");
     }
 
@@ -3124,7 +3100,10 @@ mod tests {
             b"{\"ie\":0,\"natVal\":\"007\"}\n".as_slice(),
         ] {
             let err = parse_ndjson(bad_nat).unwrap_err();
-            assert_eq!(err.code, "PARSE_ERROR", "leading-zero natVal must be rejected");
+            assert_eq!(
+                err.code, "PARSE_ERROR",
+                "leading-zero natVal must be rejected"
+            );
         }
 
         // 2. Oversized natVal (> 138_098 digits) must be rejected in O(1) without BigUint parse DoS.
@@ -3135,15 +3114,22 @@ mod tests {
         let t0 = std::time::Instant::now();
         let err_huge = parse_ndjson(&huge).unwrap_err();
         assert_eq!(err_huge.code, "PARSE_ERROR");
-        assert!(t0.elapsed().as_millis() < 200, "oversized natVal rejected too slowly");
+        assert!(
+            t0.elapsed().as_millis() < 200,
+            "oversized natVal rejected too slowly"
+        );
 
         // 3. Duplicate keys inside `meta` or `meta.format` must be rejected.
         for dup_meta in [
             b"{\"meta\":{\"format\":{\"version\":\"3.1.0\",\"version\":\"3.1.0\"}}}\n".as_slice(),
-            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n".as_slice(),
+            b"{\"meta\":{\"format\":{\"version\":\"3.1.0\"},\"format\":{\"version\":\"3.1.0\"}}}\n"
+                .as_slice(),
         ] {
             let err = parse_ndjson(dup_meta).unwrap_err();
-            assert_eq!(err.code, "PARSE_ERROR", "duplicate key in meta must be rejected");
+            assert_eq!(
+                err.code, "PARSE_ERROR",
+                "duplicate key in meta must be rejected"
+            );
         }
 
         // 4. Missing `isUnsafe` on `opaque` must be rejected rather than silently defaulting false.
@@ -3205,8 +3191,7 @@ mod tests {
         ] {
             let mut bytes = doc.as_bytes().to_vec();
             bytes.push(b'\n');
-            let err = parse_ndjson(&bytes)
-                .unwrap_err();
+            let err = parse_ndjson(&bytes).unwrap_err();
             assert_eq!(err.code, "PARSE_ERROR", "case={label}: {err:?}");
         }
 
@@ -3343,7 +3328,10 @@ mod tests {
             (b"7}".as_slice(), Some(7)),
             (b"12345678,".as_slice(), Some(12_345_678)),
             (b"123456789,".as_slice(), Some(123_456_789)),
-            (b"9999999999999999999,".as_slice(), Some(9_999_999_999_999_999_999)),
+            (
+                b"9999999999999999999,".as_slice(),
+                Some(9_999_999_999_999_999_999),
+            ),
             (b"01,12345678".as_slice(), None),
             (b"01}".as_slice(), None),
             (b"18446744073709551615,".as_slice(), None),
@@ -3377,15 +3365,37 @@ mod tests {
 
         for chunk_size in [1usize, 2, 7, 13, 31, 64, 256, 4096] {
             let mut cursor = std::io::Cursor::new(raw);
-            let (arena_res, summary) =
-                parse_ndjson_reader_inner(&mut cursor, raw.len(), raw.len() as u64, "<test>", true, chunk_size)
-                    .unwrap_or_else(|e| panic!("chunk_size={chunk_size}: {e:?}"));
-            let arena = arena_res
-                .unwrap_or_else(|e| panic!("chunk_size={chunk_size} parse error: {e:?}"));
-            assert_eq!(arena.num_names(), expected.num_names(), "chunk_size={chunk_size}");
-            assert_eq!(arena.num_levels(), expected.num_levels(), "chunk_size={chunk_size}");
-            assert_eq!(arena.num_exprs(), expected.num_exprs(), "chunk_size={chunk_size}");
-            assert_eq!(arena.num_decls(), expected.num_decls(), "chunk_size={chunk_size}");
+            let (arena_res, summary) = parse_ndjson_reader_inner(
+                &mut cursor,
+                raw.len(),
+                raw.len() as u64,
+                "<test>",
+                true,
+                chunk_size,
+            )
+            .unwrap_or_else(|e| panic!("chunk_size={chunk_size}: {e:?}"));
+            let arena =
+                arena_res.unwrap_or_else(|e| panic!("chunk_size={chunk_size} parse error: {e:?}"));
+            assert_eq!(
+                arena.num_names(),
+                expected.num_names(),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                arena.num_levels(),
+                expected.num_levels(),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                arena.num_exprs(),
+                expected.num_exprs(),
+                "chunk_size={chunk_size}"
+            );
+            assert_eq!(
+                arena.num_decls(),
+                expected.num_decls(),
+                "chunk_size={chunk_size}"
+            );
             assert_eq!(summary.bytes_read, raw.len() as u64);
             assert!(summary.has_records);
             assert_eq!(summary.sha256.as_deref(), Some(expected_sha.as_str()));
@@ -3396,9 +3406,8 @@ mod tests {
     fn issue296_streaming_ndjson_long_line_empty_limit_and_error_digest() {
         // 1. Single line significantly longer than chunk_size must grow, parse, and shrink cleanly.
         let payload_str = "z".repeat(512);
-        let long_doc = format!(
-            "{{\"ie\":0,\"strVal\":\"{payload_str}\"}}\n{{\"ie\":1,\"sort\":0}}\n"
-        );
+        let long_doc =
+            format!("{{\"ie\":0,\"strVal\":\"{payload_str}\"}}\n{{\"ie\":1,\"sort\":0}}\n");
         let long_bytes = long_doc.as_bytes();
         let mut cursor = std::io::Cursor::new(long_bytes);
         let (arena_res, summary) =
@@ -3417,9 +3426,8 @@ mod tests {
         // 2. Empty and whitespace-only streams report has_records = false with exact digest.
         for empty in [b"".as_slice(), b"  \t\r\n \n".as_slice()] {
             let mut cur = std::io::Cursor::new(empty);
-            let (res, sum) =
-                parse_ndjson_reader_inner(&mut cur, 0, 1024, "<empty>", true, 4)
-                    .expect("empty stream should not be transport error");
+            let (res, sum) = parse_ndjson_reader_inner(&mut cur, 0, 1024, "<empty>", true, 4)
+                .expect("empty stream should not be transport error");
             assert!(res.is_ok());
             assert!(!sum.has_records);
             assert_eq!(sum.bytes_read, empty.len() as u64);
@@ -3444,7 +3452,8 @@ mod tests {
 
         // 4. Mid-stream parse error with compute_sha256=true drains to compute full-stream digest,
         //    while compute_sha256=false stops early without reading the tail.
-        let bad_doc = b"{\"ie\":0,\"bvar\":0,\"ie\":1}\n{\"ie\":2,\"sort\":0}\n{\"ie\":3,\"sort\":0}\n";
+        let bad_doc =
+            b"{\"ie\":0,\"bvar\":0,\"ie\":1}\n{\"ie\":2,\"sort\":0}\n{\"ie\":3,\"sort\":0}\n";
         let mut bad_cur_hash = std::io::Cursor::new(bad_doc.as_slice());
         let (bad_res_hash, bad_sum_hash) =
             parse_ndjson_reader_inner(&mut bad_cur_hash, 0, 1024, "<bad>", true, 16)
@@ -3506,7 +3515,8 @@ mod tests {
             "{\"def\":{\"all\":[4],\"hints\":\"abbrev\",\"levelParams\":[],\"name\":4,\"safety\":\"partial\",\"type\":0,\"value\":4}}\n",
             "{\"thm\":{\"all\":[3],\"levelParams\":[1],\"name\":3,\"type\":0,\"value\":5}}\n",
         );
-        let mut arena = parse_ndjson(doc.as_bytes()).expect("all new compact_line branches must parse");
+        let mut arena =
+            parse_ndjson(doc.as_bytes()).expect("all new compact_line branches must parse");
         assert_eq!(arena.num_decls(), 3);
         assert_eq!(arena.cold_bignats.len(), 1);
         arena.finalize_readonly();
@@ -3514,9 +3524,17 @@ mod tests {
 
         // Verify SeenKeys Small->Large transition still rejects duplicates beyond 8 keys.
         let dup_10 = "{\"ie\":0,\"sort\":0}\n{\"ie\":1,\"mdata\":{\"data\":{\"k1\":1,\"k2\":2,\"k3\":3,\"k4\":4,\"k5\":5,\"k6\":6,\"k7\":7,\"k8\":8,\"k9\":9,\"k1\":10},\"expr\":0}}\n";
-        assert_eq!(parse_ndjson(dup_10.as_bytes()).unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(
+            parse_ndjson(dup_10.as_bytes()).unwrap_err().code,
+            "PARSE_ERROR"
+        );
 
         // Leading zero in compact natVal must still fall back and reject.
-        assert_eq!(parse_ndjson(b"{\"ie\":0,\"natVal\":\"01\"}\n").unwrap_err().code, "PARSE_ERROR");
+        assert_eq!(
+            parse_ndjson(b"{\"ie\":0,\"natVal\":\"01\"}\n")
+                .unwrap_err()
+                .code,
+            "PARSE_ERROR"
+        );
     }
 }

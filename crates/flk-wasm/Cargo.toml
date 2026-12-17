@@ -1,0 +1,13 @@
+[package]
+name = "flk-wasm"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Pure zero-I/O WebAssembly-ready verification bindings for fast-lean-kernel"
+
+[dependencies]
+flk-ir = { workspace = true }
+flk-kernel = { workspace = true }
+flk-builtins-audit = { workspace = true }
+flk-frontend = { workspace = true }

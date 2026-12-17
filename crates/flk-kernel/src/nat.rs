@@ -12,7 +12,7 @@ use rustc_hash::FxHashMap as Map;
 use super::source::{
     DeclKind, List, Name, ProgramView, SrcExpr, E, TAG_APP, TAG_BVAR, TAG_CONST, TAG_PI, TAG_SORT,
 };
-use super::{Check, V2Error, Val, R, V};
+use super::{Check, V2Error, Val, ABS, NATIVE_DEPTH_LIMIT, R, V};
 use crate::nat_fast::{self, NatVal};
 
 /// Matches Lean 4's `LEAN_NAT_MAX_SIZE` (128 MiB = 2^30 bits).
@@ -39,7 +39,18 @@ pub(crate) fn power_count(bits: u64, count: u32) -> Option<u32> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum NatOp {
+pub(crate) enum NatStep {
+    /// Natively reduced to a concrete `Nat` or `Bool` value.
+    Reduced(V),
+    /// Oversized stuck `Nat.sub <stuck> <huge>`: keep the application un-unfolded for
+    /// congruence instead of unrolling thousands of `Nat.pred` / `Nat.brecOn` frames.
+    DeferDelta,
+    /// Not natively reducible: fall through to normal `delta` unfolding.
+    Fallback,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NatOp {
     Add,
     Sub,
     Mul,
@@ -72,18 +83,44 @@ pub(crate) struct Primitives {
     pub(crate) string_of_byte_array: Name,
     pub(crate) byte_array: Name,
     pub(crate) is_valid_utf8: Name,
+    pub(crate) bool_ty: Name,
     pub(crate) yes: Name,
     pub(crate) no: Name,
     pub(crate) eq_refl: Name,
+    pub(crate) nat_canonical: bool,
+    pub(crate) min_op: Name,
+    pub(crate) max_op: Name,
     pub(crate) ops: Map<Name, NatOp>,
 }
 
 impl Primitives {
+    #[inline(always)]
+    pub(crate) fn nat_op(&self, n: Name) -> Option<NatOp> {
+        if n < self.min_op || n > self.max_op {
+            return None;
+        }
+        self.ops.get(&n).copied()
+    }
+
+    pub(crate) fn clear_ops(&mut self) {
+        self.ops.clear();
+        self.min_op = u32::MAX;
+        self.max_op = 0;
+    }
+
+    pub(crate) fn insert_op(&mut self, n: Name, op: NatOp) {
+        self.ops.insert(n, op);
+        self.min_op = self.min_op.min(n);
+        self.max_op = self.max_op.max(n);
+    }
+
     pub(crate) fn new(p: &ProgramView<'_>) -> Self {
         let wk = &p.well_known;
         let id = |opt: Option<crate::types::NameId>| opt.map_or(0, |n| n.0);
 
         let mut ops = Map::default();
+        let mut min_op = u32::MAX;
+        let mut max_op = 0u32;
         let pairs = [
             (wk.nat_add, NatOp::Add),
             (wk.nat_sub, NatOp::Sub),
@@ -103,6 +140,8 @@ impl Primitives {
         for (opt, op) in pairs {
             if let Some(n) = opt {
                 ops.insert(n.0, op);
+                min_op = min_op.min(n.0);
+                max_op = max_op.max(n.0);
             }
         }
 
@@ -137,10 +176,74 @@ impl Primitives {
         })()
         .unwrap_or(0);
 
+        // Verify canonical `Nat : Type 0` inductive shape (`Nat.zero : Nat`, `Nat.succ : Nat -> Nat`)
+        // before enabling `compute.rs` Nat-wrapper / `Nat -> Sort _` K-reduction shortcuts.
+        let nat = id(wk.nat);
+        let zero = id(wk.nat_zero);
+        let succ = id(wk.nat_succ);
+        let is_const_no_levels = |e: E, target: Name| {
+            let node = p.expr(e);
+            node.tag() == TAG_CONST && node.a() == target && node.b() == 0
+        };
+        let is_type0_sort = |e: E| {
+            let node = p.expr(e);
+            if node.tag() != TAG_SORT {
+                return false;
+            }
+            matches!(
+                p.levels.get(node.b() as usize),
+                Some(crate::types::LevelNode::Succ(inner)) if inner.0 == 0
+            )
+        };
+        let nat_canonical = (|| -> Option<()> {
+            if nat == 0 || zero == 0 || succ == 0 {
+                return None;
+            }
+            let d = p.get(nat)?;
+            let info = p.ind(nat)?;
+            if d.params != 0
+                || info.params != 0
+                || info.indices != 0
+                || info.nested != 0
+                || info.all.as_ref() != [nat]
+                || info.ctors.as_ref() != [zero, succ]
+                || !is_type0_sort(d.ty)
+            {
+                return None;
+            }
+            let d_zero = p.get(zero)?;
+            let c_zero = p.ctor(zero)?;
+            if d_zero.params != 0
+                || c_zero.induct != nat
+                || c_zero.params != 0
+                || c_zero.fields != 0
+                || c_zero.idx != 0
+                || !is_const_no_levels(d_zero.ty, nat)
+            {
+                return None;
+            }
+            let d_succ = p.get(succ)?;
+            let c_succ = p.ctor(succ)?;
+            let succ_ty = p.expr(d_succ.ty);
+            if d_succ.params != 0
+                || c_succ.induct != nat
+                || c_succ.params != 0
+                || c_succ.fields != 1
+                || c_succ.idx != 1
+                || succ_ty.tag() != TAG_PI
+                || !is_const_no_levels(succ_ty.a(), nat)
+                || !is_const_no_levels(succ_ty.b(), nat)
+            {
+                return None;
+            }
+            Some(())
+        })()
+        .is_some();
+
         Self {
-            nat: id(wk.nat),
-            zero: id(wk.nat_zero),
-            succ: id(wk.nat_succ),
+            nat,
+            zero,
+            succ,
             string: id(wk.string),
             char_ty: id(wk.char_),
             char_of_nat: id(wk.char_of_nat),
@@ -152,9 +255,13 @@ impl Primitives {
             string_of_byte_array: p.lookup_path(&["String", "ofByteArray"]).unwrap_or(0),
             byte_array: p.lookup_path(&["ByteArray"]).unwrap_or(0),
             is_valid_utf8: p.lookup_path(&["ByteArray", "IsValidUTF8"]).unwrap_or(0),
+            bool_ty: id(wk.bool_),
             yes: id(wk.bool_true),
             no: id(wk.bool_false),
             eq_refl,
+            nat_canonical,
+            min_op,
+            max_op,
             ops,
         }
     }
@@ -180,6 +287,9 @@ impl Check<'_> {
     }
 
     pub(crate) fn validate_nat(&mut self) -> R<()> {
+        if self.limit > self.nat_valid_after {
+            return Ok(());
+        }
         if self.prim.nat == 0 {
             return Err(V2Error::invalid(
                 "MISSING_NAT",
@@ -205,7 +315,10 @@ impl Check<'_> {
         }
         let d_zero = self.decl(self.prim.zero)?;
         let Some(c_zero) = self.p.ctor(d_zero.name) else {
-            return Err(V2Error::invalid("INVALID_NAT", "Nat.zero must be a constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.zero must be a constructor",
+            ));
         };
         if c_zero.induct != d.name
             || d_zero.params != 0
@@ -221,7 +334,10 @@ impl Check<'_> {
         }
         let d_succ = self.decl(self.prim.succ)?;
         let Some(c_succ) = self.p.ctor(d_succ.name) else {
-            return Err(V2Error::invalid("INVALID_NAT", "Nat.succ must be a constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_NAT",
+                "Nat.succ must be a constructor",
+            ));
         };
         let succ_ty = self.p.expr(d_succ.ty);
         if c_succ.induct != d.name
@@ -238,10 +354,17 @@ impl Check<'_> {
                 "Nat.succ must have signature `Nat.succ : Nat -> Nat`",
             ));
         }
+        let max_ix = self.p.by_name[self.prim.nat as usize]
+            .max(self.p.by_name[self.prim.zero as usize])
+            .max(self.p.by_name[self.prim.succ as usize]);
+        self.nat_valid_after = max_ix;
         Ok(())
     }
 
     pub(crate) fn validate_string(&mut self) -> R<()> {
+        if self.limit > self.string_valid_after {
+            return Ok(());
+        }
         if self.prim.string == 0 {
             return Err(V2Error::invalid("MISSING_STRING", "missing String type"));
         }
@@ -282,7 +405,11 @@ impl Check<'_> {
             let ba_n = self.prim.byte_array;
             let utf8_n = self.prim.is_valid_utf8;
             let n1 = self.p.expr(d_ctor.ty);
-            if ba_n != 0 && utf8_n != 0 && n1.tag() == TAG_PI && self.src_is_const_no_levels(n1.a(), ba_n) {
+            if ba_n != 0
+                && utf8_n != 0
+                && n1.tag() == TAG_PI
+                && self.src_is_const_no_levels(n1.a(), ba_n)
+            {
                 let n2 = self.p.expr(n1.b());
                 if n2.tag() == TAG_PI && self.src_is_const_no_levels(n2.b(), d.name) {
                     let dom1 = self.p.expr(n2.a());
@@ -335,6 +462,11 @@ impl Check<'_> {
                             }
                         });
                         if ba_ok && utf8_ok {
+                            let max_ix = self.p.by_name[self.prim.string as usize]
+                                .max(self.p.by_name[ctor_name as usize])
+                                .max(self.p.by_name[ba_n as usize])
+                                .max(self.p.by_name[utf8_n as usize]);
+                            self.string_valid_after = max_ix;
                             return Ok(());
                         }
                     }
@@ -435,6 +567,18 @@ impl Check<'_> {
                         true
                     };
                     if list_head_ok && list_decl_ok && char_decl_ok && char_of_nat_ok {
+                        let mut max_ix = self.p.by_name[self.prim.string as usize]
+                            .max(self.p.by_name[ctor_name as usize])
+                            .max(self.p.by_name[list_n as usize])
+                            .max(self.p.by_name[char_n as usize]);
+                        if self.prim.char_of_nat != 0 {
+                            if let Some(&ix) = self.p.by_name.get(self.prim.char_of_nat as usize) {
+                                if ix < self.limit {
+                                    max_ix = max_ix.max(ix);
+                                }
+                            }
+                        }
+                        self.string_valid_after = max_ix;
                         return Ok(());
                     }
                 }
@@ -454,7 +598,10 @@ impl Check<'_> {
         if let Some(k) = n.to_u64() {
             return Ok(self.v(Val::Small(k)));
         }
-        let idx = u32::try_from(self.h.big.len()).expect("worker big-int table overflow");
+        let idx = u32::try_from(self.h.big.len())
+            .ok()
+            .filter(|&i| i < ABS)
+            .ok_or_else(|| V2Error::declined("worker big-int table overflow"))?;
         self.h.big_bytes += (n.bits() as usize).div_ceil(8);
         self.h.big.push(n);
         Ok(self.v(Val::Big(idx)))
@@ -475,7 +622,10 @@ impl Check<'_> {
         }
         let d = self.decl(n)?;
         if !matches!(d.kind, DeclKind::Ctor(_)) {
-            return Err(V2Error::invalid("INVALID_BOOL", "expected Bool constructor"));
+            return Err(V2Error::invalid(
+                "INVALID_BOOL",
+                "expected Bool constructor",
+            ));
         }
         Ok(self.v(Val::Const(n, 0)))
     }
@@ -585,9 +735,7 @@ impl Check<'_> {
                     return Ok(self.v(Val::Small(1)));
                 }
                 let exp = match &y {
-                    NatVal::Small(k) => u32::try_from(*k)
-                        .ok()
-                        .and_then(|e| power_count(xb, e)),
+                    NatVal::Small(k) => u32::try_from(*k).ok().and_then(|e| power_count(xb, e)),
                     NatVal::Big(_) => None,
                 }
                 .ok_or_else(|| V2Error::invalid("NAT_POW_LIMIT", "Nat.pow limit"))?;
@@ -642,7 +790,7 @@ impl Check<'_> {
             self.node(f),
             Val::Const(k, 0)
                 if (n == 1 && k == self.prim.succ && k != 0)
-                    || (n == 2 && self.prim.ops.contains_key(&k))
+                    || (n == 2 && self.prim.nat_op(k).is_some())
         )
     }
 
@@ -650,7 +798,9 @@ impl Check<'_> {
     pub(crate) fn is_scalar(&self, v: V) -> bool {
         match self.node(v) {
             Val::Small(_) | Val::Big(_) => true,
-            Val::Const(k, 0) if k != 0 && (k == self.prim.yes || k == self.prim.no || k == self.prim.zero) => {
+            Val::Const(k, 0)
+                if k != 0 && (k == self.prim.yes || k == self.prim.no || k == self.prim.zero) =>
+            {
                 true
             }
             Val::Sort(_)
@@ -673,7 +823,7 @@ impl Check<'_> {
         let Val::Const(k, 0) = self.node(f) else {
             return Ok(None);
         };
-        if !matches!(self.prim.ops.get(&k), Some(NatOp::Shr)) {
+        if !matches!(self.prim.nat_op(k), Some(NatOp::Shr)) {
             return Ok(None);
         }
         let Some(x) = self.number(self.slice(a)[0])? else {
@@ -724,9 +874,15 @@ impl Check<'_> {
         self.intern_big(BigUint::new(out)).map(Some)
     }
 
-    pub(crate) fn reduce_nat(&mut self, v: V) -> R<Option<V>> {
+    pub(crate) fn reduce_nat(&mut self, v: V) -> R<NatStep> {
+        if self.transparency != crate::TransparencyMode::All {
+            return Ok(NatStep::Fallback);
+        }
+        if self.depth >= NATIVE_DEPTH_LIMIT {
+            return self.reduce_nat_iter(v);
+        }
         let Val::App(f, _, len) = self.node(v) else {
-            return Ok(None);
+            return Ok(NatStep::Fallback);
         };
         match (self.node(f), len) {
             (Val::Const(n, 0), 1) if n == self.prim.succ && n != 0 => {
@@ -743,11 +899,11 @@ impl Check<'_> {
                     }
                 }
                 let Some(y) = self.number(cur)? else {
-                    return Ok(None);
+                    return Ok(NatStep::Fallback);
                 };
                 if let Val::Small(k) = self.node(y) {
                     if let Some(sum) = k.checked_add(count) {
-                        return Ok(Some(self.v(Val::Small(sum))));
+                        return Ok(NatStep::Reduced(self.v(Val::Small(sum))));
                     }
                 }
                 let big = match self.node(y) {
@@ -763,46 +919,67 @@ impl Check<'_> {
                     | Val::Proj(..)
                     | Val::Str(_) => unreachable!(),
                 };
-                Ok(Some(self.intern_big(big)?))
+                Ok(NatStep::Reduced(self.intern_big(big)?))
             }
             (Val::Const(n, 0), 2) => {
                 let a = self.slice(v)[0];
                 let b = self.slice(v)[1];
-                let Some(&op) = self.prim.ops.get(&n) else {
-                    return Ok(None);
+                let Some(op) = self.prim.nat_op(n) else {
+                    return Ok(NatStep::Fallback);
                 };
+                if matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
+                    && matches!(self.node(self.head(b)), Val::Local(..))
+                {
+                    return Ok(NatStep::Fallback);
+                }
+                if matches!(self.node(self.head(a)), Val::Local(..)) && op != NatOp::Sub {
+                    return Ok(NatStep::Fallback);
+                }
                 if op == NatOp::And {
                     if let Some(res) = self.masked_shift(a, b)? {
-                        return Ok(Some(res));
+                        return Ok(NatStep::Reduced(res));
                     }
                 }
-                // `Nat.add a b` is structurally recursive on `b`: when `a` is not already
-                // a concrete literal, evaluate `b` first (matching Lean's recursion order).
-                // If `b` reduces to a small literal (`<= 8`) and `a` is not a pure arithmetic
-                // term, defer to lazy delta unfolding so `whnf` never forces an expensive `a`.
-                if op == NatOp::Add
+                // `Nat.add`, `Nat.sub`, `Nat.mul`, and `Nat.pow` are structurally recursive
+                // on their second argument `b`: evaluate `b` first whenever `a` is not already
+                // a concrete literal (matching Lean 4's recursion order so open/stuck `b` never
+                // forces a potentially recursive/non-terminating symbolic `a`, e.g. in `eq_def`).
+                // For closed `Nat.add`, if `b` reduces to a small literal (`<= 8`) and `a` is not
+                // a pure arithmetic term, defer to lazy delta unfolding.
+                // For `Nat.sub` with a stuck minuend `a` and a huge concrete subtrahend `b`
+                // (`>= 4096` or `BigUint`), defer delta unfolding instead of unrolling thousands
+                // of `Nat.pred` / `Nat.brecOn` frames (sound: keeps `v` intact for congruence).
+                if matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
                     && !self.is_nat_lit(a)
-                    && self.top(a) == 0
-                    && self.top(b) == 0
                 {
                     let Some(y) = self.number(b)? else {
-                        return Ok(None);
+                        return Ok(NatStep::Fallback);
                     };
-                    if matches!(self.node(y), Val::Small(k) if k <= 8) && !self.is_pure_nat_val(a) {
-                        return Ok(None);
+                    if op == NatOp::Add
+                        && self.top(a) == 0
+                        && self.top(b) == 0
+                        && matches!(self.node(y), Val::Small(k) if k <= 8)
+                        && !self.is_pure_nat_val(a)
+                    {
+                        return Ok(NatStep::Fallback);
                     }
                     let Some(x) = self.number(a)? else {
-                        return Ok(None);
+                        if op == NatOp::Sub
+                            && matches!(self.node(y), Val::Big(_) | Val::Small(4096..))
+                        {
+                            return Ok(NatStep::DeferDelta);
+                        }
+                        return Ok(NatStep::Fallback);
                     };
-                    return Ok(Some(self.binary_nat(op, x, y)?));
+                    return Ok(NatStep::Reduced(self.binary_nat(op, x, y)?));
                 }
                 let Some(x) = self.number(a)? else {
-                    return Ok(None);
+                    return Ok(NatStep::Fallback);
                 };
                 let Some(y) = self.number(b)? else {
-                    return Ok(None);
+                    return Ok(NatStep::Fallback);
                 };
-                Ok(Some(self.binary_nat(op, x, y)?))
+                Ok(NatStep::Reduced(self.binary_nat(op, x, y)?))
             }
             (
                 Val::Sort(_)
@@ -817,7 +994,474 @@ impl Check<'_> {
                 | Val::Big(_)
                 | Val::Str(_),
                 _,
-            ) => Ok(None),
+            ) => Ok(NatStep::Fallback),
+        }
+    }
+
+    #[inline]
+    fn as_nat_from_whnf(&mut self, n: V) -> Option<V> {
+        match self.node(n) {
+            Val::Small(_) | Val::Big(_) => Some(n),
+            Val::Const(k, _) if k == self.prim.zero && k != 0 => Some(self.v(Val::Small(0))),
+            Val::Sort(_)
+            | Val::Local(..)
+            | Val::Const(..)
+            | Val::App(..)
+            | Val::Pi(..)
+            | Val::Lam(..)
+            | Val::Let(..)
+            | Val::Proj(..)
+            | Val::Str(_) => None,
+        }
+    }
+
+    /// Drive `orig` through `core` + `delta` (matching `whnf`) without recursing into
+    /// `reduce_nat`: returns `Ok(Ok(whnf_v))` when a non-numeric WHNF is reached, or
+    /// `Ok(Err(nat_app))` when a `numeric` application is exposed and must be reduced
+    /// iteratively by `reduce_nat_iter`.
+    fn whnf_for_nat_iter(&mut self, orig: V, start: V, after_failed_nat: bool) -> R<Result<V, V>> {
+        if !after_failed_nat {
+            let cached = self.h.memo[orig as usize].wh;
+            if cached != 0 {
+                return Ok(Ok(cached));
+            }
+            let try_compute = self.top(orig) == 0
+                && matches!(
+                    self.node(orig),
+                    Val::Const(k, _)
+                        if matches!(self.p.get(k).map(|d| d.kind), Some(DeclKind::Def { .. }))
+                );
+            if try_compute {
+                if let Some(t) = self.compute(orig)? {
+                    return Ok(Ok(t));
+                }
+            }
+        }
+        let mut v = if after_failed_nat {
+            let next = self.delta(start)?;
+            if next == start {
+                self.h.memo[orig as usize].wh = start;
+                return Ok(Ok(start));
+            }
+            self.core(next)?
+        } else {
+            self.core(start)?
+        };
+        let mut anchor = v;
+        let mut steps = 0u64;
+        loop {
+            let prev = self.h.memo[v as usize].wh;
+            if prev != 0 {
+                self.h.memo[orig as usize].wh = prev;
+                return Ok(Ok(prev));
+            }
+            if self.numeric(v) {
+                return Ok(Err(v));
+            }
+            let next = self.delta(v)?;
+            if next == v {
+                self.h.memo[orig as usize].wh = v;
+                return Ok(Ok(v));
+            }
+            v = self.core(next)?;
+            if v == anchor {
+                self.h.memo[orig as usize].wh = v;
+                return Ok(Ok(v));
+            }
+            steps += 1;
+            if steps.is_power_of_two() {
+                anchor = v;
+            }
+        }
+    }
+
+    /// Heap-backed iterative `reduce_nat` fallback triggered when `self.depth >= NATIVE_DEPTH_LIMIT`,
+    /// guaranteeing O(1) OS stack even on 50,000-deep nested `Nat` arithmetic trees (e.g. `conleche`).
+    #[cold]
+    fn reduce_nat_iter(&mut self, root: V) -> R<NatStep> {
+        enum NatFrame {
+            Succ {
+                orig: V,
+                nat_v: V,
+                count: u64,
+            },
+            RhsFirst {
+                orig: V,
+                nat_v: V,
+                op: NatOp,
+                lhs: V,
+                rhs_orig: V,
+            },
+            LhsAfterRhs {
+                orig: V,
+                nat_v: V,
+                op: NatOp,
+                rhs_val: V,
+            },
+            BinLhs {
+                orig: V,
+                nat_v: V,
+                op: NatOp,
+                rhs: V,
+            },
+            BinRhs {
+                orig: V,
+                nat_v: V,
+                op: NatOp,
+                lhs_val: V,
+            },
+        }
+
+        enum Work {
+            /// Dispatch a `numeric` application `nat_v` (whose enclosing pre-delta node is `orig`;
+            /// `orig == 0` for the root call).
+            ReduceNat { orig: V, nat_v: V },
+            /// Reduce arbitrary term `orig` (starting from `start`) to a `Nat` literal for the top frame.
+            EvalArg {
+                orig: V,
+                start: V,
+                after_failed_nat: bool,
+            },
+            /// Deliver `Option<V>` (`Some(nat_val)` or `None` if non-Nat/stuck) to the top frame.
+            Deliver(Option<V>),
+        }
+
+        let mut frames: Vec<NatFrame> = Vec::with_capacity(128);
+        let mut work = Work::ReduceNat {
+            orig: 0,
+            nat_v: root,
+        };
+
+        loop {
+            if frames.len() >= 1_048_576 {
+                return Err(V2Error::declined("nat reduction depth limit"));
+            }
+            self.steps += 1;
+            if self.steps >= self.budget {
+                return Err(V2Error::BudgetExhausted);
+            }
+
+            match work {
+                Work::ReduceNat { orig, nat_v } => {
+                    let cached = self.h.memo[nat_v as usize].wh;
+                    if cached != 0 {
+                        if orig != 0 {
+                            self.h.memo[orig as usize].wh = cached;
+                            work = Work::Deliver(self.as_nat_from_whnf(cached));
+                            continue;
+                        }
+                        return Ok(if cached == nat_v {
+                            NatStep::DeferDelta
+                        } else {
+                            NatStep::Reduced(cached)
+                        });
+                    }
+                    let Val::App(f, _, len) = self.node(nat_v) else {
+                        if orig == 0 {
+                            return Ok(NatStep::Fallback);
+                        }
+                        work = Work::EvalArg {
+                            orig,
+                            start: nat_v,
+                            after_failed_nat: true,
+                        };
+                        continue;
+                    };
+                    match (self.node(f), len) {
+                        (Val::Const(n, 0), 1) if n == self.prim.succ && n != 0 => {
+                            let mut count = 1u64;
+                            let mut cur = self.slice(nat_v)[0];
+                            while let Val::App(sf, _, 1) = self.node(cur) {
+                                if matches!(self.node(sf), Val::Const(sn, 0) if sn == self.prim.succ)
+                                {
+                                    count = count.saturating_add(1);
+                                    cur = self.slice(cur)[0];
+                                } else {
+                                    break;
+                                }
+                            }
+                            frames.push(NatFrame::Succ { orig, nat_v, count });
+                            work = Work::EvalArg {
+                                orig: cur,
+                                start: cur,
+                                after_failed_nat: false,
+                            };
+                        }
+                        (Val::Const(n, 0), 2) => {
+                            let a = self.slice(nat_v)[0];
+                            let b = self.slice(nat_v)[1];
+                            let Some(op) = self.prim.nat_op(n) else {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            if (matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
+                                && matches!(self.node(self.head(b)), Val::Local(..)))
+                                || (matches!(self.node(self.head(a)), Val::Local(..))
+                                    && op != NatOp::Sub)
+                            {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            }
+                            if matches!(op, NatOp::Add | NatOp::Sub | NatOp::Mul | NatOp::Pow)
+                                && !self.is_nat_lit(a)
+                            {
+                                frames.push(NatFrame::RhsFirst {
+                                    orig,
+                                    nat_v,
+                                    op,
+                                    lhs: a,
+                                    rhs_orig: b,
+                                });
+                                work = Work::EvalArg {
+                                    orig: b,
+                                    start: b,
+                                    after_failed_nat: false,
+                                };
+                            } else {
+                                frames.push(NatFrame::BinLhs {
+                                    orig,
+                                    nat_v,
+                                    op,
+                                    rhs: b,
+                                });
+                                work = Work::EvalArg {
+                                    orig: a,
+                                    start: a,
+                                    after_failed_nat: false,
+                                };
+                            }
+                        }
+                        _ => {
+                            if orig == 0 {
+                                return Ok(NatStep::Fallback);
+                            }
+                            work = Work::EvalArg {
+                                orig,
+                                start: nat_v,
+                                after_failed_nat: true,
+                            };
+                        }
+                    }
+                }
+
+                Work::EvalArg {
+                    orig,
+                    start,
+                    after_failed_nat,
+                } => match self.whnf_for_nat_iter(orig, start, after_failed_nat)? {
+                    Ok(whnf_v) => {
+                        work = Work::Deliver(self.as_nat_from_whnf(whnf_v));
+                    }
+                    Err(nat_v) => {
+                        work = Work::ReduceNat { orig, nat_v };
+                    }
+                },
+
+                Work::Deliver(val_opt) => {
+                    let Some(frame) = frames.pop() else {
+                        return Ok(match val_opt {
+                            Some(v) => NatStep::Reduced(v),
+                            None => NatStep::Fallback,
+                        });
+                    };
+                    match frame {
+                        NatFrame::Succ { orig, nat_v, count } => {
+                            let Some(y) = val_opt else {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            let res = if let Val::Small(k) = self.node(y) {
+                                if let Some(sum) = k.checked_add(count) {
+                                    self.v(Val::Small(sum))
+                                } else {
+                                    self.intern_big(BigUint::from(k) + count)?
+                                }
+                            } else {
+                                let big = match self.node(y) {
+                                    Val::Small(k) => BigUint::from(k) + count,
+                                    Val::Big(i) => nat_fast::add_big_small_ref(self.big(i), count),
+                                    Val::Sort(_)
+                                    | Val::Local(..)
+                                    | Val::Const(..)
+                                    | Val::App(..)
+                                    | Val::Pi(..)
+                                    | Val::Lam(..)
+                                    | Val::Let(..)
+                                    | Val::Proj(..)
+                                    | Val::Str(_) => unreachable!(),
+                                };
+                                self.intern_big(big)?
+                            };
+                            self.h.memo[nat_v as usize].wh = res;
+                            if orig == 0 {
+                                return Ok(NatStep::Reduced(res));
+                            }
+                            self.h.memo[orig as usize].wh = res;
+                            work = Work::Deliver(Some(res));
+                        }
+                        NatFrame::RhsFirst {
+                            orig,
+                            nat_v,
+                            op,
+                            lhs,
+                            rhs_orig,
+                        } => {
+                            let Some(y) = val_opt else {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            if op == NatOp::Add
+                                && self.top(lhs) == 0
+                                && self.top(rhs_orig) == 0
+                                && matches!(self.node(y), Val::Small(k) if k <= 8)
+                                && !self.is_pure_nat_val(lhs)
+                            {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            }
+                            frames.push(NatFrame::LhsAfterRhs {
+                                orig,
+                                nat_v,
+                                op,
+                                rhs_val: y,
+                            });
+                            work = Work::EvalArg {
+                                orig: lhs,
+                                start: lhs,
+                                after_failed_nat: false,
+                            };
+                        }
+                        NatFrame::LhsAfterRhs {
+                            orig,
+                            nat_v,
+                            op,
+                            rhs_val,
+                        } => {
+                            let Some(x) = val_opt else {
+                                if op == NatOp::Sub
+                                    && matches!(
+                                        self.node(rhs_val),
+                                        Val::Big(_) | Val::Small(4096..)
+                                    )
+                                {
+                                    self.h.memo[nat_v as usize].wh = nat_v;
+                                    if orig == 0 {
+                                        return Ok(NatStep::DeferDelta);
+                                    }
+                                    self.h.memo[orig as usize].wh = nat_v;
+                                    work = Work::Deliver(None);
+                                    continue;
+                                }
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            let res = self.binary_nat(op, x, rhs_val)?;
+                            self.h.memo[nat_v as usize].wh = res;
+                            if orig == 0 {
+                                return Ok(NatStep::Reduced(res));
+                            }
+                            self.h.memo[orig as usize].wh = res;
+                            work = Work::Deliver(self.as_nat_from_whnf(res));
+                        }
+                        NatFrame::BinLhs {
+                            orig,
+                            nat_v,
+                            op,
+                            rhs,
+                        } => {
+                            let Some(x) = val_opt else {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            frames.push(NatFrame::BinRhs {
+                                orig,
+                                nat_v,
+                                op,
+                                lhs_val: x,
+                            });
+                            work = Work::EvalArg {
+                                orig: rhs,
+                                start: rhs,
+                                after_failed_nat: false,
+                            };
+                        }
+                        NatFrame::BinRhs {
+                            orig,
+                            nat_v,
+                            op,
+                            lhs_val,
+                        } => {
+                            let Some(y) = val_opt else {
+                                if orig == 0 {
+                                    return Ok(NatStep::Fallback);
+                                }
+                                work = Work::EvalArg {
+                                    orig,
+                                    start: nat_v,
+                                    after_failed_nat: true,
+                                };
+                                continue;
+                            };
+                            let res = self.binary_nat(op, lhs_val, y)?;
+                            self.h.memo[nat_v as usize].wh = res;
+                            if orig == 0 {
+                                return Ok(NatStep::Reduced(res));
+                            }
+                            self.h.memo[orig as usize].wh = res;
+                            work = Work::Deliver(self.as_nat_from_whnf(res));
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -942,7 +1586,7 @@ impl Check<'_> {
                         Val::Const(n, _) => {
                             if n == self.prim.zero
                                 || n == self.prim.succ
-                                || self.prim.ops.contains_key(&n)
+                                || self.prim.nat_op(n).is_some()
                             {
                                 continue;
                             }
@@ -1041,7 +1685,7 @@ impl Check<'_> {
                             let n = node.a();
                             if n == self.prim.zero
                                 || n == self.prim.succ
-                                || self.prim.ops.contains_key(&n)
+                                || self.prim.nat_op(n).is_some()
                             {
                                 continue;
                             }
@@ -1135,11 +1779,11 @@ mod tests {
     use super::*;
     use crate::arena::intern::GlobalArena;
     use crate::source::OwnedProgram;
-    use crate::CheckPolicy;
     use crate::types::{
         BinderInfo, ConstructorInfo, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
         RecursorRule,
     };
+    use crate::CheckPolicy;
 
     fn build_eq_arena(forged_fields: u32) -> (GlobalArena, NameId) {
         let mut a = GlobalArena::new();
@@ -1248,7 +1892,11 @@ mod tests {
                 num_indices: 1,
                 num_motives: 1,
                 num_minors: 1,
-                rules: Box::new([RecursorRule { ctor: nrefl, nfields: 0, rhs }]),
+                rules: Box::new([RecursorRule {
+                    ctor: nrefl,
+                    nfields: 0,
+                    rhs,
+                }]),
                 k: true,
                 is_unsafe: false,
             }],
@@ -1272,6 +1920,143 @@ mod tests {
         let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
         let view = owned.view(&a);
         let prim = Primitives::new(&view);
-        assert_eq!(prim.eq_refl, 0, "forged Eq.refl with fields != 0 must not register shortcut");
+        assert_eq!(
+            prim.eq_refl, 0,
+            "forged Eq.refl with fields != 0 must not register shortcut"
+        );
+    }
+
+    #[test]
+    fn oversized_stuck_nat_sub_defers_delta_and_deep_nat_iter_works() {
+        use crate::compute::SharedNaturals;
+        use crate::types::{Decl, DefinitionSafety, LevelId, ReducibilityHints};
+
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let nnat = a.intern_name_str(NameId::ANONYMOUS, "Nat");
+        let nzero = a.intern_name_str(nnat, "zero");
+        let nsucc = a.intern_name_str(nnat, "succ");
+        let nrec = a.intern_name_str(nnat, "rec");
+        let nadd = a.intern_name_str(nnat, "add");
+        let nsub = a.intern_name_str(nnat, "sub");
+        let nat_c = a.intern_const(nnat, &[]);
+        let succ_ty = a.intern_forall(nx, nat_c, nat_c, BinderInfo::Default);
+        let bin_ty = a.intern_forall(nx, nat_c, succ_ty, BinderInfo::Default);
+
+        a.push_inductive_block(
+            vec![InductiveInfo {
+                name: nnat,
+                level_params: Box::new([]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([nnat]),
+                ctors: Box::new([nzero, nsucc]),
+                num_nested: 0,
+                is_rec: true,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![
+                ConstructorInfo {
+                    name: nzero,
+                    level_params: Box::new([]),
+                    ty: nat_c,
+                    indep_ind: nnat,
+                    cidx: 0,
+                    num_params: 0,
+                    num_fields: 0,
+                    is_unsafe: false,
+                },
+                ConstructorInfo {
+                    name: nsucc,
+                    level_params: Box::new([]),
+                    ty: succ_ty,
+                    indep_ind: nnat,
+                    cidx: 1,
+                    num_params: 0,
+                    num_fields: 1,
+                    is_unsafe: false,
+                },
+            ],
+            vec![RecursorInfo {
+                name: nrec,
+                level_params: Box::new([]),
+                ty: type0,
+                all: Box::new([nnat]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 0,
+                num_minors: 0,
+                rules: Box::new([
+                    RecursorRule {
+                        ctor: nzero,
+                        nfields: 0,
+                        rhs: nat_c,
+                    },
+                    RecursorRule {
+                        ctor: nsucc,
+                        nfields: 1,
+                        rhs: nat_c,
+                    },
+                ]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+        let b1 = a.intern_bvar(1);
+        let lam1 = a.intern_lam(nx, nat_c, b1, BinderInfo::Default);
+        let op_val = a.intern_lam(nx, nat_c, lam1, BinderInfo::Default);
+        for op_name in [nadd, nsub] {
+            a.push_decl(Decl::Definition {
+                name: op_name,
+                level_params: Box::new([]),
+                ty: bin_ty,
+                val: op_val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([op_name]),
+            });
+        }
+        a.finalize_readonly();
+
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+
+        let nat_v = c.v(Val::Const(nnat.0, 0));
+        let stuck_x = c.local(nat_v);
+        let sub_c = c.v(Val::Const(nsub.0, 0));
+        let add_c = c.v(Val::Const(nadd.0, 0));
+        let huge = c.v(Val::Small(65_536));
+        let stuck_sub = c.apps(sub_c, &[stuck_x, huge]);
+
+        // Both native and iterative paths must return DeferDelta on `Nat.sub <stuck> 65536`.
+        assert_eq!(c.reduce_nat(stuck_sub).unwrap(), NatStep::DeferDelta);
+        c.depth = NATIVE_DEPTH_LIMIT;
+        assert_eq!(c.reduce_nat(stuck_sub).unwrap(), NatStep::DeferDelta);
+
+        // Concrete `Nat.sub 65536 65536` must still reduce natively to 0.
+        let conc_sub = c.apps(sub_c, &[huge, huge]);
+        assert_eq!(
+            c.reduce_nat(conc_sub).unwrap(),
+            NatStep::Reduced(c.v(Val::Small(0)))
+        );
+
+        // Deep nested `Nat.add` chain (2,000 deep, RHS >= 10) at `depth = NATIVE_DEPTH_LIMIT` must reduce cleanly.
+        let ten = c.v(Val::Small(10));
+        let mut acc = c.v(Val::Small(0));
+        for _ in 0..2_000 {
+            acc = c.apps(add_c, &[acc, ten]);
+        }
+        assert_eq!(
+            c.reduce_nat(acc).unwrap(),
+            NatStep::Reduced(c.v(Val::Small(20_000)))
+        );
     }
 }

@@ -1,15 +1,9 @@
 #![deny(unsafe_code)]
+#![cfg_attr(not(test), deny(clippy::wildcard_enum_match_arm))]
 
-use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
-use flk_frontend::daemon::{
-    serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend,
-};
+use flk_builtins_audit::{verify_builtins, BuiltinsPinWatchlist};
+use flk_frontend::daemon::{serve_stdio, CheckOutcome, CheckRequest, CheckResponse, DaemonBackend};
 use flk_frontend::io::check_file_v2;
-use flk_kernel::builtins_pin::{verify_builtins, BuiltinsPinWatchlist};
-use flk_kernel::decl::{
-    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
-};
-use flk_kernel::{check_arena_v2, CheckPolicy, StreamingV2Session, V2Session};
 use flk_frontend::parse::kproof::{
     load_kproof_overlay_bytes, load_kproof_overlay_daemon_bytes,
     load_kproof_overlay_daemon_with_demoted_bytes, read_kproof_file_bounded,
@@ -36,14 +30,19 @@ use flk_frontend::parse::olean_private::{
 use flk_frontend::receipt::{
     diff_receipts, is_compiler_trust_axiom, is_standard_lean_axiom, pre_clean_output_path,
     sha256_hex, write_atomic, CanonicalExprHasher, FailureKind, ReceiptInput, ReceiptTarget,
-    ReceiptV1, TaintSet, TimingSidecarV1, VerificationTaint, Verdict, VerifierInfo,
+    ReceiptV1, TaintSet, TimingSidecarV1, Verdict, VerificationTaint, VerifierInfo,
 };
 use flk_frontend::snapshot::{
     load_snapshot_file, save_snapshot_file, verify_snapshot_inputs, SnapshotInputProvenance,
     SnapshotSaveOptions, SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS, SNAPSHOT_FLAG_PUBLIC_ONLY,
 };
-use flk_ir::types::{
-    Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode,
+use flk_ir::arena::intern::{ArenaCheckpoint, GlobalArena, WellKnownNames};
+use flk_ir::types::{Decl, ExprId, ExprTag, KernelError, KernelOutcome, NameId, NameNode};
+use flk_kernel::decl::{
+    topo_sort_arena_range_with_upgrades, topo_sort_olean_arena, CheckConfig, CheckStats,
+};
+use flk_kernel::{
+    check_arena_v2, check_arena_v2_consuming, CheckPolicy, StreamingV2Session, V2Session,
 };
 mod sandbox_linux;
 
@@ -696,6 +695,7 @@ struct RunReport<'a> {
     policy: CheckPolicy,
     public_only: bool,
     lazy_proofs: bool,
+    snapshot_loaded: bool,
     verifier_flags: &'a [String],
     load_summary: Option<&'a ModuleClosureSummary>,
     lazy_stats: Option<&'a LazyRunStats>,
@@ -850,16 +850,13 @@ fn build_receipt_and_sidecar(r: &RunReport<'_>) -> (ReceiptV1, TimingSidecarV1) 
     if r.lazy_proofs {
         taint.insert(VerificationTaint::LazyProofsPartial);
     }
-    if r.stats.trust_axioms > 0
-        || r.receipt_axioms
-            .iter()
-            .any(|a| is_compiler_trust_axiom(a))
-    {
+    if r.snapshot_loaded {
+        taint.insert(VerificationTaint::SnapshotLoadedBase);
+    }
+    if r.stats.trust_axioms > 0 || r.receipt_axioms.iter().any(|a| is_compiler_trust_axiom(a)) {
         taint.insert(VerificationTaint::TrustCompilerAxiomsPresent);
     }
-    if !r.receipt_sorry_declarations.is_empty()
-        || r.receipt_axioms.iter().any(|a| a == "sorryAx")
-    {
+    if !r.receipt_sorry_declarations.is_empty() || r.receipt_axioms.iter().any(|a| a == "sorryAx") {
         taint.insert(VerificationTaint::SorryAxiomsPresent);
     }
     let allowed_permits_extra = r.allowed_axioms.is_some_and(|list| {
@@ -867,9 +864,10 @@ fn build_receipt_and_sidecar(r: &RunReport<'_>) -> (ReceiptV1, TimingSidecarV1) 
             !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx"
         })
     });
-    let used_has_extra = r.receipt_axioms.iter().any(|ax| {
-        !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx"
-    });
+    let used_has_extra = r
+        .receipt_axioms
+        .iter()
+        .any(|ax| !is_standard_lean_axiom(ax) && !is_compiler_trust_axiom(ax) && ax != "sorryAx");
     if allowed_permits_extra || used_has_extra {
         taint.insert(VerificationTaint::PermittedExtraAxioms);
     }
@@ -1175,8 +1173,7 @@ fn format_json_report(r: &RunReport<'_>) -> String {
 }
 
 fn finish_run(cli: &CliArgs, report: &RunReport<'_>) -> ! {
-    let need_artifacts =
-        cli.json || cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some();
+    let need_artifacts = cli.json || cli.receipt_out.is_some() || cli.timing_sidecar_out.is_some();
     let artifacts = need_artifacts.then(|| build_receipt_and_sidecar(report));
 
     if let (Some(path), Some((receipt, _))) = (cli.receipt_out.as_deref(), artifacts.as_ref()) {
@@ -1546,9 +1543,7 @@ fn collect_transitive_axioms_core(
             Decl::Theorem { name, ty, val, .. } => {
                 push_expr(*ty, visited_expr_gen, &mut expr_stack);
                 push_expr(*val, visited_expr_gen, &mut expr_stack);
-                if let Some(deps) =
-                    lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx))
-                {
+                if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&decl_idx)) {
                     for &dep_idx in deps {
                         push_decl(dep_idx, visited_decl_gen, &mut decl_stack);
                     }
@@ -1739,10 +1734,7 @@ fn resolve_scope_roots(
 /// lazy theorem dependency) actually references `sorryAx`. In real libraries importing
 /// `Init.Prelude` (which defines `sorryAx` without using it), this avoids building an
 /// 800k-node reverse dependency graph and walking ~80M expressions on every `--json` run.
-fn arena_mentions_sorry_ax(
-    arena: &GlobalArena,
-    lazy_axioms: Option<&LazyAxiomTracker>,
-) -> bool {
+fn arena_mentions_sorry_ax(arena: &GlobalArena, lazy_axioms: Option<&LazyAxiomTracker>) -> bool {
     let mut sorry_slots: Vec<usize> = Vec::new();
     let mut sorry_name_ids: Vec<u32> = Vec::new();
     for (idx, decl) in arena.decls.iter().enumerate() {
@@ -1878,9 +1870,7 @@ fn collect_sorry_declarations_with_lazy(
                 push_expr(*val, &mut expr_stamp, &mut expr_stack);
                 if let Some(deps) = lazy_axioms.and_then(|la| la.stripped_val_deps.get(&idx)) {
                     for &dep_idx in deps {
-                        if dep_idx != idx
-                            && dep_idx < rev_adj.len()
-                            && dep_stamp[dep_idx] != stamp
+                        if dep_idx != idx && dep_idx < rev_adj.len() && dep_stamp[dep_idx] != stamp
                         {
                             dep_stamp[dep_idx] = stamp;
                             rev_adj[dep_idx].push(idx);
@@ -2031,9 +2021,9 @@ fn collect_receipt_data(
         check_axioms_of,
     );
 
-    let axioms = if let Some(a) = audit.filter(|a| {
-        mode != RunMode::OleanAndKProof && a.checked_axiom_roots == axiom_roots.len()
-    }) {
+    let axioms = if let Some(a) = audit
+        .filter(|a| mode != RunMode::OleanAndKProof && a.checked_axiom_roots == axiom_roots.len())
+    {
         a.used_axioms.clone()
     } else {
         collect_transitive_axioms_with_lazy(
@@ -2156,10 +2146,7 @@ fn canonical_input_file_path(raw: &str) -> String {
     normalize_slash_path(p)
 }
 
-fn append_olean_digests_to_receipt(
-    digests: Vec<LoadedInputDigest>,
-    out: &mut Vec<ReceiptInput>,
-) {
+fn append_olean_digests_to_receipt(digests: Vec<LoadedInputDigest>, out: &mut Vec<ReceiptInput>) {
     for d in digests {
         out.push(ReceiptInput {
             kind: d.kind.to_string(),
@@ -2420,7 +2407,12 @@ fn fail_loaded_arena(
     receipt_summary_needed: bool,
     receipt_opts: ReceiptCollectOpts,
     err: KernelError,
-) -> (KernelOutcome, CheckStats, Option<AxiomAuditReport>, ReceiptData) {
+) -> (
+    KernelOutcome,
+    CheckStats,
+    Option<AxiomAuditReport>,
+    ReceiptData,
+) {
     let stats = CheckStats {
         total_decls: arena.num_decls(),
         ..CheckStats::default()
@@ -2497,6 +2489,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
     let mut effective_modules: Vec<String> = cli.olean_modules.clone();
     let mut snapshot_provenance: Vec<SnapshotInputProvenance> = Vec::new();
     let mut loaded_snapshot_policy: Option<CheckPolicy> = None;
+    let mut loaded_snapshot_flags: u32 = 0;
 
     let (mut outcome, stats, audit, receipt_data, total_wall) = (|| {
         if let Some(snap_path) = cli.snapshot_in.as_deref() {
@@ -2528,13 +2521,26 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     total_wall,
                 );
             }
+            if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0
+                && !cli.kproof_files.is_empty()
+            {
+                let total_wall = wall_start.elapsed();
+                return (
+                    KernelOutcome::Rejected(KernelError::new(
+                        "SNAPSHOT_LAZY_UNSUPPORTED_WITH_KPROOF",
+                        "cannot overlay --kproof onto a --lazy-proofs .flksnap (elided proof dependency graph is not preserved in snapshots)",
+                    )),
+                    CheckStats::default(),
+                    empty_audit_report(cli.allowed_axioms.as_deref(), &cli.check_axioms_of),
+                    ReceiptData::default(),
+                    total_wall,
+                );
+            }
             if cli.verify_snapshot_inputs {
                 let search = build_search_path(&cli.lean_paths);
-                if let Err(err) = verify_snapshot_inputs(
-                    &loaded_snap.meta.provenance,
-                    &search,
-                    eff_threads,
-                ) {
+                if let Err(err) =
+                    verify_snapshot_inputs(&loaded_snap.meta.provenance, &search, eff_threads)
+                {
                     let total_wall = wall_start.elapsed();
                     return (
                         KernelOutcome::Rejected(err),
@@ -2547,6 +2553,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             }
             policy = cli.policy.unwrap_or(loaded_snap.meta.policy);
             loaded_snapshot_policy = Some(loaded_snap.meta.policy);
+            loaded_snapshot_flags = loaded_snap.meta.flags;
             effective_modules = loaded_snap.meta.modules;
             snapshot_provenance = loaded_snap.meta.provenance;
             arena = loaded_snap.arena;
@@ -2593,9 +2600,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         }
 
         if cli.lazy_proofs {
-            let search = olean_search
-                .as_ref()
-                .expect("lazy_proofs requires --olean");
+            let search = olean_search.as_ref().expect("lazy_proofs requires --olean");
             let wave_budget_mib = cli.wave_budget_mib.unwrap_or(DEFAULT_LAZY_WAVE_BUDGET_MIB);
             let lazy_opts = LazyLoadOptions {
                 base: LoadOptions::default(),
@@ -2702,8 +2707,7 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                         retained_exprs: partial_retained_exprs,
                         peak_exprs: partial_peak_exprs,
                         discovery_time: Duration::ZERO,
-                        loading_time: total_wall
-                            .saturating_sub(stats.dag_time + stats.check_time),
+                        loading_time: total_wall.saturating_sub(stats.dag_time + stats.check_time),
                     });
                     let outcome = hook_outcome.unwrap_or_else(|| loader_error_outcome(err));
                     return (
@@ -2723,14 +2727,16 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut outcome = KernelOutcome::Accepted;
             for path in &cli.kproof_files {
                 let kproof_start = arena.num_decls();
-                let kproof_bytes =
-                    match read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES) {
-                        Ok(bytes) => bytes,
-                        Err(err) => {
-                            outcome = loader_error_outcome(err);
-                            break;
-                        }
-                    };
+                let kproof_bytes = match read_kproof_file_bounded(
+                    Path::new(path),
+                    DEFAULT_MAX_KPROOF_FILE_BYTES,
+                ) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        outcome = loader_error_outcome(err);
+                        break;
+                    }
+                };
                 if full_receipt {
                     record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
                 }
@@ -2976,17 +2982,18 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             let mut all_upgraded_indices: Vec<usize> = Vec::new();
             let mut all_extra_theorems: Vec<Decl> = Vec::new();
             for path in &cli.kproof_files {
-                let load_res = read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
-                    .and_then(|kproof_bytes| {
-                        if full_receipt {
-                            record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
-                        }
-                        load_kproof_overlay_daemon_bytes(
-                            &kproof_bytes,
-                            &mut arena,
-                            &mut kproof_root_names,
-                        )
-                    });
+                let load_res =
+                    read_kproof_file_bounded(Path::new(path), DEFAULT_MAX_KPROOF_FILE_BYTES)
+                        .and_then(|kproof_bytes| {
+                            if full_receipt {
+                                record_kproof_bytes_input(path, &kproof_bytes, &mut receipt_inputs);
+                            }
+                            load_kproof_overlay_daemon_bytes(
+                                &kproof_bytes,
+                                &mut arena,
+                                &mut kproof_root_names,
+                            )
+                        });
                 match load_res {
                     Ok((kp_stats, merge_delta)) => {
                         kproof_modules.push(kp_stats.header.module_name);
@@ -3151,35 +3158,75 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
             policy,
             ..CheckConfig::default()
         };
-        let (mut outcome, stats) = check_arena_v2(&arena, config);
-        enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
-        let audit = audit_axioms(
-            &arena,
-            mode,
-            &kproof_root_names,
-            cli.allowed_axioms.as_deref(),
-            &cli.check_axioms_of,
-            &mut outcome,
-        );
-        let total_wall = wall_start.elapsed();
-        let receipt_data = if receipt_summary_needed {
-            collect_receipt_data(
+        let can_consume = cli.snapshot_out.is_none() && !cli.verify_builtins;
+        if can_consume {
+            let mut pre_audit_outcome = KernelOutcome::Accepted;
+            let audit = audit_axioms(
                 &arena,
                 mode,
                 &kproof_root_names,
-                None,
-                &[],
+                cli.allowed_axioms.as_deref(),
                 &cli.check_axioms_of,
-                None,
-                &[],
-                audit.as_ref(),
-                receipt_opts,
-            )
+                &mut pre_audit_outcome,
+            );
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    None,
+                    &[],
+                    &cli.check_axioms_of,
+                    None,
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
+            if matches!(outcome, KernelOutcome::Accepted) {
+                outcome = pre_audit_outcome;
+            }
+            let total_wall = wall_start.elapsed();
+            (outcome, stats, audit, receipt_data, total_wall)
         } else {
-            ReceiptData::default()
-        };
-        (outcome, stats, audit, receipt_data, total_wall)
+            let (mut outcome, stats) = check_arena_v2(&arena, config);
+            enforce_builtins_pin(&arena, cli.verify_builtins, &mut outcome);
+            let audit = audit_axioms(
+                &arena,
+                mode,
+                &kproof_root_names,
+                cli.allowed_axioms.as_deref(),
+                &cli.check_axioms_of,
+                &mut outcome,
+            );
+            let total_wall = wall_start.elapsed();
+            let receipt_data = if receipt_summary_needed {
+                collect_receipt_data(
+                    &arena,
+                    mode,
+                    &kproof_root_names,
+                    None,
+                    &[],
+                    &cli.check_axioms_of,
+                    None,
+                    &[],
+                    audit.as_ref(),
+                    receipt_opts,
+                )
+            } else {
+                ReceiptData::default()
+            };
+            (outcome, stats, audit, receipt_data, total_wall)
+        }
     })();
+
+    let effective_public_only =
+        cli.public_only || (loaded_snapshot_flags & SNAPSHOT_FLAG_PUBLIC_ONLY) != 0;
+    let effective_lazy_proofs =
+        cli.lazy_proofs || (loaded_snapshot_flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0;
 
     if let Some(out_path) = cli.snapshot_out.as_deref() {
         if matches!(outcome, KernelOutcome::Accepted) {
@@ -3191,11 +3238,12 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
                     .map(SnapshotInputProvenance::from)
                     .collect()
             };
-            let mut snap_flags = 0u32;
-            if cli.lazy_proofs {
+            let mut snap_flags = loaded_snapshot_flags
+                & (SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS | SNAPSHOT_FLAG_PUBLIC_ONLY);
+            if effective_lazy_proofs {
                 snap_flags |= SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS;
             }
-            if cli.public_only {
+            if effective_public_only {
                 snap_flags |= SNAPSHOT_FLAG_PUBLIC_ONLY;
             }
             let save_opts = SnapshotSaveOptions {
@@ -3225,8 +3273,9 @@ fn run_module_or_kproof_mode(cli: &CliArgs) -> ! {
         kproof_parse_ms,
         threads: eff_threads,
         policy,
-        public_only: cli.public_only,
-        lazy_proofs: cli.lazy_proofs,
+        public_only: effective_public_only,
+        lazy_proofs: effective_lazy_proofs,
+        snapshot_loaded: cli.snapshot_in.is_some(),
         verifier_flags: &verifier_flags,
         load_summary: load_summary.as_ref(),
         lazy_stats: lazy_stats.as_ref(),
@@ -3283,34 +3332,68 @@ fn check_ndjson_parse_result_for_audit(
         Ok(mut arena) => {
             arena.finalize_readonly();
             arena.drop_expr_intern_tables();
-            let (mut outcome, stats) = check_arena_v2(&arena, config);
-            enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
-            let audit = audit_axioms(
-                &arena,
-                RunMode::Ndjson,
-                &[],
-                allowed,
-                check_axioms_of,
-                &mut outcome,
-            );
-            let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
-            let receipt_data = if receipt_summary_needed {
-                collect_receipt_data(
+            if !verify_builtins_flag {
+                let mut pre_audit_outcome = KernelOutcome::Accepted;
+                let audit = audit_axioms(
                     &arena,
                     RunMode::Ndjson,
                     &[],
-                    None,
-                    &[],
+                    allowed,
                     check_axioms_of,
-                    None,
-                    &[],
-                    audit.as_ref(),
-                    receipt_opts,
-                )
+                    &mut pre_audit_outcome,
+                );
+                let receipt_data = if receipt_summary_needed {
+                    collect_receipt_data(
+                        &arena,
+                        RunMode::Ndjson,
+                        &[],
+                        None,
+                        &[],
+                        check_axioms_of,
+                        None,
+                        &[],
+                        audit.as_ref(),
+                        receipt_opts,
+                    )
+                } else {
+                    ReceiptData::default()
+                };
+                let (mut outcome, stats) = check_arena_v2_consuming(&mut arena, config);
+                if matches!(outcome, KernelOutcome::Accepted) {
+                    outcome = pre_audit_outcome;
+                }
+                let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+                (outcome, stats, audit, receipt_data, total_wall)
             } else {
-                ReceiptData::default()
-            };
-            (outcome, stats, audit, receipt_data, total_wall)
+                let (mut outcome, stats) = check_arena_v2(&arena, config);
+                enforce_builtins_pin(&arena, verify_builtins_flag, &mut outcome);
+                let audit = audit_axioms(
+                    &arena,
+                    RunMode::Ndjson,
+                    &[],
+                    allowed,
+                    check_axioms_of,
+                    &mut outcome,
+                );
+                let total_wall = wall_start.map_or(Duration::ZERO, |t| t.elapsed());
+                let receipt_data = if receipt_summary_needed {
+                    collect_receipt_data(
+                        &arena,
+                        RunMode::Ndjson,
+                        &[],
+                        None,
+                        &[],
+                        check_axioms_of,
+                        None,
+                        &[],
+                        audit.as_ref(),
+                        receipt_opts,
+                    )
+                } else {
+                    ReceiptData::default()
+                };
+                (outcome, stats, audit, receipt_data, total_wall)
+            }
         }
         Err(e) if e.code == "UNIMPLEMENTED" => (
             KernelOutcome::Declined(e.detail),
@@ -3348,31 +3431,33 @@ fn check_ndjson_file_for_audit(
     ReceiptData,
     Duration,
 ) {
-    let (parse_result, summary) =
-        match parse_ndjson_file_bounded(Path::new(path), DEFAULT_MAX_NDJSON_FILE_BYTES, include_inputs)
-        {
-            Ok(res) => res,
-            Err(e) if e.code == "NDJSON_LIMIT" => {
-                return (
-                    KernelOutcome::Rejected(e),
-                    CheckStats::default(),
-                    empty_audit_report(allowed, check_axioms_of),
-                    Vec::new(),
-                    ReceiptData::default(),
-                    wall_start.elapsed(),
-                );
-            }
-            Err(e) => {
-                return (
-                    KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
-                    CheckStats::default(),
-                    empty_audit_report(allowed, check_axioms_of),
-                    Vec::new(),
-                    ReceiptData::default(),
-                    wall_start.elapsed(),
-                );
-            }
-        };
+    let (parse_result, summary) = match parse_ndjson_file_bounded(
+        Path::new(path),
+        DEFAULT_MAX_NDJSON_FILE_BYTES,
+        include_inputs,
+    ) {
+        Ok(res) => res,
+        Err(e) if e.code == "NDJSON_LIMIT" => {
+            return (
+                KernelOutcome::Rejected(e),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+                Vec::new(),
+                ReceiptData::default(),
+                wall_start.elapsed(),
+            );
+        }
+        Err(e) => {
+            return (
+                KernelOutcome::Declined(format!("[{}] {}", e.code, e.detail)),
+                CheckStats::default(),
+                empty_audit_report(allowed, check_axioms_of),
+                Vec::new(),
+                ReceiptData::default(),
+                wall_start.elapsed(),
+            );
+        }
+    };
     let (outcome, stats, audit, receipt_data, total_wall) = check_ndjson_parse_result_for_audit(
         parse_result,
         &summary,
@@ -4107,11 +4192,13 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
     };
     let hw_threads = effective_thread_count(0).max(1);
     let eff_threads = effective_thread_count(cli.threads.unwrap_or(0)).clamp(1, hw_threads);
-    let mut policy = cli.policy.unwrap_or(if cli.olean_modules.is_empty() && cli.snapshot_in.is_none() {
-        CheckPolicy::StrictArena
-    } else {
-        CheckPolicy::OleanLibrary
-    });
+    let mut policy = cli.policy.unwrap_or(
+        if cli.olean_modules.is_empty() && cli.snapshot_in.is_none() {
+            CheckPolicy::StrictArena
+        } else {
+            CheckPolicy::OleanLibrary
+        },
+    );
     let preload_start = Instant::now();
 
     let mut arena = GlobalArena::new();
@@ -4128,6 +4215,12 @@ fn run_serve_kproof_mode(cli: &CliArgs) -> ! {
             exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
                 "SNAPSHOT_POLICY_MISMATCH",
                 "cannot load an OleanLibrary .flksnap under --strict-arena",
+            )));
+        }
+        if (loaded_snap.meta.flags & SNAPSHOT_FLAG_LAZY_ELIDED_PROOFS) != 0 {
+            exit_for_outcome(&KernelOutcome::Rejected(KernelError::new(
+                "SNAPSHOT_LAZY_UNSUPPORTED_IN_DAEMON",
+                "cannot load a --lazy-proofs .flksnap in --serve-kproof mode (elided proof dependency graph is not preserved in snapshots)",
             )));
         }
         if cli.verify_snapshot_inputs {
@@ -4451,8 +4544,7 @@ fn read_ndjson_from_reader_for_receipt<R: Read>(
                 Some(wall_start),
             )
         } else {
-            let (outcome, stats) =
-                check_ndjson_parse_result_plain(parse_result, &summary, config);
+            let (outcome, stats) = check_ndjson_parse_result_plain(parse_result, &summary, config);
             (
                 outcome,
                 stats,
@@ -4652,6 +4744,7 @@ pub fn run_cli() {
         policy,
         public_only: cli.public_only,
         lazy_proofs: cli.lazy_proofs,
+        snapshot_loaded: false,
         verifier_flags: &verifier_flags,
         load_summary: None,
         lazy_stats: None,
@@ -4896,6 +4989,7 @@ mod tests {
             policy: CheckPolicy::OleanLibrary,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -4948,6 +5042,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -5003,6 +5098,7 @@ mod tests {
             policy: CheckPolicy::OleanLibrary,
             public_only: false,
             lazy_proofs: true,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: Some(&lazy_meta),
@@ -5241,9 +5337,14 @@ mod tests {
         assert_eq!(parsed.input_file.as_deref(), Some("proof.ndjson"));
 
         let diff_args = parse_args_from(
-            ["--diff-receipt", "base.json", "head.json", "--no-regressions"]
-                .into_iter()
-                .map(String::from),
+            [
+                "--diff-receipt",
+                "base.json",
+                "head.json",
+                "--no-regressions",
+            ]
+            .into_iter()
+            .map(String::from),
         )
         .expect("valid diff-receipt args");
         assert_eq!(
@@ -5256,11 +5357,36 @@ mod tests {
             vec!["--no-regressions"],
             vec!["--diff-receipt", "a.json"],
             vec!["--diff-receipt", "", "b.json"],
-            vec!["--diff-receipt", "a.json", "b.json", "--diff-receipt", "c.json", "d.json"],
-            vec!["--diff-receipt", "a.json", "b.json", "--receipt-out", "r.json"],
-            vec!["--diff-receipt", "a.json", "b.json", "--timing-sidecar-out", "t.json"],
+            vec![
+                "--diff-receipt",
+                "a.json",
+                "b.json",
+                "--diff-receipt",
+                "c.json",
+                "d.json",
+            ],
+            vec![
+                "--diff-receipt",
+                "a.json",
+                "b.json",
+                "--receipt-out",
+                "r.json",
+            ],
+            vec![
+                "--diff-receipt",
+                "a.json",
+                "b.json",
+                "--timing-sidecar-out",
+                "t.json",
+            ],
             vec!["--diff-receipt", "a.json", "b.json", "--olean", "Init"],
-            vec!["--diff-receipt", "a.json", "b.json", "--kproof-root", "/srv"],
+            vec![
+                "--diff-receipt",
+                "a.json",
+                "b.json",
+                "--kproof-root",
+                "/srv",
+            ],
             vec!["--diff-receipt", "a.json", "b.json", "file.ndjson"],
             vec!["--serve-kproof", "--receipt-out", "r.json"],
             vec!["--serve-kproof", "--timing-sidecar-out", "t.json"],
@@ -5289,11 +5415,19 @@ mod tests {
         .expect("valid --kproof-root");
         assert_eq!(ok.kproof_roots, vec!["/srv/kproofs", "/srv/more"]);
 
-        let sb_ok = parse_args_from(["--serve-kproof", "--sandbox-dir", "/srv/sandbox"].into_iter().map(String::from))
-            .expect("valid --sandbox-dir");
+        let sb_ok = parse_args_from(
+            ["--serve-kproof", "--sandbox-dir", "/srv/sandbox"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid --sandbox-dir");
         assert_eq!(sb_ok.sandbox_dir.as_deref(), Some("/srv/sandbox"));
-        let sb_eq = parse_args_from(["--serve-kproof", "--sandbox-dir=/srv/sandbox"].into_iter().map(String::from))
-            .expect("valid --sandbox-dir=");
+        let sb_eq = parse_args_from(
+            ["--serve-kproof", "--sandbox-dir=/srv/sandbox"]
+                .into_iter()
+                .map(String::from),
+        )
+        .expect("valid --sandbox-dir=");
         assert_eq!(sb_eq.sandbox_dir.as_deref(), Some("/srv/sandbox"));
 
         for bad in [
@@ -5303,8 +5437,20 @@ mod tests {
             vec!["--serve-kproof", "--sandbox-dir", "   "],
             vec!["--serve-kproof", "--sandbox-dir", "/srv/bad\0sb"],
             vec!["--serve-kproof", "--sandbox-dir="],
-            vec!["--serve-kproof", "--sandbox-dir", "/srv/a", "--sandbox-dir", "/srv/b"],
-            vec!["--diff-receipt", "a.json", "b.json", "--sandbox-dir", "/srv/a"],
+            vec![
+                "--serve-kproof",
+                "--sandbox-dir",
+                "/srv/a",
+                "--sandbox-dir",
+                "/srv/b",
+            ],
+            vec![
+                "--diff-receipt",
+                "a.json",
+                "b.json",
+                "--sandbox-dir",
+                "/srv/a",
+            ],
             vec!["--kproof-root", "/srv/kproofs"],
             vec!["--kproof", "a.kproof", "--kproof-root", "/srv/kproofs"],
             vec!["--serve-kproof", "--kproof-root"],
@@ -5340,6 +5486,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: false,
             lazy_proofs: false,
+            snapshot_loaded: false,
             verifier_flags: &[],
             load_summary: None,
             lazy_stats: None,
@@ -5360,7 +5507,10 @@ mod tests {
         assert_eq!(clean_receipt.verdict, Verdict::Verified);
         assert!(!clean_receipt.is_tainted());
         assert!(clean_receipt.taint_reasons.is_empty());
-        assert_eq!(clean_receipt.axioms, vec!["Classical.choice", "Quot.sound", "propext"]);
+        assert_eq!(
+            clean_receipt.axioms,
+            vec!["Classical.choice", "Quot.sound", "propext"]
+        );
         assert_eq!(sidecar.threads, 1);
 
         // unsafe_skipped > 0 even under StrictArena must taint as OleanLibraryUnsafeSkipped.
@@ -5380,6 +5530,7 @@ mod tests {
             policy: CheckPolicy::StrictArena,
             public_only: true,
             lazy_proofs: true,
+            snapshot_loaded: true,
             stats: &unsafe_stats,
             receipt_axioms: &extra_axioms,
             receipt_sorry_declarations: &sorry_decls,
@@ -5395,6 +5546,7 @@ mod tests {
             VerificationTaint::SorryAxiomsPresent,
             VerificationTaint::PermittedExtraAxioms,
             VerificationTaint::LazyProofsPartial,
+            VerificationTaint::SnapshotLoadedBase,
         ] {
             assert!(
                 tainted_receipt.taint_reasons.contains(&expected),
@@ -5797,13 +5949,8 @@ mod tests {
         tracker.stripped_val_deps.insert(2, vec![0, 1]);
 
         let name_to_decls = build_name_to_decls(&arena);
-        let axioms = collect_transitive_axioms_with_lazy(
-            &arena,
-            &name_to_decls,
-            &[2],
-            Some(&tracker),
-            &[],
-        );
+        let axioms =
+            collect_transitive_axioms_with_lazy(&arena, &name_to_decls, &[2], Some(&tracker), &[]);
         assert!(
             axioms.iter().any(|a| a == "sorryAx"),
             "must retain stripped sorryAx dep, got {axioms:?}"

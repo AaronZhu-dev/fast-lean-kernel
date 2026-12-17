@@ -99,11 +99,17 @@ impl Check<'_> {
                     "expected an explicit parameter binder",
                 ));
             };
-            if check && !self.eq(ty, self.local_type(x))? {
-                return Err(V2Error::invalid(
-                    "IND_NONUNIFORM_PARAM",
-                    "nonuniform parameter type",
-                ));
+            if check {
+                let expected = self.local_type(x);
+                if ty != expected {
+                    self.sort(ty)?;
+                    if !self.eq(ty, expected)? {
+                        return Err(V2Error::invalid(
+                            "IND_NONUNIFORM_PARAM",
+                            "nonuniform parameter type",
+                        ));
+                    }
+                }
             }
             t = self.inst(s, x)?;
         }
@@ -188,6 +194,33 @@ impl Check<'_> {
     }
 
     fn occurs(&mut self, b: &Block, root: V, restrict_locals: bool) -> R<bool> {
+        match self.node(root) {
+            Val::Sort(_) | Val::Small(_) | Val::Big(_) | Val::Str(_) => return Ok(false),
+            Val::Local(_, _) => {
+                if !restrict_locals || b.params.contains(&root) {
+                    return Ok(false);
+                }
+                return Err(V2Error::invalid(
+                    "NESTED_FIELD_DEP",
+                    "nested occurrence depending on a field",
+                ));
+            }
+            Val::Const(n, us) => {
+                let id = self.p.by_name[n as usize];
+                if (b.first..b.first + b.count as u32).contains(&id) {
+                    let family = &b.families[(id - b.first) as usize];
+                    if family.levels != us || !b.params.is_empty() {
+                        return Err(V2Error::invalid(
+                            "NONUNIFORM_REC",
+                            "nonuniform recursive application",
+                        ));
+                    }
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            Val::App(..) | Val::Pi(..) | Val::Lam(..) | Val::Let(..) | Val::Proj(..) => {}
+        }
         let mut todo: Vec<V> = vec![root];
         let mut seen: Set<V> = Set::default();
         let before = ABS | self.h.unique;
@@ -308,63 +341,63 @@ impl Check<'_> {
         if let Some(&v) = syntax.seen.get(&(e, env)) {
             return Ok(v);
         }
-        self.start()?;
-        let term = self.eval(e, env)?;
-        let expr = self.p.expr(e);
-        let (a, b) = (expr.a(), expr.b());
-        let result = if expr.tag() == TAG_BVAR {
-            if let Some(&(raw, scope)) = syntax.params.get(&term) {
-                self.mark_nested(raw, scope, prefix, marker, syntax)?
-            } else {
-                term
-            }
-        } else if self.same_syntax(term, prefix)? {
-            let mut cur = expr;
-            while cur.tag() == TAG_APP {
-                let arg = cur.b();
-                if self.p.expr(arg).tag() != TAG_BVAR {
-                    let v = self.eval(arg, env)?;
-                    syntax.params.entry(v).or_insert((arg, env));
+        let result = self.with_native_frame(|this| {
+            let term = this.eval(e, env)?;
+            let expr = this.p.expr(e);
+            let (a, b) = (expr.a(), expr.b());
+            if expr.tag() == TAG_BVAR {
+                if let Some(&(raw, scope)) = syntax.params.get(&term) {
+                    this.mark_nested(raw, scope, prefix, marker, syntax)
+                } else {
+                    Ok(term)
                 }
-                cur = self.p.expr(cur.a());
-            }
-            marker
-        } else {
-            match expr.tag() {
-                TAG_APP => {
-                    let f = self.mark_nested(a, env, prefix, marker, syntax)?;
-                    let x = self.mark_nested(b, env, prefix, marker, syntax)?;
-                    self.app(f, x)
-                }
-                TAG_PI | TAG_LAM => {
-                    let d = self.mark_nested(a, env, prefix, marker, syntax)?;
-                    let x = self.local(d);
-                    let next = self.push(env, x);
-                    let body = self.mark_nested(b, next, prefix, marker, syntax)?;
-                    if expr.tag() == TAG_PI {
-                        self.abstract_pi(x, body)
-                    } else {
-                        self.abstract_lam(x, body)
+            } else if this.same_syntax(term, prefix)? {
+                let mut cur = expr;
+                while cur.tag() == TAG_APP {
+                    let arg = cur.b();
+                    if this.p.expr(arg).tag() != TAG_BVAR {
+                        let v = this.eval(arg, env)?;
+                        syntax.params.entry(v).or_insert((arg, env));
                     }
+                    cur = this.p.expr(cur.a());
                 }
-                TAG_LET => {
-                    let (ty, rhs) = self.p.lets[a as usize];
-                    let d = self.mark_nested(ty, env, prefix, marker, syntax)?;
-                    let value = self.mark_nested(rhs, env, prefix, marker, syntax)?;
-                    let x = self.local(d);
-                    let next = self.push(env, x);
-                    let body = self.mark_nested(b, next, prefix, marker, syntax)?;
-                    self.replace(body, x, value)?
+                Ok(marker)
+            } else {
+                match expr.tag() {
+                    TAG_APP => {
+                        let f = this.mark_nested(a, env, prefix, marker, syntax)?;
+                        let x = this.mark_nested(b, env, prefix, marker, syntax)?;
+                        Ok(this.app(f, x))
+                    }
+                    TAG_PI | TAG_LAM => {
+                        let d = this.mark_nested(a, env, prefix, marker, syntax)?;
+                        let x = this.local(d);
+                        let next = this.push(env, x);
+                        let body = this.mark_nested(b, next, prefix, marker, syntax)?;
+                        if expr.tag() == TAG_PI {
+                            Ok(this.abstract_pi(x, body))
+                        } else {
+                            Ok(this.abstract_lam(x, body))
+                        }
+                    }
+                    TAG_LET => {
+                        let (ty, rhs) = this.p.lets[a as usize];
+                        let d = this.mark_nested(ty, env, prefix, marker, syntax)?;
+                        let value = this.mark_nested(rhs, env, prefix, marker, syntax)?;
+                        let x = this.local(d);
+                        let next = this.push(env, x);
+                        let body = this.mark_nested(b, next, prefix, marker, syntax)?;
+                        this.replace(body, x, value)
+                    }
+                    TAG_PROJ => {
+                        let (n, i) = this.p.projs[a as usize];
+                        let v = this.mark_nested(b, env, prefix, marker, syntax)?;
+                        Ok(this.v(Val::Proj(n, i, v)))
+                    }
+                    _ => Ok(term),
                 }
-                TAG_PROJ => {
-                    let (n, i) = self.p.projs[a as usize];
-                    let v = self.mark_nested(b, env, prefix, marker, syntax)?;
-                    self.v(Val::Proj(n, i, v))
-                }
-                _ => term,
             }
-        };
-        self.depth -= 1;
+        })?;
         syntax.seen.insert((e, env), result);
         Ok(result)
     }
@@ -454,7 +487,10 @@ impl Check<'_> {
     fn constructors(&mut self, b: &mut Block, index: usize, group: Group) -> R<usize> {
         let f = &b.families[index];
         let (n, us, params) = (f.name, f.levels, f.params.clone());
-        let info = self.p.ind(n).expect("family must be inductive");
+        let info = self
+            .p
+            .ind(n)
+            .ok_or_else(|| V2Error::invalid("MISSING_IND_META", "family must be inductive"))?;
         let direct = index < b.count;
         let mut constructors = Vec::with_capacity(info.ctors.len());
 
@@ -462,7 +498,10 @@ impl Check<'_> {
             let Some(c) = self.p.ctor(name) else {
                 return Err(V2Error::invalid("MISSING_CTOR", "missing constructor"));
             };
-            let d = self.p.get(name).expect("ctor must exist");
+            let d = self
+                .p
+                .get(name)
+                .ok_or_else(|| V2Error::invalid("MISSING_CTOR", "ctor declaration missing"))?;
             if direct {
                 let cid = self.p.by_name[name as usize];
                 if cid < group.first || cid >= group.end {
@@ -486,7 +525,6 @@ impl Check<'_> {
             }
             let env = self.root(d.params, us);
             let mut ty = self.eval(d.ty, env)?;
-            self.sort(ty)?;
             ty = self.open_params(ty, &params, direct)?;
 
             let (mut raw, mut scope) = (d.ty, env);
@@ -528,6 +566,7 @@ impl Check<'_> {
                 fields.push(x);
                 ty = self.inst(s, x)?;
             }
+            self.sort(ty)?;
 
             if fields.len() != c.fields as usize {
                 return Err(V2Error::invalid(
@@ -616,24 +655,22 @@ impl Check<'_> {
     }
 
     fn rule_rhs(&mut self, c: &Constructor, minor: V, binders: &[V], recursors: &[V]) -> V {
-        let mut body = self.apps(minor, &c.fields);
+        let mut args = SmallArgs::from_slice(&c.fields);
         for child in &c.children {
             let r = self.apps(recursors[child.target], &child.indices);
             let arg = self.apps(child.field, &child.binders);
             let call = self.app(r, arg);
             let ih = self.lams(&child.binders, call);
-            body = self.app(body, ih);
+            args.push(ih);
         }
+        let body = self.apps(minor, &args);
         let body = self.lams(&c.fields, body);
         self.lams(binders, body)
     }
 
     fn recursors(&mut self, b: Block, ds: &[DeclEntry], block_names: &[Name]) -> R<()> {
         if ds.len() != b.families.len() {
-            return Err(V2Error::invalid(
-                "REC_COUNT",
-                "missing or extra recursor",
-            ));
+            return Err(V2Error::invalid("REC_COUNT", "missing or extra recursor"));
         }
         let params = self.p.lists.get(self.p.decls[b.first as usize].params);
         let large = self.eliminates_into_type(&b)?;
@@ -775,7 +812,10 @@ impl Check<'_> {
         }
         let block_names: Vec<Name> = ds[..count].iter().map(|d| d.name).collect();
         for &d in &ds[..count] {
-            let ind = self.p.ind(d.name).expect("inductive header must exist");
+            let ind = self
+                .p
+                .ind(d.name)
+                .ok_or_else(|| V2Error::invalid("MISSING_IND_META", "inductive header missing"))?;
             if ind.all.as_ref() != block_names.as_slice() {
                 return Err(V2Error::invalid(
                     "IND_FORGED_ALL",
@@ -836,7 +876,9 @@ impl Check<'_> {
         }
 
         for &d in &ds[..count] {
-            let ind = self.p.ind(d.name).expect("inductive must exist");
+            let ind = self.p.ind(d.name).ok_or_else(|| {
+                V2Error::invalid("MISSING_IND_META", "inductive metadata missing")
+            })?;
             if ind.nested as usize != b.families.len() - count
                 || b.rec != ind.rec
                 || b.reflexive != ind.reflexive

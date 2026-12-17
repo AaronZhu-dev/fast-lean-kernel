@@ -12,9 +12,9 @@
 use std::cell::RefCell;
 
 use fast_lean_kernel::arena::intern::GlobalArena;
+use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::kernel::decl::{CheckConfig, CheckStats};
 use fast_lean_kernel::kernel::CheckPolicy;
-use fast_lean_kernel::kernel::check_arena_v2;
 use fast_lean_kernel::parse::ndjson::parse_ndjson;
 use fast_lean_kernel::types::{
     BinderInfo, ConstructorInfo, Decl, DefinitionSafety, ExprId, InductiveInfo, KernelOutcome,
@@ -1651,7 +1651,10 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         let mk_ty = b.pi(&[true_c], b.app(iw_c, &[b0]));
         let mot_ty = b.pi(&[true_c, b.app(iw_c, &[b0])], sort_u);
         let min_ty = b.pi(&[true_c], b.app(b1, &[b0, b.app(mk_c, &[b0])]));
-        let rec_ty = b.pi(&[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])], b.app(b3, &[b1, b0]));
+        let rec_ty = b.pi(
+            &[mot_ty, min_ty, true_c, b.app(iw_c, &[b0])],
+            b.app(b3, &[b1, b0]),
+        );
         let rhs = b.lam(&[mot_ty, min_ty, true_c], b.app(b1, &[b0]));
         b.push_inductive_block(
             vec![InductiveInfo {
@@ -1980,7 +1983,10 @@ fn m4_proj_indexed_mutual_and_recursive_rejected() {
         let rec_1_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s1_c], b.app(b4, &[b0]));
         let rec_2_ty = b.pi(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b3, &[b0]));
         let ih_call = b.app(s2_rec_c, &[b4, b3, b2, b1, b0]);
-        let rhs_1 = b.lam(&[mot_1, mot_2, min_1, min_2, s2_c], b.app(b2, &[b0, ih_call]));
+        let rhs_1 = b.lam(
+            &[mot_1, mot_2, min_1, min_2, s2_c],
+            b.app(b2, &[b0, ih_call]),
+        );
         let rhs_2 = b.lam(&[mot_1, mot_2, min_1, min_2], b0);
 
         b.push_inductive_block(
@@ -6400,7 +6406,10 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
         let list_u = b.cnst(list_n, &[lu]);
         let list_u_b0 = b.app(list_u, &[b0]);
         let list_mot = b.pi(&[list_u_b0], sort_v);
-        let list_rec_ty = b.pi(&[su_plus1, list_mot, b.app(list_u, &[b1])], b.app(b1, &[b0]));
+        let list_rec_ty = b.pi(
+            &[su_plus1, list_mot, b.app(list_u, &[b1])],
+            b.app(b1, &[b0]),
+        );
         b.push_inductive_block(
             vec![InductiveInfo {
                 name: list_n,
@@ -6755,12 +6764,21 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
             &[b2, b.app(list_u, &[b3]), b.app(b3, &[b0])],
             b.app(b4, &[b.app(list_cons_u, &[b5, b2, b1])]),
         );
-        let list_rec_ty =
-            b.pi(&[su_plus1, list_mot, m_nil, m_cons, b.app(list_u, &[b3])], b.app(b3, &[b0]));
+        let list_rec_ty = b.pi(
+            &[su_plus1, list_mot, m_nil, m_cons, b.app(list_u, &[b3])],
+            b.app(b3, &[b0]),
+        );
         let rhs_nil = b.lam(&[su_plus1, list_mot, m_nil, m_cons], b1);
         let rhs_cons = b.lam(
             &[su_plus1, list_mot, m_nil, m_cons, b3, b.app(list_u, &[b4])],
-            b.app(b2, &[b1, b0, b.app(b.cnst(list_rec, &[lv, lu]), &[b5, b4, b3, b2, b0])]),
+            b.app(
+                b2,
+                &[
+                    b1,
+                    b0,
+                    b.app(b.cnst(list_rec, &[lv, lu]), &[b5, b4, b3, b2, b0]),
+                ],
+            ),
         );
         b.push_inductive_block(
             vec![InductiveInfo {
@@ -6808,8 +6826,16 @@ fn m4_issue299_lit_str_forged_companions_zero_axiom_false_rejected() {
                 num_motives: 1,
                 num_minors: 2,
                 rules: Box::new([
-                    RecursorRule { ctor: list_nil, nfields: 0, rhs: rhs_nil },
-                    RecursorRule { ctor: list_cons, nfields: 2, rhs: rhs_cons },
+                    RecursorRule {
+                        ctor: list_nil,
+                        nfields: 0,
+                        rhs: rhs_nil,
+                    },
+                    RecursorRule {
+                        ctor: list_cons,
+                        nfields: 2,
+                        rhs: rhs_cons,
+                    },
                 ]),
                 k: false,
                 is_unsafe: false,
@@ -7083,8 +7109,12 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     let b = Builder::new();
     // Build a 20-layer shared diamond DAG of `Max(0, 0)` where every layer has distinct left/right children
     // (`a_k != b_k`), so tree traversal takes 2^20 steps while DAG-dedup takes <= 42 steps!
-    let mut left = b.0.borrow_mut().intern_level(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
-    let mut right = b.0.borrow_mut().intern_level(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
+    let mut left =
+        b.0.borrow_mut()
+            .intern_level(LevelNode::Max(LevelId::ZERO, LevelId::ZERO));
+    let mut right =
+        b.0.borrow_mut()
+            .intern_level(LevelNode::IMax(LevelId::ZERO, LevelId::ZERO));
     for _ in 0..20 {
         let next_l = b.0.borrow_mut().intern_level(LevelNode::Max(left, right));
         let next_r = b.0.borrow_mut().intern_level(LevelNode::Max(right, left));
@@ -7117,7 +7147,10 @@ fn m4_issue266_quot_20_layer_shared_max_zero_dag_accepted() {
     let mot_ty = b.pi(&[b1, b.app(eq_u, &[b2, b1, b0])], sort_u1);
     let minor_ty = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
     let eq_major = b.app(eq_u, &[b4, b3, b0]);
-    let rec_ty = b.pi(&[sort_u, b0, mot_ty, minor_ty, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_ty, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
     let rhs = b.lam(&[sort_u, b0, mot_ty, minor_ty], b0);
 
     let eq_info = InductiveInfo {
@@ -7263,8 +7296,14 @@ fn m4_issue266_max_same_child_and_olean_unsafe_recursor_eq_shadowing_rejected() 
     let minor_auth = b.app(b0, &[b1, b.app(refl_u, &[b2, b1])]);
     let minor_forged = b.pi(&[b2], b.app(b1, &[b0, b.app(refl_u, &[b3, b2, b0])]));
     let eq_major = b.app(eq_u, &[b4, b3, b0]);
-    let rec_auth_ty = b.pi(&[sort_u, b0, mot_ty, minor_auth, b3, eq_major], b.app(b3, &[b1, b0]));
-    let rec_forged_ty = b.pi(&[sort_u, b0, mot_ty, minor_forged, b3, eq_major], b.app(b3, &[b1, b0]));
+    let rec_auth_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_auth, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
+    let rec_forged_ty = b.pi(
+        &[sort_u, b0, mot_ty, minor_forged, b3, eq_major],
+        b.app(b3, &[b1, b0]),
+    );
     let rhs_auth = b.lam(&[sort_u, b0, mot_ty, minor_auth], b0);
     let rhs_forged = b.lam(&[sort_u, b0, mot_ty, minor_forged, b3], b.app(b1, &[b0]));
 
@@ -7453,7 +7492,7 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     );
 
     // Direct `verify_builtins` MUST reject this poisoned `Nat.add` environment!
-    let pin_err = fast_lean_kernel::kernel::builtins_pin::verify_builtins(&arena)
+    let pin_err = fast_lean_kernel::builtins_pin::verify_builtins(&arena)
         .expect_err("forged def Nat.add _ _ := 0 must fail verify_builtins");
     assert_eq!(pin_err.code, "BUILTIN_PIN_VIOLATION", "err={pin_err:?}");
 
@@ -7690,7 +7729,8 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
     );
 
     // End-to-end CLI check 3: NDJSON duplicate `meta` key MUST exit 1 (Rejected).
-    let dup_meta_ndjson = b"{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"version\":\"4.36.0\"}}}\n";
+    let dup_meta_ndjson =
+        b"{\"meta\":{\"lean\":{\"version\":\"4.35.0\",\"version\":\"4.36.0\"}}}\n";
     let dup_out = run_stdin(&[], dup_meta_ndjson);
     assert_eq!(
         dup_out.status.code(),
@@ -7702,12 +7742,15 @@ fn m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins() {
 
 #[test]
 fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonical() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::builtins_pin::verify_builtins;
 
     let assert_pin_err = |arena: &GlobalArena, label: &str| {
         let err = verify_builtins(arena)
             .expect_err(&format!("expected BUILTIN_PIN_VIOLATION for: {label}"));
-        assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "case={label}, err={err:?}");
+        assert_eq!(
+            err.code, "BUILTIN_PIN_VIOLATION",
+            "case={label}, err={err:?}"
+        );
     };
 
     // 1. Canonical `Nat` + authentic Peano `Nat.add` + `Bool` + `Eq` + `Quot` + `outParam` -> ACCEPTED!
@@ -7984,7 +8027,7 @@ fn m4_issue249_builtins_pin_rejects_forged_primitives_matrix_and_accepts_canonic
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8210,7 +8253,10 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
         &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
         b.app(is_zero, &[b.bvar(1)]),
     );
-    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n2, eq_0_2_c]);
+    let evil_val = b.app(
+        eq_rec_01,
+        &[nc, nat_zero_c, eq_motive, true_intro_c, n2, eq_0_2_c],
+    );
     let _ = type0;
     b.push_decl(Decl::Theorem {
         name: evil_n,
@@ -8243,7 +8289,7 @@ fn m4_issue249_critical1_acc_rec_stuck_head_forged_nat_div_proves_false() {
 /// `--verify-builtins` MUST reject this with `BUILTIN_PIN_VIOLATION`.
 #[test]
 fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let false_n = b.add_false();
@@ -8344,7 +8390,10 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
                                                                                 &[
                                                                                     b.bvar(0),
                                                                                     n0,
-                                                                                    b.lam(&[nc], n1),
+                                                                                    b.lam(
+                                                                                        &[nc],
+                                                                                        n1,
+                                                                                    ),
                                                                                 ],
                                                                             ),
                                                                         ),
@@ -8504,7 +8553,10 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
         &[nc, b.app(eq1, &[nc, nat_zero_c, b.bvar(0)])],
         b.app(is_zero, &[b.bvar(1)]),
     );
-    let evil_val = b.app(eq_rec_01, &[nc, nat_zero_c, eq_motive, true_intro_c, n1, eq_0_1_c]);
+    let evil_val = b.app(
+        eq_rec_01,
+        &[nc, nat_zero_c, eq_motive, true_intro_c, n1, eq_0_1_c],
+    );
     b.push_decl(Decl::Theorem {
         name: evil_n,
         level_params: Box::new([]),
@@ -8532,7 +8584,7 @@ fn m4_issue249_critical2_lookup_table_forged_nat_mod_proves_false() {
 /// proves `Eq String "hello" ""` with zero axioms. `--verify-builtins` MUST reject it!
 #[test]
 fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty() {
-    use fast_lean_kernel::kernel::builtins_pin::verify_builtins;
+    use fast_lean_kernel::builtins_pin::verify_builtins;
 
     let b = Builder::new();
     let (true_n, true_intro_n) = b.add_true();
@@ -8716,7 +8768,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: u32_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[u32_motive, u32_minor, u32_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[u32_motive, u32_minor, u32_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([u32_n]),
             num_params: 0,
             num_indices: 0,
@@ -8770,7 +8825,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: char_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[char_motive, char_minor, char_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[char_motive, char_minor, char_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([char_n]),
             num_params: 0,
             num_indices: 0,
@@ -8844,7 +8902,10 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
         vec![RecursorInfo {
             name: str_rec_n,
             level_params: Box::new([u]),
-            ty: b.pi(&[str_motive, str_minor, str_c], b.app(b.bvar(2), &[b.bvar(0)])),
+            ty: b.pi(
+                &[str_motive, str_minor, str_c],
+                b.app(b.bvar(2), &[b.bvar(0)]),
+            ),
             all: Box::new([str_n]),
             num_params: 0,
             num_indices: 0,
@@ -8899,4 +8960,766 @@ fn m4_issue249_major1_forged_string_oflist_and_char_ofnat_proves_eq_hello_empty(
     let err = verify_builtins(&arena)
         .expect_err("MAJOR-1: verify_builtins must reject forged String.ofList / Char.ofNat");
     assert_eq!(err.code, "BUILTIN_PIN_VIOLATION", "got {err:?}");
+}
+
+/// Regression test for PR #317 compute.rs K-reduction soundness traps:
+/// 1. Closed `Quot.mk R (Nat -> Nat)` vs `Quot.mk R (Bool -> Bool)` must NOT K-reduce.
+/// 2. Closed `Quot.mk R Prop` vs `Quot.mk R (Nat -> Nat)` must NOT K-reduce.
+/// 3. Zero-axiom `∀ h : Quot.mk R (Nat -> Nat) = Quot.mk R (Bool -> Bool), Nat.add 0 (Eq.rec ...) = 1`
+///    must NOT accept `fun h => rfl`.
+/// 4. Zero-axiom `∀ h : Eq Type Nat Bool, Nat.add 0 (Eq.rec ...) = 1` must NOT accept `fun h => rfl`.
+/// 5. Forged `def Nat : Type 1 := Type 0` + `inductive Fam : Nat -> Type 0` must NOT trigger `Cell::Family`.
+/// 6. Universe-polymorphic `Phantom.{0}` vs `Phantom.{1}` inside `Quot.mk` must NOT K-reduce.
+#[test]
+fn m4_issue316_compute_k_reduction_soundness_regressions() {
+    // Cases 1, 2, 3, 4, 6 on canonical prelude environment.
+    let build_base = || {
+        let b = Builder::new();
+        let (nat_n, _, _, _) = b.add_nat();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (true_n, _) = b.add_true();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let (quot_n, quot_mk_n, _, _) = b.add_quot_suite(eq_n);
+        let ops = b.add_nat_14_ops(nat_n, bool_n);
+        (
+            b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n,
+            ops.add,
+        )
+    };
+
+    // Case 1: Closed `Quot.mk R (Nat -> Nat)` vs `Quot.mk R (Bool -> Bool)`.
+    {
+        let (b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let r_n = b.name(&["R1"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[bool_c], bool_c)],
+        );
+        let h_n = b.name(&["h1"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_pi"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R (Nat->Nat) vs Quot.mk R (Bool->Bool) must not K-reduce",
+        );
+    }
+
+    // Case 2: Closed `Quot.mk R Prop` vs `Quot.mk R (Nat -> Nat)`.
+    {
+        let (b, nat_n, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let r_n = b.name(&["R2"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.prop()]);
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
+        let h_n = b.name(&["h2"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_sort"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R Prop vs Quot.mk R (Nat->Nat) must not K-reduce",
+        );
+    }
+
+    // Case 3: Zero-axiom `∀ h, Nat.add 0 (Eq.rec (Quot.mk (Nat->Nat)) ... h) = 1 := fun h => rfl`.
+    {
+        let (b, nat_n, bool_n, _, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, add_n) =
+            build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+        let n0 = b.0.borrow_mut().intern_nat_u64(0);
+        let n1 = b.0.borrow_mut().intern_nat_u64(1);
+        let r_n = b.name(&["R3"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[nat_c], nat_c)],
+        );
+        let rhs = b.app(
+            b.cnst(quot_mk_n, &[l2]),
+            &[type0, r_c, b.pi(&[bool_c], bool_c)],
+        );
+        let eq_lr = b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]);
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            nat_c,
+        );
+        let rec_app = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, n1, rhs, b.bvar(0)],
+        );
+        let add_app = b.app(b.cnst(add_n, &[]), &[n0, rec_app]);
+        let thm_n = b.name(&["zero_ax_quot_pi"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[eq_lr], b.app(b.cnst(eq_n, &[l1]), &[nat_c, add_app, n1])),
+            val: b.lam(&[eq_lr], b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, n1])),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "zero-axiom Quot.mk Pi short-probe must reject",
+        );
+    }
+
+    // Case 4: Zero-axiom `∀ h : Eq Type Nat Bool, Nat.add 0 (Eq.rec Nat ... Bool h) = 1`.
+    {
+        let (b, nat_n, bool_n, _, _, eq_n, eq_refl_n, eq_rec_n, _, _, add_n) = build_base();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let nat_c = b.cnst(nat_n, &[]);
+        let bool_c = b.cnst(bool_n, &[]);
+        let n0 = b.0.borrow_mut().intern_nat_u64(0);
+        let n1 = b.0.borrow_mut().intern_nat_u64(1);
+        let eq_nb = b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, bool_c]);
+        let mot = b.lam(
+            &[
+                type0,
+                b.app(b.cnst(eq_n, &[l2]), &[type0, nat_c, b.bvar(0)]),
+            ],
+            nat_c,
+        );
+        let rec_app = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[type0, nat_c, mot, n1, bool_c, b.bvar(0)],
+        );
+        let add_app = b.app(b.cnst(add_n, &[]), &[n0, rec_app]);
+        let thm_n = b.name(&["zero_ax_nat_bool"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[eq_nb], b.app(b.cnst(eq_n, &[l1]), &[nat_c, add_app, n1])),
+            val: b.lam(&[eq_nb], b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, n1])),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "zero-axiom Eq Type Nat Bool must not equate via compute",
+        );
+    }
+
+    // Case 5: Forged `def Nat : Type 1 := Type 0` + `inductive Fam (x : Nat) : Type 0`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let type1 = b.sort(l2);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let nat_n = b.name(&["Nat"]);
+        b.push_decl(Decl::Definition {
+            name: nat_n,
+            level_params: Box::new([]),
+            ty: type1,
+            val: type0,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nat_n]),
+        });
+        let nat_c = b.cnst(nat_n, &[]);
+        let fam_n = b.name(&["Fam"]);
+        let fam_mk_n = b.name(&["Fam", "mk"]);
+        let fam_rec_n = b.name(&["Fam", "rec"]);
+        let fam_c = b.cnst(fam_n, &[]);
+        let fam_mk_c = b.cnst(fam_mk_n, &[]);
+        let fam_mot = b.pi(&[b.app(fam_c, &[b.bvar(0)])], sort_u);
+        let fam_min = b.app(b.bvar(0), &[b.app(fam_mk_c, &[b.bvar(1)])]);
+        let fam_rec_ty = b.pi(
+            &[nat_c, fam_mot, fam_min, b.app(fam_c, &[b.bvar(2)])],
+            b.app(b.bvar(2), &[b.bvar(0)]),
+        );
+        let fam_rhs = b.lam(&[nat_c, fam_mot, fam_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: fam_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[nat_c], type0),
+                num_params: 1,
+                num_indices: 0,
+                all: Box::new([fam_n]),
+                ctors: Box::new([fam_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: fam_mk_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[nat_c], b.app(fam_c, &[b.bvar(0)])),
+                indep_ind: fam_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: fam_rec_n,
+                level_params: Box::new([u]),
+                ty: fam_rec_ty,
+                all: Box::new([fam_n]),
+                num_params: 1,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: fam_mk_n,
+                    nfields: 0,
+                    rhs: fam_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let lhs = b.app(fam_c, &[b.pi(&[bool_c], bool_c)]);
+        let rhs = b.app(fam_c, &[b.pi(&[bool_c, bool_c], bool_c)]);
+        let h_n = b.name(&["h_fam"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[type0, b.app(b.cnst(eq_n, &[l2]), &[type0, lhs, b.bvar(0)])],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[type0, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_forged_nat_fam"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "forged `def Nat := Type 0` must never activate Cell::Family K-reduction",
+        );
+    }
+
+    // Case 6: Universe-polymorphic `Phantom.{0}` vs `Phantom.{1}` inside `Quot.mk`.
+    {
+        let (b, _, bool_n, btrue_n, true_n, eq_n, eq_refl_n, eq_rec_n, quot_n, quot_mk_n, _) =
+            build_base();
+        let l0 = LevelId::ZERO;
+        let l1 = b.l_succ(l0);
+        let l2 = b.l_succ(l1);
+        let type0 = b.sort(l1);
+        let u = b.name(&["u"]);
+        let v = b.name(&["v"]);
+        let lu = b.l_param(u);
+        let lv = b.l_param(v);
+        let sort_v = b.sort(lv);
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+        let true_c = b.cnst(true_n, &[]);
+
+        let ph_n = b.name(&["Phantom"]);
+        let ph_mk_n = b.name(&["Phantom", "mk"]);
+        let ph_rec_n = b.name(&["Phantom", "rec"]);
+        let ph_u = b.cnst(ph_n, &[lu]);
+        let ph_mk_u = b.cnst(ph_mk_n, &[lu]);
+        let ph_mot = b.pi(&[ph_u], sort_v);
+        let ph_min = b.app(b.bvar(0), &[ph_mk_u]);
+        let ph_rec_ty = b.pi(&[ph_mot, ph_min, ph_u], b.app(b.bvar(2), &[b.bvar(0)]));
+        let ph_rhs = b.lam(&[ph_mot, ph_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: ph_n,
+                level_params: Box::new([u]),
+                ty: type0,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([ph_n]),
+                ctors: Box::new([ph_mk_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: ph_mk_n,
+                level_params: Box::new([u]),
+                ty: ph_u,
+                indep_ind: ph_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: ph_rec_n,
+                level_params: Box::new([v, u]),
+                ty: ph_rec_ty,
+                all: Box::new([ph_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: ph_mk_n,
+                    nfields: 0,
+                    rhs: ph_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let r_n = b.name(&["R6"]);
+        b.push_decl(Decl::Definition {
+            name: r_n,
+            level_params: Box::new([]),
+            ty: b.pi(&[type0, type0], b.prop()),
+            val: b.lam(&[type0, type0], true_c),
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([r_n]),
+        });
+        let r_c = b.cnst(r_n, &[]);
+        let quot_t = b.app(b.cnst(quot_n, &[l2]), &[type0, r_c]);
+        let lhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.cnst(ph_n, &[l0])]);
+        let rhs = b.app(b.cnst(quot_mk_n, &[l2]), &[type0, r_c, b.cnst(ph_n, &[l1])]);
+        let h_n = b.name(&["h6"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, rhs]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[
+                quot_t,
+                b.app(b.cnst(eq_n, &[l2]), &[quot_t, lhs, b.bvar(0)]),
+            ],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[quot_t, lhs, mot, btrue_c, rhs, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_quot_poly_phantom"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Quot.mk R Phantom.{0} vs Quot.mk R Phantom.{1} must not K-reduce",
+        );
+    }
+}
+
+#[test]
+fn issue327_compute_forged_string_and_lazy_thm_zero_sentinel_soundness() {
+    // 1. Forged `String` declaration (plain Axiom instead of canonical inductive) MUST NOT
+    //    be accepted even if a closed `LitStr` reaches `compute.rs`.
+    {
+        let b = Builder::new();
+        let (eq_n, eq_refl, _) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let type0 = b.type0();
+        let str_n = b.name(&["String"]);
+        b.push_decl(Decl::Axiom {
+            name: str_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let str_c = b.cnst(str_n, &[]);
+        let lit = b.0.borrow_mut().intern_str("forged");
+        let thm_n = b.name(&["bad_forged_string_lit"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[str_c, lit, lit]),
+            val: b.app(b.cnst(eq_refl, &[l1]), &[str_c, lit]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("INVALID_STRING"),
+            "forged String axiom must reject string literals",
+        );
+    }
+
+    // 2. Lazy `DeclKind::Thm` unfolding MUST preserve `Eq.rec` zero-sentinel soundness:
+    //    two distinct `Axiom` endpoints wrapped inside `Decl::Theorem` proofs cannot be
+    //    falsely equated by K-reduction in `compute.rs`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let l2 = b.l_succ(l1);
+        let prop = b.prop();
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let p_n = b.name(&["P327"]);
+        let q_n = b.name(&["Q327"]);
+        let p_ax_n = b.name(&["p_ax327"]);
+        let q_ax_n = b.name(&["q_ax327"]);
+        for nm in [p_n, q_n] {
+            b.push_decl(Decl::Axiom {
+                name: nm,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+        }
+        let p_c = b.cnst(p_n, &[]);
+        let q_c = b.cnst(q_n, &[]);
+        b.push_decl(Decl::Axiom {
+            name: p_ax_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            is_unsafe: false,
+        });
+        b.push_decl(Decl::Axiom {
+            name: q_ax_n,
+            level_params: Box::new([]),
+            ty: q_c,
+            is_unsafe: false,
+        });
+        let t_p_n = b.name(&["thm_p327"]);
+        let t_q_n = b.name(&["thm_q327"]);
+        b.push_decl(Decl::Theorem {
+            name: t_p_n,
+            level_params: Box::new([]),
+            ty: p_c,
+            val: b.cnst(p_ax_n, &[]),
+            all: Box::new([t_p_n]),
+        });
+        b.push_decl(Decl::Theorem {
+            name: t_q_n,
+            level_params: Box::new([]),
+            ty: q_c,
+            val: b.cnst(q_ax_n, &[]),
+            all: Box::new([t_q_n]),
+        });
+        // `h : Eq.{1} Prop P327 Q327` (false axiom between distinct Props).
+        let h_n = b.name(&["h_pq327"]);
+        b.push_decl(Decl::Axiom {
+            name: h_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l2]), &[b.type0(), p_c, q_c]),
+            is_unsafe: false,
+        });
+        let mot = b.lam(
+            &[
+                b.type0(),
+                b.app(b.cnst(eq_n, &[l2]), &[b.type0(), p_c, b.bvar(0)]),
+            ],
+            bool_c,
+        );
+        let bad = b.app(
+            b.cnst(eq_rec_n, &[l1, l2]),
+            &[b.type0(), p_c, mot, btrue_c, q_c, b.cnst(h_n, &[])],
+        );
+        let thm_n = b.name(&["bad_eq_rec_zero_sentinel_with_thm"]);
+        b.push_decl(Decl::Theorem {
+            name: thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, bad, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([thm_n]),
+        });
+        assert_rejected_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            Some("TYPE_MISMATCH"),
+            "Eq.rec over opaque Prop endpoints must never falsely K-reduce",
+        );
+    }
+
+    // 3. Valid `Prop` inductive eliminated into `Bool` via a `Decl::Theorem` proof (`Acc.rec`-style):
+    //    `inductive BoxP : Prop | intro (h : True) : BoxP`, `theorem bp : BoxP := BoxP.intro True.intro`,
+    //    `BoxP.rec (fun _ => Bool) (fun _ => Bool.true) bp = Bool.true := rfl`.
+    {
+        let b = Builder::new();
+        let (bool_n, _, btrue_n, _) = b.add_bool();
+        let (eq_n, eq_refl_n, _) = b.add_eq();
+        let l1 = b.l_succ(LevelId::ZERO);
+        let u = b.name(&["u"]);
+        let lu = b.l_param(u);
+        let sort_u = b.sort(lu);
+        let prop = b.prop();
+        let bool_c = b.cnst(bool_n, &[]);
+        let btrue_c = b.cnst(btrue_n, &[]);
+
+        let true_n = b.name(&["True327"]);
+        let true_intro_n = b.name(&["True327", "intro"]);
+        let true_rec_n = b.name(&["True327", "rec"]);
+        let true_c = b.cnst(true_n, &[]);
+        let true_intro_c = b.cnst(true_intro_n, &[]);
+        let t_mot = b.pi(&[true_c], sort_u);
+        let t_min = b.app(b.bvar(0), &[true_intro_c]);
+        let t_rec_ty = b.pi(&[t_mot, t_min, true_c], b.app(b.bvar(2), &[b.bvar(0)]));
+        let t_rhs = b.lam(&[t_mot, t_min], b.bvar(0));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: true_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([true_n]),
+                ctors: Box::new([true_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: true_intro_n,
+                level_params: Box::new([]),
+                ty: true_c,
+                indep_ind: true_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 0,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: true_rec_n,
+                level_params: Box::new([u]),
+                ty: t_rec_ty,
+                all: Box::new([true_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: true_intro_n,
+                    nfields: 0,
+                    rhs: t_rhs,
+                }]),
+                k: true,
+                is_unsafe: false,
+            }],
+        );
+
+        let box_n = b.name(&["BoxP327"]);
+        let box_intro_n = b.name(&["BoxP327", "intro"]);
+        let box_rec_n = b.name(&["BoxP327", "rec"]);
+        let box_c = b.cnst(box_n, &[]);
+        let box_intro_c = b.cnst(box_intro_n, &[]);
+        let b_mot = b.pi(&[box_c], sort_u);
+        let b_min = b.pi(
+            &[true_c],
+            b.app(b.bvar(1), &[b.app(box_intro_c, &[b.bvar(0)])]),
+        );
+        let b_rec_ty = b.pi(&[b_mot, b_min, box_c], b.app(b.bvar(2), &[b.bvar(0)]));
+        let b_rhs = b.lam(&[b_mot, b_min, true_c], b.app(b.bvar(1), &[b.bvar(0)]));
+        b.push_inductive_block(
+            vec![InductiveInfo {
+                name: box_n,
+                level_params: Box::new([]),
+                ty: prop,
+                num_params: 0,
+                num_indices: 0,
+                all: Box::new([box_n]),
+                ctors: Box::new([box_intro_n]),
+                num_nested: 0,
+                is_rec: false,
+                is_unsafe: false,
+                is_reflexive: false,
+            }],
+            vec![ConstructorInfo {
+                name: box_intro_n,
+                level_params: Box::new([]),
+                ty: b.pi(&[true_c], box_c),
+                indep_ind: box_n,
+                cidx: 0,
+                num_params: 0,
+                num_fields: 1,
+                is_unsafe: false,
+            }],
+            vec![RecursorInfo {
+                name: box_rec_n,
+                level_params: Box::new([u]),
+                ty: b_rec_ty,
+                all: Box::new([box_n]),
+                num_params: 0,
+                num_indices: 0,
+                num_motives: 1,
+                num_minors: 1,
+                rules: Box::new([RecursorRule {
+                    ctor: box_intro_n,
+                    nfields: 1,
+                    rhs: b_rhs,
+                }]),
+                k: false,
+                is_unsafe: false,
+            }],
+        );
+
+        let bp_thm_n = b.name(&["bp_thm327"]);
+        b.push_decl(Decl::Theorem {
+            name: bp_thm_n,
+            level_params: Box::new([]),
+            ty: box_c,
+            val: b.app(box_intro_c, &[true_intro_c]),
+            all: Box::new([bp_thm_n]),
+        });
+        let elim = b.app(
+            b.cnst(box_rec_n, &[l1]),
+            &[
+                b.lam(&[box_c], bool_c),
+                b.lam(&[true_c], btrue_c),
+                b.cnst(bp_thm_n, &[]),
+            ],
+        );
+        let ok_thm_n = b.name(&["ok_rec_on_thm_proof"]);
+        b.push_decl(Decl::Theorem {
+            name: ok_thm_n,
+            level_params: Box::new([]),
+            ty: b.app(b.cnst(eq_n, &[l1]), &[bool_c, elim, btrue_c]),
+            val: b.app(b.cnst(eq_refl_n, &[l1]), &[bool_c, btrue_c]),
+            all: Box::new([ok_thm_n]),
+        });
+        assert_accepted_all_threads(
+            &b.finish(),
+            CheckPolicy::StrictArena,
+            "Prop inductive with 1 Prop field eliminated via Decl::Theorem proof must accept",
+        );
+    }
 }

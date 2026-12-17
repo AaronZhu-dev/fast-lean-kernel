@@ -392,7 +392,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--repo-root", default=".", help="Repository root directory (default: .)")
     p.add_argument("--arena", help="Path to Arena 238 JSON report (required)")
     p.add_argument("--profile", default=None, help="Optional path to profile 238 JSON report")
-    p.add_argument("--yaml", default="docs/arena/fast-lean-kernel.yaml", help="Path to arena checker YAML")
+    p.add_argument("--yaml", default="docs/arena/sieve.yaml", help="Path to arena checker YAML")
     p.add_argument("--lazy-rss", default=None, help="Optional path to lazy RSS baseline JSON")
     p.add_argument("--allow-stale-rev", action="store_true", help="Skip YAML rev == git HEAD check (for historical baseline self-tests only)")
     p.add_argument("--json", action="store_true", help="Output JSON instead of Markdown")

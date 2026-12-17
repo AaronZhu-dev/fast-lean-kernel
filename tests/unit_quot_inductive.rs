@@ -28,8 +28,9 @@ impl B {
         Self(RefCell::new(GlobalArena::new()))
     }
     fn name(&self, path: &[&str]) -> NameId {
-        path.iter()
-            .fold(NameId::ANONYMOUS, |p, s| self.0.borrow_mut().intern_name_str(p, s))
+        path.iter().fold(NameId::ANONYMOUS, |p, s| {
+            self.0.borrow_mut().intern_name_str(p, s)
+        })
     }
     fn level(&self, n: LevelNode) -> LevelId {
         self.0.borrow_mut().intern_level(n)
@@ -111,9 +112,15 @@ impl B {
         let sort_mu = self.sort(lm_u);
 
         let eq_ty = self.pi(&[su, self.bv(0), self.bv(1)], self.s0());
-        let refl_ty = self.pi(&[su, self.bv(0)], self.app(eq_c, &[self.bv(1), self.bv(0), self.bv(0)]));
+        let refl_ty = self.pi(
+            &[su, self.bv(0)],
+            self.app(eq_c, &[self.bv(1), self.bv(0), self.bv(0)]),
+        );
         let mot_ty = self.pi(
-            &[self.bv(1), self.app(eq_c, &[self.bv(2), self.bv(1), self.bv(0)])],
+            &[
+                self.bv(1),
+                self.app(eq_c, &[self.bv(2), self.bv(1), self.bv(0)]),
+            ],
             sort_mu,
         );
         let min_ty = self.app(
@@ -231,7 +238,10 @@ impl B {
             QuotKind::Ctor => self.quot_t(
                 q,
                 self.rel(self.s0()),
-                self.pi(&[self.bv(1)], self.app(q.qc(self), &[self.bv(2), self.bv(1)])),
+                self.pi(
+                    &[self.bv(1)],
+                    self.app(q.qc(self), &[self.bv(2), self.bv(1)]),
+                ),
             ),
             QuotKind::Lift => self.lift_sig(q, self.cnst(q.eq, &[q.lv])),
             QuotKind::Ind => self.ind_sig(q, self.s0(), q.mkc(self)),
@@ -272,7 +282,12 @@ fn quot_signatures_and_environment_gates() {
         let b = B::new();
         let q = b.quot();
         b.add_eq(&q);
-        for kind in [QuotKind::Type, QuotKind::Ctor, QuotKind::Lift, QuotKind::Ind] {
+        for kind in [
+            QuotKind::Type,
+            QuotKind::Ctor,
+            QuotKind::Lift,
+            QuotKind::Ind,
+        ] {
             b.push_quot(&q, kind, b.quot_sig(&q, kind));
         }
         assert!(matches!(check_arena(&b.finish()), KernelOutcome::Accepted));
@@ -333,7 +348,10 @@ fn quot_signatures_and_environment_gates() {
         let q = b.quot();
         b.add_eq(&q);
         b.push_quot(&q, QuotKind::Lift, b.quot_sig(&q, QuotKind::Lift));
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
     // Quot.lift without Eq
     {
@@ -341,7 +359,10 @@ fn quot_signatures_and_environment_gates() {
         let q = b.quot();
         b.push_quot(&q, QuotKind::Type, b.quot_sig(&q, QuotKind::Type));
         b.push_quot(&q, QuotKind::Lift, b.quot_sig(&q, QuotKind::Lift));
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
     // Quot.ind without Quot.mk
     {
@@ -350,7 +371,10 @@ fn quot_signatures_and_environment_gates() {
         b.add_eq(&q);
         b.push_quot(&q, QuotKind::Type, b.quot_sig(&q, QuotKind::Type));
         b.push_quot(&q, QuotKind::Ind, b.quot_sig(&q, QuotKind::Ind));
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
     // Duplicate Quot.mk
     {
@@ -360,7 +384,10 @@ fn quot_signatures_and_environment_gates() {
         b.push_quot(&q, QuotKind::Type, b.quot_sig(&q, QuotKind::Type));
         b.push_quot(&q, QuotKind::Ctor, b.quot_sig(&q, QuotKind::Ctor));
         b.push_quot(&q, QuotKind::Ctor, b.quot_sig(&q, QuotKind::Ctor));
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
     // Wrong universe arity and duplicate universe param on Quot.lift
     {
@@ -374,7 +401,10 @@ fn quot_signatures_and_environment_gates() {
             ty: b.quot_sig(&q, QuotKind::Lift),
             kind: QuotKind::Lift,
         });
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
 }
 
@@ -529,7 +559,10 @@ fn inductive_block_positivity_and_mdata_boundaries() {
                 is_unsafe: false,
             }],
         );
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
 
     // 3. Recursive occurrence in constructor result index `Idx (Idx p)` must reject.
@@ -579,7 +612,10 @@ fn inductive_block_positivity_and_mdata_boundaries() {
                 is_unsafe: false,
             }],
         );
-        assert!(matches!(check_arena(&b.finish()), KernelOutcome::Rejected(_)));
+        assert!(matches!(
+            check_arena(&b.finish()),
+            KernelOutcome::Rejected(_)
+        ));
     }
 
     // 4. Constructor field in higher universe `inductive BadU : Type 0 | mk : Type 0 -> BadU` must reject.

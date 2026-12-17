@@ -68,10 +68,9 @@ fn parse_8_digits_swar(chunk: [u8; 8]) -> Option<u64> {
 fn parse_4_digits_swar(chunk: [u8; 4]) -> Option<u64> {
     const HIGH_BITS: u32 = 0x8080_8080;
     let raw = u32::from_le_bytes(chunk);
-    let invalid = (raw
-        | raw.wrapping_add(0x4646_4646)
-        | !(raw | HIGH_BITS).wrapping_sub(0x3030_3030))
-        & HIGH_BITS;
+    let invalid =
+        (raw | raw.wrapping_add(0x4646_4646) | !(raw | HIGH_BITS).wrapping_sub(0x3030_3030))
+            & HIGH_BITS;
     if invalid != 0 {
         return None;
     }
@@ -172,7 +171,9 @@ pub fn big_to_u128(b: &BigUint) -> Option<u128> {
 /// the full quotient must first check that it fits in 64 bits.
 #[inline(always)]
 pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
-    let Ok(word) = usize::try_from(s / 64) else { return 0 };
+    let Ok(word) = usize::try_from(s / 64) else {
+        return 0;
+    };
     let bit = (s % 64) as u32;
     let mut it = a.iter_u64_digits();
     let lo = it.nth(word).unwrap_or(0);
@@ -186,8 +187,7 @@ pub fn big_shr_to_u64(a: &BigUint, s: u64) -> u64 {
 
 /// Return (a >> shift) & mask without constructing the unmasked quotient.
 /// Only read the source limbs that can affect a short mask.
-#[cfg(test)]
-pub(crate) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
+pub fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigUint> {
     let n = mask.iter_u64_digits().len();
     if n > 128 || a.bits().saturating_sub(shift) <= 2 * mask.bits() {
         return None;
@@ -212,8 +212,7 @@ pub(crate) fn masked_shr(a: &BigUint, shift: u64, mask: &BigUint) -> Option<BigU
 
 /// Return `(a >> shift) & mask` for arbitrary-width masks without allocating the
 /// unmasked shifted quotient, skipping zero limbs of `mask`.
-#[cfg(test)]
-pub(crate) fn shifted_land_big(a: &BigUint, shift: u64, mask: &BigUint) -> BigUint {
+pub fn shifted_land_big(a: &BigUint, shift: u64, mask: &BigUint) -> BigUint {
     let a_bits = a.bits();
     if shift >= a_bits || mask.is_zero() {
         return BigUint::ZERO;
@@ -1663,7 +1662,7 @@ pub fn sqr_big_ref(a: &BigUint) -> BigUint {
 /// integer only until the next collection. Drop all keys before recycling
 /// handles, including when an evaluation returns to its caller.
 #[derive(Default)]
-pub(crate) struct SparseFactors(Option<Box<SparseRows>>);
+pub struct SparseFactors(Option<Box<SparseRows>>);
 
 #[derive(Default)]
 struct SparseRows {
@@ -1673,10 +1672,9 @@ struct SparseRows {
     next: usize,
 }
 
-#[cfg(test)]
 impl SparseFactors {
     #[inline]
-    pub(crate) fn invalidate(&mut self) {
+    pub fn invalidate(&mut self) {
         if let Some(cache) = self.0.as_mut() {
             for (key, _) in &mut cache.rows {
                 *key = None;
@@ -1684,6 +1682,11 @@ impl SparseFactors {
         }
     }
 
+    pub fn mul_refs(&mut self, a: &BigUint, b: &BigUint, i: u32, j: u32) -> BigUint {
+        mul_big_inner(a, b, Some((self, i, j)))
+    }
+
+    #[cfg(test)]
     pub(super) fn mul(&mut self, values: &[BigUint], i: u32, j: u32) -> BigUint {
         mul_big_inner(&values[i as usize], &values[j as usize], Some((self, i, j)))
     }
@@ -1833,7 +1836,8 @@ fn mul_big_inner(
                 *dst = d;
             }
             let x = &xbuf[..min_n];
-            let rows = cache.filter(|_| zeros >= 14 && max_n >= 256)
+            let rows = cache
+                .filter(|_| zeros >= 14 && max_n >= 256)
                 .map(|(cache, i, j)| (cache, if na <= nb { j } else { i }));
             return with_mul_scratch(|sc| mul_sparse_packed(x, long_big, &mut sc.u32_pack, rows));
         }
@@ -2236,7 +2240,11 @@ pub fn pow_big_u32_ref(a: &BigUint, e: u32) -> Option<BigUint> {
     let shifted = if total_shift == 0 {
         res
     } else {
-        if res.bits().checked_add(total_shift as u64).is_none_or(|b| b > MAX_NAT_RESULT_BITS) {
+        if res
+            .bits()
+            .checked_add(total_shift as u64)
+            .is_none_or(|b| b > MAX_NAT_RESULT_BITS)
+        {
             return None;
         }
         res << total_shift
@@ -2953,9 +2961,7 @@ impl NatVal {
             }
             return match hi.checked_mul(10).and_then(|v| v.checked_add(last as u64)) {
                 Some(v) => Some(Self::Small(v)),
-                None => Some(Self::Big(BigUint::from(
-                    (hi as u128) * 10 + (last as u128),
-                ))),
+                None => Some(Self::Big(BigUint::from((hi as u128) * 10 + (last as u128)))),
             };
         }
 
@@ -2993,8 +2999,12 @@ impl NatVal {
             }
             if !rest.is_empty() {
                 let chunk_val = parse_u64_up_to_19(rest)?;
-                limb_len =
-                    mul_u64_add_u64_in_place(&mut limbs, limb_len, POW10_U64[rest.len()], chunk_val);
+                limb_len = mul_u64_add_u64_in_place(
+                    &mut limbs,
+                    limb_len,
+                    POW10_U64[rest.len()],
+                    chunk_val,
+                );
             }
             let big = limbs_to_biguint_small::<20>(&limbs[..limb_len]);
             debug_assert!(big.to_u64().is_none());
@@ -3296,9 +3306,7 @@ impl NatVal {
     pub fn lor(&self, rhs: &Self) -> Self {
         match (self, rhs) {
             (Self::Small(a), Self::Small(b)) => Self::Small(*a | *b),
-            (Self::Small(0), Self::Big(b)) | (Self::Big(b), Self::Small(0)) => {
-                Self::Big(b.clone())
-            }
+            (Self::Small(0), Self::Big(b)) | (Self::Big(b), Self::Small(0)) => Self::Big(b.clone()),
             (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => {
                 if let Some(value) = big_to_u128(b) {
                     return Self::Big(BigUint::from(value | (*a as u128)));
@@ -3314,9 +3322,7 @@ impl NatVal {
     pub fn xor(&self, rhs: &Self) -> Self {
         match (self, rhs) {
             (Self::Small(a), Self::Small(b)) => Self::Small(*a ^ *b),
-            (Self::Small(0), Self::Big(b)) | (Self::Big(b), Self::Small(0)) => {
-                Self::Big(b.clone())
-            }
+            (Self::Small(0), Self::Big(b)) | (Self::Big(b), Self::Small(0)) => Self::Big(b.clone()),
             // Big has at least one bit at position >= 64; XOR with Small leaves all bits >= 64 intact.
             (Self::Small(a), Self::Big(b)) | (Self::Big(b), Self::Small(a)) => {
                 if let Some(value) = big_to_u128(b) {
@@ -3528,7 +3534,10 @@ mod tests {
         let a = BigUint::from_slice(&words);
         for s in [0u64, 1, 31, 32, 33, 63, 64, 65, 255, 4077, 8192] {
             let full = &a >> s;
-            assert_eq!(big_shr_to_u64(&a, s), full.iter_u64_digits().next().unwrap());
+            assert_eq!(
+                big_shr_to_u64(&a, s),
+                full.iter_u64_digits().next().unwrap()
+            );
             for n in [1, 2, 3, 7, 63, 127, 128] {
                 let mask = BigUint::from_slice(&words[1..=2 * n]);
                 assert_eq!(masked_shr(&a, s, &mask), Some(&full & &mask));
@@ -3586,7 +3595,11 @@ mod tests {
 
         // A deceptively sparse probe must not cache a partial factor.
         for (n, positions, fits) in [
-            (256, (1..255).filter(|i| i % 16 != 0).collect::<Vec<_>>(), false),
+            (
+                256,
+                (1..255).filter(|i| i % 16 != 0).collect::<Vec<_>>(),
+                false,
+            ),
             (8192, (1..512).collect(), true),
             (8192, (1..513).collect(), false),
             (65536, vec![], true),
@@ -3601,7 +3614,6 @@ mod tests {
             assert!(rows.iter().all(|r| r.1.len() <= 512));
         }
     }
-
 
     fn n(v: u64) -> NatVal {
         NatVal::Small(v)
@@ -3713,7 +3725,10 @@ mod tests {
         assert_eq!(n(0).mul(&n(u64::MAX)), n(0));
         assert_eq!(n(u64::MAX).mul(&n(0)), n(0));
         assert_eq!(n(1).mul(&n(u64::MAX)), n(u64::MAX));
-        assert_eq!(n(1u64 << 32).mul(&n((1u64 << 32) - 1)), n((1u64 << 32) * ((1u64 << 32) - 1)));
+        assert_eq!(
+            n(1u64 << 32).mul(&n((1u64 << 32) - 1)),
+            n((1u64 << 32) * ((1u64 << 32) - 1))
+        );
 
         // Exact overflow boundary: 2^32 * 2^32 = 2^64 (Big)
         let r = n(1u64 << 32).mul(&n(1u64 << 32));
@@ -4035,8 +4050,12 @@ mod tests {
         assert_eq!(p20, n(10).pow(&n(20)));
 
         // Leading zeros + 40-digit number
-        let big40 = NatVal::from_decimal_bytes(b"0001234567890123456789012345678901234567890").unwrap();
-        assert_eq!(big40.to_string(), "1234567890123456789012345678901234567890");
+        let big40 =
+            NatVal::from_decimal_bytes(b"0001234567890123456789012345678901234567890").unwrap();
+        assert_eq!(
+            big40.to_string(),
+            "1234567890123456789012345678901234567890"
+        );
     }
 
     #[test]
@@ -4048,7 +4067,10 @@ mod tests {
         assert_eq!(NatVal::from_decimal_bytes(b"12a34"), None);
         assert_eq!(NatVal::from_decimal_bytes(b"00a"), None);
         assert_eq!(NatVal::from_decimal_bytes(b"1844674407370955161a"), None);
-        assert_eq!(NatVal::from_decimal_bytes(b"1234567890123456789012345x"), None);
+        assert_eq!(
+            NatVal::from_decimal_bytes(b"1234567890123456789012345x"),
+            None
+        );
         assert_eq!(NatVal::from_decimal_bytes(b"123\n"), None);
     }
 
@@ -4106,7 +4128,13 @@ mod tests {
     #[test]
     fn test_22_shift_div_mul_identities_across_boundary() {
         // For all x and k: (x << k) >> k == x, x << k == x * 2^k, x >> k == x / 2^k
-        let xs = [n(0), n(1), n(0xABCD_1234), n(u64::MAX), n(2).pow(&n(70)).add(&n(12345))];
+        let xs = [
+            n(0),
+            n(1),
+            n(0xABCD_1234),
+            n(u64::MAX),
+            n(2).pow(&n(70)).add(&n(12345)),
+        ];
         for x in &xs {
             for k in [0u64, 1, 7, 32, 63, 64, 65, 100] {
                 let kv = n(k);
@@ -4160,7 +4188,10 @@ mod tests {
         // (> MAX_NAT_RESULT_BITS). With loop early-stop, this must return `None` in < 50ms
         // instead of computing a full 22.5M-bit FFT square!
         let start = std::time::Instant::now();
-        assert_eq!(NatVal::Small(7).checked_pow(&NatVal::Small(8_000_000)), None);
+        assert_eq!(
+            NatVal::Small(7).checked_pow(&NatVal::Small(8_000_000)),
+            None
+        );
         let elapsed = start.elapsed();
         assert!(
             elapsed < std::time::Duration::from_millis(100),

@@ -40,15 +40,69 @@ const SHA256_H0: [u32; 8] = [
 ];
 
 const SHA256_K: [u32; 64] = [
-    0x428a_2f98, 0x7137_4491, 0xb5c0_fbcf, 0xe9b5_dba5, 0x3956_c25b, 0x59f1_11f1, 0x923f_82a4,
-    0xab1c_5ed5, 0xd807_aa98, 0x1283_5b01, 0x2431_85be, 0x550c_7dc3, 0x72be_5d74, 0x80de_b1fe,
-    0x9bdc_06a7, 0xc19b_f174, 0xe49b_69c1, 0xefbe_4786, 0x0fc1_9dc6, 0x240c_a1cc, 0x2de9_2c6f,
-    0x4a74_84aa, 0x5cb0_a9dc, 0x76f9_88da, 0x983e_5152, 0xa831_c66d, 0xb003_27c8, 0xbf59_7fc7,
-    0xc6e0_0bf3, 0xd5a7_9147, 0x06ca_6351, 0x1429_2967, 0x27b7_0a85, 0x2e1b_2138, 0x4d2c_6dfc,
-    0x5338_0d13, 0x650a_7354, 0x766a_0abb, 0x81c2_c92e, 0x9272_2c85, 0xa2bf_e8a1, 0xa81a_664b,
-    0xc24b_8b70, 0xc76c_51a3, 0xd192_e819, 0xd699_0624, 0xf40e_3585, 0x106a_a070, 0x19a4_c116,
-    0x1e37_6c08, 0x2748_774c, 0x34b0_bcb5, 0x391c_0cb3, 0x4ed8_aa4a, 0x5b9c_ca4f, 0x682e_6ff3,
-    0x748f_82ee, 0x78a5_636f, 0x84c8_7814, 0x8cc7_0208, 0x90be_fffa, 0xa450_6ceb, 0xbef9_a3f7,
+    0x428a_2f98,
+    0x7137_4491,
+    0xb5c0_fbcf,
+    0xe9b5_dba5,
+    0x3956_c25b,
+    0x59f1_11f1,
+    0x923f_82a4,
+    0xab1c_5ed5,
+    0xd807_aa98,
+    0x1283_5b01,
+    0x2431_85be,
+    0x550c_7dc3,
+    0x72be_5d74,
+    0x80de_b1fe,
+    0x9bdc_06a7,
+    0xc19b_f174,
+    0xe49b_69c1,
+    0xefbe_4786,
+    0x0fc1_9dc6,
+    0x240c_a1cc,
+    0x2de9_2c6f,
+    0x4a74_84aa,
+    0x5cb0_a9dc,
+    0x76f9_88da,
+    0x983e_5152,
+    0xa831_c66d,
+    0xb003_27c8,
+    0xbf59_7fc7,
+    0xc6e0_0bf3,
+    0xd5a7_9147,
+    0x06ca_6351,
+    0x1429_2967,
+    0x27b7_0a85,
+    0x2e1b_2138,
+    0x4d2c_6dfc,
+    0x5338_0d13,
+    0x650a_7354,
+    0x766a_0abb,
+    0x81c2_c92e,
+    0x9272_2c85,
+    0xa2bf_e8a1,
+    0xa81a_664b,
+    0xc24b_8b70,
+    0xc76c_51a3,
+    0xd192_e819,
+    0xd699_0624,
+    0xf40e_3585,
+    0x106a_a070,
+    0x19a4_c116,
+    0x1e37_6c08,
+    0x2748_774c,
+    0x34b0_bcb5,
+    0x391c_0cb3,
+    0x4ed8_aa4a,
+    0x5b9c_ca4f,
+    0x682e_6ff3,
+    0x748f_82ee,
+    0x78a5_636f,
+    0x84c8_7814,
+    0x8cc7_0208,
+    0x90be_fffa,
+    0xa450_6ceb,
+    0xbef9_a3f7,
     0xc671_78f2,
 ];
 
@@ -81,7 +135,8 @@ impl Sha256 {
         let mut w = [0u32; 64];
         for (i, word) in w[..16].iter_mut().enumerate() {
             let off = i * 4;
-            *word = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+            *word =
+                u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -240,6 +295,7 @@ pub enum VerificationTaint {
     SorryAxiomsPresent,
     PermittedExtraAxioms,
     LazyProofsPartial,
+    SnapshotLoadedBase,
 }
 
 impl VerificationTaint {
@@ -251,6 +307,7 @@ impl VerificationTaint {
             Self::SorryAxiomsPresent => "sorry_axioms_present",
             Self::PermittedExtraAxioms => "permitted_extra_axioms",
             Self::LazyProofsPartial => "lazy_proofs_partial",
+            Self::SnapshotLoadedBase => "snapshot_loaded_base",
         }
     }
 
@@ -262,6 +319,7 @@ impl VerificationTaint {
             "sorry_axioms_present" => Some(Self::SorryAxiomsPresent),
             "permitted_extra_axioms" => Some(Self::PermittedExtraAxioms),
             "lazy_proofs_partial" => Some(Self::LazyProofsPartial),
+            "snapshot_loaded_base" => Some(Self::SnapshotLoadedBase),
             _ => None,
         }
     }
@@ -719,12 +777,7 @@ impl CanonicalExprHasher {
         }
     }
 
-    fn hash_expr(
-        &mut self,
-        arena: &GlobalArena,
-        eid: ExprId,
-        level_params: &[NameId],
-    ) -> [u8; 32] {
+    fn hash_expr(&mut self, arena: &GlobalArena, eid: ExprId, level_params: &[NameId]) -> [u8; 32] {
         let Some(root) = Self::strip_mdata_bounded(arena, eid) else {
             return sha256_bytes(b"FLK_EXPR_INVALID");
         };
@@ -992,8 +1045,10 @@ impl ReceiptV1 {
             })
         };
         let is_tainting_flag = |flag: &str| {
-            matches!(flag, "--allow-unsafe" | "--public-only" | "--lazy-proofs")
-                || flag_permits_extra_axiom(flag)
+            matches!(
+                flag,
+                "--allow-unsafe" | "--public-only" | "--lazy-proofs" | "--snapshot-in"
+            ) || flag_permits_extra_axiom(flag)
         };
         match self.verdict {
             Verdict::Verified => {
@@ -1006,8 +1061,7 @@ impl ReceiptV1 {
                             .to_string(),
                     );
                 }
-                if !self.sorry_declarations.is_empty()
-                    || self.axioms.iter().any(|a| a == "sorryAx")
+                if !self.sorry_declarations.is_empty() || self.axioms.iter().any(|a| a == "sorryAx")
                 {
                     return Err("verdict=verified cannot contain sorryAx".to_string());
                 }
@@ -1075,8 +1129,16 @@ impl ReceiptV1 {
                         "verdict=tainted_verified missing lazy_proofs_partial taint".to_string()
                     );
                 }
-                if (self.trust_axioms > 0
-                    || self.axioms.iter().any(|a| is_compiler_trust_axiom(a)))
+                if self.verifier.flags.iter().any(|f| f == "--snapshot-in")
+                    && !self
+                        .taint_reasons
+                        .contains(&VerificationTaint::SnapshotLoadedBase)
+                {
+                    return Err(
+                        "verdict=tainted_verified missing snapshot_loaded_base taint".to_string(),
+                    );
+                }
+                if (self.trust_axioms > 0 || self.axioms.iter().any(|a| is_compiler_trust_axiom(a)))
                     && !self
                         .taint_reasons
                         .contains(&VerificationTaint::TrustCompilerAxiomsPresent)
@@ -1093,7 +1155,7 @@ impl ReceiptV1 {
                         .contains(&VerificationTaint::SorryAxiomsPresent)
                 {
                     return Err(
-                        "verdict=tainted_verified missing sorry_axioms_present taint".to_string()
+                        "verdict=tainted_verified missing sorry_axioms_present taint".to_string(),
                     );
                 }
                 if (self.axioms.iter().any(|a| is_extra_axiom(a))
@@ -1150,7 +1212,11 @@ impl ReceiptV1 {
 
         out.push('{');
         out.push_str(nl);
-        let _ = write!(out, "{i1}\"schema_version\":{sp}{},{nl}", self.schema_version);
+        let _ = write!(
+            out,
+            "{i1}\"schema_version\":{sp}{},{nl}",
+            self.schema_version
+        );
 
         // verifier
         let _ = write!(out, "{i1}\"verifier\":{sp}{{{nl}");
@@ -1776,9 +1842,8 @@ impl<'a> JsonReceiptParser<'a> {
                 match key.as_str() {
                     "schema_version" => {
                         let v = self.parse_u64()?;
-                        schema_version = Some(
-                            u32::try_from(v).map_err(|_| "schema_version out of range")?,
-                        );
+                        schema_version =
+                            Some(u32::try_from(v).map_err(|_| "schema_version out of range")?);
                     }
                     "verifier" => verifier = Some(self.parse_verifier()?),
                     "inputs" => inputs = Some(self.parse_inputs()?),
@@ -1794,9 +1859,8 @@ impl<'a> JsonReceiptParser<'a> {
                     "sorry_declarations" => sorry_declarations = Some(self.parse_string_array()?),
                     "unsafe_skipped" => {
                         let v = self.parse_u64()?;
-                        unsafe_skipped = Some(
-                            usize::try_from(v).map_err(|_| "unsafe_skipped out of range")?,
-                        );
+                        unsafe_skipped =
+                            Some(usize::try_from(v).map_err(|_| "unsafe_skipped out of range")?);
                     }
                     "trust_axioms" => {
                         let v = self.parse_u64()?;
@@ -2051,19 +2115,24 @@ pub fn diff_receipts(base: &ReceiptV1, head: &ReceiptV1) -> ReceiptDiff {
     if base_inputs != head_inputs {
         let mut base_by_key: BTreeMap<(&str, &str), (&str, u64)> = BTreeMap::new();
         for inp in &base.inputs {
-            base_by_key.insert((inp.kind.as_str(), inp.path.as_str()), (inp.sha256.as_str(), inp.bytes));
+            base_by_key.insert(
+                (inp.kind.as_str(), inp.path.as_str()),
+                (inp.sha256.as_str(), inp.bytes),
+            );
         }
         let mut head_by_key: BTreeMap<(&str, &str), (&str, u64)> = BTreeMap::new();
         for inp in &head.inputs {
-            head_by_key.insert((inp.kind.as_str(), inp.path.as_str()), (inp.sha256.as_str(), inp.bytes));
+            head_by_key.insert(
+                (inp.kind.as_str(), inp.path.as_str()),
+                (inp.sha256.as_str(), inp.bytes),
+            );
         }
         for (&(kind, path), &(sha, bytes)) in &base_by_key {
             match head_by_key.get(&(kind, path)) {
                 None => diff.tier_b.push(format!("removed_input: {kind}:{path}")),
                 Some(&(hsha, hbytes)) if hsha != sha || hbytes != bytes => {
-                    diff.tier_b.push(format!(
-                        "changed_input: {kind}:{path} ({sha} -> {hsha})"
-                    ));
+                    diff.tier_b
+                        .push(format!("changed_input: {kind}:{path} ({sha} -> {hsha})"));
                 }
                 Some(_) => {}
             }
@@ -2294,7 +2363,10 @@ mod tests {
         let h1 = hasher.decl_type_sha256(&arena, &d1);
         let h2 = hasher.decl_type_sha256(&arena, &d2);
         let h3 = hasher.decl_type_sha256(&arena, &d3);
-        assert_eq!(h1, h2, "alpha-renamed level param, binder name, BinderInfo, and MData must hash identically");
+        assert_eq!(
+            h1, h2,
+            "alpha-renamed level param, binder name, BinderInfo, and MData must hash identically"
+        );
         assert_ne!(h1, h3, "distinct type must produce distinct hash");
     }
 
@@ -2375,7 +2447,10 @@ mod tests {
         assert!(ReceiptV1::from_json_str(&unk_ver).is_err());
 
         // Duplicate nested input key
-        let dup_inp = json.replace("\"kind\": \"kproof\"", "\"kind\": \"kproof\", \"kind\": \"kproof\"");
+        let dup_inp = json.replace(
+            "\"kind\": \"kproof\"",
+            "\"kind\": \"kproof\", \"kind\": \"kproof\"",
+        );
         assert!(ReceiptV1::from_json_str(&dup_inp).is_err());
 
         // Bad schema_version
@@ -2471,7 +2546,10 @@ mod tests {
         let let_e = arena.intern_let(n_x, prop, big, proj, true);
         let lam = arena.intern_lam(n_x, prop, app, BinderInfo::Default);
         let all = arena.intern_forall(n_x, prop, let_e, BinderInfo::Default);
-        let final_e = arena.intern_expr(ExprInput::App { fn_id: lam, arg_id: txt });
+        let final_e = arena.intern_expr(ExprInput::App {
+            fn_id: lam,
+            arg_id: txt,
+        });
         let d = Decl::Axiom {
             name: n_s,
             level_params: Box::new([]),
@@ -2486,7 +2564,12 @@ mod tests {
     #[test]
     fn validate_invariants_rejects_forged_verified_tainted_and_failure_receipts() {
         // 1. Verdict::Verified must reject compiler-trust and non-standard axioms.
-        for bad_ax in ["Lean.trustCompiler", "Lean.ofReduceBool", "Custom.Axiom", "sorryAx"] {
+        for bad_ax in [
+            "Lean.trustCompiler",
+            "Lean.ofReduceBool",
+            "Custom.Axiom",
+            "sorryAx",
+        ] {
             let mut r = sample_clean_receipt();
             r.axioms.push(bad_ax.to_string());
             let json = r.to_json_pretty();
@@ -2501,6 +2584,7 @@ mod tests {
             "--allow-unsafe",
             "--public-only",
             "--lazy-proofs",
+            "--snapshot-in",
             "--allowed-axioms=propext,Evil.ax",
         ] {
             let mut r = sample_clean_receipt();
@@ -2514,7 +2598,9 @@ mod tests {
 
         // Non-tainting flags like --allowed-axioms=propext and empty --allowed-axioms= are fine.
         let mut r_ok = sample_clean_receipt();
-        r_ok.verifier.flags.push("--allowed-axioms=propext".to_string());
+        r_ok.verifier
+            .flags
+            .push("--allowed-axioms=propext".to_string());
         assert!(r_ok.validate_invariants().is_ok());
 
         // 3. Verdict::TaintedVerified must include implied taint reasons.
@@ -2536,6 +2622,31 @@ mod tests {
             .flags
             .push("--lazy-proofs".to_string());
         assert!(r_missing_flag_taint.validate_invariants().is_err());
+
+        let mut r_missing_snap_taint = sample_clean_receipt();
+        r_missing_snap_taint.verdict = Verdict::TaintedVerified;
+        r_missing_snap_taint
+            .taint_reasons
+            .push(VerificationTaint::PublicOnlySkippedPrivate);
+        r_missing_snap_taint
+            .verifier
+            .flags
+            .push("--snapshot-in".to_string());
+        assert!(r_missing_snap_taint.validate_invariants().is_err());
+
+        r_missing_snap_taint
+            .taint_reasons
+            .push(VerificationTaint::SnapshotLoadedBase);
+        assert!(r_missing_snap_taint.validate_invariants().is_ok());
+        let snap_roundtrip =
+            ReceiptV1::from_json_str(&r_missing_snap_taint.to_json_pretty()).unwrap();
+        assert_eq!(snap_roundtrip, r_missing_snap_taint);
+        let snap_diff = diff_receipts(&sample_clean_receipt(), &snap_roundtrip);
+        assert!(snap_diff.has_regressions());
+        assert!(snap_diff
+            .tier_a
+            .iter()
+            .any(|s| s == "added_taint_reason: snapshot_loaded_base"));
 
         // 4. Failure verdicts must carry non-null failure_kind and non-empty failure_reason.
         for v in [Verdict::Rejected, Verdict::Declined, Verdict::ToolError] {
@@ -2565,7 +2676,8 @@ mod tests {
         let parsed = ReceiptV1::from_json_str(&json).expect("2+ MiB receipt must parse cleanly");
         assert_eq!(parsed.targets[1].name, big_name);
 
-        let dir = std::env::temp_dir().join(format!("flk-receipt-file-test-{}", std::process::id()));
+        let dir =
+            std::env::temp_dir().join(format!("flk-receipt-file-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 

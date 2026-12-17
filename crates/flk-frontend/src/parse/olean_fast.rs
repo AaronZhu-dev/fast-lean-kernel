@@ -7,7 +7,10 @@ use super::{
         OleanSearchPath, PropCheck, ResolveCache,
     },
 };
-use crate::{arena::intern::{DeclMeta, GlobalArena}, types::*};
+use crate::{
+    arena::intern::{DeclMeta, GlobalArena},
+    types::*,
+};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
     io::Cursor,
@@ -420,6 +423,7 @@ pub(super) struct RemapBuf {
     names: Vec<NameId>,
     levels: Vec<LevelId>,
     exprs: Vec<ExprId>,
+    expr_offset: Option<u32>,
     const_levels: Vec<LevelId>,
 }
 
@@ -429,6 +433,7 @@ impl RemapBuf {
             names: Vec::new(),
             levels: Vec::new(),
             exprs: Vec::new(),
+            expr_offset: None,
             const_levels: Vec::new(),
         }
     }
@@ -443,7 +448,10 @@ impl RemapBuf {
     }
     #[inline]
     fn expr(&self, e: ExprId) -> ExprId {
-        self.exprs[e.0 as usize]
+        match self.expr_offset {
+            Some(base) => ExprId(e.0 + base),
+            None => self.exprs[e.0 as usize],
+        }
     }
     fn remap_names(&self, list: &mut [NameId]) {
         for n in list {
@@ -516,7 +524,11 @@ impl RemapBuf {
         }
     }
 
-    fn remap_into(&mut self, dst: &mut GlobalArena, mut src: GlobalArena) -> Result<(usize, usize)> {
+    fn remap_into(
+        &mut self,
+        dst: &mut GlobalArena,
+        mut src: GlobalArena,
+    ) -> Result<(usize, usize)> {
         let start = dst.num_decls();
         if start
             .checked_add(src.num_decls())
@@ -558,81 +570,14 @@ impl RemapBuf {
         }
 
         self.exprs.clear();
-        self.exprs.reserve(src.expr_hot.len());
-        let uninterned = dst.is_uninterned_exprs();
-        for &e in &src.expr_hot {
-            let out = if uninterned {
-                match e.tag {
-                    ExprTag::BVar => dst.push_uninterned_bvar(e.a),
-                    ExprTag::Sort => dst.push_uninterned_sort(self.level(LevelId(e.a))),
-                    ExprTag::Const => {
-                        let name = self.name(NameId(e.a));
-                        match e.c {
-                            0 => dst.push_uninterned_const(name, &[]),
-                            1 => {
-                                let u = self.level(src.cold_levels[e.b as usize]);
-                                dst.push_uninterned_const(name, &[u])
-                            }
-                            _ => {
-                                let s = e.b as usize;
-                                let len = e.c as usize;
-                                let levels = &self.levels;
-                                self.const_levels.clear();
-                                self.const_levels.extend(
-                                    src.cold_levels[s..s + len]
-                                        .iter()
-                                        .map(|&u| levels[u.0 as usize]),
-                                );
-                                dst.push_uninterned_const(name, &self.const_levels)
-                            }
-                        }
-                    }
-                    ExprTag::App => {
-                        dst.push_uninterned_app(self.exprs[e.a as usize], self.exprs[e.b as usize])
-                    }
-                    ExprTag::Lam => {
-                        let b = src.cold_binders[e.c as usize];
-                        dst.push_uninterned_lam(
-                            self.name(b.name),
-                            self.exprs[e.a as usize],
-                            self.exprs[e.b as usize],
-                            b.info,
-                        )
-                    }
-                    ExprTag::ForallE => {
-                        let b = src.cold_binders[e.c as usize];
-                        dst.push_uninterned_forall(
-                            self.name(b.name),
-                            self.exprs[e.a as usize],
-                            self.exprs[e.b as usize],
-                            b.info,
-                        )
-                    }
-                    ExprTag::LetE => dst.push_uninterned_let(
-                        NameId::ANONYMOUS,
-                        self.exprs[e.a as usize],
-                        self.exprs[e.b as usize],
-                        self.exprs[e.c as usize],
-                        e.flags & expr_flags::NON_DEP_LET != 0,
-                    ),
-                    ExprTag::LitNat => {
-                        if e.c == 0 {
-                            dst.push_uninterned_nat_u64(((e.b as u64) << 32) | (e.a as u64))
-                        } else {
-                            dst.push_uninterned_nat_big(&src.cold_bignats[(e.c - 1) as usize])
-                        }
-                    }
-                    ExprTag::LitStr => dst.push_uninterned_str(&src.cold_strings[e.a as usize]),
-                    ExprTag::MData => dst.push_uninterned_mdata(self.exprs[e.a as usize]),
-                    ExprTag::Proj => dst.push_uninterned_proj(
-                        self.name(NameId(e.a)),
-                        e.b,
-                        self.exprs[e.c as usize],
-                    ),
-                    ExprTag::FVar => dst.push_uninterned_fvar(FVarId(e.a)),
-                }
-            } else {
-                match e.tag {
+        if dst.is_uninterned_exprs() {
+            let base = dst.append_uninterned_exprs_bulk(&mut src, &self.names, &self.levels)?;
+            self.expr_offset = Some(base);
+        } else {
+            self.expr_offset = None;
+            self.exprs.reserve(src.expr_hot.len());
+            for &e in &src.expr_hot {
+                let out = match e.tag {
                     ExprTag::BVar => dst.intern_bvar(e.a),
                     ExprTag::Sort => dst.intern_sort(self.level(LevelId(e.a))),
                     ExprTag::Const => {
@@ -698,21 +643,15 @@ impl RemapBuf {
                         dst.intern_proj(self.name(NameId(e.a)), e.b, self.exprs[e.c as usize])
                     }
                     ExprTag::FVar => dst.intern_fvar(FVarId(e.a)),
-                }
-            };
-            self.exprs.push(out);
+                };
+                self.exprs.push(out);
+            }
         }
 
-        // Arity and argument-use bits are invariant under interning, but the
-        // cached body head is a shard-local NameId, just like Const expression
-        // heads. Translate it at every merge, including intermediate ranges.
-        dst.decl_meta.extend(std::mem::take(&mut src.decl_meta).into_iter().map(|DeclMeta {
-            lam_arity, used_args, body_head,
-        }| DeclMeta {
-            lam_arity,
-            used_args,
-            body_head: self.name(body_head),
-        }));
+        // `DeclMeta` is zero-initialized (unused by the v2 kernel); extend in O(n) without name remap.
+        let src_meta = std::mem::take(&mut src.decl_meta);
+        dst.decl_meta
+            .resize(dst.decl_meta.len() + src_meta.len(), DeclMeta::default());
         let src_decls = std::mem::take(&mut src.decls);
         dst.decls.reserve(src_decls.len());
         for mut d in src_decls {
@@ -1427,13 +1366,15 @@ pub fn load_module_closure_parallel_with_digests(
             let len = bytes.len() as u64;
             if let Some(sink) = digest_sink.as_ref() {
                 let sha256 = crate::receipt::sha256_hex(&bytes);
-                sink.lock().expect("public digest sink").push(LoadedInputDigest {
-                    module: load_order[idx].clone(),
-                    kind: "olean",
-                    ext: "olean",
-                    bytes: len,
-                    sha256,
-                });
+                sink.lock()
+                    .expect("public digest sink")
+                    .push(LoadedInputDigest {
+                        module: load_order[idx].clone(),
+                        kind: "olean",
+                        ext: "olean",
+                        bytes: len,
+                        sha256,
+                    });
             }
             let mut local = GlobalArena::new_uninterned();
             let stats = load_olean_into_arena(&bytes, &mut local)?;
@@ -1489,7 +1430,10 @@ mod tests {
         let b0 = src.intern_bvar(0);
         let fn_ty = src.intern_forall(NameId::ANONYMOUS, prop, prop, BinderInfo::Default);
         src.push_decl(Decl::Axiom {
-            name: target, level_params: Box::new([]), ty: fn_ty, is_unsafe: false,
+            name: target,
+            level_params: Box::new([]),
+            ty: fn_ty,
+            is_unsafe: false,
         });
         let head = src.intern_const(target, &[]);
         let app = src.intern_app(head, b0);
@@ -1498,8 +1442,12 @@ mod tests {
         let identity_val = src.intern_lam(NameId::ANONYMOUS, prop, b0, BinderInfo::Default);
         for (name, val) in [(wrapper, wrapper_val), (identity, identity_val)] {
             src.push_decl(Decl::Definition {
-                name, level_params: Box::new([]), ty: fn_ty, val,
-                hints: ReducibilityHints::Regular(1), safety: DefinitionSafety::Safe,
+                name,
+                level_params: Box::new([]),
+                ty: fn_ty,
+                val,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
                 all: Box::new([name]),
             });
         }
@@ -1508,23 +1456,44 @@ mod tests {
         // name layout at each level and check against the actual destination
         // names, not the source numeric IDs or the remapper's own expectations.
         for stage in 0..3 {
-            let source_head = src.get_decl_meta(src.get_decl_id(
-                src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap()).unwrap()).body_head;
+            let src_wrapper = src.get_decl(
+                src.get_decl_id(src.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap())
+                    .unwrap(),
+            );
+            let source_target = src.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
+            let Decl::Definition { val: src_val, .. } = *src_wrapper else {
+                panic!("wrapper must be Definition");
+            };
+            let _ = src_val;
             let mut dst = GlobalArena::new();
             for i in 0..src.names.len() + 19 {
                 dst.intern_name_str(NameId::ANONYMOUS, &format!("padding_{stage}_{i}"));
             }
             RemapBuf::new().remap_into(&mut dst, src).unwrap();
             let expected = dst.lookup_name_str(NameId::ANONYMOUS, "target").unwrap();
-            assert_ne!(source_head, expected, "test must exercise NameId relocation");
-            let wrapper_id = dst.get_decl_id(dst.lookup_name_str(
-                NameId::ANONYMOUS, "wrapper").unwrap()).unwrap();
-            let meta = dst.get_decl_meta(wrapper_id);
-            assert_eq!(meta.body_head, expected);
-            assert_eq!((meta.lam_arity, meta.used_args), (1, 1));
-            let identity_id = dst.get_decl_id(dst.lookup_name_str(
-                NameId::ANONYMOUS, "identity").unwrap()).unwrap();
-            assert_eq!(dst.get_decl_meta(identity_id).body_head, NameId::ANONYMOUS);
+            assert_ne!(
+                source_target, expected,
+                "test must exercise NameId relocation"
+            );
+            let wrapper_id = dst
+                .get_decl_id(dst.lookup_name_str(NameId::ANONYMOUS, "wrapper").unwrap())
+                .unwrap();
+            let Decl::Definition { val, .. } = *dst.get_decl(wrapper_id) else {
+                panic!("wrapper must be Definition");
+            };
+            let lam = dst.get_expr(val);
+            assert_eq!(lam.tag, ExprTag::Lam);
+            let mdata = dst.get_expr(ExprId(lam.b));
+            assert_eq!(mdata.tag, ExprTag::MData);
+            let app = dst.get_expr(ExprId(mdata.a));
+            assert_eq!(app.tag, ExprTag::App);
+            let head = dst.get_expr(ExprId(app.a));
+            assert_eq!(head.tag, ExprTag::Const);
+            assert_eq!(NameId(head.a), expected);
+            let identity_id = dst
+                .get_decl_id(dst.lookup_name_str(NameId::ANONYMOUS, "identity").unwrap())
+                .unwrap();
+            assert_eq!(dst.get_decl_meta(identity_id), DeclMeta::default());
             src = dst;
         }
     }
@@ -1606,7 +1575,10 @@ mod tests {
         match rx.recv_timeout(Duration::from_secs(3)) {
             Ok(panicked) => {
                 handle.join().expect("wrapper thread joined");
-                assert!(panicked, "worker panic must propagate instead of succeeding");
+                assert!(
+                    panicked,
+                    "worker panic must propagate instead of succeeding"
+                );
             }
             Err(_) => {
                 panic!("load_and_merge_ranges deadlocked when a worker thread panicked");
