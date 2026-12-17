@@ -336,8 +336,10 @@ impl Check<'_> {
                         continue;
                     }
                     Val::Let(d, x, b) => {
-                        self.sort(d)?;
-                        self.with_depth_guard(|this| this.check(x, d))?;
+                        self.with_native_frame(|this| {
+                            this.sort(d)?;
+                            this.check(x, d)
+                        })?;
                         if peeled_first.is_none() {
                             peeled_first = Some((v, t));
                         } else {
@@ -486,8 +488,10 @@ impl Check<'_> {
                 }
                 return Ok(bm);
             }
-            self.sort(d)?;
-            self.check(x, d)?;
+            self.with_native_frame(|this| {
+                this.sort(d)?;
+                this.check(x, d)
+            })?;
             peeled_lets.push(v);
             v = b;
         }
