@@ -307,7 +307,7 @@ impl Check<'_> {
                 }
             }
         }
-        !(self.budget != u64::MAX
+        !(self.in_speculate
             && ((self.top(a) != 0
                 && self.top(b) != 0
                 && self
@@ -341,6 +341,15 @@ impl Check<'_> {
         pairs
     }
 
+    #[inline]
+    fn begin_spec_frame(&mut self) -> (u64, u64) {
+        let saved_budget = self.budget;
+        let spec_budget = self.steps.saturating_add(3072).min(saved_budget);
+        self.in_speculate = true;
+        self.budget = spec_budget;
+        (saved_budget, spec_budget)
+    }
+
     fn speculate(&mut self, a: V, b: V, congr: bool) -> R<Option<bool>> {
         if self.depth >= NATIVE_DEPTH_LIMIT {
             return Ok(None);
@@ -348,7 +357,7 @@ impl Check<'_> {
         if congr && !self.can_speculate_app(a, b) {
             return Ok(None);
         }
-        if self.budget != u64::MAX {
+        if self.in_speculate {
             if !congr {
                 return Ok(None);
             }
@@ -356,15 +365,19 @@ impl Check<'_> {
         }
         let saved_steps = self.steps;
         let saved_depth = self.depth;
-        self.budget = self.steps + 3072;
+        let (saved_budget, spec_budget) = self.begin_spec_frame();
         let res = if congr {
             self.eq_args(a, b)
         } else {
             self.eq(a, b)
         };
-        let expired = self.steps >= self.budget;
-        self.budget = u64::MAX;
+        let expired = self.steps >= spec_budget;
+        self.in_speculate = false;
+        self.budget = saved_budget;
         self.depth = saved_depth;
+        if self.steps >= saved_budget {
+            return Err(V2Error::BudgetExhausted);
+        }
         match res {
             Ok(v) if !expired => Ok(Some(v)),
             Ok(_) | Err(V2Error::BudgetExhausted) => {
@@ -372,6 +385,9 @@ impl Check<'_> {
                 // bounded slice so one failed trial cannot trip `steps >= 3072`, while
                 // repeated failed trials still escalate to `compute()` promptly.
                 self.steps = saved_steps.saturating_add(256);
+                if self.steps >= saved_budget {
+                    return Err(V2Error::BudgetExhausted);
+                }
                 Ok(None)
             }
             Err(e) => Err(e),
@@ -549,19 +565,19 @@ impl Check<'_> {
         let mut v = original;
         while self.steps < self.budget {
             if self.delta_height(v).is_none() || self.numeric(v) {
-                break;
+                return Ok(None);
             }
-            self.steps += 1;
+            self.tick_step()?;
             let next = self.delta(v)?;
             if next == v {
-                break;
+                return Ok(None);
             }
             v = next;
             if let Val::Proj(n, i, _) = self.node(v) {
                 return Ok((n == name && i == index).then_some(v));
             }
         }
-        Ok(None)
+        Err(V2Error::BudgetExhausted)
     }
 
     fn compare(&mut self, mut a: V, mut b: V) -> R<bool> {
@@ -610,7 +626,7 @@ impl Check<'_> {
                 }
                 (Val::App(f, ..), Val::App(g, ..))
                     if f == g
-                        && self.budget == u64::MAX
+                        && !self.in_speculate
                         && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
                 {
                     return self.eq_args(a, b);
@@ -638,7 +654,7 @@ impl Check<'_> {
                 _ => {}
             }
 
-            if self.budget == u64::MAX && path_len > 0 {
+            if !self.in_speculate && path_len > 0 {
                 let check_b = b != prev_b && matches!(self.node(b), Val::App(..));
                 let check_a = a != prev_a && matches!(self.node(a), Val::App(..));
                 if check_b || check_a {
@@ -669,7 +685,7 @@ impl Check<'_> {
                 path_len += 1;
             }
 
-            if !observed && self.budget == u64::MAX {
+            if !observed && !self.in_speculate && self.has_compute_budget() {
                 let candidate = |c: &Self, term: V, other: V| match c.node(term) {
                     Val::App(..) | Val::Let(..) | Val::Proj(..) => {
                         c.top(term) == 0
@@ -739,7 +755,7 @@ impl Check<'_> {
                 return Ok(true);
             }
 
-            if self.budget != u64::MAX {
+            if self.in_speculate {
                 if let Some(v) = self.matching_projection(a, b)? {
                     b = v;
                     continue;
@@ -764,7 +780,11 @@ impl Check<'_> {
                 _ => {}
             }
 
-            if !sep_tested && self.budget == u64::MAX && (ha.is_some() || hb.is_some()) {
+            if !sep_tested
+                && !self.in_speculate
+                && self.has_compute_budget()
+                && (ha.is_some() || hb.is_some())
+            {
                 let closed_pair = self.top(a) == 0 && self.top(b) == 0;
                 let local_steps = self.steps.saturating_sub(start_steps);
                 let trigger = if closed_pair {
@@ -798,7 +818,8 @@ impl Check<'_> {
             if (na || nb)
                 && !observed
                 && self.steps >= 3072
-                && self.budget == u64::MAX
+                && !self.in_speculate
+                && self.has_compute_budget()
                 && self.top(a) == 0
                 && self.top(b) == 0
             {
@@ -817,10 +838,12 @@ impl Check<'_> {
             }
 
             if na && !nb && hb.is_some() {
+                self.tick_step()?;
                 b = self.delta(b)?;
                 continue;
             }
             if nb && !na && ha.is_some() {
+                self.tick_step()?;
                 a = self.delta(a)?;
                 continue;
             }
@@ -861,6 +884,7 @@ impl Check<'_> {
                 return Ok(true);
             }
             if ha.is_some() || hb.is_some() {
+                self.tick_step()?;
                 if ha >= hb {
                     a = self.delta(a)?;
                 }
@@ -998,12 +1022,16 @@ impl Check<'_> {
     #[cold]
     fn eq_iter(&mut self, root_a: V, root_b: V) -> R<bool> {
         let saved_budget = self.budget;
+        let saved_in_speculate = self.in_speculate;
         let saved_depth = self.depth;
         let res = self.with_depth_guard(|this| this.eq_iter_inner(root_a, root_b));
         if res.is_err() {
             self.budget = saved_budget;
+            self.in_speculate = saved_in_speculate;
             self.depth = saved_depth;
         }
+        debug_assert_eq!(self.in_speculate, saved_in_speculate);
+        debug_assert_eq!(self.budget, saved_budget);
         res
     }
 
@@ -1033,9 +1061,16 @@ impl Check<'_> {
                     while let Some(frame) = stack.pop() {
                         if let EqFrame::SpecResume(spec) = frame {
                             if spec.owns_budget {
-                                self.budget = u64::MAX;
+                                self.in_speculate = false;
+                                self.budget = spec.saved_budget;
                                 self.depth = spec.saved_depth;
+                                if self.steps >= spec.saved_budget {
+                                    return Err(V2Error::BudgetExhausted);
+                                }
                                 self.steps = spec.saved_steps.saturating_add(256);
+                                if self.steps >= spec.saved_budget {
+                                    return Err(V2Error::BudgetExhausted);
+                                }
                                 resumed = Some(spec);
                                 break;
                             }
@@ -1070,7 +1105,8 @@ impl Check<'_> {
         }
         stack.push(EqFrame::Memo { key });
         if self.steps >= 3072
-            && self.budget == u64::MAX
+            && !self.in_speculate
+            && self.has_compute_budget()
             && self.top(cur_a) == 0
             && self.top(cur_b) == 0
             && matches!(
@@ -1159,7 +1195,7 @@ impl Check<'_> {
                     }
                     (Val::App(f, ..), Val::App(g, ..))
                         if f == g
-                            && self.budget == u64::MAX
+                            && !self.in_speculate
                             && matches!(self.node(f), Val::Const(k, _) if self.p.ind(k).is_some()) =>
                     {
                         let n = self.slice(a).len();
@@ -1187,12 +1223,14 @@ impl Check<'_> {
                         if pairs.is_empty() {
                             return Ok(EqDrive::Deliver(true));
                         }
-                        let owns_budget = self.budget == u64::MAX;
+                        let owns_budget = !self.in_speculate;
                         let saved_steps = self.steps;
                         let saved_depth = self.depth;
-                        if owns_budget {
-                            self.budget = self.steps.saturating_add(3072);
-                        }
+                        let (saved_budget, spec_budget) = if owns_budget {
+                            self.begin_spec_frame()
+                        } else {
+                            (self.budget, self.budget)
+                        };
                         stack.push(EqFrame::SpecResume(Box::new(SpecResume {
                             a,
                             b,
@@ -1204,6 +1242,8 @@ impl Check<'_> {
                             owns_budget,
                             saved_steps,
                             saved_depth,
+                            saved_budget,
+                            spec_budget,
                         })));
                         stack.push(EqFrame::SpecArgs { pairs });
                         return Ok(EqDrive::Deliver(true));
@@ -1214,12 +1254,12 @@ impl Check<'_> {
             }
 
             if matches!(stage, SpecStage::AfterDirectApp) {
-                if self.budget == u64::MAX {
+                if !self.in_speculate {
                     if let (Val::Proj(n, i, x), Val::Proj(m, j, y)) = (self.node(a), self.node(b)) {
                         if n == m && i == j {
                             let saved_steps = self.steps;
                             let saved_depth = self.depth;
-                            self.budget = self.steps.saturating_add(3072);
+                            let (saved_budget, spec_budget) = self.begin_spec_frame();
                             stack.push(EqFrame::SpecResume(Box::new(SpecResume {
                                 a,
                                 b,
@@ -1231,6 +1271,8 @@ impl Check<'_> {
                                 owns_budget: true,
                                 saved_steps,
                                 saved_depth,
+                                saved_budget,
+                                spec_budget,
                             })));
                             return Ok(EqDrive::Pair(x, y));
                         }
@@ -1251,7 +1293,7 @@ impl Check<'_> {
                 mut try_right,
             } = stage
             {
-                if self.budget == u64::MAX && path_len > 0 {
+                if !self.in_speculate && path_len > 0 {
                     let prev = path_buf[path_len - 1];
                     let check_b = b != prev.1 && matches!(self.node(b), Val::App(..));
                     let check_a = a != prev.0 && matches!(self.node(a), Val::App(..));
@@ -1269,7 +1311,7 @@ impl Check<'_> {
                                 }
                                 let saved_steps = self.steps;
                                 let saved_depth = self.depth;
-                                self.budget = self.steps.saturating_add(3072);
+                                let (saved_budget, spec_budget) = self.begin_spec_frame();
                                 stack.push(EqFrame::SpecResume(Box::new(SpecResume {
                                     a,
                                     b,
@@ -1284,6 +1326,8 @@ impl Check<'_> {
                                     owns_budget: true,
                                     saved_steps,
                                     saved_depth,
+                                    saved_budget,
+                                    spec_budget,
                                 })));
                                 stack.push(EqFrame::SpecArgs { pairs });
                                 return Ok(EqDrive::Deliver(true));
@@ -1301,7 +1345,7 @@ impl Check<'_> {
                                 }
                                 let saved_steps = self.steps;
                                 let saved_depth = self.depth;
-                                self.budget = self.steps.saturating_add(3072);
+                                let (saved_budget, spec_budget) = self.begin_spec_frame();
                                 stack.push(EqFrame::SpecResume(Box::new(SpecResume {
                                     a,
                                     b,
@@ -1316,6 +1360,8 @@ impl Check<'_> {
                                     owns_budget: true,
                                     saved_steps,
                                     saved_depth,
+                                    saved_budget,
+                                    spec_budget,
                                 })));
                                 stack.push(EqFrame::SpecArgs { pairs });
                                 return Ok(EqDrive::Deliver(true));
@@ -1331,7 +1377,7 @@ impl Check<'_> {
                 path_buf[path_len] = (a, b);
                 path_len += 1;
             }
-            if !observed && self.budget == u64::MAX {
+            if !observed && !self.in_speculate && self.has_compute_budget() {
                 let candidate = |c: &Self, term: V, other: V| match c.node(term) {
                     Val::App(..) | Val::Let(..) | Val::Proj(..) => {
                         c.top(term) == 0
@@ -1398,7 +1444,7 @@ impl Check<'_> {
             {
                 return Ok(EqDrive::Deliver(true));
             }
-            if self.budget != u64::MAX {
+            if self.in_speculate {
                 if let Some(v) = self.matching_projection(a, b)? {
                     b = v;
                     stage = SpecStage::Start;
@@ -1445,7 +1491,8 @@ impl Check<'_> {
             if (na || nb)
                 && !observed
                 && self.steps >= 3072
-                && self.budget == u64::MAX
+                && !self.in_speculate
+                && self.has_compute_budget()
                 && self.top(a) == 0
                 && self.top(b) == 0
             {
@@ -1464,11 +1511,13 @@ impl Check<'_> {
                 }
             }
             if na && !nb && hb.is_some() {
+                self.tick_step()?;
                 b = self.delta(b)?;
                 stage = SpecStage::Start;
                 continue;
             }
             if nb && !na && ha.is_some() {
+                self.tick_step()?;
                 a = self.delta(a)?;
                 stage = SpecStage::Start;
                 continue;
@@ -1507,6 +1556,7 @@ impl Check<'_> {
                 }
             }
             if ha.is_some() || hb.is_some() {
+                self.tick_step()?;
                 if ha >= hb {
                     a = self.delta(a)?;
                 }
@@ -1570,15 +1620,22 @@ impl Check<'_> {
                 }
                 EqFrame::SpecResume(spec) => {
                     if spec.owns_budget {
-                        let expired = self.steps >= self.budget;
-                        self.budget = u64::MAX;
+                        let expired = self.steps >= spec.spec_budget;
+                        self.in_speculate = false;
+                        self.budget = spec.saved_budget;
                         self.depth = spec.saved_depth;
+                        if self.steps >= spec.saved_budget {
+                            return Err(V2Error::BudgetExhausted);
+                        }
                         if result && !expired {
                             result = true;
                             continue;
                         }
                         if expired {
                             self.steps = spec.saved_steps.saturating_add(256);
+                            if self.steps >= spec.saved_budget {
+                                return Err(V2Error::BudgetExhausted);
+                            }
                         }
                         return Ok(EqDrive::Resume(spec));
                     }
@@ -1863,6 +1920,8 @@ struct SpecResume {
     owns_budget: bool,
     saved_steps: u64,
     saved_depth: u32,
+    saved_budget: u64,
+    spec_budget: u64,
 }
 
 enum EqDrive {
@@ -1925,10 +1984,10 @@ mod tests {
     use crate::nat::Primitives;
     use crate::source::OwnedProgram;
     use crate::types::{
-        BinderInfo, ConstructorInfo, Decl, InductiveInfo, LevelId, LevelNode, NameId, RecursorInfo,
-        RecursorRule,
+        BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, KernelOutcome, LevelId,
+        LevelNode, NameId, RecursorInfo, RecursorRule, ReducibilityHints,
     };
-    use crate::CheckPolicy;
+    use crate::{CheckPolicy, MAX_NATIVE_OS_DEPTH};
 
     fn mk_wrap_arena() -> (GlobalArena, NameId, NameId, NameId, NameId, NameId, NameId) {
         let mut a = GlobalArena::new();
@@ -2131,5 +2190,259 @@ mod tests {
             !c.same_syntax(c0, c1).unwrap(),
             "same_syntax must reject Val::Const with distinct universe arguments"
         );
+    }
+
+    fn mk_chain_arena(len: u32) -> (GlobalArena, NameId, NameId, NameId, NameId) {
+        let mut a = GlobalArena::new();
+        let l1 = a.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = a.intern_sort(l1);
+        let nx = a.intern_name_str(NameId::ANONYMOUS, "x");
+        let nt = a.intern_name_str(NameId::ANONYMOUS, "T");
+        let nc0 = a.intern_name_str(NameId::ANONYMOUS, "c0");
+        let nc1 = a.intern_name_str(NameId::ANONYMOUS, "c1");
+        let nconst = a.intern_name_str(NameId::ANONYMOUS, "const_c0");
+        let et = a.intern_const(nt, &[]);
+        let ec0 = a.intern_const(nc0, &[]);
+        let t_to_t = a.intern_forall(nx, et, et, BinderInfo::Default);
+        let const_body = a.intern_lam(nx, et, ec0, BinderInfo::Default);
+        a.push_decl(Decl::Axiom {
+            name: nt,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nc0,
+            level_params: Box::new([]),
+            ty: et,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Axiom {
+            name: nc1,
+            level_params: Box::new([]),
+            ty: et,
+            is_unsafe: false,
+        });
+        a.push_decl(Decl::Definition {
+            name: nconst,
+            level_params: Box::new([]),
+            ty: t_to_t,
+            val: const_body,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+            all: Box::new([nconst]),
+        });
+        let mut prev_name = nc0;
+        let mut prev_expr = ec0;
+        for i in 0..len {
+            let nm = a.intern_name_str(NameId::ANONYMOUS, &format!("d_{i}"));
+            a.push_decl(Decl::Definition {
+                name: nm,
+                level_params: Box::new([]),
+                ty: et,
+                val: prev_expr,
+                hints: ReducibilityHints::Regular(i + 2),
+                safety: DefinitionSafety::Safe,
+                all: Box::new([nm]),
+            });
+            prev_name = nm;
+            prev_expr = a.intern_const(nm, &[]);
+        }
+        a.finalize_readonly();
+        (a, nc0, nc1, nconst, prev_name)
+    }
+
+    #[test]
+    fn in_speculate_split_from_finite_budget_and_depth_errors() {
+        let mut a = GlobalArena::new();
+        let nfoo = a.intern_name_str(NameId::ANONYMOUS, "Foo");
+        a.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        assert!(!c.in_speculate);
+        assert_eq!(c.budget, u64::MAX);
+
+        c.budget = u64::MAX - 1;
+        assert!(!c.in_speculate);
+        assert!(matches!(
+            c.semantic_depth_exceeded().into_outcome(),
+            KernelOutcome::Declined(msg) if msg.contains("recursion depth")
+        ));
+
+        c.depth = MAX_NATIVE_OS_DEPTH;
+        let err = c.start().unwrap_err();
+        assert!(matches!(
+            err.into_outcome(),
+            KernelOutcome::Declined(msg) if msg.contains("recursion depth")
+        ));
+
+        // Only `in_speculate == true` maps depth limits to `BudgetExhausted`.
+        c.in_speculate = true;
+        assert!(matches!(
+            c.semantic_depth_exceeded(),
+            V2Error::BudgetExhausted
+        ));
+        assert!(matches!(c.start(), Err(V2Error::BudgetExhausted)));
+        c.in_speculate = false;
+        c.depth = 0;
+
+        // `begin_spec_frame` clamps via `saturating_add` without overflowing `u64::MAX`.
+        c.steps = u64::MAX - 5;
+        c.budget = u64::MAX - 1;
+        let (saved, cap) = c.begin_spec_frame();
+        assert_eq!(saved, u64::MAX - 1);
+        assert_eq!(cap, u64::MAX - 1);
+        assert!(c.in_speculate);
+        c.in_speculate = false;
+        c.budget = saved;
+
+        // `can_speculate_app` only suppresses tag-mismatched open apps when `in_speculate`.
+        c.steps = 0;
+        c.budget = u64::MAX - 1;
+        let f = c.v(Val::Const(nfoo.0, 0));
+        let loc = c.local(f);
+        let s0 = c.v(Val::Small(0));
+        let s1 = c.v(Val::Small(1));
+        let app0 = c.apps(f, &[loc, s0]);
+        let app1 = c.apps(f, &[loc, s1]);
+        assert!(c.can_speculate_app(app0, app1));
+        c.in_speculate = true;
+        assert!(!c.can_speculate_app(app0, app1));
+    }
+
+    #[test]
+    fn speculate_and_eq_iter_preserve_finite_budget_and_outer_exhaustion() {
+        let (a, nc0, nc1, nconst, nd_last) = mk_chain_arena(4000);
+        let owned = OwnedProgram::from_arena(&a, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&a);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+
+        for use_iter in [false, true] {
+            // 1. Finite budget with speculation succeeding restores exact `budget` (not `u64::MAX`).
+            let (a_small, sc0, sc1, sconst, sd_small) = mk_chain_arena(20);
+            let owned_s = OwnedProgram::from_arena(&a_small, CheckPolicy::StrictArena, 1).unwrap();
+            let view_s = owned_s.view(&a_small);
+            let prim_s = Primitives::new(&view_s);
+            let mut c = Check::new(&view_s, prim_s, &nats);
+            c.limit = view_s.decls.len() as u32;
+            c.budget = 50_000;
+            let vf = c.v(Val::Const(sconst.0, 0));
+            let vc0 = c.v(Val::Const(sc0.0, 0));
+            let vc1 = c.v(Val::Const(sc1.0, 0));
+            let vd = c.v(Val::Const(sd_small.0, 0));
+            let lhs = c.app(vf, vd);
+            let rhs_eq = c.app(vf, vc0);
+            let rhs_ne = c.app(vf, vc1);
+            let ok_eq = if use_iter {
+                c.eq_iter(lhs, rhs_eq)
+            } else {
+                c.eq(lhs, rhs_eq)
+            };
+            assert!(ok_eq.unwrap());
+            assert_eq!(c.budget, 50_000);
+            assert!(!c.in_speculate);
+
+            // Speculation returns `false` cleanly, then unfolds `const_c0` while keeping `budget`.
+            let ok_ne = if use_iter {
+                c.eq_iter(lhs, rhs_ne)
+            } else {
+                c.eq(lhs, rhs_ne)
+            };
+            assert!(ok_ne.unwrap());
+            assert_eq!(c.budget, 50_000);
+            assert!(!c.in_speculate);
+
+            // 2. Outer finite budget (`400`, > 256 and < 3072) expires inside speculation:
+            //    must propagate `BudgetExhausted` without rewinding `steps` to unfold `const_c0`.
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.budget = 400;
+            let vf = c.v(Val::Const(nconst.0, 0));
+            let vc0 = c.v(Val::Const(nc0.0, 0));
+            let vd = c.v(Val::Const(nd_last.0, 0));
+            let lhs = c.app(vf, vd);
+            let rhs = c.app(vf, vc0);
+            let res = if use_iter {
+                c.eq_iter(lhs, rhs)
+            } else {
+                c.eq(lhs, rhs)
+            };
+            assert!(matches!(res, Err(V2Error::BudgetExhausted)));
+            assert!(c.steps >= 400, "steps must not rewind below outer budget");
+            assert_eq!(c.budget, 400);
+            assert!(!c.in_speculate);
+
+            // 3. Inner `spec_budget` (3072) expires while outer finite budget (10_000) holds:
+            //    rewinds to `saved_steps + 256`, restores `budget = 10_000`, unfolds `const_c0`.
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            c.budget = 10_000;
+            let vf = c.v(Val::Const(nconst.0, 0));
+            let vc0 = c.v(Val::Const(nc0.0, 0));
+            let vd = c.v(Val::Const(nd_last.0, 0));
+            let lhs = c.app(vf, vd);
+            let rhs = c.app(vf, vc0);
+            let res = if use_iter {
+                c.eq_iter(lhs, rhs)
+            } else {
+                c.eq(lhs, rhs)
+            };
+            assert!(res.unwrap());
+            assert_eq!(c.budget, 10_000);
+            assert!(!c.in_speculate);
+            assert!(
+                c.steps < 1000,
+                "expected aborted speculation rewind, got {} steps",
+                c.steps
+            );
+
+            // 4. Cached `delta` chain still charges steps in `compare` / `eq_iter_compare`.
+            let mut c = Check::new(&view, prim.clone(), &nats);
+            c.limit = view.decls.len() as u32;
+            let vc0 = c.v(Val::Const(nc0.0, 0));
+            let vc1 = c.v(Val::Const(nc1.0, 0));
+            let vd = c.v(Val::Const(nd_last.0, 0));
+            // Populate `delta` memo via `d_last =?= c1` (leaves `equal[(d_last, c0)]` absent).
+            assert!(!c.eq(vd, vc1).unwrap());
+            c.steps = 0;
+            c.budget = 10;
+            let res = if use_iter {
+                c.eq_iter(vd, vc0)
+            } else {
+                c.eq(vd, vc0)
+            };
+            assert!(matches!(res, Err(V2Error::BudgetExhausted)));
+            assert!(!c.in_speculate);
+        }
+
+        // 5. Nested `eq_iter` entered while already speculating restores `in_speculate = true`.
+        let mut c = Check::new(&view, prim.clone(), &nats);
+        c.limit = view.decls.len() as u32;
+        c.in_speculate = true;
+        c.budget = 50;
+        let vf = c.v(Val::Const(nconst.0, 0));
+        let vc0 = c.v(Val::Const(nc0.0, 0));
+        let vd = c.v(Val::Const(nd_last.0, 0));
+        let lhs = c.app(vf, vd);
+        let rhs = c.app(vf, vc0);
+        assert!(matches!(c.eq_iter(lhs, rhs), Err(V2Error::BudgetExhausted)));
+        assert!(c.in_speculate);
+        assert_eq!(c.budget, 50);
+
+        // 6. `matching_projection` returns `BudgetExhausted` instead of `Ok(None)` on budget hit.
+        let mut c = Check::new(&view, prim, &nats);
+        c.limit = view.decls.len() as u32;
+        c.budget = 5;
+        let vc0 = c.v(Val::Const(nc0.0, 0));
+        let vd = c.v(Val::Const(nd_last.0, 0));
+        let proj = c.v(Val::Proj(nconst.0, 0, vc0));
+        assert!(matches!(
+            c.matching_projection(proj, vd),
+            Err(V2Error::BudgetExhausted)
+        ));
     }
 }

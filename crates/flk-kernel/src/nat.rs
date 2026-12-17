@@ -631,7 +631,12 @@ impl Check<'_> {
     }
 
     fn number(&mut self, x: V) -> R<Option<V>> {
+        if self.steps >= self.budget {
+            return Err(V2Error::BudgetExhausted);
+        }
         let try_compute = self.h.memo[x as usize].wh == 0
+            && !self.in_speculate
+            && self.has_compute_budget()
             && self.top(x) == 0
             && matches!(
                 self.node(x),
@@ -1025,7 +1030,12 @@ impl Check<'_> {
             if cached != 0 {
                 return Ok(Ok(cached));
             }
-            let try_compute = self.top(orig) == 0
+            if self.steps >= self.budget {
+                return Err(V2Error::BudgetExhausted);
+            }
+            let try_compute = !self.in_speculate
+                && self.has_compute_budget()
+                && self.top(orig) == 0
                 && matches!(
                     self.node(orig),
                     Val::Const(k, _)
@@ -1063,6 +1073,7 @@ impl Check<'_> {
                 self.h.memo[orig as usize].wh = v;
                 return Ok(Ok(v));
             }
+            self.tick_step()?;
             v = self.core(next)?;
             if v == anchor {
                 self.h.memo[orig as usize].wh = v;

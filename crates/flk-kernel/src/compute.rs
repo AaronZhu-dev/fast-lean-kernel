@@ -5,10 +5,11 @@
 //! - Scalar evaluation only returns concrete `Val::Small` / `Val::Big` or `Bool.true` / `Bool.false`.
 //! - Any unfamiliar, open, stuck, erased-proof, or over-budget term cleanly returns `Ok(None)`,
 //!   handing control back to the general checker with zero state pollution.
-//! - Prelude shortcuts (`ite`, `dite`, `List.length`, `List.get`, `List.get?Internal`,
-//!   `List.get!Internal`, and binary typeclass wrappers like `HAdd.hAdd`) NEVER trust names alone:
-//!   every shortcut is dynamically verified via symbolic probes against the registered definitions
+//! - Binary typeclass wrapper shortcuts (e.g., `HAdd.hAdd`) NEVER trust names alone:
+//!   every wrapper is dynamically verified via symbolic probes against the registered definitions
 //!   strictly below `self.limit`.
+//! - Custom `ite`, `dite`, `List.brecOn`, `List.length`, and `List.get*` prelude shortcuts are
+//!   intentionally absent (IND-001); those constants reduce through standard delta/iota rules.
 //! - Structural separation (`separated`) ONLY returns `true` (provably unequal) when both sides
 //!   reduce in one shared GC'd machine to distinct `Nat` literals, distinct `Bool` constructors,
 //!   or distinct constructors of a syntactically non-`Prop` inductive (`returns_type == true`).
@@ -225,17 +226,9 @@ enum Control {
 }
 
 #[derive(Clone, Copy, Debug)]
-enum IndexMode {
-    Plain,
-    Optional,
-    Inhabited(T),
-}
-
-#[derive(Clone, Copy, Debug)]
 enum Need {
     Update,
     Observe(Name),
-    Branch(bool),
     Succ,
     Left(NatOp),
     Right(NatOp, T),
@@ -245,10 +238,6 @@ enum Need {
     KLeft,
     FieldLeft(T),
     KRight(T),
-    Length(T, u32),
-    GetFin,
-    GetVal(IndexMode),
-    Index(u32, IndexMode),
 }
 
 struct Frame {
@@ -287,45 +276,15 @@ enum DisjointStatus {
     Unknown,
 }
 
-#[derive(Clone, Copy, Debug)]
-struct VerifiedEntry {
-    /// Minimum `limit` at which this shortcut is valid (strictly `>` max decl index probed).
-    min_limit: u32,
-    /// `true` iff verified against the actual definitions in this `ProgramView`.
-    ok: bool,
-}
-
-/// Per-worker cache of machine-checked prelude shortcuts & symbolic binary operators.
-/// Never trusts names alone; every shortcut is dynamically verified against the actual
-/// registered definitions strictly below `limit`.
+/// Per-worker cache of dynamically probed binary operators & `Nat`-wrapper constructor metadata.
+/// Never trusts names alone; every entry is verified against the actual registered definitions
+/// strictly below `limit`.
 #[derive(Debug, Default)]
 struct VerifiedPrims {
-    dite: Option<VerifiedEntry>,
-    ite: Option<VerifiedEntry>,
-    list_brec_on: Option<VerifiedEntry>,
-    list_length: Option<VerifiedEntry>,
-    list_get: Option<VerifiedEntry>,
-    list_get_opt: Option<VerifiedEntry>,
-    list_get_bang: Option<VerifiedEntry>,
     binary_ops: Map<E, (u32, Option<NatOp>)>,
     /// Cached `nat_wrapper_fields` metadata per constructor `Name`:
     /// `(min_limit, Some(reversed_data_field_idx) | None)`.
     nat_wrappers: Map<Name, (u32, Option<usize>)>,
-}
-
-#[derive(Clone, Copy, Debug, Default)]
-struct ActivePrims {
-    ite: Name,
-    dite: Name,
-    list_length: Name,
-    list_get: Name,
-    list_get_opt: Name,
-    list_get_bang: Name,
-    list_nil: Name,
-    list_cons: Name,
-    fin_mk: Name,
-    option_none: Name,
-    option_some: Name,
 }
 
 /// Per-worker reusable buffers for `compute()` and `separated()` so repeated scalar
@@ -342,7 +301,6 @@ pub(crate) struct ComputeScratch {
     frames: Vec<Frame>,
     extra_roots: Vec<T>,
     closed: Map<E, T>,
-    lengths: Map<T, u32>,
     val_memo: Map<V, T>,
     mask_cache: Map<E, u32>,
     prims: VerifiedPrims,
@@ -367,7 +325,6 @@ impl Default for ComputeScratch {
             frames: Vec::new(),
             extra_roots: Vec::new(),
             closed: Map::default(),
-            lengths: Map::default(),
             val_memo: Map::default(),
             mask_cache: Map::default(),
             prims: VerifiedPrims::default(),
@@ -395,7 +352,6 @@ impl ComputeScratch {
         self.frames.clear();
         self.extra_roots.clear();
         self.closed.clear();
-        self.lengths.clear();
         self.val_memo.clear();
         if self.mask_cache.len() > 4_096 {
             self.mask_cache.clear();
@@ -455,11 +411,6 @@ impl ComputeScratch {
             self.closed = Map::default();
         } else {
             self.closed.clear();
-        }
-        if self.lengths.capacity() > 16_384 {
-            self.lengths = Map::default();
-        } else {
-            self.lengths.clear();
         }
         if self.val_memo.capacity() > 16_384 {
             self.val_memo = Map::default();
@@ -706,7 +657,6 @@ struct Machine<'a> {
     naturals: &'a SharedNaturals,
     limit: u32,
     s: &'a mut ComputeScratch,
-    active: ActivePrims,
     big_bytes: usize,
     byte_target: usize,
     threshold: usize,
@@ -715,7 +665,6 @@ struct Machine<'a> {
     fuel: u64,
     short_probe: bool,
     string_canonical: bool,
-    last: Control,
     max_decl_seen: u32,
     found_binop: Option<NatOp>,
     sparse_factors: nat_fast::SparseFactors,
@@ -731,14 +680,12 @@ impl<'a> Machine<'a> {
         short_probe: bool,
     ) -> Self {
         s.prepare(limit);
-        let active = resolve_active_prims(p, prim, naturals, limit, &mut s.prims);
         Self {
             p,
             prim,
             naturals,
             limit,
             s,
-            active,
             big_bytes: 0,
             byte_target: 64 << 20,
             threshold: INITIAL_CELL_THRESHOLD,
@@ -747,7 +694,6 @@ impl<'a> Machine<'a> {
             fuel: if short_probe { 4096 } else { 2_000_000_000 },
             short_probe,
             string_canonical: false,
-            last: Control::Atom(0),
             max_decl_seen: 0,
             found_binop: None,
             sparse_factors: nat_fast::SparseFactors::default(),
@@ -769,7 +715,6 @@ impl<'a> Machine<'a> {
             naturals,
             limit,
             s,
-            active: ActivePrims::default(),
             big_bytes: 0,
             byte_target: 64 << 20,
             threshold: INITIAL_CELL_THRESHOLD,
@@ -778,7 +723,6 @@ impl<'a> Machine<'a> {
             fuel,
             short_probe: true,
             string_canonical: false,
-            last: Control::Atom(0),
             max_decl_seen: 0,
             found_binop: None,
             sparse_factors: nat_fast::SparseFactors::default(),
@@ -988,18 +932,6 @@ impl<'a> Machine<'a> {
         } else {
             None
         }
-    }
-
-    #[inline]
-    fn data(&mut self, name: Name, reversed_fields: &[T]) -> Option<T> {
-        if reversed_fields.is_empty() {
-            if name == 0 || name > ID_MASK {
-                return None;
-            }
-            return Some(DATA0_TAG | name);
-        }
-        let fields = Fields::append(&mut self.s.packed, reversed_fields)?;
-        self.alloc(Cell::Data(name, fields))
     }
 
     fn as_u64(&self, t: T) -> Option<u64> {
@@ -1409,29 +1341,6 @@ impl<'a> Machine<'a> {
                 }
                 Some(Control::Atom(val))
             }
-            Need::Branch(dependent) => {
-                let proof = if dependent {
-                    Some(self.s.args.pop()?)
-                } else {
-                    None
-                };
-                let yes = self.s.args.pop()?;
-                let no = self.s.args.pop()?;
-                let v = self.deref(val);
-                let bt = DATA0_TAG | self.prim.yes;
-                let bf = DATA0_TAG | self.prim.no;
-                let branch = if v == bt && self.prim.yes != 0 {
-                    yes
-                } else if v == bf && self.prim.no != 0 {
-                    no
-                } else {
-                    return None;
-                };
-                if let Some(p) = proof {
-                    self.s.args.push(p);
-                }
-                Some(Control::Atom(branch))
-            }
             Need::Succ => {
                 let res = self.eval_nat_op(NatOp::Add, val, NUM_TAG | 1)?;
                 Some(Control::Atom(res))
@@ -1645,84 +1554,6 @@ impl<'a> Machine<'a> {
                 }
                 let minor = self.s.args.pop()?;
                 Some(Control::Atom(minor))
-            }
-            Need::Length(first, n) => {
-                let v = self.deref(val);
-                let (h, span) = self.ctor_head(v)?;
-                let mut total = n;
-                if h == self.active.list_cons && h != 0 {
-                    if let Some(&m) = self.s.lengths.get(&v) {
-                        total = n.checked_add(m)?;
-                    } else {
-                        let head_key = if n == 0 { v } else { first };
-                        self.push_frame(Need::Length(head_key, n.checked_add(1)?));
-                        let tail = *span.slice(&self.s.packed).first()?;
-                        return Some(Control::Atom(tail));
-                    }
-                } else if h != self.active.list_nil || h == 0 {
-                    return None;
-                }
-                if n != 0 && self.s.lengths.len() < 131_072 {
-                    self.s.lengths.insert(first, total);
-                }
-                let res = self.num(u64::from(total))?;
-                Some(Control::Atom(res))
-            }
-            Need::GetFin => {
-                let (h, span) = self.ctor_head(val)?;
-                if h != self.active.fin_mk || h == 0 || span.len != 2 {
-                    return None;
-                }
-                // `Fin.mk val isLt`: field 0 (`val`) is at offset 1 in reversed order.
-                let idx_nat = span.slice(&self.s.packed)[1];
-                self.push_frame(Need::GetVal(IndexMode::Plain));
-                Some(Control::Atom(idx_nat))
-            }
-            Need::GetVal(mode) => {
-                let remaining = u32::try_from(self.as_u64(val)?).ok()?;
-                let xs = self.s.args.pop()?;
-                self.push_frame(Need::Index(remaining, mode));
-                Some(Control::Atom(xs))
-            }
-            Need::Index(remaining, mode) => {
-                let (h, span) = self.ctor_head(val)?;
-                if h == self.active.list_nil && h != 0 {
-                    match mode {
-                        IndexMode::Plain => None,
-                        IndexMode::Optional => {
-                            let none_n = self.active.option_none;
-                            if none_n == 0 || none_n > ID_MASK {
-                                return None;
-                            }
-                            Some(Control::Atom(DATA0_TAG | none_n))
-                        }
-                        IndexMode::Inhabited(inst) => {
-                            self.push_frame(Need::Project(0));
-                            Some(Control::Atom(inst))
-                        }
-                    }
-                } else if h != self.active.list_cons || h == 0 || span.len != 2 {
-                    None
-                } else if remaining == 0 {
-                    // `List.cons head tail`: field 0 (`head`) is at offset 1.
-                    let item = span.slice(&self.s.packed)[1];
-                    match mode {
-                        IndexMode::Optional => {
-                            let some_n = self.active.option_some;
-                            if some_n == 0 {
-                                return None;
-                            }
-                            let wrapped = self.data(some_n, &[item])?;
-                            Some(Control::Atom(wrapped))
-                        }
-                        IndexMode::Plain | IndexMode::Inhabited(_) => Some(Control::Atom(item)),
-                    }
-                } else {
-                    // `List.cons head tail`: field 1 (`tail`) is at offset 0.
-                    let tail = span.slice(&self.s.packed)[0];
-                    self.push_frame(Need::Index(remaining - 1, mode));
-                    Some(Control::Atom(tail))
-                }
             }
         }
     }
@@ -2518,7 +2349,6 @@ impl<'a> Machine<'a> {
                 if self.s.cells.len() > 2048 || self.big_bytes > 0 {
                     return None;
                 }
-                self.last = ctrl;
             } else if self.s.cells.len() >= self.threshold
                 || self.s.packed.len() >= self.threshold
                 || self.big_bytes >= self.byte_target
@@ -2529,9 +2359,6 @@ impl<'a> Machine<'a> {
             match ctrl {
                 Control::Atom(t) => {
                     let t = self.deref(t);
-                    if SYMBOLIC {
-                        self.last = Control::Atom(t);
-                    }
                     let kind = t & KIND;
                     if kind == NUM_TAG || kind == DATA0_TAG {
                         if self.s.args.len() != self.base {
@@ -2799,54 +2626,6 @@ impl<'a> Machine<'a> {
         let d = self.p.decls[ix as usize];
         let arity = self.s.args.len().checked_sub(self.base)?;
 
-        // Verified prelude shortcuts (strictly disabled during symbolic verification probes!).
-        if !SYMBOLIC {
-            if arity >= 5 && (name == self.active.ite || name == self.active.dite) && name != 0 {
-                let is_dite = name == self.active.dite;
-                let drop_to = self.s.args.len() - 2;
-                self.s.args.truncate(drop_to);
-                let h = self.s.args.pop()?;
-                if is_dite {
-                    let proof = self.alloc(Cell::Proj(1, h))?;
-                    self.s.args.push(proof);
-                }
-                self.push_frame(Need::Branch(is_dite));
-                self.push_frame(Need::Project(0));
-                return Some(Control::Atom(h));
-            }
-            if arity == 2 && name == self.active.list_length && name != 0 {
-                let _alpha = self.s.args.pop()?;
-                let xs = self.s.args.pop()?;
-                self.push_frame(Need::Length(0, 0));
-                return Some(Control::Atom(xs));
-            }
-            if arity >= 3 && name == self.active.list_get && name != 0 {
-                let _alpha = self.s.args.pop()?;
-                let xs = self.s.args.pop()?;
-                let idx_fin = self.s.args.pop()?;
-                self.s.args.push(xs);
-                self.push_frame(Need::GetFin);
-                return Some(Control::Atom(idx_fin));
-            }
-            if arity >= 3 && name == self.active.list_get_opt && name != 0 {
-                let _alpha = self.s.args.pop()?;
-                let xs = self.s.args.pop()?;
-                let idx = self.s.args.pop()?;
-                self.s.args.push(xs);
-                self.push_frame(Need::GetVal(IndexMode::Optional));
-                return Some(Control::Atom(idx));
-            }
-            if arity >= 4 && name == self.active.list_get_bang && name != 0 {
-                let _alpha = self.s.args.pop()?;
-                let inst = self.s.args.pop()?;
-                let xs = self.s.args.pop()?;
-                let idx = self.s.args.pop()?;
-                self.s.args.push(xs);
-                self.push_frame(Need::GetVal(IndexMode::Inhabited(inst)));
-                return Some(Control::Atom(idx));
-            }
-        }
-
         match d.kind {
             DeclKind::Def { rhs, .. } => {
                 if arity >= 2 {
@@ -2878,7 +2657,7 @@ impl<'a> Machine<'a> {
                             return Some(Control::Atom(c));
                         }
                     }
-                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
+                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {
                         if let Some(&cached) = self.s.closed.get(&rhs) {
                             return Some(Control::Atom(cached));
                         }
@@ -3051,7 +2830,7 @@ impl<'a> Machine<'a> {
             TAG_SORT | TAG_PI => Some(0),
             TAG_CONST => {
                 let name = node.a();
-                if self.is_erased_const(name) {
+                if !SYMBOLIC && self.is_erased_const(name) {
                     return Some(0);
                 }
                 if name > ID_MASK {
@@ -3060,12 +2839,12 @@ impl<'a> Machine<'a> {
                 Some(SYM_TAG | name)
             }
             _ => {
-                if node.tag() == TAG_APP && self.is_erased_src_expr(e) {
+                if !SYMBOLIC && node.tag() == TAG_APP && self.is_erased_src_expr(e) {
                     return Some(0);
                 }
                 let uses = self.p.uses[e as usize] & (BVAR_MASK | HIGH_USE);
                 if uses == 0 {
-                    if !SYMBOLIC {
+                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {
                         if let Some(&cached) = self.s.closed.get(&e) {
                             return Some(cached);
                         }
@@ -3087,7 +2866,6 @@ impl<'a> Machine<'a> {
     /// `update`, and (on non-bigint GC) `closed`.
     #[cold]
     fn gc(&mut self, ctrl: Control) -> Option<Control> {
-        self.s.lengths.clear();
         self.sparse_factors.invalidate();
         let big_gc = self.big_bytes >= self.byte_target;
         let mut old_cells = std::mem::take(&mut self.s.cells);
@@ -3136,26 +2914,17 @@ impl<'a> Machine<'a> {
         for f in &mut self.s.frames {
             f.update = gc.evacuate(f.update)?;
             match &mut f.need {
-                Need::Right(_, lhs)
-                | Need::FieldLeft(lhs)
-                | Need::KRight(lhs)
-                | Need::Length(lhs, _)
-                | Need::GetVal(IndexMode::Inhabited(lhs))
-                | Need::Index(_, IndexMode::Inhabited(lhs)) => {
+                Need::Right(_, lhs) | Need::FieldLeft(lhs) | Need::KRight(lhs) => {
                     *lhs = gc.evacuate(*lhs)?;
                 }
                 Need::Update
                 | Need::Observe(_)
-                | Need::Branch(_)
                 | Need::Succ
                 | Need::Left(_)
                 | Need::Project(_)
                 | Need::Rec(_)
                 | Need::Quot
-                | Need::KLeft
-                | Need::GetFin
-                | Need::GetVal(IndexMode::Plain | IndexMode::Optional)
-                | Need::Index(_, IndexMode::Plain | IndexMode::Optional) => {}
+                | Need::KLeft => {}
             }
         }
         if big_gc {
@@ -3415,10 +3184,6 @@ impl<'a> Machine<'a> {
     }
 }
 
-// ============================================================================
-// Machine-Checked Prelude Shortcut Verifiers (Never Trust Names Alone!)
-// ============================================================================
-
 #[inline]
 fn is_registered(p: &ProgramView<'_>, limit: u32, name: Name) -> Option<u32> {
     if name == 0 {
@@ -3426,1094 +3191,6 @@ fn is_registered(p: &ProgramView<'_>, limit: u32, name: Name) -> Option<u32> {
     }
     let &ix = p.by_name.get(name as usize)?;
     (ix < limit).then_some(ix)
-}
-
-#[inline]
-fn wk_id(opt: Option<crate::types::NameId>) -> Name {
-    opt.map_or(0, |n| n.0)
-}
-
-fn resolve_active_prims(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> ActivePrims {
-    let mut act = ActivePrims::default();
-    let wk = &p.well_known;
-
-    if ensure_verified_ite(p, prim, naturals, limit, cache) {
-        act.ite = wk_id(wk.ite);
-    }
-    if ensure_verified_dite(p, prim, naturals, limit, cache) {
-        act.dite = wk_id(wk.dite);
-    }
-
-    let list_nil = prim.list_nil;
-    let list_cons = prim.list_cons;
-    let valid_list_ctors = (|| -> Option<()> {
-        let nil_ix = is_registered(p, limit, list_nil)?;
-        let cons_ix = is_registered(p, limit, list_cons)?;
-        let DeclKind::Ctor(nci) = p.decls[nil_ix as usize].kind else {
-            return None;
-        };
-        let DeclKind::Ctor(cci) = p.decls[cons_ix as usize].kind else {
-            return None;
-        };
-        let nc = p.ctors[nci as usize];
-        let cc = p.ctors[cci as usize];
-        if nc.induct != cc.induct
-            || nc.params != 1
-            || nc.fields != 0
-            || cc.params != 1
-            || cc.fields != 2
-        {
-            return None;
-        }
-        Some(())
-    })()
-    .is_some();
-
-    if valid_list_ctors && ensure_verified_list_brec_on(p, prim, naturals, limit, cache) {
-        act.list_nil = list_nil;
-        act.list_cons = list_cons;
-        if ensure_verified_list_length(p, prim, naturals, limit, cache) {
-            act.list_length = wk_id(wk.list_length);
-        }
-        let fin_mk = wk_id(wk.fin_mk);
-        if is_registered(p, limit, fin_mk).is_some()
-            && p.ctor(fin_mk)
-                .is_some_and(|c| c.params == 1 && c.fields == 2)
-            && ensure_verified_list_get(p, prim, naturals, limit, cache, fin_mk)
-        {
-            act.list_get = wk_id(wk.list_get);
-            act.fin_mk = fin_mk;
-        }
-        let opt_none = wk_id(wk.option_none);
-        let opt_some = wk_id(wk.option_some);
-        if is_registered(p, limit, opt_none).is_some()
-            && is_registered(p, limit, opt_some).is_some()
-            && p.ctor(opt_none)
-                .is_some_and(|c| c.params == 1 && c.fields == 0)
-            && p.ctor(opt_some)
-                .is_some_and(|c| c.params == 1 && c.fields == 1)
-            && ensure_verified_list_get_opt(p, prim, naturals, limit, cache, opt_none, opt_some)
-        {
-            act.list_get_opt = wk_id(wk.list_get_opt_internal);
-            act.option_none = opt_none;
-            act.option_some = opt_some;
-        }
-        if ensure_verified_list_get_bang(p, prim, naturals, limit, cache) {
-            act.list_get_bang = wk_id(wk.list_get_bang_internal);
-        }
-    }
-    act
-}
-
-fn check_single_ctor_decidable(p: &ProgramView<'_>, limit: u32) -> Option<(Name, u32)> {
-    let dec_n = wk_id(p.well_known.decidable);
-    let dec_ix = is_registered(p, limit, dec_n)?;
-    let DeclKind::Ind(ii) = p.decls[dec_ix as usize].kind else {
-        return None;
-    };
-    let ind = &p.inds[ii as usize];
-    if ind.params != 1 || ind.indices != 0 || ind.ctors.len() != 1 {
-        return None;
-    }
-    let ctor_n = ind.ctors[0];
-    let ctor_ix = is_registered(p, limit, ctor_n)?;
-    let ctor = p.ctor(ctor_n)?;
-    if ctor.params != 1 || ctor.fields != 2 {
-        return None;
-    }
-    Some((ctor_n, dec_ix.max(ctor_ix)))
-}
-
-#[cold]
-fn ensure_verified_dite(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> bool {
-    if let Some(v) = cache.dite {
-        return v.ok && limit >= v.min_limit;
-    }
-    let dite_n = wk_id(p.well_known.dite);
-    let Some(dite_ix) = is_registered(p, limit, dite_n) else {
-        return false;
-    };
-    if !matches!(p.decls[dite_ix as usize].kind, DeclKind::Def { .. }) {
-        cache.dite = Some(VerifiedEntry {
-            min_limit: dite_ix + 1,
-            ok: false,
-        });
-        return false;
-    }
-    if is_registered(p, limit, prim.yes).is_none() || is_registered(p, limit, prim.no).is_none() {
-        return false;
-    }
-    let Some((dec_ctor, dec_max)) = check_single_ctor_decidable(p, limit) else {
-        cache.dite = Some(VerifiedEntry {
-            min_limit: dite_ix + 1,
-            ok: false,
-        });
-        return false;
-    };
-    let (ok, max_d) = verify_branch_def(p, prim, naturals, limit, dite_n, dec_ctor, true);
-    let min_limit = max_d.max(dec_max).max(dite_ix).saturating_add(1);
-    cache.dite = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-#[cold]
-fn ensure_verified_ite(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> bool {
-    if let Some(v) = cache.ite {
-        return v.ok && limit >= v.min_limit;
-    }
-    let ite_n = wk_id(p.well_known.ite);
-    let Some(ite_ix) = is_registered(p, limit, ite_n) else {
-        return false;
-    };
-    if !matches!(p.decls[ite_ix as usize].kind, DeclKind::Def { .. }) {
-        cache.ite = Some(VerifiedEntry {
-            min_limit: ite_ix + 1,
-            ok: false,
-        });
-        return false;
-    }
-    if is_registered(p, limit, prim.yes).is_none() || is_registered(p, limit, prim.no).is_none() {
-        return false;
-    }
-    let Some((dec_ctor, dec_max)) = check_single_ctor_decidable(p, limit) else {
-        cache.ite = Some(VerifiedEntry {
-            min_limit: ite_ix + 1,
-            ok: false,
-        });
-        return false;
-    };
-    let (ok, max_d) = verify_branch_def(p, prim, naturals, limit, ite_n, dec_ctor, false);
-    let min_limit = max_d.max(dec_max).max(ite_ix).saturating_add(1);
-    cache.ite = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-fn verify_branch_def(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    fn_name: Name,
-    dec_ctor: Name,
-    dependent: bool,
-) -> (bool, u32) {
-    if fn_name > ID_MASK || prim.yes > ID_MASK || prim.no > ID_MASK {
-        return (false, 0);
-    }
-    let fn_sym = SYM_TAG | fn_name;
-    let bt_val = DATA0_TAG | prim.yes;
-    let bf_val = DATA0_TAG | prim.no;
-    let mut max_seen = 0u32;
-
-    for (b_val, expected_branch) in [(bt_val, 1u32), (bf_val, 2u32)] {
-        let mut s = ComputeScratch::default();
-        let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
-        // Reserve 5 opaque distinct cells: 1=t, 2=e, 3=proof, 4=c, 5=alpha.
-        for _ in 0..5 {
-            m.s.cells.push(Cell::Empty);
-        }
-        // `Decidable.intro` fields in reversed stack order: `[field1=proof(3), field0=b_val]`.
-        let Some(dec_val) = m.data(dec_ctor, &[3, b_val]) else {
-            return (false, 0);
-        };
-        // Args in stack order (last arg pushed first): `[e=2, t=1, h=dec_val, c=4, alpha=5]`.
-        m.s.args.extend([2, 1, dec_val, 4, 5]);
-        m.drive::<true>(Control::Atom(fn_sym));
-        max_seen = max_seen.max(m.max_decl_seen);
-        let matches_expected = if dependent {
-            if matches!(m.last, Control::Atom(x) if x == expected_branch)
-                && m.s.frames.is_empty()
-                && m.s.args.len() == 1
-            {
-                let proof_arg = m.deref(m.s.args[0]);
-                if proof_arg == 3 {
-                    true
-                } else if proof_arg == 0 {
-                    verify_dite_proof_proj_ast(p, limit, fn_name, dec_ctor, &mut max_seen)
-                } else {
-                    m.s.args.clear();
-                    m.base = 0;
-                    m.update = 0;
-                    m.drive::<true>(Control::Atom(proof_arg));
-                    max_seen = max_seen.max(m.max_decl_seen);
-                    matches!(m.last, Control::Atom(3))
-                        && m.s.frames.is_empty()
-                        && m.s.args.is_empty()
-                }
-            } else {
-                false
-            }
-        } else {
-            matches!(m.last, Control::Atom(x) if x == expected_branch)
-                && m.s.frames.is_empty()
-                && m.s.args.is_empty()
-        };
-        if !matches_expected {
-            return (false, max_seen);
-        }
-    }
-    (true, max_seen)
-}
-
-fn verify_dite_proof_proj_ast(
-    p: &ProgramView<'_>,
-    limit: u32,
-    dite_name: Name,
-    dec_ctor: Name,
-    max_seen: &mut u32,
-) -> bool {
-    let Some(dec_ind) = p.ctor(dec_ctor).map(|c| c.induct) else {
-        return false;
-    };
-    let Some(dite_ix) = is_registered(p, limit, dite_name) else {
-        return false;
-    };
-    let DeclKind::Def { rhs, .. } = p.decls[dite_ix as usize].kind else {
-        return false;
-    };
-    let mut body = rhs;
-    for _ in 0..5 {
-        let node = p.expr(body);
-        if node.tag() != TAG_LAM {
-            return false;
-        }
-        body = node.b();
-    }
-    let app_h = p.expr(body);
-    if app_h.tag() != TAG_APP {
-        return false;
-    }
-    let proof_e = app_h.b();
-    let ph = p.expr(proof_e);
-    if ph.tag() == TAG_PROJ {
-        let (pn, pidx) = p.projs[ph.a() as usize];
-        let inner = p.expr(ph.b());
-        return pn == dec_ind && pidx == 1 && inner.tag() == TAG_BVAR && inner.b() == 2;
-    }
-    if ph.tag() != TAG_APP {
-        return false;
-    }
-    let last_arg = p.expr(ph.b());
-    if last_arg.tag() != TAG_BVAR || last_arg.b() != 2 {
-        return false;
-    }
-    let mut fn_e = ph.a();
-    let mut n_args = 1usize;
-    while p.expr(fn_e).tag() == TAG_APP {
-        fn_e = p.expr(fn_e).a();
-        n_args += 1;
-    }
-    let ch = p.expr(fn_e);
-    if ch.tag() != TAG_CONST {
-        return false;
-    }
-    let Some(thm_ix) = is_registered(p, limit, ch.a()) else {
-        return false;
-    };
-    *max_seen = (*max_seen).max(thm_ix);
-    let thm_val = match p.decls[thm_ix as usize].kind {
-        DeclKind::Thm(v) | DeclKind::Def { rhs: v, .. } => v,
-        DeclKind::Axiom
-        | DeclKind::Opaque(_)
-        | DeclKind::Quot(_)
-        | DeclKind::Ind(_)
-        | DeclKind::Ctor(_)
-        | DeclKind::Rec(_) => return false,
-    };
-    let mut tbody = thm_val;
-    for _ in 0..n_args {
-        let lh = p.expr(tbody);
-        if lh.tag() != TAG_LAM {
-            return false;
-        }
-        tbody = lh.b();
-    }
-    let proj_h = p.expr(tbody);
-    if proj_h.tag() != TAG_PROJ {
-        return false;
-    }
-    let (pn, pidx) = p.projs[proj_h.a() as usize];
-    let inner = p.expr(proj_h.b());
-    pn == dec_ind && pidx == 1 && inner.tag() == TAG_BVAR && inner.b() == 0
-}
-
-fn unwrap_src_apps(p: &ProgramView<'_>, mut e: E) -> (E, Vec<E>) {
-    let mut sp = Vec::new();
-    while p.expr(e).tag() == TAG_APP {
-        let node = p.expr(e);
-        sp.push(node.b());
-        e = node.a();
-    }
-    sp.reverse();
-    (e, sp)
-}
-
-#[inline]
-fn src_is_bvar(p: &ProgramView<'_>, e: E, idx: u32) -> bool {
-    let node = p.expr(e);
-    node.tag() == TAG_BVAR && node.b() == idx
-}
-
-#[cold]
-fn ensure_verified_list_brec_on(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> bool {
-    if let Some(v) = cache.list_brec_on {
-        return v.ok && limit >= v.min_limit;
-    }
-    let wk = &p.well_known;
-    let brec_n = wk_id(wk.list_brec_on);
-    let rec_n = wk_id(wk.list_rec);
-    let nil_n = prim.list_nil;
-    let cons_n = prim.list_cons;
-    let pprod_mk_n = wk_id(wk.pprod_mk);
-    let punit_u_n = wk_id(wk.punit_unit);
-    let (Some(brec_ix), Some(rec_ix), Some(pprod_ix), Some(punit_ix)) = (
-        is_registered(p, limit, brec_n),
-        is_registered(p, limit, rec_n),
-        is_registered(p, limit, pprod_mk_n),
-        is_registered(p, limit, punit_u_n),
-    ) else {
-        return false;
-    };
-    let mut max_d = brec_ix.max(rec_ix).max(pprod_ix).max(punit_ix);
-    let ok = (|| -> Option<bool> {
-        let DeclKind::Def { rhs: brec_val, .. } = p.decls[brec_ix as usize].kind else {
-            return Some(false);
-        };
-        let DeclKind::Rec(ri) = p.decls[rec_ix as usize].kind else {
-            return Some(false);
-        };
-        let rec = &p.recs[ri as usize];
-        if rec.k
-            || rec.params != 1
-            || rec.motives != 1
-            || rec.minors != 2
-            || rec.indices != 0
-            || rec.rules.len() != 2
-        {
-            return Some(false);
-        }
-        let pprod_ctor = p.ctor(pprod_mk_n)?;
-        if pprod_ctor.params != 2 || pprod_ctor.fields != 2 {
-            return Some(false);
-        }
-        let punit_ctor = p.ctor(punit_u_n)?;
-        if punit_ctor.params != 0 || punit_ctor.fields != 0 {
-            return Some(false);
-        }
-
-        // Peel 4 leading lambdas `(α=#3, motive=#2, t=#1, F=#0)` of `List.brecOn`.
-        let mut body = brec_val;
-        for _ in 0..4 {
-            let h = p.expr(body);
-            if h.tag() != TAG_LAM {
-                return Some(false);
-            }
-            body = h.b();
-        }
-        let ph = p.expr(body);
-        if ph.tag() != TAG_PROJ {
-            return Some(false);
-        }
-        let (pn, pidx) = p.projs[ph.a() as usize];
-        if pidx != 0 || pn != pprod_ctor.induct {
-            return Some(false);
-        }
-        let (mut cur, mut spine) = unwrap_src_apps(p, ph.b());
-        let mut head = p.expr(cur);
-        if head.tag() == TAG_CONST && head.a() != rec_n && spine.len() == 4 {
-            if !src_is_bvar(p, spine[0], 3)
-                || !src_is_bvar(p, spine[1], 2)
-                || !src_is_bvar(p, spine[2], 1)
-                || !src_is_bvar(p, spine[3], 0)
-            {
-                return Some(false);
-            }
-            let go_ix = is_registered(p, limit, head.a())?;
-            max_d = max_d.max(go_ix);
-            let DeclKind::Def { rhs: go_val, .. } = p.decls[go_ix as usize].kind else {
-                return Some(false);
-            };
-            let mut go_body = go_val;
-            for _ in 0..4 {
-                let h = p.expr(go_body);
-                if h.tag() != TAG_LAM {
-                    return Some(false);
-                }
-                go_body = h.b();
-            }
-            let (nc, ns) = unwrap_src_apps(p, go_body);
-            cur = nc;
-            spine = ns;
-            head = p.expr(cur);
-        }
-        if head.tag() != TAG_CONST || head.a() != rec_n || spine.len() != 5 {
-            return Some(false);
-        }
-        if !src_is_bvar(p, spine[0], 3) || !src_is_bvar(p, spine[4], 1) {
-            return Some(false);
-        }
-        if brec_n > ID_MASK {
-            return Some(false);
-        }
-        let brec_sym = SYM_TAG | brec_n;
-
-        // Probe 1: `List.brecOn α m (List.nil α) F` -> `F (List.nil α) PUnit.unit`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
-            for _ in 0..3 {
-                m.s.cells.push(Cell::Empty); // 1=F, 2=m, 3=alpha
-            }
-            let nil_val = m.data(nil_n, &[])?;
-            m.s.args.extend([1, nil_val, 2, 3]);
-            m.drive::<true>(Control::Atom(brec_sym));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
-            {
-                return Some(false);
-            }
-            let below_arg = m.deref(m.s.args[0]);
-            let nil_arg = m.deref(m.s.args[1]);
-            m.s.args.clear();
-            m.base = 0;
-            m.update = 0;
-            m.drive::<true>(Control::Atom(nil_arg));
-            max_d = max_d.max(m.max_decl_seen);
-            let Control::Atom(nil_forced) = m.last else {
-                return Some(false);
-            };
-            if m.ctor_head(nil_forced).map(|(n, _)| n) != Some(nil_n) {
-                return Some(false);
-            }
-            m.s.args.clear();
-            m.base = 0;
-            m.update = 0;
-            m.drive::<true>(Control::Atom(below_arg));
-            max_d = max_d.max(m.max_decl_seen);
-            let Control::Atom(unit_forced) = m.last else {
-                return Some(false);
-            };
-            if m.ctor_head(unit_forced).map(|(n, _)| n) != Some(punit_u_n) {
-                return Some(false);
-            }
-        }
-
-        // Probe 2: `minor_cons` (`spine[3]`) on `(h=5, tl=6, ih=7)`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
-            for _ in 0..7 {
-                m.s.cells.push(Cell::Empty); // 1=F, 2=m, 3=alpha, 4=t, 5=h, 6=tl, 7=ih
-            }
-            let mut env_c = 0u32;
-            for v in [3u32, 2, 4, 1] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            m.push_frame(Need::Project(0));
-            m.s.args.extend([7, 6, 5]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(1)) || !m.s.frames.is_empty() || m.s.args.len() != 2
-            {
-                return Some(false);
-            }
-            let below_arg = m.deref(m.s.args[0]);
-            let cons_arg = m.deref(m.s.args[1]);
-            m.s.args.clear();
-            m.drive::<true>(Control::Atom(cons_arg));
-            let Control::Atom(cons_val) = m.last else {
-                return Some(false);
-            };
-            let (cn, cspan) = m.ctor_head(cons_val)?;
-            let slice = cspan.slice(&m.s.packed);
-            if cn != cons_n || slice.len() != 2 || m.deref(slice[0]) != 6 || m.deref(slice[1]) != 5
-            {
-                return Some(false);
-            }
-            if below_arg != 7 {
-                m.s.args.clear();
-                m.push_frame(Need::Project(0));
-                m.drive::<true>(Control::Atom(below_arg));
-                if !matches!(m.last, Control::Atom(7))
-                    || m.s.frames.len() != 1
-                    || !matches!(m.s.frames[0].need, Need::Project(0))
-                {
-                    return Some(false);
-                }
-            }
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-
-    let min_limit = max_d.saturating_add(1);
-    cache.list_brec_on = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-#[cold]
-fn ensure_verified_list_length(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> bool {
-    if let Some(v) = cache.list_length {
-        return v.ok && limit >= v.min_limit;
-    }
-    let wk = &p.well_known;
-    let len_n = wk_id(wk.list_length);
-    let brec_n = wk_id(wk.list_brec_on);
-    let nil_n = prim.list_nil;
-    let cons_n = prim.list_cons;
-    let pprod_mk_n = wk_id(wk.pprod_mk);
-    let punit_u_n = wk_id(wk.punit_unit);
-    let Some(len_ix) = is_registered(p, limit, len_n) else {
-        return false;
-    };
-    let mut max_d = len_ix;
-    let ok = (|| -> Option<bool> {
-        let DeclKind::Def { rhs, .. } = p.decls[len_ix as usize].kind else {
-            return Some(false);
-        };
-        let mut body = rhs;
-        for _ in 0..2 {
-            let h = p.expr(body);
-            if h.tag() != TAG_LAM {
-                return Some(false);
-            }
-            body = h.b();
-        }
-        let (cur, spine) = unwrap_src_apps(p, body);
-        let head = p.expr(cur);
-        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 4 {
-            return Some(false);
-        }
-        if !src_is_bvar(p, spine[0], 1) || !src_is_bvar(p, spine[2], 0) {
-            return Some(false);
-        }
-        let u = p.uses[spine[3] as usize];
-        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 1)) != 0 {
-            return Some(false);
-        }
-
-        // Probe 1: `step` on `(nil, PUnit.unit)` -> `0`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 128);
-            m.s.cells.push(Cell::Empty); // 1=alpha
-            m.s.cells.push(Cell::Empty); // 2=dummy_xs
-            let mut env_c = 0u32;
-            env_c = m.alloc(Cell::Slot(1, env_c))?;
-            env_c = m.alloc(Cell::Slot(2, env_c))?;
-            let nil_val = m.data(nil_n, &[])?;
-            let unit_val = m.data(punit_u_n, &[])?;
-            m.s.args.extend([unit_val, nil_val]);
-            let res = m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if res.and_then(|v| m.as_u64(v)) != Some(0) {
-                return Some(false);
-            }
-        }
-
-        // Probe 2: `step` on `(cons h tl, PProd.mk ih rest)` -> `Nat.succ ih` or `Nat.add ih 1` / `1 + ih`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..6 {
-                m.s.cells.push(Cell::Empty); // 1=alpha, 2=dummy, 3=h, 4=tl, 5=ih, 6=rest
-            }
-            let mut env_c = 0u32;
-            env_c = m.alloc(Cell::Slot(1, env_c))?;
-            env_c = m.alloc(Cell::Slot(2, env_c))?;
-            let cons_val = m.data(cons_n, &[4, 3])?;
-            let below_val = m.data(pprod_mk_n, &[6, 5])?;
-            m.s.args.extend([below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !m.s.frames.is_empty() || m.base != 0 || m.update != 0 {
-                return Some(false);
-            }
-            let head_name = match m.last {
-                Control::Atom(t) if (t & KIND) == SYM_TAG => t & ID_MASK,
-                Control::Atom(_) | Control::Code(..) => return Some(false),
-            };
-            let is_ih_cell = |m: &mut Machine<'_>, cell: T| -> bool {
-                m.s.frames.clear();
-                m.s.args.clear();
-                m.base = 0;
-                m.update = 0;
-                m.drive::<true>(Control::Atom(cell));
-                matches!(m.last, Control::Atom(5)) && m.s.frames.is_empty() && m.s.args.is_empty()
-            };
-            let is_one_cell = |m: &mut Machine<'_>, cell: T| -> bool {
-                m.s.frames.clear();
-                m.s.args.clear();
-                m.base = 0;
-                m.update = 0;
-                m.drive::<true>(Control::Atom(cell))
-                    .and_then(|v| m.as_u64(v))
-                    == Some(1)
-            };
-            let step_ok = if head_name == prim.succ && prim.succ != 0 && m.s.args.len() == 1 {
-                let a0 = m.s.args[0];
-                let ok_ih = is_ih_cell(&mut m, a0);
-                max_d = max_d.max(m.max_decl_seen);
-                ok_ih
-            } else if prim.nat_op(head_name) == Some(NatOp::Add) && m.s.args.len() == 2 {
-                let a0 = m.s.args[1]; // lhs
-                let a1 = m.s.args[0]; // rhs
-                let ok1 = is_ih_cell(&mut m, a0) && is_one_cell(&mut m, a1);
-                let ok2 = !ok1 && is_one_cell(&mut m, a0) && is_ih_cell(&mut m, a1);
-                max_d = max_d.max(m.max_decl_seen);
-                ok1 || ok2
-            } else {
-                false
-            };
-            if !step_ok {
-                return Some(false);
-            }
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-
-    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
-    let min_limit = max_d.saturating_add(1).max(brec_min);
-    cache.list_length = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-#[cold]
-fn ensure_verified_list_get(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-    fin_n: Name,
-) -> bool {
-    if let Some(v) = cache.list_get {
-        return v.ok && limit >= v.min_limit;
-    }
-    let wk = &p.well_known;
-    let get_n = wk_id(wk.list_get);
-    let brec_n = wk_id(wk.list_brec_on);
-    let cons_n = prim.list_cons;
-    let pprod_mk_n = wk_id(wk.pprod_mk);
-    let succ_n = prim.succ;
-    let Some(get_ix) = is_registered(p, limit, get_n) else {
-        return false;
-    };
-    if succ_n == 0 {
-        return false;
-    }
-    let mut max_d = get_ix;
-    let ok = (|| -> Option<bool> {
-        let DeclKind::Def { rhs, .. } = p.decls[get_ix as usize].kind else {
-            return Some(false);
-        };
-        let mut body = rhs;
-        for _ in 0..3 {
-            let h = p.expr(body);
-            if h.tag() != TAG_LAM {
-                return Some(false);
-            }
-            body = h.b();
-        }
-        let (cur, spine) = unwrap_src_apps(p, body);
-        let head = p.expr(cur);
-        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
-            return Some(false);
-        }
-        if !src_is_bvar(p, spine[0], 2)
-            || !src_is_bvar(p, spine[2], 1)
-            || !src_is_bvar(p, spine[4], 0)
-        {
-            return Some(false);
-        }
-        let u = p.uses[spine[3] as usize];
-        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 2)) != 0 {
-            return Some(false);
-        }
-
-        // Probe 1: `(cons h tl, PProd.mk ih rest, Fin.mk 0 p)` -> `h`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..8 {
-                m.s.cells.push(Cell::Empty); // 1=alpha, 2=d1, 3=d0, 4=h, 5=tl, 6=ih, 7=rest, 8=p
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[5, 4])?;
-            let below_val = m.data(pprod_mk_n, &[7, 6])?;
-            let fin0 = m.data(fin_n, &[8, NUM_TAG])?;
-            m.s.args.extend([fin0, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(4)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
-            {
-                return Some(false);
-            }
-        }
-
-        // Probe 2: `(cons h tl, PProd.mk ih rest, Fin.mk (Nat.succ k) p)` -> `ih (Fin.mk k _)`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..9 {
-                m.s.cells.push(Cell::Empty); // 1..8 + 9=k
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[5, 4])?;
-            let below_val = m.data(pprod_mk_n, &[7, 6])?;
-            let succ_k = m.data(succ_n, &[9])?;
-            let fin_sk = m.data(fin_n, &[8, succ_k])?;
-            m.s.args.extend([fin_sk, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(6)) || !m.s.frames.is_empty() || m.s.args.len() != 1
-            {
-                return Some(false);
-            }
-            let next_fin = m.s.args[0];
-            m.s.args.clear();
-            m.base = 0;
-            m.update = 0;
-            m.push_frame(Need::Project(0));
-            m.drive::<true>(Control::Atom(next_fin));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(9)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
-            {
-                return Some(false);
-            }
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-
-    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
-    let min_limit = max_d.saturating_add(1).max(brec_min);
-    cache.list_get = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-#[cold]
-fn ensure_verified_list_get_opt(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-    none_n: Name,
-    some_n: Name,
-) -> bool {
-    if let Some(v) = cache.list_get_opt {
-        return v.ok && limit >= v.min_limit;
-    }
-    let wk = &p.well_known;
-    let opt_n = wk_id(wk.list_get_opt_internal);
-    let brec_n = wk_id(wk.list_brec_on);
-    let nil_n = prim.list_nil;
-    let cons_n = prim.list_cons;
-    let pprod_mk_n = wk_id(wk.pprod_mk);
-    let punit_u_n = wk_id(wk.punit_unit);
-    let succ_n = prim.succ;
-    let Some(opt_ix) = is_registered(p, limit, opt_n) else {
-        return false;
-    };
-    if succ_n == 0 {
-        return false;
-    }
-    let mut max_d = opt_ix;
-    let ok = (|| -> Option<bool> {
-        let DeclKind::Def { rhs, .. } = p.decls[opt_ix as usize].kind else {
-            return Some(false);
-        };
-        let mut body = rhs;
-        for _ in 0..3 {
-            let h = p.expr(body);
-            if h.tag() != TAG_LAM {
-                return Some(false);
-            }
-            body = h.b();
-        }
-        let (cur, spine) = unwrap_src_apps(p, body);
-        let head = p.expr(cur);
-        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
-            return Some(false);
-        }
-        if !src_is_bvar(p, spine[0], 2)
-            || !src_is_bvar(p, spine[2], 1)
-            || !src_is_bvar(p, spine[4], 0)
-        {
-            return Some(false);
-        }
-        let u = p.uses[spine[3] as usize];
-        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !(1u16 << 2)) != 0 {
-            return Some(false);
-        }
-
-        // Probe 1: `(nil, PUnit.unit, 0/succ k)` -> `Option.none`.
-        for idx_is_succ in [false, true] {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..4 {
-                m.s.cells.push(Cell::Empty); // 1=alpha, 2=d1, 3=d0, 4=k
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let nil_val = m.data(nil_n, &[])?;
-            let unit_val = m.data(punit_u_n, &[])?;
-            let idx_val = if idx_is_succ {
-                m.data(succ_n, &[4])?
-            } else {
-                NUM_TAG
-            };
-            m.s.args.extend([idx_val, unit_val, nil_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            let Control::Atom(res_v) = m.last else {
-                return Some(false);
-            };
-            if m.ctor_head(res_v).map(|(n, _)| n) != Some(none_n) || !m.s.frames.is_empty() {
-                return Some(false);
-            }
-        }
-
-        // Probe 2: `(cons h tl, PProd.mk ih rest, 0)` -> `Option.some h`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..7 {
-                m.s.cells.push(Cell::Empty); // 1=alpha,2=d1,3=d0,4=h,5=tl,6=ih,7=rest
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[5, 4])?;
-            let below_val = m.data(pprod_mk_n, &[7, 6])?;
-            m.s.args.extend([NUM_TAG, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            let Control::Atom(res_v) = m.last else {
-                return Some(false);
-            };
-            let (sn, span) = m.ctor_head(res_v)?;
-            let slice = span.slice(&m.s.packed);
-            if sn != some_n || slice.len() != 1 || m.deref(slice[0]) != 4 {
-                return Some(false);
-            }
-        }
-
-        // Probe 3: `(cons h tl, PProd.mk ih rest, Nat.succ k)` -> `ih k`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..8 {
-                m.s.cells.push(Cell::Empty); // 1..7 + 8=k
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[5, 4])?;
-            let below_val = m.data(pprod_mk_n, &[7, 6])?;
-            let succ_k = m.data(succ_n, &[8])?;
-            m.s.args.extend([succ_k, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(6))
-                || !m.s.frames.is_empty()
-                || m.s.args.len() != 1
-                || m.deref(m.s.args[0]) != 8
-            {
-                return Some(false);
-            }
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-
-    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
-    let min_limit = max_d.saturating_add(1).max(brec_min);
-    cache.list_get_opt = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
-}
-
-#[cold]
-fn ensure_verified_list_get_bang(
-    p: &ProgramView<'_>,
-    prim: &Primitives,
-    naturals: &SharedNaturals,
-    limit: u32,
-    cache: &mut VerifiedPrims,
-) -> bool {
-    if let Some(v) = cache.list_get_bang {
-        return v.ok && limit >= v.min_limit;
-    }
-    let wk = &p.well_known;
-    let bang_n = wk_id(wk.list_get_bang_internal);
-    let brec_n = wk_id(wk.list_brec_on);
-    let nil_n = prim.list_nil;
-    let cons_n = prim.list_cons;
-    let pprod_mk_n = wk_id(wk.pprod_mk);
-    let punit_u_n = wk_id(wk.punit_unit);
-    let succ_n = prim.succ;
-    let Some(bang_ix) = is_registered(p, limit, bang_n) else {
-        return false;
-    };
-    if succ_n == 0 {
-        return false;
-    }
-    let mut max_d = bang_ix;
-    let ok = (|| -> Option<bool> {
-        let DeclKind::Def { rhs, .. } = p.decls[bang_ix as usize].kind else {
-            return Some(false);
-        };
-        let mut body = rhs;
-        for _ in 0..4 {
-            let h = p.expr(body);
-            if h.tag() != TAG_LAM {
-                return Some(false);
-            }
-            body = h.b();
-        }
-        let (cur, spine) = unwrap_src_apps(p, body);
-        let head = p.expr(cur);
-        if head.tag() != TAG_CONST || head.a() != brec_n || spine.len() != 5 {
-            return Some(false);
-        }
-        if !src_is_bvar(p, spine[0], 3)
-            || !src_is_bvar(p, spine[2], 1)
-            || !src_is_bvar(p, spine[4], 0)
-        {
-            return Some(false);
-        }
-        let u = p.uses[spine[3] as usize];
-        if (u & HIGH_USE) != 0 || ((u & BVAR_MASK) & !((1u16 << 2) | (1u16 << 3))) != 0 {
-            return Some(false);
-        }
-
-        // Probe 1: `(nil, PUnit.unit, 0/succ k)` -> `Proj(0)` on `inst` (cell 2).
-        for idx_is_succ in [false, true] {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..5 {
-                m.s.cells.push(Cell::Empty); // 1=alpha, 2=inst, 3=d1, 4=d0, 5=k
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let nil_val = m.data(nil_n, &[])?;
-            let unit_val = m.data(punit_u_n, &[])?;
-            let idx_val = if idx_is_succ {
-                m.data(succ_n, &[5])?
-            } else {
-                NUM_TAG
-            };
-            m.s.args.extend([idx_val, unit_val, nil_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(2))
-                || m.s.frames.len() != 1
-                || !matches!(m.s.frames[0].need, Need::Project(0))
-                || !m.s.args.is_empty()
-            {
-                return Some(false);
-            }
-        }
-
-        // Probe 2: `(cons h tl, PProd.mk ih rest, 0)` -> `h`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..8 {
-                m.s.cells.push(Cell::Empty); // 1=alpha,2=inst,3=d1,4=d0,5=h,6=tl,7=ih,8=rest
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[6, 5])?;
-            let below_val = m.data(pprod_mk_n, &[8, 7])?;
-            m.s.args.extend([NUM_TAG, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(5)) || !m.s.frames.is_empty() || !m.s.args.is_empty()
-            {
-                return Some(false);
-            }
-        }
-
-        // Probe 3: `(cons h tl, PProd.mk ih rest, Nat.succ k)` -> `ih k`.
-        {
-            let mut s = ComputeScratch::default();
-            let mut m = Machine::new_symbolic_probe(p, prim, naturals, limit, &mut s, 256);
-            for _ in 0..9 {
-                m.s.cells.push(Cell::Empty); // 1..8 + 9=k
-            }
-            let mut env_c = 0u32;
-            for v in [1u32, 2, 3, 4] {
-                env_c = m.alloc(Cell::Slot(v, env_c))?;
-            }
-            let cons_val = m.data(cons_n, &[6, 5])?;
-            let below_val = m.data(pprod_mk_n, &[8, 7])?;
-            let succ_k = m.data(succ_n, &[9])?;
-            m.s.args.extend([succ_k, below_val, cons_val]);
-            m.drive::<true>(Control::Code(spine[3], env_c));
-            max_d = max_d.max(m.max_decl_seen);
-            if !matches!(m.last, Control::Atom(7))
-                || !m.s.frames.is_empty()
-                || m.s.args.len() != 1
-                || m.deref(m.s.args[0]) != 9
-            {
-                return Some(false);
-            }
-        }
-        Some(true)
-    })()
-    .unwrap_or(false);
-
-    let brec_min = cache.list_brec_on.map_or(0, |v| v.min_limit);
-    let min_limit = max_d.saturating_add(1).max(brec_min);
-    cache.list_get_bang = Some(VerifiedEntry { min_limit, ok });
-    ok && limit >= min_limit
 }
 
 // ============================================================================
@@ -5194,7 +3871,7 @@ mod tests {
     }
 
     #[test]
-    fn verified_ite_rejects_forged_definition() {
+    fn forged_ite_follows_definition_without_shortcut() {
         use crate::types::{
             BinderInfo, ConstructorInfo, Decl, DefinitionSafety, InductiveInfo, LevelId, LevelNode,
             NameId, RecursorInfo, RecursorRule, ReducibilityHints,
@@ -5342,10 +4019,30 @@ mod tests {
         let view = owned.view(&a);
         let prim = Primitives::new(&view);
         let nats = SharedNaturals::default();
-        let mut cache = VerifiedPrims::default();
+        let mut scratch = ComputeScratch::default();
+        let mut m = Machine::new(
+            &view,
+            &prim,
+            &nats,
+            view.decls.len() as u32,
+            &mut scratch,
+            false,
+        );
+        let dec_fields = Fields::append(&mut m.s.packed, &[0, DATA0_TAG | ntrue.0]).unwrap();
+        let dec_val = m.alloc(Cell::Data(ndec_intro.0, dec_fields)).unwrap();
+        // `ite α c (Decidable.intro Bool.true _) Bool.true Bool.false` must follow the forged
+        // definition (`#0` = `Bool.false`), never shortcut to `Bool.true`.
+        let mut app = m.alloc(Cell::App(SYM_TAG | nite.0, 0)).unwrap();
+        app = m.alloc(Cell::App(app, 0)).unwrap();
+        app = m.alloc(Cell::App(app, dec_val)).unwrap();
+        app = m.alloc(Cell::App(app, DATA0_TAG | ntrue.0)).unwrap();
+        app = m.alloc(Cell::App(app, DATA0_TAG | nfalse.0)).unwrap();
+        let res = m
+            .drive::<false>(Control::Atom(app))
+            .and_then(|v| m.extract_scalar(v));
         assert!(
-            !ensure_verified_ite(&view, &prim, &nats, view.decls.len() as u32, &mut cache),
-            "forged ite definition must be rejected by symbolic verification probe"
+            matches!(res, Some(Scalar::Bool(false))),
+            "forged ite definition must evaluate to else branch without shortcut"
         );
     }
 

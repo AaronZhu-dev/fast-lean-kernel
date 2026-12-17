@@ -52,19 +52,25 @@ pub(super) fn discover(
     if queue.is_empty() {
         return HashMap::new();
     }
-    if threads <= 1 {
-        let mut files = HashMap::new();
-        while let Some(name) = queue.pop_front() {
-            let file = read(&name);
-            if let Ok(f) = &file {
-                for imp in &f.meta.imports {
-                    if scheduled.insert(imp.clone()) {
-                        queue.push_back(imp.clone());
-                    }
+    let mut files = HashMap::new();
+    // Read on the calling thread while single-threaded or whenever the frontier holds a single
+    // module, avoiding worker thread churn for empty/single-module/linear closures while keeping
+    // parallel discovery once a single root fans out into multiple imports.
+    while threads <= 1 || queue.len() == 1 {
+        let Some(name) = queue.pop_front() else {
+            return files;
+        };
+        let file = read(&name);
+        if let Ok(f) = &file {
+            for imp in &f.meta.imports {
+                if scheduled.insert(imp.clone()) {
+                    queue.push_back(imp.clone());
                 }
             }
-            files.insert(name, file);
         }
+        files.insert(name, file);
+    }
+    if queue.is_empty() {
         return files;
     }
 
@@ -93,7 +99,7 @@ pub(super) fn discover(
     let state = Mutex::new(DiscoverState {
         queue,
         scheduled,
-        files: HashMap::new(),
+        files,
         in_flight: 0,
     });
     let cv = Condvar::new();
@@ -1537,6 +1543,56 @@ mod tests {
             postorder(&files, &["Root"], LoadOptions::default()).unwrap(),
             ["Leaf", "A", "B", "Root"]
         );
+    }
+
+    #[test]
+    fn discover_empty_and_single_frontier_stay_on_caller_thread() {
+        let caller = thread::current().id();
+        let make_buf = |deps: &[&str]| {
+            let base = 0x8000u64;
+            let mut b = vec![0; 176];
+            b[..6].copy_from_slice(b"olean\x02");
+            b[80..88].copy_from_slice(&base.to_le_bytes());
+            b[88..96].copy_from_slice(&(base + 120).to_le_bytes());
+            b[100] = 1;
+            b[103] = 246;
+            b[124] = 56;
+            b[126] = 5;
+            b[128..136].copy_from_slice(&(base + 96).to_le_bytes());
+            let mut meta = metadata(Cursor::new(&b), b.len() as u64).unwrap();
+            meta.imports = deps.iter().map(|s| (*s).to_string()).collect();
+            Ok(Buffered {
+                path: std::path::PathBuf::new(),
+                bytes: b,
+                meta,
+            })
+        };
+
+        let empty: [&str; 0] = [];
+        assert!(discover(&empty, 4, |_| panic!("empty discover must not read")).is_empty());
+
+        for entries in [&["Solo"][..], &["Solo", "Solo"][..]] {
+            let seen = Mutex::new(Vec::new());
+            let files = discover(entries, 4, |name| {
+                seen.lock().unwrap().push(thread::current().id());
+                assert_eq!(name, "Solo");
+                make_buf(&[])
+            });
+            assert_eq!(files.len(), 1);
+            assert_eq!(*seen.lock().unwrap(), vec![caller]);
+        }
+
+        let seen_chain = Mutex::new(Vec::new());
+        let chain = discover(&["A"], 4, |name| {
+            seen_chain.lock().unwrap().push(thread::current().id());
+            match name {
+                "A" => make_buf(&["B"]),
+                "B" => make_buf(&[]),
+                other => panic!("unexpected module {other}"),
+            }
+        });
+        assert_eq!(chain.len(), 2);
+        assert_eq!(*seen_chain.lock().unwrap(), vec![caller, caller]);
     }
 
     #[test]
