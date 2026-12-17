@@ -701,3 +701,348 @@ fn issue328_builtins_watchlist_tracks_inductive_recursor_and_prewatched_proj() {
         "watchlist must track `<Ind>.rec` of any inductive reachable via Proj from a watched builtin"
     );
 }
+
+#[test]
+fn issue344_v2session_failed_wave_cannot_be_unpoisoned_by_rollback_or_tx() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let type0 = arena.intern_sort(l1);
+    let n_base = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+    arena.push_decl(Decl::Axiom {
+        name: n_base,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 16,
+    };
+    let mut session = V2Session::new(cfg);
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+    let base_ckpt = arena.checkpoint();
+    let base_len = session.verified_decl_len();
+    let base_stats = session.stats();
+    assert_eq!(base_len, 1);
+    assert_eq!(base_stats.total_decls, 1);
+
+    // Append a valid axiom followed by an ill-typed definition in the same durable wave.
+    let n_good_before_bad = arena.intern_name_str(NameId::ANONYMOUS, "GoodBeforeBad");
+    let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "BadWaveDef");
+    arena.push_decl(Decl::Axiom {
+        name: n_good_before_bad,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Definition {
+        name: n_bad,
+        level_params: Box::default(),
+        ty: type0,
+        val: type0, // ill-typed: Type 0 : Type 1 != Type 0
+        hints: ReducibilityHints::Opaque,
+        safety: DefinitionSafety::Safe,
+        all: vec![n_bad].into(),
+    });
+
+    let out = session.verify_wave_durable(&arena, base_len);
+    assert!(
+        matches!(out, KernelOutcome::Rejected(ref e) if e.code == "TYPE_MISMATCH"),
+        "expected TYPE_MISMATCH, got {out:?}"
+    );
+    assert_eq!(session.verified_decl_len(), base_len);
+    assert_eq!(session.stats().total_decls, base_stats.total_decls);
+    assert_eq!(session.stats().safe_checked, base_stats.safe_checked);
+    assert_eq!(session.stats().unsafe_skipped, base_stats.unsafe_skipped);
+    assert_eq!(session.stats().trust_axioms, base_stats.trust_axioms);
+    assert_eq!(
+        session.stats().inductive_blocks,
+        base_stats.inductive_blocks
+    );
+
+    // 1. `rollback_delta()` with no pending delta MUST NOT clear the poisoned `failed` flag.
+    session.rollback_delta();
+    assert_eq!(
+        session.try_begin_tx(&mut arena).err().unwrap().code,
+        "SESSION_FAILED"
+    );
+    assert!(matches!(
+        session.check_delta(&arena, 1, &[], &[]).0,
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+    // A second rollback_delta() after a refused check_delta() must also keep `failed` set.
+    session.rollback_delta();
+    assert!(matches!(
+        session.verify_wave_durable(&arena, base_len),
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+    assert!(matches!(
+        session.verify_wave_theorems(&arena, 0, &[]),
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+    assert!(matches!(
+        session.verify_wave(&arena, base_len, &[]),
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+
+    // 2. `begin_tx()` returns an unusable handle that refuses every op and does NOT clear `failed` on drop.
+    {
+        let mut tx = session.begin_tx(&mut arena);
+        let ctx = LocalCtx::new();
+        assert_eq!(
+            tx.infer_expr(&ctx, prop, &[]).unwrap_err().code,
+            "SESSION_FAILED"
+        );
+        let n_extra = tx
+            .arena_mut()
+            .intern_name_str(NameId::ANONYMOUS, "ExtraAfterFail");
+        assert_eq!(
+            tx.add_decl(Decl::Axiom {
+                name: n_extra,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            })
+            .unwrap_err()
+            .code,
+            "SESSION_FAILED"
+        );
+        assert!(matches!(
+            tx.verify_delta_with_policy(1, &[], &[], CheckPolicy::StrictArena).0,
+            KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+        ));
+        assert_eq!(tx.try_commit().unwrap_err().code, "SESSION_FAILED");
+    }
+    drop(session.begin_tx(&mut arena));
+
+    // Even after rolling the arena back to the clean base checkpoint, the session stays poisoned
+    // and neither `GoodBeforeBad` nor `BadWaveDef` is queryable or committable.
+    arena.rollback(base_ckpt);
+    let n_good_reinterned = arena.intern_name_str(NameId::ANONYMOUS, "GoodBeforeBad");
+    let e_good = arena.intern_const(n_good_reinterned, &[]);
+    assert_eq!(
+        session.try_begin_tx(&mut arena).err().unwrap().code,
+        "SESSION_FAILED"
+    );
+    {
+        let mut tx = session.begin_tx(&mut arena);
+        assert_eq!(
+            tx.infer_expr(&LocalCtx::new(), e_good, &[])
+                .unwrap_err()
+                .code,
+            "SESSION_FAILED"
+        );
+        assert_eq!(tx.try_commit().unwrap_err().code, "SESSION_FAILED");
+    }
+    assert!(matches!(
+        session.verify_wave_durable(&arena, base_len),
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+}
+
+#[test]
+fn issue344_v2session_declined_wave_rolls_back_and_poisons() {
+    let mut arena = GlobalArena::new();
+    let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+    let prop = arena.intern_sort(LevelId::ZERO);
+    let type0 = arena.intern_sort(l1);
+    let n_base = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+    arena.push_decl(Decl::Axiom {
+        name: n_base,
+        level_params: Box::default(),
+        ty: type0,
+        is_unsafe: false,
+    });
+
+    let cfg = CheckConfig {
+        num_threads: 1,
+        policy: CheckPolicy::StrictArena,
+        cache_shard_limit: 16,
+    };
+    let mut session = V2Session::new(cfg);
+    assert!(matches!(
+        session.verify_wave_durable(&arena, 0),
+        KernelOutcome::Accepted
+    ));
+    let base_stats = session.stats();
+
+    let n_before = arena.intern_name_str(NameId::ANONYMOUS, "BeforeDecline");
+    let n_lean = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+    let n_trust = arena.intern_name_str(n_lean, "trustCompiler");
+    arena.push_decl(Decl::Axiom {
+        name: n_before,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+    arena.push_decl(Decl::Axiom {
+        name: n_trust,
+        level_params: Box::default(),
+        ty: prop,
+        is_unsafe: false,
+    });
+
+    let out = session.verify_wave_durable(&arena, 1);
+    assert!(
+        matches!(out, KernelOutcome::Declined(_)),
+        "expected Declined, got {out:?}"
+    );
+    assert_eq!(session.verified_decl_len(), 1);
+    assert_eq!(session.stats().total_decls, base_stats.total_decls);
+    assert_eq!(session.stats().safe_checked, base_stats.safe_checked);
+    assert_eq!(session.stats().trust_axioms, base_stats.trust_axioms);
+
+    session.rollback_delta();
+    drop(session.begin_tx(&mut arena));
+    assert_eq!(
+        session.try_begin_tx(&mut arena).err().unwrap().code,
+        "SESSION_FAILED"
+    );
+    assert!(matches!(
+        session.check_delta(&arena, 1, &[], &[]).0,
+        KernelOutcome::Rejected(ref e) if e.code == "SESSION_FAILED"
+    ));
+}
+
+#[test]
+fn issue344_v2_tx_rejects_arena_rollback_truncation_and_extra_theorems() {
+    let make_session = || {
+        let mut arena = GlobalArena::new();
+        let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let prop = arena.intern_sort(LevelId::ZERO);
+        let type0 = arena.intern_sort(l1);
+        let n_base = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+        arena.push_decl(Decl::Axiom {
+            name: n_base,
+            level_params: Box::default(),
+            ty: type0,
+            is_unsafe: false,
+        });
+        let cfg = CheckConfig {
+            num_threads: 1,
+            policy: CheckPolicy::StrictArena,
+            cache_shard_limit: 16,
+        };
+        let (res, _) = V2Session::from_arena(&arena, cfg);
+        (arena, res.expect("base valid"), prop)
+    };
+
+    // 1. Appending unverified `extra_theorems` is rejected on `try_commit` and rolls back cleanly.
+    {
+        let (mut arena, mut session, prop) = make_session();
+        let mut tx = session.try_begin_tx(&mut arena).unwrap();
+        let n_thm = tx
+            .arena_mut()
+            .intern_name_str(NameId::ANONYMOUS, "SneakyExtra");
+        tx.arena_mut().extra_theorems.push(Decl::Theorem {
+            name: n_thm,
+            level_params: Box::default(),
+            ty: prop,
+            val: prop,
+            all: vec![n_thm].into(),
+        });
+        assert_eq!(tx.try_commit().unwrap_err().code, "UNVERIFIED_TX_DECLS");
+        assert!(arena.extra_theorems.is_empty());
+        assert!(session.try_begin_tx(&mut arena).is_ok());
+    }
+
+    // 2. Direct `GlobalArena::rollback` via `arena_mut()` is rejected via `mutation_epoch` and poisons.
+    {
+        let (mut arena, mut session, prop) = make_session();
+        let base_ckpt = arena.checkpoint();
+        {
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            tx.arena_mut().rollback(base_ckpt);
+            assert_eq!(
+                tx.infer_expr(&LocalCtx::new(), prop, &[]).unwrap_err().code,
+                "ARENA_MUTATED"
+            );
+        }
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+
+    // 3. Direct truncation below checkpoint via `arena_mut()` is rejected without panicking on drop.
+    {
+        let (mut arena, mut session, _prop) = make_session();
+        {
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            tx.arena_mut().decls.clear();
+            assert_eq!(tx.try_commit().unwrap_err().code, "ARENA_MUTATED");
+        }
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+
+    // 4. Popping an already-verified tx declaration via `arena_mut()` is rejected and poisons.
+    {
+        let (mut arena, mut session, prop) = make_session();
+        {
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            let n_ok = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "TxOk");
+            tx.add_decl(Decl::Axiom {
+                name: n_ok,
+                level_params: Box::default(),
+                ty: prop,
+                is_unsafe: false,
+            })
+            .unwrap();
+            tx.arena_mut().decls.pop();
+            assert_eq!(tx.try_commit().unwrap_err().code, "ARENA_MUTATED");
+        }
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+
+    // 5. Swapping the arena mid-transaction via `arena_mut()` is rejected and poisons.
+    {
+        let (mut arena, mut session, _prop) = make_session();
+        let (mut other_arena, _, _) = make_session();
+        {
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            std::mem::swap(tx.arena_mut(), &mut other_arena);
+            assert_eq!(tx.try_commit().unwrap_err().code, "ARENA_MISMATCH");
+        }
+        assert_eq!(
+            session.try_begin_tx(&mut other_arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+
+    // 6. Truncating the arena inside an unusable `pending_delta` handle poisons and `rollback_delta()` cannot clear it.
+    {
+        let (mut arena, mut session, prop) = make_session();
+        let n_d = arena.intern_name_str(NameId::ANONYMOUS, "DeltaA");
+        arena.push_decl(Decl::Axiom {
+            name: n_d,
+            level_params: Box::default(),
+            ty: prop,
+            is_unsafe: false,
+        });
+        assert!(matches!(
+            session.check_delta(&arena, 1, &[], &[]).0,
+            KernelOutcome::Accepted
+        ));
+        {
+            let mut tx = session.begin_tx(&mut arena);
+            tx.arena_mut().decls.clear();
+        }
+        session.rollback_delta();
+        assert_eq!(
+            session.try_begin_tx(&mut arena).err().unwrap().code,
+            "SESSION_FAILED"
+        );
+    }
+}

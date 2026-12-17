@@ -3517,6 +3517,7 @@ pub struct V2Checkpoint {
     verified_decl_len: usize,
     waves_verified: usize,
     stats: CheckStats,
+    failed: bool,
 }
 
 struct PendingDeltaUndo {
@@ -3640,10 +3641,17 @@ impl V2Session {
         }
     }
 
-    /// Restore a `V2Session` from a pre-verified `.flksnap` snapshot arena without re-running
-    /// type checking over the already-verified base declarations. Subsequent `.kproof` deltas,
-    /// `--serve-kproof` requests, and `V2Transaction` queries are freshly type-checked against
-    /// this restored environment.
+    /// Restore a `V2Session` from a pre-verified `.flksnap` snapshot arena **without** re-running
+    /// type checking over the base declarations in `arena`.
+    ///
+    /// # Trust Boundary
+    /// Unlike [`Self::from_arena`], this constructor only rebuilds `OwnedProgram` indices and
+    /// checks `config.policy` decline axioms; it **does not** type-check `arena` or verify
+    /// snapshot authenticity/integrity. Callers must pass only an arena restored from a trusted,
+    /// already-verified snapshot whose policy matches `config.policy`. Passing an untrusted or
+    /// unverified arena bypasses kernel verification for all base declarations; only subsequent
+    /// `.kproof` deltas, `--serve-kproof` requests, and `V2Transaction` additions/queries are
+    /// freshly type-checked against this restored environment.
     pub fn from_verified_snapshot(
         arena: &GlobalArena,
         config: CheckConfig,
@@ -3702,26 +3710,57 @@ impl V2Session {
             verified_decl_len: self.verified_decl_len,
             waves_verified: self.waves_verified,
             stats: self.stats,
+            failed: self.failed,
         }
+    }
+
+    fn restore_checkpoint(
+        &mut self,
+        ckpt: V2Checkpoint,
+        by_name_undo: &mut Vec<(u32, u32)>,
+        decl_upgrade_undo: &mut Vec<(usize, DeclEntry)>,
+    ) {
+        for &(_, old_entry) in decl_upgrade_undo.iter() {
+            self.naturals.remove_name(old_entry.name);
+        }
+        for &(name_idx, _) in by_name_undo.iter() {
+            self.naturals.remove_name(name_idx);
+        }
+        self.naturals.retain_names_below(ckpt.names_cutoff);
+        self.owned
+            .rollback_full(ckpt.owned, by_name_undo, decl_upgrade_undo);
+        self.elided_proof_deps.rollback(ckpt.elided_deps);
+        self.verified_decl_len = ckpt.verified_decl_len;
+        self.waves_verified = ckpt.waves_verified;
+        self.stats = ckpt.stats;
+        self.failed |= ckpt.failed;
     }
 
     /// Begin an RAII transaction over `(self, arena)` that automatically rolls back both
     /// `V2Session` and `GlobalArena` on `Drop` unless `commit()` is called.
     ///
-    /// If `self` already has an uncommitted `pending_delta`, the returned transaction is marked
-    /// unusable (`ensure_tx_ready` / `verify_delta_with_policy` fail with `PENDING_DELTA`,
-    /// `commit()` becomes a safe no-op rollback, and `Drop` preserves the pre-existing session delta).
+    /// If `self` has already failed (`failed == true`) or holds an uncommitted `pending_delta`,
+    /// the returned transaction is marked unusable (`ensure_tx_ready` / `verify_delta_with_policy` /
+    /// `try_commit` fail with `SESSION_FAILED` or `PENDING_DELTA`, `commit()` becomes a safe no-op
+    /// rollback, and `Drop` preserves the pre-existing session state including `failed`).
+    /// Prefer [`Self::try_begin_tx`] to reject those states eagerly.
     pub fn begin_tx<'a>(&'a mut self, arena: &'a mut GlobalArena) -> V2Transaction<'a> {
+        let preexisting_failed = self.failed;
         let preexisting_pending_delta = self.pending_delta.is_some();
+        let initial_arena_id = arena.arena_id();
+        let expected_arena_epoch = arena.mutation_epoch();
         let arena_ckpt = arena.checkpoint();
         let v2_ckpt = self.checkpoint(arena);
         V2Transaction {
             session: self,
             arena,
+            initial_arena_id,
+            expected_arena_epoch,
             arena_ckpt,
             v2_ckpt,
             by_name_undo: Vec::new(),
             decl_upgrade_undo: Vec::new(),
+            preexisting_failed,
             preexisting_pending_delta,
             tx_delta_verified: false,
             tx_delta_failed: false,
@@ -3733,11 +3772,17 @@ impl V2Session {
     }
 
     /// Fallible variant of `begin_tx` that immediately rejects starting a transaction
-    /// while `self` holds an uncommitted `pending_delta`.
+    /// while `self` is in a failed state or holds an uncommitted `pending_delta`.
     pub fn try_begin_tx<'a>(
         &'a mut self,
         arena: &'a mut GlobalArena,
     ) -> Result<V2Transaction<'a>, KernelError> {
+        if self.failed {
+            return Err(KernelError::new(
+                "SESSION_FAILED",
+                "cannot begin V2Transaction on a streaming v2 session aborted after a prior error",
+            ));
+        }
         if self.pending_delta.is_some() {
             return Err(KernelError::new(
                 "PENDING_DELTA",
@@ -3776,6 +3821,15 @@ impl V2Session {
         upgraded_indices: &[usize],
         wave_policy: CheckPolicy,
     ) -> (KernelOutcome, CheckStats) {
+        if self.failed {
+            return (
+                KernelOutcome::Rejected(KernelError::new(
+                    "SESSION_FAILED",
+                    "streaming v2 session already aborted after a prior error",
+                )),
+                CheckStats::default(),
+            );
+        }
         if self.pending_delta.is_some() {
             self.rollback_delta();
         }
@@ -3809,24 +3863,19 @@ impl V2Session {
     /// Roll back the most recent `check_delta_with_policy()` call in O(delta) time,
     /// restoring `OwnedProgram`, `by_name`, upgraded base decls, `SharedNaturals`, and
     /// `ElidedProofDepGraph` to the committed base checkpoint.
+    ///
+    /// When no `pending_delta` exists, this is a strict no-op and never clears `self.failed`.
+    /// When a `pending_delta` is rolled back, `self.failed` is restored to its pre-delta value
+    /// (preserving `true` if the session was already poisoned prior to or outside the delta).
     pub fn rollback_delta(&mut self) {
-        self.failed = false;
         let Some(mut undo) = self.pending_delta.take() else {
             return;
         };
-        for &(_, old_entry) in &undo.decl_upgrade_undo {
-            self.naturals.remove_name(old_entry.name);
-        }
-        self.naturals.retain_names_below(undo.ckpt.names_cutoff);
-        self.owned.rollback_full(
-            undo.ckpt.owned,
+        self.restore_checkpoint(
+            undo.ckpt,
             &mut undo.by_name_undo,
             &mut undo.decl_upgrade_undo,
         );
-        self.elided_proof_deps.rollback(undo.ckpt.elided_deps);
-        self.verified_decl_len = undo.ckpt.verified_decl_len;
-        self.waves_verified = undo.ckpt.waves_verified;
-        self.stats = undo.ckpt.stats;
     }
 
     #[inline]
@@ -3872,6 +3921,10 @@ impl V2Session {
     /// Phase-A2 durable wave verification: incrementally synchronize durable declarations
     /// in `wave_decl_start..arena.decls.len()` and verify all new logical groups + compiler
     /// partials before ephemeral theorem proofs are materialized.
+    ///
+    /// On any error or `Declined` outcome, atomically rolls back all wave mutations to
+    /// `self.owned` (including `by_name` and `first_decline`), `SharedNaturals`, and `stats`,
+    /// and poisons the session (`failed = true`).
     pub fn verify_wave_durable(
         &mut self,
         arena: &GlobalArena,
@@ -3881,6 +3934,12 @@ impl V2Session {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
                 "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if self.pending_delta.is_some() {
+            return KernelOutcome::Rejected(KernelError::new(
+                "PENDING_DELTA",
+                "cannot verify durable wave while session has an uncommitted pending delta; call rollback_delta() first",
             ));
         }
         if let Err(outcome) = self.check_arena_identity(arena) {
@@ -3898,23 +3957,35 @@ impl V2Session {
             ));
         }
 
+        let base_ckpt = self.checkpoint(arena);
+        let mut by_name_undo: Vec<(u32, u32)> = Vec::new();
+        let rollback_wave = |session: &mut Self, mut by_name_undo: Vec<(u32, u32)>| {
+            for decl in &arena.decls[wave_decl_start..] {
+                session.naturals.remove_name(decl.name().0);
+            }
+            let mut empty_upgrades = Vec::new();
+            session.restore_checkpoint(base_ckpt, &mut by_name_undo, &mut empty_upgrades);
+            session.failed = true;
+        };
+
         let setup_start = Timer::now();
         let wave_decls = arena.decls.len() - wave_decl_start;
         self.stats.total_decls += wave_decls;
 
         if let Err(err) = self.owned.sync_exprs(arena) {
-            self.stats.dag_time += setup_start.elapsed();
-            self.failed = true;
+            rollback_wave(self, by_name_undo);
             return err.into_outcome();
         }
-        let delta = match self
-            .owned
-            .sync_decls(arena, wave_decl_start, self.config.policy)
-        {
+        let delta = match self.owned.sync_decls_tracked(
+            arena,
+            wave_decl_start,
+            self.config.policy,
+            Some(&mut by_name_undo),
+            None,
+        ) {
             Ok(d) => d,
             Err(err) => {
-                self.stats.dag_time += setup_start.elapsed();
-                self.failed = true;
+                rollback_wave(self, by_name_undo);
                 return err.into_outcome();
             }
         };
@@ -3952,17 +4023,18 @@ impl V2Session {
             Ok(checked) => {
                 self.stats.safe_checked += checked;
                 if let Some(decline_name) = self.owned.first_decline {
-                    self.failed = true;
-                    return KernelOutcome::Declined(format!(
+                    let msg = format!(
                         "unsupported compiler axiom: {}",
                         format_name(arena, decline_name)
-                    ));
+                    );
+                    rollback_wave(self, by_name_undo);
+                    return KernelOutcome::Declined(msg);
                 }
                 self.verified_decl_len = arena.decls.len();
                 KernelOutcome::Accepted
             }
             Err(e) => {
-                self.failed = true;
+                rollback_wave(self, by_name_undo);
                 e.into_outcome()
             }
         }
@@ -3982,6 +4054,12 @@ impl V2Session {
             return KernelOutcome::Rejected(KernelError::new(
                 "SESSION_FAILED",
                 "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if self.pending_delta.is_some() {
+            return KernelOutcome::Rejected(KernelError::new(
+                "PENDING_DELTA",
+                "cannot verify wave theorems while session has an uncommitted pending delta; call rollback_delta() first",
             ));
         }
         if let Err(outcome) = self.check_arena_identity(arena) {
@@ -4240,6 +4318,18 @@ impl V2Session {
         extra_theorems: &[Decl],
         wave_policy: CheckPolicy,
     ) -> KernelOutcome {
+        if self.failed {
+            return KernelOutcome::Rejected(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
+        if self.pending_delta.is_some() {
+            return KernelOutcome::Rejected(KernelError::new(
+                "PENDING_DELTA",
+                "cannot verify wave while session has an uncommitted pending delta; call rollback_delta() first",
+            ));
+        }
         let (outcome, _) = self.verify_delta_inner(
             arena,
             wave_decl_start,
@@ -4277,9 +4367,10 @@ impl V2Session {
                 delta_stats,
             );
         }
+        let was_failed = self.failed;
         if let Err(outcome) = self.check_arena_identity(arena) {
             if !poison_on_error {
-                self.failed = false;
+                self.failed = was_failed;
             }
             return (outcome, delta_stats);
         }
@@ -4894,7 +4985,7 @@ struct CachedLocalCtx {
 struct TxQueryCache {
     heap: Option<Heap>,
     compute: Option<ComputeScratch>,
-    prim: Option<(usize, Primitives)>,
+    prim: Option<(usize, u64, Primitives)>,
     local_ctx: Option<CachedLocalCtx>,
 }
 
@@ -4903,6 +4994,7 @@ impl TxQueryCache {
         if let Some(h) = self.heap.as_mut() {
             h.clear();
         }
+        self.compute = None;
         self.prim = None;
         self.local_ctx = None;
     }
@@ -4911,6 +5003,7 @@ impl TxQueryCache {
         if let Some(h) = self.heap.as_mut() {
             h.clear();
         }
+        self.compute = None;
         self.local_ctx = None;
     }
 }
@@ -5042,10 +5135,13 @@ impl Check<'_> {
 pub struct V2Transaction<'a> {
     session: &'a mut V2Session,
     arena: &'a mut GlobalArena,
+    initial_arena_id: u64,
+    expected_arena_epoch: u64,
     arena_ckpt: ArenaCheckpoint,
     v2_ckpt: V2Checkpoint,
     by_name_undo: Vec<(u32, u32)>,
     decl_upgrade_undo: Vec<(usize, DeclEntry)>,
+    preexisting_failed: bool,
     preexisting_pending_delta: bool,
     tx_delta_verified: bool,
     tx_delta_failed: bool,
@@ -5061,6 +5157,19 @@ impl<'a> V2Transaction<'a> {
         self.arena
     }
 
+    /// Borrow the underlying `GlobalArena` mutably to intern query/declaration terms or stage
+    /// new declarations prior to [`Self::verify_delta_with_policy`].
+    ///
+    /// # Append-Only Trust Boundary
+    /// Callers must treat the arena as strictly append-only above the transaction checkpoint and
+    /// must not mutate, reorder, replace, or truncate entries in `0..verified_decl_len`, leave
+    /// unverified `extra_theorems` or `inductive_blocks` appended at commit time, swap the arena,
+    /// or call [`GlobalArena::rollback`] directly (let [`V2Transaction`] manage rollback on drop).
+    /// O(1) identity, `mutation_epoch`, and watermark checks reject direct `rollback`, arena
+    /// replacement, and truncation below the checkpoint or verified/synced prefix without an O(N)
+    /// scan over large bases; because `GlobalArena`'s `Vec` fields are `pub`, in-place overwrites
+    /// inside `0..verified_decl_len` are outside this O(1) guard (matching the trust boundary of
+    /// `V2Session`, whose caller owns the arena between calls).
     #[inline]
     pub fn arena_mut(&mut self) -> &mut GlobalArena {
         self.arena
@@ -5108,16 +5217,23 @@ impl<'a> V2Transaction<'a> {
         f: impl FnOnce(&mut Check<'_>, Env, &Map<u32, FVarId>) -> R<T>,
     ) -> Result<T, KernelError> {
         self.ensure_tx_ready()?;
-        self.session
-            .owned
-            .sync_exprs(self.arena)
-            .map_err(V2Error::into_kernel_error)?;
+        let expr_ckpt = self.session.owned.checkpoint();
+        if let Err(err) = self.session.owned.sync_exprs(self.arena) {
+            self.session.owned.rollback_ephemeral(expr_ckpt);
+            self.query_cache.invalidate();
+            return Err(err.into_kernel_error());
+        }
         let params_list = self.intern_query_level_params(level_params)?;
 
         let decl_len = self.session.owned.decls.len();
+        let arena_epoch = self.arena.mutation_epoch();
         let program = self.session.owned.view(self.arena);
         let prim = match self.query_cache.prim.take() {
-            Some((cached_len, p)) if cached_len == decl_len => p,
+            Some((cached_len, cached_epoch, p))
+                if cached_len == decl_len && cached_epoch == arena_epoch =>
+            {
+                p
+            }
             _ => {
                 self.query_cache.invalidate_heap_and_ctx();
                 Primitives::new(&program)
@@ -5159,21 +5275,87 @@ impl<'a> V2Transaction<'a> {
             Err(V2Error::Boxed(kind)) => matches!(kind.as_ref(), V2ErrorKind::Declined(_)),
             Ok(_) => false,
         };
-        self.query_cache.prim = Some((decl_len, checker.prim));
-        self.query_cache.compute = checker.compute;
+        self.query_cache.prim = Some((decl_len, arena_epoch, checker.prim));
         if reset_heap {
             checker.h.clear();
             self.query_cache.heap = Some(checker.h);
+            self.query_cache.compute = None;
             self.query_cache.local_ctx = None;
         } else {
             self.query_cache.heap = Some(checker.h);
+            self.query_cache.compute = checker.compute;
             self.query_cache.local_ctx = cached_ctx;
         }
 
         res.map_err(V2Error::into_kernel_error)
     }
 
+    #[inline]
+    fn arena_prefix_lengths_intact(&self) -> bool {
+        let c = self.arena_ckpt;
+        let a = &*self.arena;
+        c.names_len >= 1
+            && a.names.len() >= c.names_len
+            && c.levels_len >= 1
+            && a.levels.len() >= c.levels_len
+            && a.level_has_param.len() >= c.levels_len
+            && a.expr_hot.len() >= c.exprs_len
+            && a.cold_binders.len() >= c.cold_binders_len
+            && a.cold_levels.len() >= c.cold_levels_len
+            && a.cold_bignats.len() >= c.cold_bignats_len
+            && a.cold_strings.len() >= c.cold_strings_len
+            && a.decls.len() >= c.decls_len
+            && a.decl_meta.len() >= c.decls_len
+            && a.inductive_blocks.len() >= c.inductive_blocks_len
+            && a.extra_theorems.len() >= c.extra_theorems_len
+    }
+
+    fn check_session_arena_identity(&mut self) -> Result<(), KernelError> {
+        let was_failed = self.session.failed;
+        match self.session.check_arena_identity(self.arena) {
+            Ok(()) => Ok(()),
+            Err(outcome) => {
+                self.session.failed = was_failed;
+                Err(match outcome {
+                    KernelOutcome::Rejected(err) => err,
+                    KernelOutcome::Declined(msg) => KernelError::new("DECLINED", msg),
+                    KernelOutcome::Accepted => unreachable!(),
+                })
+            }
+        }
+    }
+
+    fn check_arena_intact(&mut self) -> Result<(), KernelError> {
+        if self.arena.mutation_epoch() != self.expected_arena_epoch
+            || !self.arena_prefix_lengths_intact()
+        {
+            self.query_cache.invalidate();
+            self.session.failed = true;
+            return Err(KernelError::new(
+                "ARENA_MUTATED",
+                "GlobalArena was rolled back or truncated below its transaction checkpoint via arena_mut()",
+            ));
+        }
+        if self.arena.decls.len() < self.session.verified_decl_len
+            || self.arena.expr_hot.len() < self.session.owned.synced_exprs
+        {
+            self.query_cache.invalidate();
+            self.session.failed = true;
+            return Err(KernelError::new(
+                "ARENA_MUTATED",
+                "GlobalArena shrunk below the verified/synced prefix during V2Transaction",
+            ));
+        }
+        Ok(())
+    }
+
     fn ensure_tx_ready(&mut self) -> Result<(), KernelError> {
+        if self.preexisting_failed || self.session.failed {
+            return Err(KernelError::new(
+                "SESSION_FAILED",
+                "streaming v2 session already aborted after a prior error",
+            ));
+        }
         if self.preexisting_pending_delta {
             return Err(KernelError::new(
                 "PENDING_DELTA",
@@ -5186,20 +5368,20 @@ impl<'a> V2Transaction<'a> {
                 "transaction delta verification failed; roll back this transaction before retrying",
             ));
         }
-        if self.session.failed {
+        if self.arena.arena_id() != self.initial_arena_id {
+            self.query_cache.invalidate();
+            self.session.failed = true;
             return Err(KernelError::new(
-                "SESSION_FAILED",
-                "streaming v2 session already aborted after a prior error",
+                "ARENA_MISMATCH",
+                format!(
+                    "arena identity {} changed during V2Transaction (expected {})",
+                    self.arena.arena_id(),
+                    self.initial_arena_id
+                ),
             ));
         }
-        if let Err(outcome) = self.session.check_arena_identity(self.arena) {
-            return Err(match outcome {
-                KernelOutcome::Rejected(err) => err,
-                KernelOutcome::Declined(msg) => KernelError::new("DECLINED", msg),
-                KernelOutcome::Accepted => unreachable!(),
-            });
-        }
-        Ok(())
+        self.check_session_arena_identity()?;
+        self.check_arena_intact()
     }
 
     fn intern_query_level_params(&mut self, level_params: &[NameId]) -> Result<List, KernelError> {
@@ -5382,6 +5564,7 @@ impl<'a> V2Transaction<'a> {
             self.session.stats = sub_stats;
             self.session.verified_decl_len = decl_start;
             self.arena.rollback(sub_arena_ckpt);
+            self.expected_arena_epoch = self.arena.mutation_epoch();
         }
         res
     }
@@ -5527,21 +5710,11 @@ impl<'a> V2Transaction<'a> {
     }
 
     /// Commit verified transaction mutations, returning an error (and rolling back on `Drop`)
-    /// if the transaction failed delta verification, has unverified arena declarations, or
-    /// started on a session with an uncommitted `pending_delta`.
+    /// if the session is failed, started with an uncommitted `pending_delta`, failed delta
+    /// verification, had its arena mutated/rolled back/swapped via `arena_mut()`, or has
+    /// unverified arena declarations, `extra_theorems`, or `inductive_blocks`.
     pub fn try_commit(mut self) -> Result<(), KernelError> {
-        if self.preexisting_pending_delta {
-            return Err(KernelError::new(
-                "PENDING_DELTA",
-                "cannot commit V2Transaction created over an uncommitted pending delta",
-            ));
-        }
-        if self.tx_delta_failed {
-            return Err(KernelError::new(
-                "TX_DELTA_FAILED",
-                "cannot commit V2Transaction after rejected or declined delta verification",
-            ));
-        }
+        self.ensure_tx_ready()?;
         if self.arena.decls.len() != self.session.verified_decl_len {
             return Err(KernelError::new(
                 "UNVERIFIED_TX_DECLS",
@@ -5549,6 +5722,26 @@ impl<'a> V2Transaction<'a> {
                     "cannot commit V2Transaction with unverified arena declarations (arena={}, verified={})",
                     self.arena.decls.len(),
                     self.session.verified_decl_len
+                ),
+            ));
+        }
+        if self.arena.extra_theorems.len() != self.arena_ckpt.extra_theorems_len {
+            return Err(KernelError::new(
+                "UNVERIFIED_TX_DECLS",
+                format!(
+                    "cannot commit V2Transaction with unverified arena extra_theorems (arena={}, baseline={})",
+                    self.arena.extra_theorems.len(),
+                    self.arena_ckpt.extra_theorems_len
+                ),
+            ));
+        }
+        if self.arena.inductive_blocks.len() != self.session.owned.synced_blocks {
+            return Err(KernelError::new(
+                "UNVERIFIED_TX_DECLS",
+                format!(
+                    "cannot commit V2Transaction with unverified arena inductive_blocks (arena={}, synced={})",
+                    self.arena.inductive_blocks.len(),
+                    self.session.owned.synced_blocks
                 ),
             ));
         }
@@ -5573,37 +5766,42 @@ impl<'a> V2Transaction<'a> {
 impl Drop for V2Transaction<'_> {
     fn drop(&mut self) {
         if !self.committed {
-            if self.preexisting_pending_delta {
-                // Preserve the pre-existing session delta untouched; only restore arena mutations
-                // made inside this invalid transaction handle.
-                self.arena.rollback(self.arena_ckpt);
+            let can_rollback_arena = self.arena.arena_id() == self.initial_arena_id
+                && self.arena.mutation_epoch() == self.expected_arena_epoch
+                && self.arena_prefix_lengths_intact();
+            let same_session_arena = self.session.arena_id == Some(self.arena.arena_id());
+            let prefix_shrunk = same_session_arena
+                && (self.arena.decls.len() < self.session.verified_decl_len
+                    || self.arena.expr_hot.len() < self.session.owned.synced_exprs);
+
+            if self.preexisting_failed || self.preexisting_pending_delta {
+                // Preserve pre-existing session state (including `failed` and any uncommitted
+                // `pending_delta`) untouched; only restore arena mutations made inside this
+                // unusable transaction handle.
+                if can_rollback_arena {
+                    self.arena.rollback(self.arena_ckpt);
+                } else {
+                    self.session.pending_delta = None;
+                    self.session.failed = true;
+                }
                 return;
             }
             if self.session.pending_delta.is_some() {
                 self.session.rollback_delta();
             }
-            for &(_, old_entry) in &self.decl_upgrade_undo {
-                self.session.naturals.remove_name(old_entry.name);
-            }
             let base_decls = self.v2_ckpt.verified_decl_len.min(self.arena.decls.len());
             for decl in &self.arena.decls[base_decls..] {
                 self.session.naturals.remove_name(decl.name().0);
             }
-            self.session
-                .naturals
-                .retain_names_below(self.v2_ckpt.names_cutoff);
-            self.session.owned.rollback_full(
-                self.v2_ckpt.owned,
+            self.session.restore_checkpoint(
+                self.v2_ckpt,
                 &mut self.by_name_undo,
                 &mut self.decl_upgrade_undo,
             );
-            self.session
-                .elided_proof_deps
-                .rollback(self.v2_ckpt.elided_deps);
-            self.session.verified_decl_len = self.v2_ckpt.verified_decl_len;
-            self.session.waves_verified = self.v2_ckpt.waves_verified;
-            self.session.stats = self.v2_ckpt.stats;
-            self.session.failed = false;
+            if !can_rollback_arena || prefix_shrunk {
+                self.session.failed = true;
+                return;
+            }
             self.arena.rollback(self.arena_ckpt);
         }
     }
@@ -6697,5 +6895,223 @@ mod tests {
         let mut c2 = Check::new(&view2, prim2, &nats);
         assert!(c2.eval(bad_fvar.0, 0).is_err());
         assert_eq!(c2.depth, 0, "eval error must not leak Check::depth");
+    }
+
+    #[test]
+    fn issue344_internal_owned_rollback_pending_delta_guard_and_compute_cache() {
+        use crate::types::{
+            DefinitionSafety, ExprHot, ExprTag, LevelId, LevelNode, ReducibilityHints,
+        };
+
+        let make_base = || {
+            let mut arena = GlobalArena::new();
+            let l1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+            let prop = arena.intern_sort(LevelId::ZERO);
+            let type0 = arena.intern_sort(l1);
+            let n_base = arena.intern_name_str(NameId::ANONYMOUS, "BaseA");
+            arena.push_decl(Decl::Axiom {
+                name: n_base,
+                level_params: Box::new([]),
+                ty: type0,
+                is_unsafe: false,
+            });
+            let mut session = V2Session::new(CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                ..CheckConfig::default()
+            });
+            assert!(matches!(
+                session.verify_wave_durable(&arena, 0),
+                KernelOutcome::Accepted
+            ));
+            (arena, session, prop, type0)
+        };
+
+        // 1. Ill-typed wave in `verify_wave_durable` rolls back `owned` (including `by_name`).
+        {
+            let (mut arena, mut session, prop, type0) = make_base();
+            let base_by_name_len = session.owned.by_name.len();
+            let base_exprs_len = session.owned.exprs.len();
+            let n_good = arena.intern_name_str(NameId::ANONYMOUS, "GoodBeforeBad");
+            let n_bad = arena.intern_name_str(NameId::ANONYMOUS, "BadDef");
+            arena.push_decl(Decl::Axiom {
+                name: n_good,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            arena.push_decl(Decl::Definition {
+                name: n_bad,
+                level_params: Box::new([]),
+                ty: type0,
+                val: type0,
+                hints: ReducibilityHints::Opaque,
+                safety: DefinitionSafety::Safe,
+                all: Box::new([n_bad]),
+            });
+            let out = session.verify_wave_durable(&arena, 1);
+            assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
+            assert!(session.failed);
+            assert_eq!(session.owned.decls.len(), 1);
+            assert_eq!(session.owned.synced_decls, 1);
+            assert_eq!(session.owned.by_name.len(), base_by_name_len);
+            assert_eq!(session.owned.exprs.len(), base_exprs_len);
+            assert_eq!(session.owned.synced_exprs, base_exprs_len);
+            assert!(session.owned.first_decline.is_none());
+            assert_eq!(session.stats.total_decls, 1);
+
+            session.rollback_delta();
+            assert!(session.failed);
+            drop(session.begin_tx(&mut arena));
+            assert!(session.failed);
+        }
+
+        // 2. Declined wave (`first_decline`) rolls back `owned` and clears `first_decline`.
+        {
+            let (mut arena, mut session, prop, _type0) = make_base();
+            let base_by_name_len = session.owned.by_name.len();
+            let n_before = arena.intern_name_str(NameId::ANONYMOUS, "BeforeDecline");
+            let n_lean = arena.intern_name_str(NameId::ANONYMOUS, "Lean");
+            let n_trust = arena.intern_name_str(n_lean, "trustCompiler");
+            arena.push_decl(Decl::Axiom {
+                name: n_before,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            arena.push_decl(Decl::Axiom {
+                name: n_trust,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let out = session.verify_wave_durable(&arena, 1);
+            assert!(matches!(out, KernelOutcome::Declined(_)), "{out:?}");
+            assert!(session.failed);
+            assert_eq!(session.owned.decls.len(), 1);
+            assert_eq!(session.owned.synced_decls, 1);
+            assert_eq!(session.owned.by_name.len(), base_by_name_len);
+            assert!(session.owned.first_decline.is_none());
+            assert_eq!(session.stats.total_decls, 1);
+        }
+
+        // 3. `sync_exprs` failure mid-wave rolls back partially synced `exprs`.
+        {
+            let (mut arena, mut session, _prop, _type0) = make_base();
+            let base_exprs_len = session.owned.exprs.len();
+            let _valid = arena.intern_bvar(0);
+            arena.expr_hot.push(ExprHot {
+                tag: ExprTag::Sort,
+                flags: 0,
+                loose_bvar_range: 0,
+                a: 999,
+                b: 0,
+                c: 0,
+            });
+            let out = session.verify_wave_durable(&arena, 1);
+            assert!(matches!(out, KernelOutcome::Rejected(_)), "{out:?}");
+            assert!(session.failed);
+            assert_eq!(session.owned.exprs.len(), base_exprs_len);
+            assert_eq!(session.owned.synced_exprs, base_exprs_len);
+            assert_eq!(session.owned.decls.len(), 1);
+        }
+
+        // 4. `verify_wave*` refuses to interleave while `pending_delta` is active.
+        {
+            let (mut arena, mut session, prop, _type0) = make_base();
+            let ckpt = arena.checkpoint();
+            let n_d = arena.intern_name_str(NameId::ANONYMOUS, "PendingD");
+            arena.push_decl(Decl::Axiom {
+                name: n_d,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            });
+            let (out, _) = session.check_delta(&arena, 1, &[], &[]);
+            assert!(matches!(out, KernelOutcome::Accepted), "{out:?}");
+            assert!(session.pending_delta.is_some());
+
+            assert!(matches!(
+                session.verify_wave_durable(&arena, 2),
+                KernelOutcome::Rejected(ref e) if e.code == "PENDING_DELTA"
+            ));
+            assert!(matches!(
+                session.verify_wave_theorems(&arena, 0, &[]),
+                KernelOutcome::Rejected(ref e) if e.code == "PENDING_DELTA"
+            ));
+            assert!(matches!(
+                session.verify_wave(&arena, 2, &[]),
+                KernelOutcome::Rejected(ref e) if e.code == "PENDING_DELTA"
+            ));
+            assert!(!session.failed);
+            assert!(session.pending_delta.is_some());
+
+            session.rollback_delta();
+            arena.rollback(ckpt);
+            assert!(!session.failed);
+            assert!(session.pending_delta.is_none());
+            assert_eq!(session.owned.decls.len(), 1);
+        }
+
+        // 5. `rollback_delta()` with a pre-failed checkpoint never clears `failed`.
+        {
+            let (arena, mut session, _prop, _type0) = make_base();
+            session.failed = true;
+            let failed_ckpt = session.checkpoint(&arena);
+            session.pending_delta = Some(Box::new(PendingDeltaUndo {
+                ckpt: failed_ckpt,
+                by_name_undo: Vec::new(),
+                decl_upgrade_undo: Vec::new(),
+            }));
+            session.rollback_delta();
+            assert!(session.failed);
+            assert!(session.pending_delta.is_none());
+        }
+
+        // 6. `TxQueryCache` invalidation, `set_transparency`, and `add_decl` clear `compute`.
+        {
+            let mut cache = TxQueryCache {
+                compute: Some(ComputeScratch::default()),
+                ..TxQueryCache::default()
+            };
+            cache.invalidate_heap_and_ctx();
+            assert!(cache.compute.is_none());
+            cache.compute = Some(ComputeScratch::default());
+            cache.invalidate();
+            assert!(cache.compute.is_none());
+
+            let (mut arena, mut session, prop, _type0) = make_base();
+            let mut tx = session.try_begin_tx(&mut arena).unwrap();
+            tx.query_cache.compute = Some(ComputeScratch::default());
+            tx.set_transparency(TransparencyMode::Reducible);
+            assert!(tx.query_cache.compute.is_none());
+
+            tx.query_cache.compute = Some(ComputeScratch::default());
+            let n_ok = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "OkAx");
+            tx.add_decl(Decl::Axiom {
+                name: n_ok,
+                level_params: Box::new([]),
+                ty: prop,
+                is_unsafe: false,
+            })
+            .unwrap();
+            assert!(tx.query_cache.compute.is_none());
+
+            // Failed `add_decl` updates `expected_arena_epoch` so subsequent commit succeeds.
+            let n_bad = tx.arena_mut().intern_name_str(NameId::ANONYMOUS, "BadAx");
+            assert!(tx
+                .add_decl(Decl::Definition {
+                    name: n_bad,
+                    level_params: Box::new([]),
+                    ty: prop,
+                    val: prop,
+                    hints: ReducibilityHints::Opaque,
+                    safety: DefinitionSafety::Safe,
+                    all: Box::new([n_bad]),
+                })
+                .is_err());
+            tx.try_commit().unwrap();
+            assert_eq!(session.verified_decl_len(), 2);
+        }
     }
 }
