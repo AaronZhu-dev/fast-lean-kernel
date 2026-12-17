@@ -11,10 +11,13 @@ from tempfile import TemporaryDirectory
 TIER_S_FORBIDDEN = {
     "Cargo.toml",
     "Cargo.lock",
+    "NOTICE",
+    "LICENSE",
     "src/types.rs",
     "src/main.rs",
     "src/daemon.rs",
     "scripts/check_tier_b_pr.py",
+    "scripts/audit_repo_hygiene.py",
     "src/kernel/inductive.rs",
     "src/kernel/equality.rs",
     "src/kernel/reduce.rs",
@@ -32,9 +35,15 @@ TIER_S_FORBIDDEN_PREFIXES = (
     "crates/flk-kernel/",
     "crates/flk-frontend/",
     "crates/flk-cli/",
+    "crates/flk-builtins-audit/",
+    "crates/flk-ffi/",
+    "crates/flk-wasm/",
     ".github/workflows/",
 )
-PATH_TOKEN = re.compile(r"`([A-Za-z0-9_./-]+\.[A-Za-z0-9_]+)`")
+PATH_TOKEN = re.compile(
+    r"`((?:\./)?(?:(?:(?:\.[A-Za-z0-9_-]+)+|[A-Za-z0-9_-][A-Za-z0-9_.-]*)/)*"
+    r"(?:(?:\.[A-Za-z0-9_-]+)+|[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z0-9_]+))`"
+)
 
 
 def normalize_rel_path(path):
@@ -164,6 +173,8 @@ def self_test():
         for forbidden_path in (
             "Cargo.toml",
             "Cargo.lock",
+            "NOTICE",
+            "LICENSE",
             "src/types.rs",
             "src/main.rs",
             "src/daemon.rs",
@@ -173,11 +184,29 @@ def self_test():
             "crates/flk-ir/src/types.rs",
             "crates/flk-frontend/src/parse/ndjson.rs",
             "crates/flk-cli/src/lib.rs",
+            "crates/flk-builtins-audit/src/lib.rs",
+            "crates/flk-ffi/src/lib.rs",
+            "crates/flk-wasm/src/lib.rs",
             ".github/workflows/ci.yml",
             "scripts/check_tier_b_pr.py",
+            "scripts/audit_repo_hygiene.py",
         ):
             bad_ts = check_diff(parse_numstat(f"1\t0\t{forbidden_path}\n"), [forbidden_path], 200)
             assert not bad_ts["ok"] and any("Tier-S" in v for v in bad_ts["violations"]), forbidden_path
+
+        # Leading-dot file parsing (and rejection of bare `.`, `..`, `...`, traversal, trailing dots)
+        dot_issue = root / "dot_issue.md"
+        dot_issue.write_text(
+            "## ALLOWED_FILES\n"
+            "- `.gitignore`, `.gitattributes`, `dir/.gitignore`, `./.env.example`, `.github/workflows/ci.yml`\n"
+            "- invalid: `.`, `..`, `...`, `../foo.py`, `dir/..`, `dir/.`, `.hidden.`, `foo.`\n",
+            encoding="utf-8",
+        )
+        dot_allowed = parse_allowed_files(dot_issue.read_text(encoding="utf-8"))
+        assert dot_allowed == sorted(
+            [".env.example", ".gitattributes", ".github/workflows/ci.yml", ".gitignore", "dir/.gitignore"]
+        ), dot_allowed
+        assert check_diff(parse_numstat("2\t0\t.gitignore\n"), dot_allowed, 200)["ok"] is True
 
         # Negative test 3: max_loc > 200 must FAIL
         bad_loc = check_diff(parse_numstat("181\t20\tscripts/foo.py\n"), allowed, 200)
