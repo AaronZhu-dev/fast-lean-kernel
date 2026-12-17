@@ -575,3 +575,207 @@ fn level_deep_chains_and_diamond_dag() {
     assert!(!p.nonzero(dag));
     assert!(p.is_eq(dag, base).unwrap());
 }
+
+#[test]
+fn level_leq_deep_nested_max_on_1mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("level-leq-1mib".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // 1. Depth-8,192 left-nested (and right-nested) Max DAG chains:
+            // `left < right` keeps `left` on the LHS of `KLevel::Max`, while
+            // `w < right` keeps `right` on the RHS, exercising both shapes and
+            // `self.le` diamond-sharing at the exact depth limit (8,192).
+            let mut p = Levels::new();
+            let u = p.param(U_ID);
+            let v = p.param(V_ID);
+            let w = p.param(W_ID);
+            let mut left = u;
+            let mut right = v;
+            for _ in 0..8_191 {
+                let next_left = p.max(left, right);
+                let next_right = p.max(right, w);
+                left = next_left;
+                right = next_right;
+            }
+            let uv = p.max(u, v);
+            let uvw = p.max(uv, w);
+            let vw = p.max(v, w);
+            let uw = p.max(u, w);
+            assert!(p.is_leq(left, uvw).unwrap());
+            assert!(!p.is_leq(left, vw).unwrap());
+            assert!(!p.is_leq(left, uw).unwrap());
+            assert!(p.is_leq(right, vw).unwrap());
+            assert!(!p.is_leq(right, w).unwrap());
+
+            // Depth 8,193 exceeds the comparison depth limit -> Declined.
+            let over_left = p.max(left, right);
+            let err = p.is_leq(over_left, uvw).unwrap_err();
+            assert_eq!(err.code, "DECLINED");
+
+            // 2. Non-diamond left-nested Max chain of 8,192 distinct fresh params.
+            let mut p = Levels::new();
+            let first = p.param(100);
+            let mut acc = first;
+            let mut last = first;
+            for i in 1..8_192u32 {
+                let fresh = p.param(100 + i);
+                acc = p.max(acc, fresh);
+                last = fresh;
+            }
+            assert!(!p.is_leq(acc, last).unwrap());
+            assert!(!p.is_leq(acc, first).unwrap());
+            let extra = p.param(100 + 8_192);
+            let over = p.max(acc, extra);
+            assert_eq!(p.is_leq(over, extra).unwrap_err().code, "DECLINED");
+
+            // 3. Non-diamond left-nested Max chain: verify every leaf is checked
+            // (true when all match, false when first or last leaf is omitted).
+            let mut p = Levels::new();
+            let mut acc = p.param(1_000);
+            let mut leaves = vec![acc];
+            for i in 1..256u32 {
+                let fresh = p.param(1_000 + i);
+                leaves.push(fresh);
+                acc = p.max(acc, fresh);
+            }
+            let mut rhs_all = 0;
+            for &leaf in leaves.iter().rev() {
+                rhs_all = p.max(rhs_all, leaf);
+            }
+            assert!(p.is_leq(acc, rhs_all).unwrap());
+            let mut rhs_missing_last = 0;
+            for &leaf in leaves[..255].iter().rev() {
+                rhs_missing_last = p.max(rhs_missing_last, leaf);
+            }
+            assert!(!p.is_leq(acc, rhs_missing_last).unwrap());
+            let mut rhs_missing_first = 0;
+            for &leaf in leaves[1..].iter().rev() {
+                rhs_missing_first = p.max(rhs_missing_first, leaf);
+            }
+            assert!(!p.is_leq(acc, rhs_missing_first).unwrap());
+
+            // 4. `Succ`-under-`Max` peeling preserves exact results.
+            let mut p = Levels::new();
+            let u = p.param(U_ID);
+            let v = p.param(V_ID);
+            let w = p.param(W_ID);
+            let uv = p.max(u, v);
+            let uvw = p.max(uv, w);
+            let su = p.succ(u);
+            let sv = p.succ(v);
+            let sw = p.succ(w);
+            let s_uv = p.succ(uv);
+            let s_uvw = p.succ(uvw);
+            let lhs = p.max(s_uv, sw);
+            assert!(p.is_leq(lhs, s_uvw).unwrap());
+            let m_su_sv = p.max(su, sv);
+            assert!(!p.is_leq(lhs, m_su_sv).unwrap());
+        })
+        .expect("spawn 1 MiB stack thread");
+    handle
+        .join()
+        .expect("deep Max test should not overflow stack");
+}
+
+fn guarded_succ_pair(p: &mut Levels, base_param: u32, count: u32, include_x: bool) -> (LId, LId) {
+    let x = p.param(base_param);
+    let sx = p.succ(x);
+    let mut lhs_inner = 0;
+    let mut rhs = if include_x { sx } else { 0 };
+    for i in 0..count {
+        let g = p.param(base_param + 1 + i);
+        let im = p.imax(x, g);
+        lhs_inner = p.max(lhs_inner, im);
+        let sg = p.succ(g);
+        rhs = p.max(rhs, sg);
+    }
+    (p.succ(lhs_inner), rhs)
+}
+
+#[test]
+fn level_decide_imax_branch_and_depth_budget_on_1mib_stack() {
+    let handle = std::thread::Builder::new()
+        .name("level-imax-1mib".into())
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            // 1. 32 distinct undecided `IMax` guards wrapped in `succ` on the LHS
+            // (with `max` on RHS so outer `Succ` is not peeled): every branch holds,
+            // so the exponential `2^32` search must be declined by the branch budget.
+            let mut p = Levels::new();
+            let (lhs, rhs) = guarded_succ_pair(&mut p, 10, 32, true);
+            let err = p.is_leq(lhs, rhs).unwrap_err();
+            assert_eq!(err.code, "DECLINED");
+            assert!(
+                err.detail.contains("branch limit"),
+                "unexpected decline detail: {}",
+                err.detail
+            );
+
+            // 2. When the inequality is false (missing `succ(x)` on RHS), DFS exits
+            // with `Ok(false)` quickly without exhausting the branch budget.
+            let mut p = Levels::new();
+            let (lhs_false, rhs_false) = guarded_succ_pair(&mut p, 10, 32, false);
+            assert!(!p.is_leq(lhs_false, rhs_false).unwrap());
+
+            // 3. 600 distinct undecided guards hit the split depth limit (512) without
+            // overflowing the 1 MiB thread stack.
+            let mut p = Levels::new();
+            let (lhs_deep, rhs_deep) = guarded_succ_pair(&mut p, 100, 600, true);
+            let err = p.is_leq(lhs_deep, rhs_deep).unwrap_err();
+            assert_eq!(err.code, "DECLINED");
+            assert!(
+                err.detail.contains("depth limit"),
+                "unexpected decline detail: {}",
+                err.detail
+            );
+
+            // 4. Budget is shared across `Max` fanout: three independent 12-guard
+            // obligations exceed 16,384 total split branches in one `is_leq` call.
+            let mut p = Levels::new();
+            let (l1, r1) = guarded_succ_pair(&mut p, 1_000, 12, true);
+            let (l2, r2) = guarded_succ_pair(&mut p, 2_000, 12, true);
+            let (l3, r3) = guarded_succ_pair(&mut p, 3_000, 12, true);
+            let l12 = p.max(l1, l2);
+            let l123 = p.max(l12, l3);
+            let r12 = p.max(r1, r2);
+            let r123 = p.max(r12, r3);
+            let err = p.is_leq(l123, r123).unwrap_err();
+            assert_eq!(err.code, "DECLINED");
+            assert!(
+                err.detail.contains("branch limit"),
+                "unexpected decline detail: {}",
+                err.detail
+            );
+
+            // 5. Small nested `IMax` obligations (including undecided RHS guards)
+            // preserve exact semantics with `flatten` early-return.
+            let mut p = Levels::new();
+            let (lhs_ok, rhs_ok) = guarded_succ_pair(&mut p, 10, 6, true);
+            assert!(p.is_leq(lhs_ok, rhs_ok).unwrap());
+            let u = p.param(U_ID);
+            let v = p.param(V_ID);
+            let x = p.param(W_ID);
+            let y = p.param(Z_ID);
+            let im_xu = p.imax(x, u);
+            let im_yv = p.imax(y, v);
+            let im_xv = p.imax(x, v);
+            let im_yu = p.imax(y, u);
+            let m_a = p.max(im_xu, im_yv);
+            let lhs_a = p.succ(m_a);
+            let s_xu = p.succ(im_xu);
+            let s_yv = p.succ(im_yv);
+            let s_xv = p.succ(im_xv);
+            let s_yu = p.succ(im_yu);
+            let rhs_same = p.max(s_xu, s_yv);
+            let rhs_swap = p.max(s_xv, s_yu);
+            assert!(p.is_leq(lhs_a, rhs_same).unwrap());
+            assert!(p.is_eq(lhs_a, rhs_same).unwrap());
+            assert!(!p.is_leq(lhs_a, rhs_swap).unwrap());
+            assert!(!p.is_leq(lhs_a, s_xu).unwrap());
+        })
+        .expect("spawn 1 MiB stack thread");
+    handle
+        .join()
+        .expect("IMax budget test should not overflow stack");
+}
