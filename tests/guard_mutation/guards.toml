@@ -1057,3 +1057,29 @@ replacement = '''    fn def_eq_ok(&mut self, lhs: V, rhs: V) -> bool {
 target = "redteam_soundness_m4"
 positive_test = "m4_nat_1_plus_14_u64_and_biguint_positive_accepts"
 negative_test = "m4_issue249_forged_nat_add_proves_false_and_requires_verify_builtins"
+
+# ============================================================================
+# 10. Phase 0 Soundness Guards (64..)
+# ============================================================================
+
+[[guards]]
+id = "v2_compute_closed_cache_open_levels_def"
+category = "compute"
+file = "crates/flk-kernel/src/compute.rs"
+description = "dispatch_const must exclude OPEN_LEVELS RHS from self.s.closed so distinct universe instantiations never share a thunk"
+anchor = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {"
+replacement = "                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {"
+target = "redteam_compute_levels"
+positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
+negative_test = "ind002_dispatch_const_closed_cache_rejects_distinct_open_levels"
+
+[[guards]]
+id = "v2_compute_closed_cache_open_levels_thunk"
+category = "compute"
+file = "crates/flk-kernel/src/compute.rs"
+description = "make_thunk must exclude OPEN_LEVELS subexpressions from self.s.closed while keeping env trimming on closed value bindings"
+anchor = "                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {"
+replacement = "                    if !SYMBOLIC {"
+target = "redteam_compute_levels"
+positive_test = "ind002_positive_same_level_and_monomorphic_k_reduction_accepted"
+negative_test = "ind002_make_thunk_closed_cache_rejects_distinct_open_levels"
