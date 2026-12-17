@@ -2826,7 +2826,7 @@ impl<'a> Machine<'a> {
                             return Some(Control::Atom(c));
                         }
                     }
-                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE)) == 0 {
+                    if (self.p.uses[rhs as usize] & (BVAR_MASK | HIGH_USE | OPEN_LEVELS)) == 0 {
                         if let Some(&cached) = self.s.closed.get(&rhs) {
                             return Some(Control::Atom(cached));
                         }
@@ -3013,7 +3013,7 @@ impl<'a> Machine<'a> {
                 }
                 let uses = self.p.uses[e as usize] & (BVAR_MASK | HIGH_USE);
                 if uses == 0 {
-                    if !SYMBOLIC {
+                    if !SYMBOLIC && (self.p.uses[e as usize] & OPEN_LEVELS) == 0 {
                         if let Some(&cached) = self.s.closed.get(&e) {
                             return Some(cached);
                         }
