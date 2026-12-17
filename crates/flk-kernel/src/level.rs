@@ -8,11 +8,18 @@
 use rustc_hash::FxHashMap as Map;
 
 use super::source::{List, Lists, Name, ProgramView};
-use super::{V2Error, R};
+use super::{V2Error, NATIVE_DEPTH_LIMIT, R};
 use crate::types::{KernelError, LevelNode};
 
 pub type U = u32;
 
+// Maximum interned DAG depth accepted by `leq` so `HIGH_VALUE` remains strictly
+// above any finite offset encountered during comparison.
+const MAX_LEVEL_DEPTH: u16 = 8192;
+// Maximum simultaneous undecided `IMax` guard assumptions on the DFS trail.
+const MAX_IMAX_SPLIT_DEPTH: usize = 512;
+// Maximum total `IMax` case-split branches explored across a single `leq` call.
+const MAX_IMAX_SPLIT_BRANCHES: usize = 16_384;
 // Exceeds the maximum finite offset at the comparison depth limit (8192).
 const HIGH_VALUE: u32 = 1 << 16;
 
@@ -45,6 +52,27 @@ enum PosState {
 struct Form {
     min: u32,
     args: Vec<(u32, u32)>,
+}
+
+impl Form {
+    fn clear(&mut self) {
+        self.min = 0;
+        self.args.clear();
+    }
+}
+
+enum DecideStep {
+    Split(Name),
+    Done(bool),
+}
+
+#[derive(Default)]
+struct DecideScratch {
+    known: Vec<(Name, bool)>,
+    left: Form,
+    right: Form,
+    seen: Map<U, u32>,
+    branches: usize,
 }
 
 pub struct Levels {
@@ -233,14 +261,14 @@ impl Levels {
         self.instantiate_inner(p, l, s, 0)
     }
 
-    fn instantiate_inner(&mut self, p: &ProgramView<'_>, l: U, s: u32, depth: usize) -> R<U> {
+    fn instantiate_inner(&mut self, p: &ProgramView<'_>, l: U, s: u32, depth: u32) -> R<U> {
         if l == 0 {
             return Ok(0);
         }
         if let Some(&v) = self.done.get(&(l, s)) {
             return Ok(v);
         }
-        if depth >= 256 {
+        if depth >= NATIVE_DEPTH_LIMIT {
             return self.instantiate_iter(p, l, s);
         }
         let Some(&node) = p.levels.get(l as usize) else {
@@ -422,15 +450,12 @@ impl Levels {
         if let Some(&r) = self.le.get(&(a, b)) {
             return Ok(r);
         }
-        if self.depth[a as usize].max(self.depth[b as usize]) > 8192 {
+        if self.depth[a as usize].max(self.depth[b as usize]) > MAX_LEVEL_DEPTH {
             return Err(V2Error::declined("universe comparison depth limit"));
         }
         let r = match (self.nodes[a as usize], self.nodes[b as usize]) {
             (KLevel::Succ(_), KLevel::Succ(_)) => unreachable!("Succ pair peeled above"),
-            (KLevel::Max(x, y), _) => self.leq(x, b)? && self.leq(y, b)?,
-            (_, KLevel::Succ(y)) if a == y => true,
-            (_, KLevel::Max(x, y)) if a == x || a == y => true,
-            (_, KLevel::IMax(_, y)) if a == y => true,
+            (KLevel::Max(x, y), _) => return self.leq_max_iter(a, x, y, b),
             (
                 KLevel::Zero | KLevel::Succ(_) | KLevel::IMax(..) | KLevel::Param(_),
                 KLevel::Zero
@@ -438,53 +463,178 @@ impl Levels {
                 | KLevel::Max(..)
                 | KLevel::IMax(..)
                 | KLevel::Param(_),
-            ) => self.decide(a, b, &mut Vec::new())?,
+            ) => self.leq_non_max(a, b, &mut DecideScratch::default())?,
         };
         self.le.insert((a, b), r);
         Ok(r)
     }
 
-    fn decide(&self, a: U, b: U, known: &mut Vec<(Name, bool)>) -> R<bool> {
-        if known.len() > 512 {
-            return Err(V2Error::declined("universe case split depth limit"));
+    #[inline]
+    fn leq_non_max(&self, a: U, b: U, scratch: &mut DecideScratch) -> R<bool> {
+        match (self.nodes[a as usize], self.nodes[b as usize]) {
+            (KLevel::Succ(_), KLevel::Succ(_)) => unreachable!("Succ pair peeled above"),
+            (KLevel::Max(..), _) => unreachable!("Max LHS peeled above"),
+            (_, KLevel::Succ(y)) if a == y => Ok(true),
+            (_, KLevel::Max(x, y)) if a == x || a == y => Ok(true),
+            (_, KLevel::IMax(_, y)) if a == y => Ok(true),
+            (
+                KLevel::Zero | KLevel::Succ(_) | KLevel::IMax(..) | KLevel::Param(_),
+                KLevel::Zero
+                | KLevel::Succ(_)
+                | KLevel::Max(..)
+                | KLevel::IMax(..)
+                | KLevel::Param(_),
+            ) => self.decide(a, b, scratch),
         }
-        let mut need: Option<Name> = None;
-        let mut left = Form::default();
-        let mut right = Form::default();
-        let mut seen: Map<U, u32> = Map::default();
-        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
-        if let Some(var) = need {
-            known.push((var, false));
-            let zero = self.decide(a, b, known)?;
-            known.pop();
-            if !zero {
+    }
+
+    #[inline]
+    fn cache_open_leq_false(&mut self, stack: &[(U, U, bool)]) {
+        // Every post-order frame still on the stack is a strict `Max`-conjunction
+        // ancestor of the failing obligation, so all of them are provably false.
+        for &(pa, pb, is_post) in stack {
+            if is_post {
+                self.le.insert((pa, pb), false);
+            }
+        }
+    }
+
+    fn leq_max_iter(&mut self, root_a: U, x: U, y: U, root_b: U) -> R<bool> {
+        let mut stack: Vec<(U, U, bool)> = vec![
+            (root_a, root_b, true),
+            (y, root_b, false),
+            (x, root_b, false),
+        ];
+        let mut scratch = DecideScratch::default();
+        while let Some((mut a, mut b, post)) = stack.pop() {
+            if post {
+                self.le.insert((a, b), true);
+                continue;
+            }
+            let mut done_true = false;
+            loop {
+                if a == b || a == 0 {
+                    done_true = true;
+                    break;
+                }
+                if b == 0 {
+                    self.cache_open_leq_false(&stack);
+                    return Ok(false);
+                }
+                match (self.nodes[a as usize], self.nodes[b as usize]) {
+                    (KLevel::Succ(sx), KLevel::Succ(sy)) => {
+                        a = sx;
+                        b = sy;
+                    }
+                    _ => break,
+                }
+            }
+            if done_true {
+                continue;
+            }
+            if let Some(&r) = self.le.get(&(a, b)) {
+                if r {
+                    continue;
+                }
+                self.cache_open_leq_false(&stack);
                 return Ok(false);
             }
-            known.push((var, true));
-            let pos = self.decide(a, b, known)?;
-            known.pop();
-            return Ok(pos);
+            if self.depth[a as usize].max(self.depth[b as usize]) > MAX_LEVEL_DEPTH {
+                return Err(V2Error::declined("universe comparison depth limit"));
+            }
+            if let KLevel::Max(mx, my) = self.nodes[a as usize] {
+                stack.push((a, b, true));
+                stack.push((my, b, false));
+                stack.push((mx, b, false));
+                continue;
+            }
+            let r = self.leq_non_max(a, b, &mut scratch)?;
+            self.le.insert((a, b), r);
+            if !r {
+                self.cache_open_leq_false(&stack);
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn decide(&self, a: U, b: U, scratch: &mut DecideScratch) -> R<bool> {
+        scratch.known.clear();
+        loop {
+            if scratch.known.len() > MAX_IMAX_SPLIT_DEPTH {
+                return Err(V2Error::declined("universe case split depth limit"));
+            }
+            match self.decide_step(a, b, scratch)? {
+                DecideStep::Split(var) => {
+                    scratch.branches += 1;
+                    if scratch.branches > MAX_IMAX_SPLIT_BRANCHES {
+                        return Err(V2Error::declined("universe case split branch limit"));
+                    }
+                    scratch.known.push((var, false));
+                }
+                DecideStep::Done(false) => return Ok(false),
+                DecideStep::Done(true) => loop {
+                    match scratch.known.pop() {
+                        Some((var, false)) => {
+                            scratch.branches += 1;
+                            if scratch.branches > MAX_IMAX_SPLIT_BRANCHES {
+                                return Err(V2Error::declined("universe case split branch limit"));
+                            }
+                            scratch.known.push((var, true));
+                            break;
+                        }
+                        Some((_, true)) => continue,
+                        None => return Ok(true),
+                    }
+                },
+            }
+        }
+    }
+
+    fn decide_step(&self, a: U, b: U, scratch: &mut DecideScratch) -> R<DecideStep> {
+        let known = &scratch.known;
+        let mut left = std::mem::take(&mut scratch.left);
+        let mut right = std::mem::take(&mut scratch.right);
+        let mut seen = std::mem::take(&mut scratch.seen);
+        left.clear();
+        right.clear();
+        seen.clear();
+        let mut need: Option<Name> = None;
+        self.flatten(a, 0, known, &mut left, &mut need, &mut seen)?;
+        if let Some(var) = need {
+            scratch.left = left;
+            scratch.right = right;
+            scratch.seen = seen;
+            return Ok(DecideStep::Split(var));
         }
         seen.clear();
         self.flatten(b, 0, known, &mut right, &mut need, &mut seen)?;
-        if need.is_some() {
+        let r = if need.is_some() {
             seen.clear();
             if self.at(b, known, None, &mut seen)? < left.min {
-                return Ok(false);
-            }
-            for (n, k) in left.args {
-                seen.clear();
-                if self.at(b, known, Some(n), &mut seen)? < HIGH_VALUE + k {
-                    return Ok(false);
+                false
+            } else {
+                let mut ok = true;
+                for &(n, k) in &left.args {
+                    seen.clear();
+                    if self.at(b, known, Some(n), &mut seen)? < HIGH_VALUE + k {
+                        ok = false;
+                        break;
+                    }
                 }
+                ok
             }
-            return Ok(true);
-        }
-        Ok(left.min <= right.min
-            && left
-                .args
-                .iter()
-                .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k)))
+        } else {
+            left.min <= right.min
+                && left
+                    .args
+                    .iter()
+                    .all(|(x, k)| right.args.iter().any(|(y, j)| x == y && j >= k))
+        };
+        scratch.left = left;
+        scratch.right = right;
+        scratch.seen = seen;
+        Ok(DecideStep::Done(r))
     }
 
     fn at(
@@ -730,7 +880,7 @@ impl Levels {
                         }
                         PosState::Undecided(guard) => {
                             *need = Some(guard);
-                            break;
+                            return Ok(());
                         }
                         PosState::Zero => {
                             out.min = out.min.max(add);
