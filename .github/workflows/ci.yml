@@ -44,7 +44,7 @@ jobs:
         run: python3 scripts/check_repo_docs.py
 
       - name: Validate lean-kernel-arena checker YAML
-        run: python3 scripts/verify_arena_yaml.py docs/arena/fast-lean-kernel.yaml
+        run: python3 scripts/verify_arena_yaml.py docs/arena/sieve.yaml
 
       - name: Validate bench_data JSON/JSONL schemas (strict)
         run: python3 scripts/validate_baselines_schema.py --root bench_data --strict

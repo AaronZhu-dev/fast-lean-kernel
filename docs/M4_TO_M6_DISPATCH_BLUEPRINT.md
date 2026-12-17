@@ -1,3 +1,6 @@
+> [!IMPORTANT]
+> **已归档（Archived）**：本文件为 `2026-12-08` v1 时期（M4–M6 冲刺期）的历史规划，已被 **[`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)** 取代，仅保留作历史追溯。
+
 # `fast-lean-kernel` M4 Wave-2 → M5 → M6 总体规划与多 Agent 零冲突拆分蓝图
 
 > **事实基线**：`M4 Wave-1`（`4b14b12` + `a3d5954`）+ `Wave-2/3/4`（当日累计 43 路并发 0 失败合入 `main`，CI 连绿，58/58 脚本自检 PASS，0 文档断链）。  

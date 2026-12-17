@@ -1,7 +1,10 @@
-# 当前批次任务书：M0 + M1（契约冻结与核心原型）
+> [!IMPORTANT]
+> **已归档（Archived）**：本文件为 `2026-12-07` M0+M1 原型期已结项任务书，已被 **[`docs/INDUSTRIALIZATION_DISPATCH.md`](../INDUSTRIALIZATION_DISPATCH.md)** 取代，仅保留作历史追溯。
 
-> **调度总控**：0 号哈基米 | **当前阶段**：`M0-Arena-Bootstrap` → `M1-Core-Prototype`
-> **代码同步双端**：竞价机 `ubuntu@111.231.90.41:~/fast-lean-kernel` ↔ 本机备份 `/root/fast-lean-kernel` ↔ GitHub Org `goldbach-proofs-resources`
+# 历史批次任务书：M0 + M1（契约冻结与核心原型）
+
+> **调度总控**：0 号（历史角色） | **阶段**：`M0-Arena-Bootstrap` → `M1-Core-Prototype`
+> **代码同步双端**：竞价机 `<spot-host>:~/fast-lean-kernel` ↔ 本机备份 `/root/fast-lean-kernel` ↔ GitHub `goldbach-proofs-resources/sieve`（原 `fast-lean-kernel`）
 
 ---
 
