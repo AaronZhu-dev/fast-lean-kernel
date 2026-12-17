@@ -146,7 +146,7 @@ impl Check<'_> {
                 if self.depth >= NATIVE_DEPTH_LIMIT {
                     return self.reduce_iter(root, false);
                 }
-                self.core_inner(root)
+                self.with_native_frame(|this| this.core_inner(root))
             }
             Val::Sort(_)
             | Val::Local(..)
@@ -301,7 +301,10 @@ impl Check<'_> {
                                 self.apply_source_span(s.0, env, xs_start + i + 1, xs_len - i - 1)?;
                             return Ok(CoreStep::Continue(y));
                         }
-                        Val::Lam(_, s) => f = self.inst(s, x)?,
+                        Val::Lam(_, s) => {
+                            f = self.inst(s, x)?;
+                            self.charge_step()?;
+                        }
                         Val::Sort(_)
                         | Val::Local(..)
                         | Val::Const(..)
@@ -1360,5 +1363,45 @@ impl Check<'_> {
             }
             return Ok(result);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::arena::intern::GlobalArena;
+    use crate::compute::SharedNaturals;
+    use crate::nat::Primitives;
+    use crate::source::OwnedProgram;
+    use crate::{CheckPolicy, Scope};
+
+    #[test]
+    fn reduce_app_abs_lambda_charges_step_budget() {
+        let mut arena = GlobalArena::new();
+        arena.finalize_readonly();
+        let owned = OwnedProgram::from_arena(&arena, CheckPolicy::StrictArena, 1).unwrap();
+        let view = owned.view(&arena);
+        let prim = Primitives::new(&view);
+        let nats = SharedNaturals::default();
+        let mut c = Check::new(&view, prim, &nats);
+        let prop = c.v(Val::Sort(0));
+        let l1 = c.h.levels.succ(0);
+        let type0 = c.v(Val::Sort(l1));
+        let mut lam = prop;
+        for _ in 0..32 {
+            // Abstracted binder unused in `prop` so `inst`/`replace` returns immediately via `absent`.
+            let loc = c.local(type0);
+            lam = c.v(Val::Lam(type0, Scope(ABS | loc, lam)));
+        }
+        let args = vec![prop; 32];
+        let app = c.apps(lam, &args);
+        c.budget = c.steps + 5;
+        assert!(
+            matches!(c.core(app), Err(V2Error::BudgetExhausted)),
+            "ABS lambda beta reduction must respect step budget"
+        );
+        c.budget = u64::MAX;
+        assert_eq!(c.core(app).unwrap(), prop);
+        assert_eq!(c.depth, 0);
     }
 }

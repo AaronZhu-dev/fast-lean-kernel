@@ -9723,3 +9723,739 @@ fn issue327_compute_forged_string_and_lazy_thm_zero_sentinel_soundness() {
         );
     }
 }
+
+#[test]
+fn m4_ind001_dite_opaque_erasure_cannot_forge_false() {
+    // Regression for IND-001 (GitHub #342): `dite` shortcut must never be accepted.
+    // A custom 1-ctor `Decidable (p : Prop) | intro (b : Bool) (n : Nat)` combined with
+    // `opaque secret : Nat` and `helper` (which discards `h.1` and passes `secret` instead)
+    // previously bypassed `verify_branch_def` (opaque erased to `0` in `SYMBOLIC` mode) and
+    // `verify_dite_proof_proj_ast` (checked only trailing `Proj(Decidable, 1, BVar(2))`),
+    // letting `compute` reduce `dite ... k id id` to `k` while `whnf` reduced it to `secret`.
+    let b = Builder::new();
+    let false_n = b.add_false();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+    let (bool_n, _, btrue_n, bool_rec_n) = b.add_bool();
+    let (nat_n, _, _, nat_rec_n) = b.add_nat();
+
+    let l0 = LevelId::ZERO;
+    let l1 = b.l_succ(l0);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let sort_u = b.sort(lu);
+    let prop = b.prop();
+    let type0 = b.type0();
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let b5 = b.bvar(5);
+    let b6 = b.bvar(6);
+
+    let false_c = b.cnst(false_n, &[]);
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro_n, &[]);
+    let bool_c = b.cnst(bool_n, &[]);
+    let btrue_c = b.cnst(btrue_n, &[]);
+    let nat_c = b.cnst(nat_n, &[]);
+
+    // `inductive Decidable (p : Prop) : Type 0 | intro (b : Bool) (n : Nat) : Decidable p`
+    let dec_n = b.name(&["Decidable"]);
+    let dec_intro_n = b.name(&["Decidable", "intro"]);
+    let dec_rec_n = b.name(&["Decidable", "rec"]);
+    let dec_c = b.cnst(dec_n, &[]);
+    let dec_intro_c = b.cnst(dec_intro_n, &[]);
+    let dec_ty = b.pi(&[prop], type0);
+    let dec_intro_ty = b.pi(&[prop, bool_c, nat_c], b.app(dec_c, &[b2]));
+    let dec_mot = b.pi(&[b.app(dec_c, &[b0])], sort_u);
+    let dec_min = b.pi(
+        &[bool_c, nat_c],
+        b.app(b2, &[b.app(dec_intro_c, &[b3, b1, b0])]),
+    );
+    let dec_rec_ty = b.pi(
+        &[prop, dec_mot, dec_min, b.app(dec_c, &[b2])],
+        b.app(b2, &[b0]),
+    );
+    let dec_rhs = b.lam(
+        &[prop, dec_mot, dec_min, bool_c, nat_c],
+        b.app(b2, &[b1, b0]),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: dec_n,
+            level_params: Box::new([]),
+            ty: dec_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([dec_n]),
+            ctors: Box::new([dec_intro_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: dec_intro_n,
+            level_params: Box::new([]),
+            ty: dec_intro_ty,
+            indep_ind: dec_n,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: dec_rec_n,
+            level_params: Box::new([u]),
+            ty: dec_rec_ty,
+            all: Box::new([dec_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: dec_intro_n,
+                nfields: 2,
+                rhs: dec_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `opaque secret : Nat := 42`
+    let secret_n = b.name(&["secret"]);
+    let secret_c = b.cnst(secret_n, &[]);
+    b.push_decl(Decl::Opaque {
+        name: secret_n,
+        level_params: Box::new([]),
+        ty: nat_c,
+        val: b.nat_u64(42),
+        is_unsafe: false,
+        all: Box::new([secret_n]),
+    });
+
+    // `def helper (α : Type 0) (c : Prop) (h : Decidable c) (t e : Nat -> α) (_ : Nat) : α :=
+    //    Bool.rec (fun _ => α) (e secret) (t secret) h.0`
+    let helper_n = b.name(&["helper"]);
+    let helper_c = b.cnst(helper_n, &[]);
+    let helper_doms = [
+        type0,
+        prop,
+        b.app(dec_c, &[b0]),
+        b.pi(&[nat_c], b3),
+        b.pi(&[nat_c], b4),
+        nat_c,
+    ];
+    let helper_ty = b.pi(&helper_doms, b5);
+    let helper_val = b.lam(
+        &helper_doms,
+        b.app(
+            b.cnst(bool_rec_n, &[l1]),
+            &[
+                b.lam(&[bool_c], b6),
+                b.app(b1, &[secret_c]),
+                b.app(b2, &[secret_c]),
+                b.proj(dec_n, 0, b3),
+            ],
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: helper_n,
+        level_params: Box::new([]),
+        ty: helper_ty,
+        val: helper_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([helper_n]),
+    });
+
+    // `def dite (α : Type 0) (c : Prop) (h : Decidable c) (t e : Nat -> α) : α :=
+    //    helper α c h t e h.1`
+    let dite_n = b.name(&["dite"]);
+    let dite_c = b.cnst(dite_n, &[]);
+    let dite_doms = [
+        type0,
+        prop,
+        b.app(dec_c, &[b0]),
+        b.pi(&[nat_c], b3),
+        b.pi(&[nat_c], b4),
+    ];
+    let dite_ty = b.pi(&dite_doms, b4);
+    let dite_val = b.lam(
+        &dite_doms,
+        b.app(helper_c, &[b4, b3, b2, b1, b0, b.proj(dec_n, 1, b2)]),
+    );
+    b.push_decl(Decl::Definition {
+        name: dite_n,
+        level_params: Box::new([]),
+        ty: dite_ty,
+        val: dite_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([dite_n]),
+    });
+
+    // `is_zero n : Prop := Nat.rec.{1} (fun _ => Prop) True (fun _ _ => False) n`
+    let is_zero_n = b.name(&["is_zero"]);
+    let is_zero_c = b.cnst(is_zero_n, &[]);
+    b.push_decl(Decl::Definition {
+        name: is_zero_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nat_c], prop),
+        val: b.lam(
+            &[nat_c],
+            b.app(
+                b.cnst(nat_rec_n, &[l1]),
+                &[
+                    b.lam(&[nat_c], prop),
+                    true_c,
+                    b.lam(&[nat_c, prop], false_c),
+                    b0,
+                ],
+            ),
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([is_zero_n]),
+    });
+
+    let id_nat = b.lam(&[nat_c], b0);
+    let call = |k: u64| {
+        b.app(
+            dite_c,
+            &[
+                nat_c,
+                true_c,
+                b.app(dec_intro_c, &[true_c, btrue_c, b.nat_u64(k)]),
+                id_nat,
+                id_nat,
+            ],
+        )
+    };
+    let n0 = b.nat_u64(0);
+    let n1 = b.nat_u64(1);
+    let call0 = call(0);
+    let call1 = call(1);
+    let eq_nat = |x: ExprId, y: ExprId| b.app(b.cnst(eq_n, &[l1]), &[nat_c, x, y]);
+    let refl_nat = |x: ExprId| b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, x]);
+
+    // `h0 : 0 = call 0`, `h01 : call 0 = call 1`, `h1 : call 1 = 1`
+    let h0_n = b.name(&["h0"]);
+    b.push_decl(Decl::Theorem {
+        name: h0_n,
+        level_params: Box::new([]),
+        ty: eq_nat(n0, call0),
+        val: refl_nat(n0),
+        all: Box::new([h0_n]),
+    });
+    let h01_n = b.name(&["h01"]);
+    b.push_decl(Decl::Theorem {
+        name: h01_n,
+        level_params: Box::new([]),
+        ty: eq_nat(call0, call1),
+        val: refl_nat(secret_c),
+        all: Box::new([h01_n]),
+    });
+    let h1_n = b.name(&["h1"]);
+    b.push_decl(Decl::Theorem {
+        name: h1_n,
+        level_params: Box::new([]),
+        ty: eq_nat(call1, n1),
+        val: refl_nat(n1),
+        all: Box::new([h1_n]),
+    });
+
+    let rewrite = |from: ExprId, to: ExprId, pf: ExprId, eq_pf: ExprId| {
+        let mot = b.lam(&[nat_c, eq_nat(from, b0)], b.app(is_zero_c, &[b1]));
+        b.app(
+            b.cnst(eq_rec_n, &[l0, l1]),
+            &[nat_c, from, mot, pf, to, eq_pf],
+        )
+    };
+    let p1 = rewrite(n0, call0, true_intro_c, b.cnst(h0_n, &[]));
+    let p2 = rewrite(call0, call1, p1, b.cnst(h01_n, &[]));
+    let bad_false = rewrite(call1, n1, p2, b.cnst(h1_n, &[]));
+    let bad_n = b.name(&["bad_false"]);
+    b.push_decl(Decl::Theorem {
+        name: bad_n,
+        level_params: Box::new([]),
+        ty: false_c,
+        val: bad_false,
+        all: Box::new([bad_n]),
+    });
+
+    assert_rejected_all_threads(
+        &b.finish(),
+        CheckPolicy::StrictArena,
+        Some("TYPE_MISMATCH"),
+        "IND-001: custom dite with opaque erasure must never forge False",
+    );
+}
+
+#[test]
+fn m4_ind001_reversed_list_cons_length_cannot_forge_false() {
+    // Regression for IND-001 (GitHub #342): `List.brecOn` / `List.length` shortcuts must never
+    // be accepted. Reversing `List.cons (tl : List α) (h : α)` previously passed
+    // `ensure_verified_list_brec_on` Probe 2 (which called `minor_cons` directly without checking
+    // `cons` field order), while `Need::Length` hardcoded following field 1 (`h`), making
+    // `compute` return `1` while `whnf` returned `2` on `[[], []]`.
+    let b = Builder::new();
+    let false_n = b.add_false();
+    let (true_n, true_intro_n) = b.add_true();
+    let (eq_n, eq_refl_n, eq_rec_n) = b.add_eq();
+    let (nat_n, _, nat_succ_n, nat_rec_n) = b.add_nat();
+
+    let l0 = LevelId::ZERO;
+    let l1 = b.l_succ(l0);
+    let l2 = b.l_succ(l1);
+    let u = b.name(&["u"]);
+    let lu = b.l_param(u);
+    let sort_u = b.sort(lu);
+    let prop = b.prop();
+    let type0 = b.type0();
+    let b0 = b.bvar(0);
+    let b1 = b.bvar(1);
+    let b2 = b.bvar(2);
+    let b3 = b.bvar(3);
+    let b4 = b.bvar(4);
+    let b5 = b.bvar(5);
+    let b6 = b.bvar(6);
+
+    let false_c = b.cnst(false_n, &[]);
+    let true_c = b.cnst(true_n, &[]);
+    let true_intro_c = b.cnst(true_intro_n, &[]);
+    let nat_c = b.cnst(nat_n, &[]);
+    let succ_c = b.cnst(nat_succ_n, &[]);
+
+    // `inductive PUnit : Type 0 | unit : PUnit`
+    let punit_n = b.name(&["PUnit"]);
+    let punit_u_n = b.name(&["PUnit", "unit"]);
+    let punit_rec_n = b.name(&["PUnit", "rec"]);
+    let punit_c = b.cnst(punit_n, &[]);
+    let punit_u_c = b.cnst(punit_u_n, &[]);
+    let pu_mot = b.pi(&[punit_c], sort_u);
+    let pu_min = b.app(b0, &[punit_u_c]);
+    let pu_rec_ty = b.pi(&[pu_mot, pu_min, punit_c], b.app(b2, &[b0]));
+    let pu_rhs = b.lam(&[pu_mot, pu_min], b0);
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: punit_n,
+            level_params: Box::new([]),
+            ty: type0,
+            num_params: 0,
+            num_indices: 0,
+            all: Box::new([punit_n]),
+            ctors: Box::new([punit_u_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: punit_u_n,
+            level_params: Box::new([]),
+            ty: punit_c,
+            indep_ind: punit_n,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 0,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: punit_rec_n,
+            level_params: Box::new([u]),
+            ty: pu_rec_ty,
+            all: Box::new([punit_n]),
+            num_params: 0,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: punit_u_n,
+                nfields: 0,
+                rhs: pu_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `inductive PProd (α β : Type 0) : Type 0 | mk (fst : α) (snd : β) : PProd α β`
+    let pprod_n = b.name(&["PProd"]);
+    let pprod_mk_n = b.name(&["PProd", "mk"]);
+    let pprod_rec_n = b.name(&["PProd", "rec"]);
+    let pprod_c = b.cnst(pprod_n, &[]);
+    let pprod_mk_c = b.cnst(pprod_mk_n, &[]);
+    let pp_ty = b.pi(&[type0, type0], type0);
+    let pp_mk_ty = b.pi(&[type0, type0, b1, b1], b.app(pprod_c, &[b3, b2]));
+    let pp_mot = b.pi(&[b.app(pprod_c, &[b1, b0])], sort_u);
+    let pp_min = b.pi(
+        &[b2, b2],
+        b.app(b2, &[b.app(pprod_mk_c, &[b4, b3, b1, b0])]),
+    );
+    let pp_rec_ty = b.pi(
+        &[type0, type0, pp_mot, pp_min, b.app(pprod_c, &[b3, b2])],
+        b.app(b2, &[b0]),
+    );
+    let pp_rhs = b.lam(
+        &[type0, type0, pp_mot, pp_min, b3, b3],
+        b.app(b2, &[b1, b0]),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: pprod_n,
+            level_params: Box::new([]),
+            ty: pp_ty,
+            num_params: 2,
+            num_indices: 0,
+            all: Box::new([pprod_n]),
+            ctors: Box::new([pprod_mk_n]),
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![ConstructorInfo {
+            name: pprod_mk_n,
+            level_params: Box::new([]),
+            ty: pp_mk_ty,
+            indep_ind: pprod_n,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 2,
+            is_unsafe: false,
+        }],
+        vec![RecursorInfo {
+            name: pprod_rec_n,
+            level_params: Box::new([u]),
+            ty: pp_rec_ty,
+            all: Box::new([pprod_n]),
+            num_params: 2,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 1,
+            rules: Box::new([RecursorRule {
+                ctor: pprod_mk_n,
+                nfields: 2,
+                rhs: pp_rhs,
+            }]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `inductive List (α : Type 0) : Type 0 | nil : List α | cons (tl : List α) (h : α) : List α`
+    let list_n = b.name(&["List"]);
+    let nil_n = b.name(&["List", "nil"]);
+    let cons_n = b.name(&["List", "cons"]);
+    let list_rec_n = b.name(&["List", "rec"]);
+    let list_c = b.cnst(list_n, &[]);
+    let nil_c = b.cnst(nil_n, &[]);
+    let cons_c = b.cnst(cons_n, &[]);
+    let list_of = |a: ExprId| b.app(list_c, &[a]);
+    let list_ty = b.pi(&[type0], type0);
+    let nil_ty = b.pi(&[type0], list_of(b0));
+    let cons_ty = b.pi(&[type0, list_of(b0), b1], list_of(b2));
+    let l_mot = b.pi(&[list_of(b0)], sort_u);
+    let l_mnil = b.app(b0, &[b.app(nil_c, &[b1])]);
+    let l_mcons = b.pi(
+        &[list_of(b2), b3, b.app(b3, &[b1])],
+        b.app(b4, &[b.app(cons_c, &[b5, b2, b1])]),
+    );
+    let l_rec_ty = b.pi(
+        &[type0, l_mot, l_mnil, l_mcons, list_of(b3)],
+        b.app(b3, &[b0]),
+    );
+    let l_rhs_nil = b.lam(&[type0, l_mot, l_mnil, l_mcons], b1);
+    let l_rhs_cons = b.lam(
+        &[type0, l_mot, l_mnil, l_mcons, list_of(b3), b4],
+        b.app(
+            b2,
+            &[
+                b1,
+                b0,
+                b.app(b.cnst(list_rec_n, &[lu]), &[b5, b4, b3, b2, b1]),
+            ],
+        ),
+    );
+    b.push_inductive_block(
+        vec![InductiveInfo {
+            name: list_n,
+            level_params: Box::new([]),
+            ty: list_ty,
+            num_params: 1,
+            num_indices: 0,
+            all: Box::new([list_n]),
+            ctors: Box::new([nil_n, cons_n]),
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }],
+        vec![
+            ConstructorInfo {
+                name: nil_n,
+                level_params: Box::new([]),
+                ty: nil_ty,
+                indep_ind: list_n,
+                cidx: 0,
+                num_params: 1,
+                num_fields: 0,
+                is_unsafe: false,
+            },
+            ConstructorInfo {
+                name: cons_n,
+                level_params: Box::new([]),
+                ty: cons_ty,
+                indep_ind: list_n,
+                cidx: 1,
+                num_params: 1,
+                num_fields: 2,
+                is_unsafe: false,
+            },
+        ],
+        vec![RecursorInfo {
+            name: list_rec_n,
+            level_params: Box::new([u]),
+            ty: l_rec_ty,
+            all: Box::new([list_n]),
+            num_params: 1,
+            num_indices: 0,
+            num_motives: 1,
+            num_minors: 2,
+            rules: Box::new([
+                RecursorRule {
+                    ctor: nil_n,
+                    nfields: 0,
+                    rhs: l_rhs_nil,
+                },
+                RecursorRule {
+                    ctor: cons_n,
+                    nfields: 2,
+                    rhs: l_rhs_cons,
+                },
+            ]),
+            k: false,
+            is_unsafe: false,
+        }],
+    );
+
+    // `def List.below (α : Type 0) (motive : List α -> Type 0) (t : List α) : Type 0`
+    let below_n = b.name(&["List", "below"]);
+    let below_c = b.cnst(below_n, &[]);
+    let mot_t0 = b.pi(&[list_of(b0)], type0);
+    let below_doms = [type0, mot_t0, list_of(b1)];
+    let below_val = b.lam(
+        &below_doms,
+        b.app(
+            b.cnst(list_rec_n, &[l2]),
+            &[
+                b2,
+                b.lam(&[list_of(b2)], type0),
+                punit_c,
+                b.lam(
+                    &[list_of(b2), b3, type0],
+                    b.app(pprod_c, &[b.app(b4, &[b2]), b0]),
+                ),
+                b0,
+            ],
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: below_n,
+        level_params: Box::new([]),
+        ty: b.pi(&below_doms, type0),
+        val: below_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([below_n]),
+    });
+
+    // `def List.brecOn (α : Type 0) (motive : List α -> Type 0) (t : List α)
+    //    (F : (l : List α) -> List.below α motive l -> motive l) : motive t`
+    let brec_n = b.name(&["List", "brecOn"]);
+    let brec_c = b.cnst(brec_n, &[]);
+    let f_ty = b.pi(
+        &[list_of(b2), b.app(below_c, &[b3, b2, b0])],
+        b.app(b3, &[b1]),
+    );
+    let brec_doms = [type0, mot_t0, list_of(b1), f_ty];
+    let rec_mot = b.lam(
+        &[list_of(b3)],
+        b.app(pprod_c, &[b.app(b3, &[b0]), b.app(below_c, &[b4, b3, b0])]),
+    );
+    let nil3 = b.app(nil_c, &[b3]);
+    let rec_nil = b.app(
+        pprod_mk_c,
+        &[
+            b.app(b2, &[nil3]),
+            punit_c,
+            b.app(b0, &[nil3, punit_u_c]),
+            punit_u_c,
+        ],
+    );
+    let ih_ty = b.app(pprod_c, &[b.app(b4, &[b1]), b.app(below_c, &[b5, b4, b1])]);
+    let cons_tl_h = b.app(cons_c, &[b6, b2, b1]);
+    let rec_cons = b.lam(
+        &[list_of(b3), b4, ih_ty],
+        b.app(
+            pprod_mk_c,
+            &[
+                b.app(b5, &[cons_tl_h]),
+                b.app(pprod_c, &[b.app(b5, &[b2]), b.app(below_c, &[b6, b5, b2])]),
+                b.app(b3, &[cons_tl_h, b0]),
+                b0,
+            ],
+        ),
+    );
+    let brec_val = b.lam(
+        &brec_doms,
+        b.proj(
+            pprod_n,
+            0,
+            b.app(
+                b.cnst(list_rec_n, &[l1]),
+                &[b3, rec_mot, rec_nil, rec_cons, b1],
+            ),
+        ),
+    );
+    b.push_decl(Decl::Definition {
+        name: brec_n,
+        level_params: Box::new([]),
+        ty: b.pi(&brec_doms, b.app(b2, &[b1])),
+        val: brec_val,
+        hints: ReducibilityHints::Regular(2),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([brec_n]),
+    });
+
+    // `def List.length (α : Type 0) (xs : List α) : Nat`
+    let len_n = b.name(&["List", "length"]);
+    let len_c = b.cnst(len_n, &[]);
+    let const_nat_mot = |a: ExprId| b.lam(&[list_of(a)], nat_c);
+    let step_rec_mot = b.lam(
+        &[list_of(b3)],
+        b.pi(&[b.app(below_c, &[b4, const_nat_mot(b4), b0])], nat_c),
+    );
+    let step_nil = b.lam(&[punit_c], b.nat_u64(0));
+    let step_cons = b.lam(
+        &[
+            list_of(b3),
+            b4,
+            b.pi(&[b.app(below_c, &[b5, const_nat_mot(b5), b1])], nat_c),
+            b.app(
+                pprod_c,
+                &[nat_c, b.app(below_c, &[b6, const_nat_mot(b6), b2])],
+            ),
+        ],
+        b.app(succ_c, &[b.proj(pprod_n, 0, b0)]),
+    );
+    let step = b.lam(
+        &[list_of(b1), b.app(below_c, &[b2, const_nat_mot(b2), b0])],
+        b.app(
+            b.cnst(list_rec_n, &[l1]),
+            &[b3, step_rec_mot, step_nil, step_cons, b1, b0],
+        ),
+    );
+    let len_doms = [type0, list_of(b0)];
+    let len_val = b.lam(&len_doms, b.app(brec_c, &[b1, const_nat_mot(b1), b0, step]));
+    b.push_decl(Decl::Definition {
+        name: len_n,
+        level_params: Box::new([]),
+        ty: b.pi(&len_doms, nat_c),
+        val: len_val,
+        hints: ReducibilityHints::Regular(3),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([len_n]),
+    });
+
+    // `is_two n : Prop` (`True` iff `n >= 2`, `False` for `0` and `1`)
+    let is_two_n = b.name(&["is_two"]);
+    let is_two_c = b.cnst(is_two_n, &[]);
+    let ge1 = b.app(
+        b.cnst(nat_rec_n, &[l1]),
+        &[
+            b.lam(&[nat_c], prop),
+            false_c,
+            b.lam(&[nat_c, prop], true_c),
+            b1,
+        ],
+    );
+    b.push_decl(Decl::Definition {
+        name: is_two_n,
+        level_params: Box::new([]),
+        ty: b.pi(&[nat_c], prop),
+        val: b.lam(
+            &[nat_c],
+            b.app(
+                b.cnst(nat_rec_n, &[l1]),
+                &[
+                    b.lam(&[nat_c], prop),
+                    false_c,
+                    b.lam(&[nat_c, prop], ge1),
+                    b0,
+                ],
+            ),
+        ),
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([is_two_n]),
+    });
+
+    // `xs : List (List Nat) := cons (cons nil (nil Nat)) (nil Nat)`
+    // True length (following field 0 `tl`) is 2; buggy `Need::Length` (field 1 `h`) returned 1.
+    let ln = list_of(nat_c);
+    let nil_nat = b.app(nil_c, &[nat_c]);
+    let nil_ln = b.app(nil_c, &[ln]);
+    let xs1 = b.app(cons_c, &[ln, nil_ln, nil_nat]);
+    let xs2 = b.app(cons_c, &[ln, xs1, nil_nat]);
+    let len_xs2 = b.app(len_c, &[ln, xs2]);
+    let n1 = b.nat_u64(1);
+    let eq_nat = |x: ExprId, y: ExprId| b.app(b.cnst(eq_n, &[l1]), &[nat_c, x, y]);
+
+    let h_two_n = b.name(&["h_true_len_two"]);
+    b.push_decl(Decl::Theorem {
+        name: h_two_n,
+        level_params: Box::new([]),
+        ty: b.app(is_two_c, &[len_xs2]),
+        val: true_intro_c,
+        all: Box::new([h_two_n]),
+    });
+    let h_bad_n = b.name(&["h_bad_len"]);
+    b.push_decl(Decl::Theorem {
+        name: h_bad_n,
+        level_params: Box::new([]),
+        ty: eq_nat(len_xs2, n1),
+        val: b.app(b.cnst(eq_refl_n, &[l1]), &[nat_c, n1]),
+        all: Box::new([h_bad_n]),
+    });
+    let bad_n = b.name(&["bad_false"]);
+    let mot = b.lam(&[nat_c, eq_nat(len_xs2, b0)], b.app(is_two_c, &[b1]));
+    b.push_decl(Decl::Theorem {
+        name: bad_n,
+        level_params: Box::new([]),
+        ty: false_c,
+        val: b.app(
+            b.cnst(eq_rec_n, &[l0, l1]),
+            &[
+                nat_c,
+                len_xs2,
+                mot,
+                b.cnst(h_two_n, &[]),
+                n1,
+                b.cnst(h_bad_n, &[]),
+            ],
+        ),
+        all: Box::new([bad_n]),
+    });
+
+    assert_rejected_all_threads(
+        &b.finish(),
+        CheckPolicy::StrictArena,
+        Some("TYPE_MISMATCH"),
+        "IND-001: reversed List.cons must never let List.length shortcut forge False",
+    );
+}

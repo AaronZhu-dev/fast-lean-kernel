@@ -3034,3 +3034,270 @@ fn issue_316_left_nested_let_and_deep_k_reduction_on_1mib_stack() {
         .expect("spawn 1 MiB thread");
     handle.join().expect("1 MiB thread panicked or overflowed");
 }
+
+/// Regression for IND-004 (Issue #345):
+/// Unguarded native OS-stack recursion hidden by `--features force-iter` (`NATIVE_DEPTH_LIMIT = 0`):
+/// - `infer` / `check_inner` peeling `Val::Let` called `sort(d)` / `check(x, d)` without
+///   incrementing `self.depth`, overflowing a 1 MiB stack on deeply nested `let` type annotations.
+/// - `core` -> `reduce_app` -> `core` on `Val::Let`-headed applications recurred without
+///   incrementing `self.depth`.
+#[test]
+fn issue_345_nested_let_and_reduce_app_on_1mib_stack() {
+    const DEPTH: usize = 4_000;
+
+    fn base_arena() -> (GlobalArena, ExprId, ExprId, ExprId, ExprId, NameId) {
+        let mut arena = GlobalArena::new();
+        let prop = arena.intern_expr(ExprInput::Sort(LevelId::ZERO));
+        let lvl1 = arena.intern_level(LevelNode::Succ(LevelId::ZERO));
+        let type0 = arena.intern_expr(ExprInput::Sort(lvl1));
+        let a_n = arena.intern_name_str(NameId::ANONYMOUS, "A");
+        let x_n = arena.intern_name_str(NameId::ANONYMOUS, "x");
+        let b_n = arena.intern_name_str(NameId::ANONYMOUS, "v");
+        let a_c = arena.intern_expr(ExprInput::Const {
+            name: a_n,
+            levels: &[],
+        });
+        let x_c = arena.intern_expr(ExprInput::Const {
+            name: x_n,
+            levels: &[],
+        });
+        arena.push_decl(Decl::Axiom {
+            name: a_n,
+            level_params: Box::new([]),
+            ty: type0,
+            is_unsafe: false,
+        });
+        arena.push_decl(Decl::Axiom {
+            name: x_n,
+            level_params: Box::new([]),
+            ty: a_c,
+            is_unsafe: false,
+        });
+        (arena, prop, type0, a_c, x_c, b_n)
+    }
+
+    fn wrap_let_ty(
+        arena: &mut GlobalArena,
+        b_n: NameId,
+        leaf: ExprId,
+        val: ExprId,
+        body: ExprId,
+        depth: usize,
+    ) -> ExprId {
+        let mut cur = leaf;
+        for _ in 0..depth {
+            cur = arena.intern_expr(ExprInput::LetE {
+                binder_name: b_n,
+                ty: cur,
+                value: val,
+                body,
+                non_dep: false,
+            });
+        }
+        cur
+    }
+
+    // 1a. Valid deeply nested `let` in type annotation `d` (exercises uncached `infer`).
+    let (mut ty_valid_infer, prop, type0, _a_c, _x_c, b_n) = base_arena();
+    let nested_ty = wrap_let_ty(&mut ty_valid_infer, b_n, type0, prop, type0, DEPTH);
+    let ax_valid = ty_valid_infer.intern_name_str(NameId::ANONYMOUS, "nestedLetTyInfer");
+    ty_valid_infer.push_decl(Decl::Axiom {
+        name: ax_valid,
+        level_params: Box::new([]),
+        ty: nested_ty,
+        is_unsafe: false,
+    });
+    ty_valid_infer.finalize_readonly();
+
+    // 1b. Valid deeply nested `let` in type annotation `d` (exercises uncached `check_inner`).
+    let (mut ty_valid_check, prop, type0, a_c, x_c, b_n) = base_arena();
+    let nested_ty_chk = wrap_let_ty(&mut ty_valid_check, b_n, type0, prop, type0, DEPTH);
+    let def_valid = ty_valid_check.intern_name_str(NameId::ANONYMOUS, "nestedLetTyCheck");
+    let def_valid_val = ty_valid_check.intern_expr(ExprInput::LetE {
+        binder_name: b_n,
+        ty: nested_ty_chk,
+        value: prop,
+        body: x_c,
+        non_dep: false,
+    });
+    ty_valid_check.push_decl(Decl::Definition {
+        name: def_valid,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: def_valid_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([def_valid]),
+    });
+    ty_valid_check.finalize_readonly();
+
+    // 2. Invalid deeply nested `let` in type annotation `d` (innermost `x : A` is not a Sort).
+    let (mut ty_invalid, prop, type0, _a_c, x_c, b_n) = base_arena();
+    let bad_ty = wrap_let_ty(&mut ty_invalid, b_n, x_c, prop, type0, DEPTH);
+    let ax_bad = ty_invalid.intern_name_str(NameId::ANONYMOUS, "nestedLetTyBad");
+    ty_invalid.push_decl(Decl::Axiom {
+        name: ax_bad,
+        level_params: Box::new([]),
+        ty: bad_ty,
+        is_unsafe: false,
+    });
+    ty_invalid.finalize_readonly();
+
+    // 3. Deeply nested `let` in value `x` (both `infer` via axiom type and `check` via def body).
+    let (mut val_nested, _prop, type0, a_c, x_c, b_n) = base_arena();
+    let mut nested_val = x_c;
+    for _ in 0..DEPTH {
+        nested_val = val_nested.intern_expr(ExprInput::LetE {
+            binder_name: b_n,
+            ty: a_c,
+            value: nested_val,
+            body: x_c,
+            non_dep: false,
+        });
+    }
+    let ax_val = val_nested.intern_name_str(NameId::ANONYMOUS, "nestedLetValInfer");
+    let ax_val_ty = val_nested.intern_expr(ExprInput::LetE {
+        binder_name: b_n,
+        ty: a_c,
+        value: nested_val,
+        body: type0,
+        non_dep: false,
+    });
+    val_nested.push_decl(Decl::Axiom {
+        name: ax_val,
+        level_params: Box::new([]),
+        ty: ax_val_ty,
+        is_unsafe: false,
+    });
+    let def_val = val_nested.intern_name_str(NameId::ANONYMOUS, "nestedLetValCheck");
+    val_nested.push_decl(Decl::Definition {
+        name: def_val,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: nested_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([def_val]),
+    });
+    val_nested.finalize_readonly();
+
+    // 4. Deeply linear `let` chain (both `infer` and `check`, must not accumulate `depth`).
+    let (mut linear_let, _prop, type0, a_c, x_c, b_n) = base_arena();
+    let mut lin_ty = type0;
+    let mut lin_val = x_c;
+    for _ in 0..DEPTH {
+        lin_ty = linear_let.intern_expr(ExprInput::LetE {
+            binder_name: b_n,
+            ty: a_c,
+            value: x_c,
+            body: lin_ty,
+            non_dep: false,
+        });
+        lin_val = linear_let.intern_expr(ExprInput::LetE {
+            binder_name: b_n,
+            ty: a_c,
+            value: x_c,
+            body: lin_val,
+            non_dep: false,
+        });
+    }
+    let ax_lin = linear_let.intern_name_str(NameId::ANONYMOUS, "linearLetInfer");
+    linear_let.push_decl(Decl::Axiom {
+        name: ax_lin,
+        level_params: Box::new([]),
+        ty: lin_ty,
+        is_unsafe: false,
+    });
+    let def_lin = linear_let.intern_name_str(NameId::ANONYMOUS, "linearLetCheck");
+    linear_let.push_decl(Decl::Definition {
+        name: def_lin,
+        level_params: Box::new([]),
+        ty: a_c,
+        val: lin_val,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([def_lin]),
+    });
+    linear_let.finalize_readonly();
+
+    // 5. Deeply nested `App(Let(_, _, App(...)), x)` exercising `core -> reduce_app -> core`.
+    let (mut red_arena, prop, type0, a_c, x_c, b_n) = base_arena();
+    let mut lam = type0;
+    for _ in 0..DEPTH {
+        lam = red_arena.intern_expr(ExprInput::Lam {
+            binder_name: b_n,
+            domain_ty: a_c,
+            body: lam,
+            binder_info: BinderInfo::Default,
+        });
+    }
+    let mut app_let = lam;
+    for _ in 0..DEPTH {
+        let wrapped = red_arena.intern_expr(ExprInput::LetE {
+            binder_name: b_n,
+            ty: a_c,
+            value: x_c,
+            body: app_let,
+            non_dep: false,
+        });
+        app_let = red_arena.intern_expr(ExprInput::App {
+            fn_id: wrapped,
+            arg_id: x_c,
+        });
+    }
+    // Checking `Prop : app_let` calls `eq(Type 0, app_let)` -> `core(app_let)`.
+    let def_red = red_arena.intern_name_str(NameId::ANONYMOUS, "deepReduceAppLetHead");
+    red_arena.push_decl(Decl::Definition {
+        name: def_red,
+        level_params: Box::new([]),
+        ty: app_let,
+        val: prop,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+        all: Box::new([def_red]),
+    });
+    red_arena.finalize_readonly();
+
+    let handle = std::thread::Builder::new()
+        .name("small-stack-issue345".to_string())
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let cfg = CheckConfig {
+                num_threads: 1,
+                policy: CheckPolicy::StrictArena,
+                cache_shard_limit: 0,
+            };
+            let (out, _) = check_arena_v2(&ty_valid_infer, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "valid nested let type annotation (infer) failed on 1 MiB stack: {out:?}"
+            );
+            let (out, _) = check_arena_v2(&ty_valid_check, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "valid nested let type annotation (check) failed on 1 MiB stack: {out:?}"
+            );
+            let (out, _) = check_arena_v2(&ty_invalid, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Rejected(ref e) if e.code == "NOT_A_SORT"),
+                "invalid nested let type annotation must reject with NOT_A_SORT, got {out:?}"
+            );
+            let (out, _) = check_arena_v2(&val_nested, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "nested let value failed on 1 MiB stack: {out:?}"
+            );
+            let (out, _) = check_arena_v2(&linear_let, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "linear let chain failed on 1 MiB stack: {out:?}"
+            );
+            let (out, _) = check_arena_v2(&red_arena, cfg);
+            assert!(
+                matches!(out, KernelOutcome::Accepted),
+                "deep core/reduce_app let-headed chain failed on 1 MiB stack: {out:?}"
+            );
+        })
+        .expect("spawn 1 MiB thread");
+    handle.join().expect("1 MiB thread panicked or overflowed");
+}
