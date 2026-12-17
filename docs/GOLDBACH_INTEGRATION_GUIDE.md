@@ -1,4 +1,11 @@
-# Goldbach 生产接入与 `CheckLemma.lean` 对齐操作指南
+# Sieve（原 `fast-lean-kernel`）Goldbach 生产接入与 `CheckLemma.lean` 对齐操作指南
+
+> [!WARNING]
+> **v2 待同步警示（`2026-12-17` · 跟踪单 `IND-207`）**
+> 本文档正文仍对齐 **v1 `origin/main @ 75558fd`**，以下事实已在 v2 发生变更或尚在收口中，请以 [`docs/HANDOFF_ROADMAP.md`](./HANDOFF_ROADMAP.md)、[`docs/ARCHITECTURE_AND_METHODS.md`](./ARCHITECTURE_AND_METHODS.md) 与 [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md) 为准：
+> - 项目已更名为 **Sieve**（`https://github.com/goldbach-proofs-resources/sieve`；Cargo/二进制名暂保留 `fast-lean-kernel`）。
+> - 已迁移至 7-Crate 工作区（`src/daemon.rs` → `crates/flk-frontend/src/daemon.rs`、`src/main.rs` → `crates/flk-cli/src/lib.rs`、`IncrementalCheckSession` → `V2Session`）；已**彻底移除 `mmap`**。
+> - Phase 0/2 尚有待修复项：`sandbox_linux.rs` 单线程竞态 / `TSYNC` 正数返回 / 尾斜杠绕过（`IND-005`）、`.flksnap` 无密钥完整性边界与 lazy 快照公理审计（`IND-201`）、`olean_lazy.rs` 缺 `FileIdentity` 与独立 `--kproof` 编译器公理门禁（`IND-202`）、`V2Session` `failed` 解毒（`IND-003`）。
 
 > **适用对象**：Goldbach / AI4S 证明验证工程与 CI 集成团队。
 >

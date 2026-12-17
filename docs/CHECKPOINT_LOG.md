@@ -1,4 +1,7 @@
-# Checkpoint 留档日志 (CHECKPOINT_LOG.md)
+# Checkpoint 留档日志 (`CHECKPOINT_LOG.md`)
+
+> [!NOTE]
+> **历史归档日志**：本文件记录 v1 冲刺期（`2026-12-07`–`2026-12-08`，曾用仓名 `goldbach-proofs-resources/fast-lean-kernel`）的原始 Checkpoint，正文保留历史称谓与数字。当前 v2 现状与任务请见 [`docs/HANDOFF_ROADMAP.md`](./HANDOFF_ROADMAP.md) 与 [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)。
 
 ## Checkpoint 08 — Wave-2b (`#131`/`#203`/`#205`) 实盘提速 3.35× + M5 零冲突双 PR 合入（PR `#212` Gruszka 惰性回收 `-57%~-63%` RSS + PR `#213` `prop-struct-projections` `69.1×`）@ 2026-12-08 23:35 CST
 - **里程碑**：合入 M4-Wave2b 收尾修复（`#199`–`#205`、`#131` `NbeVal: Copy`、Structure-Eta 互递归对齐、`#208` Windows PGO `scripts/pgo.sh`）并落地 M5 首批两笔零冲突核心 PR——**PR `#212` (`fc713bb`, `#172` `src/parse/olean_lazy.rs`)** 与 **PR `#213` (`d394fd4`, `src/kernel/inductive.rs` `loose_bvar_range` 剪枝)**；在 32 核竞价机（`SA5.8XLARGE64` 32C64G）+ 本地 Docker 容器双端完成实盘数据飞轮与 `perf` 热点摸底，随后安全销毁云端实例（`0` 运行中，`0 CNY` 闲置费用）
