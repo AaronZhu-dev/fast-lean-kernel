@@ -22,13 +22,17 @@ pub struct PinnedSandboxDir {
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
-    dir_file: std::fs::File,
+    dir_fd: linux_impl::FdGuard,
 }
 
-/// Validate, canonicalize, and inode-pin `--sandbox-dir` before `.olean` preloading.
+/// Validate and inode-pin `--sandbox-dir` before `.olean` preloading without following symlinks.
 ///
 /// Preserves valid leading/trailing whitespace in existing directory names while rejecting
-/// empty, whitespace-only, NUL-containing, missing, or non-directory paths.
+/// empty, whitespace-only, NUL-containing, missing, parent-traversal (`..`), symlinked
+/// (including trailing-slash and intermediate symlink components), or non-directory paths.
+///
+/// Only supported on Linux `x86_64` and `aarch64`; non-Linux targets and other architectures
+/// return an error, and Landlock enforcement requires Linux >= 5.13 with Landlock enabled.
 pub fn pin_sandbox_dir(raw: &str) -> Result<PinnedSandboxDir, String> {
     if raw.is_empty() || raw.trim().is_empty() || raw.as_bytes().contains(&0) {
         return Err("--sandbox-dir requires a non-empty directory path".to_string());
@@ -49,8 +53,8 @@ pub fn pin_sandbox_dir(raw: &str) -> Result<PinnedSandboxDir, String> {
         any(target_arch = "x86_64", target_arch = "aarch64")
     ))]
     {
-        let dir_file = linux_impl::pin_sandbox_dir_inner(raw)?;
-        Ok(PinnedSandboxDir { dir_file })
+        let dir_fd = linux_impl::pin_sandbox_dir_inner(raw)?;
+        Ok(PinnedSandboxDir { dir_fd })
     }
 }
 
@@ -72,7 +76,7 @@ pub fn apply_sandbox(_sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 pub fn apply_sandbox(sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
-    linux_impl::apply_sandbox_inner(sandbox_dir.dir_file)
+    linux_impl::apply_sandbox_inner(sandbox_dir.dir_fd)
 }
 
 #[cfg(all(
@@ -80,11 +84,11 @@ pub fn apply_sandbox(sandbox_dir: PinnedSandboxDir) -> Result<(), String> {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod linux_impl {
-    use std::fs::{File, OpenOptions};
+    use std::ffi::{CStr, CString};
     use std::io;
-    use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::path::Path;
+    use std::os::unix::ffi::OsStrExt;
+    use std::path::{Component, Path, PathBuf};
+    use std::time::{Duration, Instant};
 
     // Linux UAPI constants (<linux/prctl.h>, <linux/seccomp.h>, <linux/landlock.h>, <linux/filter.h>)
     const PR_SET_NO_NEW_PRIVS: usize = 38;
@@ -93,6 +97,8 @@ mod linux_impl {
 
     const RLIMIT_CORE: usize = 4;
 
+    const AT_FDCWD: usize = (-100_isize) as usize;
+    const O_CLOEXEC: i32 = 0o02000000;
     const O_PATH: i32 = 0o10000000;
     const OPEN_WRITE_MASK: u32 = 0o3 | 0o100 | 0o1000 | 0o2000; // WRONLY|RDWR|ACCMODE|CREAT|TRUNC|APPEND
     const CLONE_THREAD: u32 = 0x0001_0000;
@@ -120,6 +126,8 @@ mod linux_impl {
     const ENOSYS: u32 = 38;
     const ELOOP: i32 = 40;
     const MAX_KERNEL_ERRNO: isize = 4095;
+    const SINGLE_THREAD_WAIT_BUDGET: Duration = Duration::from_millis(300);
+    const SINGLE_THREAD_BACKOFF_MS: &[u64] = &[1, 2, 5, 10];
 
     // Classic BPF instructions
     const BPF_LD_W_ABS: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS
@@ -328,7 +336,8 @@ mod linux_impl {
         filter: *const SockFilter,
     }
 
-    struct FdGuard(usize);
+    #[derive(Debug)]
+    pub(super) struct FdGuard(usize);
 
     impl Drop for FdGuard {
         fn drop(&mut self) {
@@ -396,7 +405,8 @@ mod linux_impl {
 
     fn syscall(nr: usize, args: [usize; 6]) -> io::Result<usize> {
         // SAFETY: `raw_syscall6` executes an OS syscall; all callers in this module pass
-        // stack-pinned `#[repr(C)]` structs or scalar descriptors valid for the call duration.
+        // stack-pinned `#[repr(C)]` structs, NUL-terminated C strings, or scalar descriptors
+        // valid for the call duration.
         #[allow(unsafe_code)]
         let ret = unsafe { raw_syscall6(nr, args[0], args[1], args[2], args[3], args[4], args[5]) };
         if (-MAX_KERNEL_ERRNO..0).contains(&ret) {
@@ -442,52 +452,135 @@ mod linux_impl {
         Err("missing `Threads:` field in /proc/self/status".to_string())
     }
 
-    fn verify_single_threaded() -> Result<(), String> {
+    fn read_proc_thread_count() -> Result<u32, String> {
         let status = std::fs::read_to_string("/proc/self/status").map_err(|e| {
             format!("failed to read /proc/self/status for single-thread check: {e}")
         })?;
-        let threads = parse_proc_status_threads(&status)?;
-        if threads != 1 {
-            return Err(format!(
-                "refusing to apply sandbox while process has {threads} active threads (must be single-threaded)"
-            ));
-        }
-        Ok(())
+        parse_proc_status_threads(&status)
     }
 
-    pub(super) fn pin_sandbox_dir_inner(raw: &str) -> Result<File, String> {
-        // Open directly with `O_PATH | O_NOFOLLOW | O_DIRECTORY` without a prior `canonicalize()`
-        // so symlinked sandbox directories are rejected atomically with zero TOCTOU window.
-        let dir_file = OpenOptions::new()
-            .read(true)
-            .custom_flags(O_PATH | arch::O_NOFOLLOW | arch::O_DIRECTORY)
-            .open(Path::new(raw))
-            .map_err(|e| match e.raw_os_error() {
-                Some(ELOOP) => format!("--sandbox-dir cannot be a symlink: {raw:?}"),
-                Some(ENOTDIR) => {
-                    if std::fs::symlink_metadata(Path::new(raw))
-                        .is_ok_and(|m| m.file_type().is_symlink())
-                    {
-                        format!("--sandbox-dir cannot be a symlink: {raw:?}")
-                    } else {
-                        format!("--sandbox-dir is not a directory: {raw:?}")
-                    }
+    fn wait_for_single_thread(
+        budget: Duration,
+        mut read_threads: impl FnMut() -> Result<u32, String>,
+    ) -> Result<(), String> {
+        let mut threads = read_threads()?;
+        if threads == 1 {
+            return Ok(());
+        }
+        // On Linux/glibc, `pthread_join` returns as soon as the kernel clears `clear_child_tid`
+        // in `mm_release()`, slightly before `release_task()` decrements `signal->nr_threads`
+        // (reported by `/proc/self/status` `Threads:`). Poll with bounded backoff and fail closed
+        // with the exact last thread count if the process does not settle to one thread in time.
+        let deadline = Instant::now() + budget;
+        let mut step = 0usize;
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            if step == 0 {
+                std::thread::yield_now();
+            } else {
+                let idx = (step - 1).min(SINGLE_THREAD_BACKOFF_MS.len() - 1);
+                let sleep_for = Duration::from_millis(SINGLE_THREAD_BACKOFF_MS[idx]).min(remaining);
+                std::thread::sleep(sleep_for);
+            }
+            step = step.saturating_add(1);
+            threads = read_threads()?;
+            if threads == 1 {
+                return Ok(());
+            }
+        }
+        Err(format!(
+            "refusing to apply sandbox while process has {threads} active threads (must be single-threaded)"
+        ))
+    }
+
+    fn verify_single_threaded() -> Result<(), String> {
+        wait_for_single_thread(SINGLE_THREAD_WAIT_BUDGET, read_proc_thread_count)
+    }
+
+    fn openat_dir_nofollow(dirfd: usize, name: &CStr) -> io::Result<FdGuard> {
+        let flags = (O_PATH | O_CLOEXEC | arch::O_NOFOLLOW | arch::O_DIRECTORY) as u32 as usize;
+        syscall(
+            arch::SYS_OPENAT as usize,
+            [dirfd, name.as_ptr() as usize, flags, 0, 0, 0],
+        )
+        .map(FdGuard)
+    }
+
+    pub(super) fn pin_sandbox_dir_inner(raw: &str) -> Result<FdGuard, String> {
+        if raw.is_empty() || raw.trim().is_empty() || raw.as_bytes().contains(&0) {
+            return Err("--sandbox-dir requires a non-empty directory path".to_string());
+        }
+        // Walk each path component via `openat(..., O_PATH | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)`
+        // without calling `canonicalize()`. Stripping trailing slashes via `Path::components()`
+        // closes the `open(2)` `/path/to/link/` trailing-slash bypass and rejects intermediate
+        // directory symlinks atomically with zero TOCTOU window between traversal and pinning.
+        let mut cur: Option<FdGuard> = None;
+        let mut prefix = PathBuf::new();
+        for component in Path::new(raw).components() {
+            let dirfd = cur.as_ref().map_or(AT_FDCWD, |guard| guard.0);
+            match component {
+                Component::RootDir => {
+                    prefix.push(component.as_os_str());
+                    cur = Some(
+                        openat_dir_nofollow(AT_FDCWD, c"/")
+                            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?,
+                    );
                 }
-                _ => format!("invalid --sandbox-dir {raw:?}: {e}"),
-            })?;
-        let meta = dir_file
-            .metadata()
-            .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}"))?;
-        if meta.file_type().is_symlink() {
-            return Err(format!("--sandbox-dir cannot be a symlink: {raw:?}"));
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    return Err(format!(
+                        "--sandbox-dir cannot contain parent directory component '..': {raw:?}"
+                    ));
+                }
+                Component::Prefix(_) => {
+                    return Err(format!(
+                        "invalid --sandbox-dir {raw:?}: unsupported path prefix"
+                    ));
+                }
+                Component::Normal(seg) => {
+                    let bytes = seg.as_bytes();
+                    if bytes.is_empty() || bytes.contains(&b'/') {
+                        return Err(format!(
+                            "invalid --sandbox-dir {raw:?}: invalid path component"
+                        ));
+                    }
+                    let c_seg = CString::new(bytes).map_err(|_| {
+                        "--sandbox-dir requires a non-empty directory path".to_string()
+                    })?;
+                    prefix.push(seg);
+                    let next =
+                        openat_dir_nofollow(dirfd, &c_seg).map_err(|e| match e.raw_os_error() {
+                            Some(ELOOP) => {
+                                format!("--sandbox-dir cannot be or traverse a symlink: {raw:?}")
+                            }
+                            Some(ENOTDIR) => {
+                                if std::fs::symlink_metadata(&prefix)
+                                    .is_ok_and(|m| m.file_type().is_symlink())
+                                {
+                                    format!(
+                                        "--sandbox-dir cannot be or traverse a symlink: {raw:?}"
+                                    )
+                                } else {
+                                    format!("--sandbox-dir is not a directory: {raw:?}")
+                                }
+                            }
+                            Some(_) | None => format!("invalid --sandbox-dir {raw:?}: {e}"),
+                        })?;
+                    cur = Some(next);
+                }
+            }
         }
-        if !meta.is_dir() {
-            return Err(format!("--sandbox-dir is not a directory: {raw:?}"));
+        match cur {
+            Some(fd) => Ok(fd),
+            None => openat_dir_nofollow(AT_FDCWD, c".")
+                .map_err(|e| format!("invalid --sandbox-dir {raw:?}: {e}")),
         }
-        Ok(dir_file)
     }
 
-    fn apply_landlock(dir_file: File) -> Result<(), String> {
+    fn apply_landlock(dir_fd: FdGuard) -> Result<(), String> {
         let abi = syscall(
             SYS_LANDLOCK_CREATE_RULESET,
             [0, 0, LANDLOCK_CREATE_RULESET_VERSION, 0, 0, 0],
@@ -542,9 +635,11 @@ mod linux_impl {
         .map_err(|e| format!("landlock_create_ruleset failed: {e}"))?;
         let ruleset_guard = FdGuard(ruleset_fd);
 
+        let parent_fd = i32::try_from(dir_fd.0)
+            .map_err(|_| "pinned --sandbox-dir descriptor out of i32 range".to_string())?;
         let path_beneath = LandlockPathBeneathAttr {
             allowed_access: LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR,
-            parent_fd: dir_file.as_raw_fd(),
+            parent_fd,
         };
         syscall(
             SYS_LANDLOCK_ADD_RULE,
@@ -558,7 +653,7 @@ mod linux_impl {
             ],
         )
         .map_err(|e| format!("landlock_add_rule failed: {e}"))?;
-        drop(dir_file);
+        drop(dir_fd);
 
         syscall(SYS_LANDLOCK_RESTRICT_SELF, [ruleset_guard.0, 0, 0, 0, 0, 0])
             .map_err(|e| format!("landlock_restrict_self failed: {e}"))?;
@@ -736,6 +831,19 @@ mod linux_impl {
         Ok(insns)
     }
 
+    fn check_seccomp_tsync_result(ret: usize) -> Result<(), String> {
+        // Per `seccomp(2)`, `SECCOMP_FILTER_FLAG_TSYNC` returns 0 on success, `-errno` on error,
+        // or the positive TID of a thread that could not be synchronized (leaving the filter
+        // uninstalled on all threads).
+        if ret == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "seccomp(SECCOMP_SET_MODE_FILTER, TSYNC) failed to sync thread {ret}"
+            ))
+        }
+    }
+
     fn apply_seccomp_filter() -> Result<(), String> {
         let filter = build_seccomp_program()?;
         let len = u16::try_from(filter.len())
@@ -744,7 +852,7 @@ mod linux_impl {
             len,
             filter: filter.as_ptr(),
         };
-        syscall(
+        let ret = syscall(
             arch::SYS_SECCOMP,
             [
                 SECCOMP_SET_MODE_FILTER,
@@ -755,15 +863,15 @@ mod linux_impl {
                 0,
             ],
         )
-        .map(|_| ())
-        .map_err(|e| format!("seccomp(SECCOMP_SET_MODE_FILTER, TSYNC) failed: {e}"))
+        .map_err(|e| format!("seccomp(SECCOMP_SET_MODE_FILTER, TSYNC) failed: {e}"))?;
+        check_seccomp_tsync_result(ret)
     }
 
-    pub(super) fn apply_sandbox_inner(dir_file: File) -> Result<(), String> {
+    pub(super) fn apply_sandbox_inner(dir_fd: FdGuard) -> Result<(), String> {
         verify_single_threaded()?;
         set_core_dump_limit_zero()?;
         set_no_new_privs()?;
-        apply_landlock(dir_file)?;
+        apply_landlock(dir_fd)?;
         apply_seccomp_filter()?;
         Ok(())
     }
@@ -988,6 +1096,141 @@ mod linux_impl {
                 4
             );
             assert!(parse_proc_status_threads("Name:\tfast-lean-kernel\n").is_err());
+        }
+
+        #[test]
+        fn check_seccomp_tsync_result_requires_strict_zero() {
+            assert!(check_seccomp_tsync_result(0).is_ok());
+            for tid in [1234usize, 4242usize] {
+                let err = check_seccomp_tsync_result(tid)
+                    .expect_err("positive TSYNC TID return must be rejected");
+                assert!(
+                    err.contains(&tid.to_string()),
+                    "expected TID {tid} in error, got: {err}"
+                );
+            }
+        }
+
+        #[test]
+        fn wait_for_single_thread_polls_until_settled_or_fails_closed() {
+            let mut immediate_calls = 0usize;
+            wait_for_single_thread(Duration::from_millis(50), || {
+                immediate_calls += 1;
+                Ok(1)
+            })
+            .expect("single thread should succeed immediately");
+            assert_eq!(immediate_calls, 1);
+
+            let samples = [3u32, 2, 1];
+            let mut idx = 0usize;
+            wait_for_single_thread(Duration::from_millis(200), || {
+                let val = samples[idx];
+                idx += 1;
+                Ok(val)
+            })
+            .expect("transient extra threads should settle");
+            assert_eq!(idx, 3);
+
+            let mut stuck_calls = 0usize;
+            let err = wait_for_single_thread(Duration::from_millis(25), || {
+                stuck_calls += 1;
+                Ok(if stuck_calls == 1 { 4 } else { 2 })
+            })
+            .expect_err("persistent extra threads must fail closed");
+            assert!(stuck_calls >= 2, "expected polling retry before failing");
+            assert!(
+                err.contains("2 active threads"),
+                "expected exact last thread count (2), got: {err}"
+            );
+
+            let read_err = wait_for_single_thread(Duration::from_millis(25), || {
+                Err("proc read failed".to_string())
+            })
+            .expect_err("read error must propagate");
+            assert_eq!(read_err, "proc read failed");
+        }
+
+        #[test]
+        fn pin_sandbox_dir_rejects_trailing_slash_and_intermediate_symlinks() {
+            use std::os::unix::fs::symlink;
+
+            let base = std::env::temp_dir().join(format!(
+                "flk-sandbox-pin-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let real_dir = base.join("real");
+            let real_sub = real_dir.join("subdir");
+            let reg_file = base.join("regular");
+            let link_dir = base.join("link");
+            let dangling_link = base.join("dangling");
+            std::fs::create_dir_all(&real_sub).unwrap();
+            std::fs::write(&reg_file, b"x").unwrap();
+            symlink(&real_dir, &link_dir).unwrap();
+            symlink(base.join("missing_target"), &dangling_link).unwrap();
+
+            let real_str = real_dir.to_str().unwrap();
+            let link_str = link_dir.to_str().unwrap();
+            let dangling_str = dangling_link.to_str().unwrap();
+            let file_str = reg_file.to_str().unwrap();
+
+            for ok_path in [
+                real_str.to_string(),
+                format!("{real_str}/"),
+                format!("{real_str}///"),
+                format!("{real_str}/./"),
+                "/".to_string(),
+                ".".to_string(),
+            ] {
+                pin_sandbox_dir_inner(&ok_path)
+                    .unwrap_or_else(|e| panic!("expected {ok_path:?} to succeed, got: {e}"));
+            }
+
+            for bad_sym in [
+                link_str.to_string(),
+                format!("{link_str}/"),
+                format!("{link_str}///"),
+                format!("{link_str}/subdir"),
+                format!("{link_str}/subdir/"),
+                format!("{dangling_str}/"),
+            ] {
+                let err = pin_sandbox_dir_inner(&bad_sym)
+                    .err()
+                    .unwrap_or_else(|| panic!("expected symlink path {bad_sym:?} to be rejected"));
+                assert!(
+                    err.contains("symlink"),
+                    "expected symlink error for {bad_sym:?}, got: {err}"
+                );
+            }
+
+            for bad_file in [file_str.to_string(), format!("{file_str}/")] {
+                let err = pin_sandbox_dir_inner(&bad_file)
+                    .err()
+                    .unwrap_or_else(|| panic!("expected file path {bad_file:?} to be rejected"));
+                assert!(
+                    err.contains("not a directory") && !err.contains("symlink"),
+                    "expected non-directory error for {bad_file:?}, got: {err}"
+                );
+            }
+
+            let parent_err = pin_sandbox_dir_inner(&format!("{real_str}/.."))
+                .expect_err("parent traversal must be rejected");
+            assert!(
+                parent_err.contains(".."),
+                "expected parent traversal error, got: {parent_err}"
+            );
+
+            for bad_empty in ["", "   ", "/tmp/a\0b"] {
+                assert!(
+                    pin_sandbox_dir_inner(bad_empty).is_err(),
+                    "expected {bad_empty:?} to be rejected"
+                );
+            }
+
+            let _ = std::fs::remove_dir_all(&base);
         }
 
         #[test]

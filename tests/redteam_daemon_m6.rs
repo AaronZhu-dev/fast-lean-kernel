@@ -6421,6 +6421,54 @@ fn redteam_issue250_sandbox_dir_cli_validation() {
     );
     assert_eq!(file_as_dir.status.code(), Some(2));
 
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        use std::os::unix::fs::symlink;
+
+        fs::create_dir_all(sb.join("sub")).unwrap();
+        let link = dir.path().join("sb_link");
+        symlink(&sb, &link).expect("create symlink to sandbox dir");
+
+        let bare = link.to_str().unwrap().to_string();
+        let trailing = format!("{bare}/");
+        let intermediate = link.join("sub").to_str().unwrap().to_string();
+        for (label, path) in [
+            ("bare symlink", bare),
+            ("trailing-slash symlink", trailing),
+            ("intermediate symlink", intermediate),
+        ] {
+            let out = run_bin(&["--serve-kproof", "--sandbox-dir", &path], None);
+            assert_eq!(out.status.code(), Some(2), "{label} must exit with code 2");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(
+                stderr.contains("symlink"),
+                "{label} expected symlink rejection, got: {stderr}"
+            );
+        }
+
+        let parent_traversal = format!("{}/../sb", sb.to_str().unwrap());
+        let parent_out = run_bin(
+            &["--serve-kproof", "--sandbox-dir", &parent_traversal],
+            None,
+        );
+        assert_eq!(
+            parent_out.status.code(),
+            Some(2),
+            "parent traversal --sandbox-dir must exit with code 2"
+        );
+
+        let file_trailing = format!("{}/", ok_kp.to_str().unwrap());
+        let file_trailing_out = run_bin(&["--serve-kproof", "--sandbox-dir", &file_trailing], None);
+        assert_eq!(
+            file_trailing_out.status.code(),
+            Some(2),
+            "regular file with trailing slash must exit with code 2"
+        );
+    }
+
     #[cfg(not(target_os = "linux"))]
     {
         let non_linux = run_bin(
@@ -6514,6 +6562,15 @@ fn redteam_issue250_linux_sandbox_dir_landlock_and_seccomp_enforced() {
         stdin.flush().unwrap();
         let mut ping_line = String::new();
         stdout_reader.read_line(&mut ping_line).unwrap();
+        if ping_line.is_empty() {
+            drop(stdin);
+            let out = child.wait_with_output().expect("wait sandboxed daemon");
+            panic!(
+                "sandboxed daemon exited before ping (-j {threads}, status={:?}): stderr={}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
         let ping_json = parse_json(ping_line.trim_end_matches('\n'));
         assert_eq!(ping_json.get("cmd").and_then(JsonVal::as_str), Some("ping"));
 
