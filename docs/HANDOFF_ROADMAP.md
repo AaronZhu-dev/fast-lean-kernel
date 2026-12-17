@@ -2,12 +2,12 @@
 
 > **用途**：本文件是 `Sieve`（原 `fast-lean-kernel`，`https://github.com/goldbach-proofs-resources/sieve`）的**单一状态事实源（SSOT）与跨会话交接入口**。  
 > **任务分配**：全部待办任务、文件锁与验收标准统一维护于 **[`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)**。  
-> **快照时间**：`2026-12-17`（对照 `origin/main @ 3edc106`，已合入 PR `#333` 与 Phase 0 全部 7 个核心修复 PR `#348`–`#354`）。  
-> **当前阶段**：**Phase 0 尾声 → 准备进入 Phase 1（实测基准）**（`IND-001`–`IND-006` 与 `IND-008` 均已闭环；Phase 0 仅剩低风险脚本护栏 `IND-007` / `#335`）。
+> **快照时间**：`2026-12-17`（对照 `origin/main @ 7845711`，已合入 PR `#333`、Phase 0 全部修复 PR `#348`–`#354`、`#355` 与 `IND-007` `#356`）。  
+> **当前阶段**：**Phase 0 已 100% 清零 → 进入 Phase 1（真实同口径基线与 TCB 决策）**（`IND-001`–`IND-008` 与看板清理 `IND-301` 均已完成）。
 
 ---
 
-## 一、主干实况盘点（`origin/main @ 3edc106`）
+## 一、主干实况盘点（`origin/main @ 7845711`，Rust 代码同 `3edc106`）
 
 | 维度 | 实测数值 | 状态与说明 |
 | :--- | :--- | :--- |
@@ -17,9 +17,9 @@
 | **Guard-Mutation 守卫** | **65 条**（`tests/guard_mutation/guards.toml`） | `IND-002` 新增 2 条 `OPEN_LEVELS` 守卫；全量 **65/65 KILLED** |
 | **直接/锁定依赖** | `Cargo.lock` **19 个包**（含 8 个 workspace crate） | 核心 `--no-default-features` 仅 `memchr`、`rustc-hash`、`num-bigint`、`num-traits`（无 `serde`/`memmap2`/`libc`） |
 | **`scripts/` 工具池** | **60 个文件**（55 `.py` + 5 `.sh`） | 冻结新建脚本（仅允许修复既有脚本或删重） |
-| **GitHub Actions CI** | **PASS**（`3edc106` / 见 `main` push run `49989915282`） | `#348` 合入后既有 Landlock 抖动已消除；`#348`–`#354` 全部 `CLEAN` 全绿，`f09dce4`（`49988432766`）与 `3edc106` 均全绿 |
+| **GitHub Actions CI** | **PASS**（`80751db` / run `49992252287`；PR `#356` `CLEAN`） | `#348` 合入后既有 Landlock 抖动已消除；`#348`–`#356` 及 `main` push 连续 **8/8** 全绿 |
 | **Release Readiness** | **NO-GO** | `docs/arena/sieve.yaml` `rev` 仍刻意保持 `e8b76ea`（待 Phase 1 补齐 v2 结构化 JSON 基线后再升级） |
-| **GitHub 开放看板** | **10 Open Issues / 7 Open PRs** | 见第四节；`#342`–`#347` 已全部关闭，剩余存量 PR 待 `IND-301`（`#337`）集中清理 |
+| **GitHub 开放看板** | **8 Open Issues / 1 Open PR**（本 PR 合并后） | 见第四节；`IND-301`（`#337`）已关闭 6 条过期/已替代 PR、5 个 Milestone（`M0`–`M4`）并更新仓库 About 与 8 条 Label 描述 |
 | **开源归属（`NOTICE`）** | **已补齐（PR `#333` 已合入）** | 根级 [`NOTICE`](../NOTICE) 与 `README.md` / `docs/arena/sieve.yaml` 已写明派生自 `Goldbach-Proofs/leck`（Apache-2.0） |
 | **上游 Arena（`sieve`）** | **锁定 v1 `41d90a1`**（`2026-12-10`） | `bad 98/0/0`，`good 145 ✅ / 1 ❌ / 4 🚫`，`🤷 28 ✅ / 2 ⌛`（5 个大库未过） |
 
@@ -35,7 +35,7 @@
 4. **`IND-003`（Track A · `#344`）✅ 已合入（PR `#351`）**：`V2Session::verify_wave_durable` 失败/`Declined` 原子回滚，`restore_checkpoint` 以 `self.failed |= ckpt.failed` 保证毒化严格单调，`TxQueryCache` 失效清空 `compute`，`V2Transaction` 增加 O(1) `arena_mut()` 校验与 `extra_theorems`/`inductive_blocks` 检查。
 5. **`IND-004`（Track A · `#345`）✅ 已合入（PR `#352`）**：`infer`/`check_inner` `Val::Let` 与 `reduce::core` 补齐 `with_native_frame`（修复前 1 MiB 栈触发 `SIGABRT`），`reduce_app` `ABS` lambda 补 `charge_step()`。
 6. **`IND-006`（Track A · `#347`）✅ 已合入（PR `#353` + `#354`）**：`#353` 为 `level.rs` 补齐迭代深度与 `imax` 分支预算上限；`#354` 解耦 `in_speculate: bool` 与 `budget: u64`、补齐 `delta` 计步与 `has_compute_budget()`（`>= 2_000_000_000`）。*注：将剩余预算直接透传至 `compute.rs` `Machine::fuel` 留作后续可选改进，未在 `#354` 顺手改动。*
-7. **`IND-007`（Track D · `#335`）⬜ 待办**：补齐 `scripts/check_tier_b_pr.py` 漏配的 `crates/flk-{builtins-audit,ffi,wasm}/`、`NOTICE`/`LICENSE` 禁区前缀与前导点文件匹配。
+7. **`IND-007`（Track D · `#335`）✅ 已合入（PR `#356`）**：`scripts/check_tier_b_pr.py` 补齐 `crates/flk-{builtins-audit,ffi,wasm}/`、`NOTICE`、`LICENSE`、`scripts/audit_repo_hygiene.py` 禁区与前导点文件（如 `.gitignore`）匹配及 `--self-test`。
 8. **`IND-008`（Track D）✅ 已完成**：GitHub 仓库已由 `fast-lean-kernel` Rename 为 `goldbach-proofs-resources/sieve`（确认 301 重定向与 200 访问；Cargo 包/二进制改名留作独立原子单 `IND-302` / `#341`）。
 
 ---
@@ -58,10 +58,11 @@
 
 ---
 
-## 四、开放 GitHub 看板（截至 `2026-12-17`）
+## 四、开放 GitHub 看板（截至 `2026-12-17`，`IND-301` / `#337` 清理后）
 
-- **Open Issues（10 条）**：`#310`（外部 `Batteries`/`Mathlib` 复现）、`#326`（NDJSON 直写与多核解析，未落地）、`#334`（3 份规格文档旧称谓）、`#335`（`IND-007` `check_tier_b_pr.py` 禁区补齐）、`#336`（`.gitignore` Python 缓存）、`#337`（`IND-301` 看板清理）、`#338`（`IND-207` Goldbach 接入指南对齐 v2）、`#339`（`ndjson.rs`/`receipt.rs` 边角修复）、`#340`（`IND-203` `flk-ffi`/`flk-wasm` 收口）、`#341`（`IND-302` Cargo 包/二进制改名 `sieve`）。*注：`#123`、`#294`、`#323`–`#325`、`#327`–`#329` 与 Phase 0 `#342`–`#347` 均已关闭。*
-- **Open PRs（7 条，待 `IND-301` / `#337` 清理）**：`#319`（已在 `583bdca` 移植，待核关闭）、`#244`/`#255`/`#260`/`#263`（基于已退役 v1 的探索 PR，待关闭归档）、`#314`/`#318`（待 Phase 1 基线稳定后决定是否变基评测）。
+- **Open Issues（8 条）**：`#310`（外部 `Batteries`/`Mathlib` 复现，待跟进 Windows `peak_rss_mib()`）、`#326`（NDJSON 直写与多核解析，未落地）、`#334`（3 份规格文档旧称谓）、`#336`（`.gitignore` Python 缓存）、`#338`（`IND-207` Goldbach 接入指南对齐 v2）、`#339`（`ndjson.rs`/`receipt.rs` 边角修复）、`#340`（`IND-203` `flk-ffi`/`flk-wasm` 收口）、`#341`（`IND-302` Cargo 包/二进制改名 `sieve`）。*注：`#123`、`#294`、`#323`–`#325`、`#327`–`#329`、`#335`、`#337` 与 Phase 0 `#342`–`#347` 均已关闭。*
+- **Open PRs（1 条）**：仅保留 **`#318`**（基于 v2 刷新的 `capture.rs`/`compute.rs`/`lib.rs` 性能优化 PR，待 Phase 1 基线落盘后做健全性审计与同机 A/B）。*注：`#244`/`#255`/`#260`/`#263`/`#314`（实查 `#314` 12 个文件亦全部位于已退役 v1 `src/`）与 `#319`（已在 `583bdca` 完整移植）均已附说明关闭。*
+- **Milestones / 元信息**：`M0`–`M4`（5 个，均 `open=0`）已关闭；仓库 About 描述与 5 个 topics、8 条 Label 描述已与 `TEAM_CHARTER.md` 对齐。
 
 ---
 
@@ -70,9 +71,9 @@
 1. 阅读本文件与 [`docs/INDUSTRIALIZATION_DISPATCH.md`](./INDUSTRIALIZATION_DISPATCH.md)，确认当前所处阶段与活跃任务卡。
 2. 检查 `git fetch origin && git status`，确认无人在同一核心文件上并发开单。
 3. **当前推荐首单**：
-   - `Track D` 收尾 **`IND-007`**（`#335`）与 **`IND-301`**（`#337`），正式关闭 Phase 0；
-   - **进入 Phase 1（`IND-101`–`IND-104`）**：在 `goldbach-ci-xupt` 采集 `3edc106` 之后的 v2 结构化 JSON 基线落盘至 `bench_data/`，补齐大库 NDJSON 导出与 `leck-kernel` 同机对拍，评估 `IND-004` `core()` 栈帧守卫热路径开销与是否更新 `docs/arena/sieve.yaml` `rev`；
-   - `Track B` 推进 **`IND-203`**（`#340`）与 **`IND-207`**（`#338`）。
+   - **Phase 1（`IND-101`–`IND-104`）**：采集并评审 `3edc106`+ 的 v2 结构化 JSON 基线（Arena-238/266 与大型 NDJSON `instructions:u` / Peak RSS），与 `leck-kernel` 同机 A/B，补齐剩余 3 个大库 NDJSON 导出（`mathlib`/`navier-stokes-euler`/`reachability`），随后审计并同机评测 PR **`#318`**；
+   - `Track B` 推进 **`IND-203`**（`#340`）与 **`IND-207`**（`#338`）；
+   - `Track D` 可按需清理低优杂项 **`#334`**、**`#336`**。
 4. 每次改动在独立 `git worktree` 进行，遵循“一卡一 PR、负向测试、同口径 JSON、文档同步”原则。
 
 ---
@@ -82,4 +83,4 @@
 - **M0–M5（2026-12-07 → 2026-12-09，v1 止于 `174fbb2`）**：建成双世界 `ExprPool` ↔ `NbeArena` 引擎、显式栈 Lazy NbE、`.olean`/`.olean.private` 两阶段 `--lazy-proofs`、`KPRF\x01` 守护、`ReceiptV1`、Guard-Mutation CI 与 32C 同机 Arena-238 基线（`174fbb2` 4T 并发 `3.311s`，4T 串行 `9.367s` / `441.4 MiB` / `108.35B` instr，`238/238 PASS`）。详表见 [`docs/BENCHMARK_HISTORY.md`](./BENCHMARK_HISTORY.md)。
 - **v1 上游冻结（2026-12-10，`41d90a1`）**：以 `checkers/sieve.yaml` 接入 `leanprover/lean-kernel-arena`（PR `#443`/`#448`）。
 - **v2 切换（2026-12-16，`d49dff7` → PR `#315` `e8b76ea` → `738c305`）**：引入派生自 `Goldbach-Proofs/leck` 的单值域统一 `Val` 内核并退役 v1 与 `src/sched`；拆分 7-Crate 工作区；加入流式 `.flksnap`、`V2Transaction`、抽离 `flk-builtins-audit`、加固 Linux 沙箱、新增 `flk-ffi`/`flk-wasm` 与 `rustfmt` 门禁。
-- **Phase 0 工业化止血（2026-12-17，PR `#333` `863df71` → `#348`–`#354` `3edc106`）**：补齐 `NOTICE` 与 `INDUSTRIALIZATION_DISPATCH.md`，仓库改名为 `sieve`；合入 7 个原子 PR 清零 `IND-001`–`IND-006`（关闭 `#342`–`#347`），Guard-Mutation 增至 `65/65 KILLED`，消除 `main` CI 的 Landlock 抖动，完成 `Init`/`Batteries`/`Mathlib`/`Goldbach Main` `--release` `.olean` 冒烟。
+- **Phase 0 工业化止血（2026-12-17，PR `#333` `863df71` → `#356` `7845711`）**：补齐 `NOTICE` 与 `INDUSTRIALIZATION_DISPATCH.md`，仓库改名为 `sieve`；合入 8 个原子 PR 清零 `IND-001`–`IND-007`（关闭 `#342`–`#347`、`#335`），Guard-Mutation 增至 `65/65 KILLED`，消除 `main` CI 的 Landlock 抖动，完成 `Init`/`Batteries`/`Mathlib`/`Goldbach Main` `--release` `.olean` 冒烟；并完成 `IND-301`（`#337`）看板与元信息清理。
